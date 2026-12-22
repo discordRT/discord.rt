@@ -4,7 +4,7 @@ use std::string::String;
 use std::vec::Vec;
 
 
-use crate::{Button, ComponentType, StringSelectMenu};
+use crate::{Button, ComponentType, EntitySelectMenu, StringSelectMenu};
 
 pub const MAX_BUTTONS_PER_ROW: usize = 5;
 
@@ -13,6 +13,7 @@ pub const MAX_BUTTONS_PER_ROW: usize = 5;
 pub struct ActionRow {
     buttons: Vec<Button>,
     select_menu: Option<StringSelectMenu>,
+    entity_select_menu: Option<EntitySelectMenu>,
 }
 
 /// A validation failure while constructing an action row.
@@ -29,6 +30,7 @@ pub enum ActionRowBuildError {
 pub struct ActionRowBuilder {
     buttons: Vec<Button>,
     select_menu: Option<StringSelectMenu>,
+    entity_select_menu: Option<EntitySelectMenu>,
 }
 
 impl ActionRow {
@@ -50,8 +52,12 @@ impl ActionRow {
         self.select_menu.as_ref()
     }
 
+    pub fn entity_select_menu(&self) -> Option<&EntitySelectMenu> {
+        self.entity_select_menu.as_ref()
+    }
+
     pub fn len(&self) -> usize {
-        if self.select_menu.is_some() {
+        if self.select_menu.is_some() || self.entity_select_menu.is_some() {
             1
         } else {
             self.buttons.len()
@@ -63,6 +69,8 @@ impl ActionRow {
         let mut output = String::from("{\"type\":1,\"components\":[");
         if let Some(select_menu) = self.select_menu.as_ref() {
             output.push_str(select_menu.to_json().as_str());
+        } else if let Some(entity_select_menu) = self.entity_select_menu.as_ref() {
+            output.push_str(entity_select_menu.to_json().as_str());
         } else {
             let mut first = true;
             for button in self.buttons.as_slice() {
@@ -83,12 +91,13 @@ impl ActionRowBuilder {
         ActionRowBuilder {
             buttons: Vec::new(),
             select_menu: None,
+            entity_select_menu: None,
         }
     }
 
     /// Adds a button, or leaves the row unchanged if it already has five.
     pub fn add_button(&mut self, button: Button) -> Result<(), ActionRowBuildError> {
-        if self.select_menu.is_some() {
+        if self.select_menu.is_some() || self.entity_select_menu.is_some() {
             return Err(ActionRowBuildError::MixedComponentTypes);
         }
         if self.buttons.len() >= MAX_BUTTONS_PER_ROW {
@@ -106,15 +115,30 @@ impl ActionRowBuilder {
         if !self.buttons.is_empty() {
             return Err(ActionRowBuildError::MixedComponentTypes);
         }
-        if self.select_menu.is_some() {
+        if self.select_menu.is_some() || self.entity_select_menu.is_some() {
             return Err(ActionRowBuildError::TooManySelectMenus);
         }
         self.select_menu = Some(select_menu);
         Ok(())
     }
 
+    /// Adds an entity selector while preserving the one-select-per-row invariant.
+    pub fn add_entity_select_menu(
+        &mut self,
+        select_menu: EntitySelectMenu,
+    ) -> Result<(), ActionRowBuildError> {
+        if !self.buttons.is_empty() {
+            return Err(ActionRowBuildError::MixedComponentTypes);
+        }
+        if self.select_menu.is_some() || self.entity_select_menu.is_some() {
+            return Err(ActionRowBuildError::TooManySelectMenus);
+        }
+        self.entity_select_menu = Some(select_menu);
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
-        if self.select_menu.is_some() {
+        if self.select_menu.is_some() || self.entity_select_menu.is_some() {
             1
         } else {
             self.buttons.len()
@@ -122,12 +146,16 @@ impl ActionRowBuilder {
     }
 
     pub fn build(self) -> Result<ActionRow, ActionRowBuildError> {
-        if self.buttons.is_empty() && self.select_menu.is_none() {
+        if self.buttons.is_empty()
+            && self.select_menu.is_none()
+            && self.entity_select_menu.is_none()
+        {
             return Err(ActionRowBuildError::EmptyRow);
         }
         Ok(ActionRow {
             buttons: self.buttons,
             select_menu: self.select_menu,
+            entity_select_menu: self.entity_select_menu,
         })
     }
 }
@@ -136,12 +164,20 @@ impl ActionRowBuilder {
 mod tests {
     use crate::{
         ActionRowBuildError, ActionRowBuilder, Button, ButtonBuilder, ButtonStyle, ComponentType,
-        StringSelectMenu, StringSelectMenuBuilder, StringSelectOptionBuilder,
+        EntitySelectMenu, EntitySelectMenuBuilder, EntitySelectType, StringSelectMenu,
+        StringSelectMenuBuilder, StringSelectOptionBuilder,
     };
 
     fn button() -> Button {
         ButtonBuilder::new(ButtonStyle::Primary)
             .custom_id("action")
+            .build()
+            .unwrap()
+    }
+
+    fn entity_select_menu(custom_id: &str) -> EntitySelectMenu {
+        EntitySelectMenuBuilder::new(EntitySelectType::User)
+            .custom_id(custom_id)
             .build()
             .unwrap()
     }
@@ -201,6 +237,23 @@ mod tests {
     }
 
     #[test]
+    fn serializes_entity_select_menus_in_rows() {
+        let mut builder = ActionRowBuilder::new();
+        builder
+            .add_entity_select_menu(entity_select_menu("users"))
+            .unwrap();
+
+        let row = builder.build().unwrap();
+        assert_eq!(row.len(), 1);
+        assert!(row.buttons().is_empty());
+        assert_eq!(row.entity_select_menu().unwrap().component_type(), ComponentType::UserSelect);
+        assert_eq!(
+            row.to_json().as_str(),
+            "{\"type\":1,\"components\":[{\"type\":5,\"custom_id\":\"users\"}]}",
+        );
+    }
+
+    #[test]
     fn rejects_mixed_rows_and_leaves_them_unchanged() {
         let mut button_row = ActionRowBuilder::new();
         button_row.add_button(button()).unwrap();
@@ -222,6 +275,25 @@ mod tests {
             select_row.build().unwrap().select_menu().unwrap().custom_id(),
             "choice",
         );
+
+        let mut entity_row = ActionRowBuilder::new();
+        entity_row.add_entity_select_menu(entity_select_menu("users")).unwrap();
+        assert_eq!(
+            entity_row.add_button(button()),
+            Err(ActionRowBuildError::MixedComponentTypes),
+        );
+        assert_eq!(entity_row.len(), 1);
+    }
+
+    #[test]
+    fn entity_select_rows_reject_a_second_menu() {
+        let mut builder = ActionRowBuilder::new();
+        builder.add_entity_select_menu(entity_select_menu("first")).unwrap();
+        assert_eq!(
+            builder.add_entity_select_menu(entity_select_menu("second")),
+            Err(ActionRowBuildError::TooManySelectMenus),
+        );
+        assert_eq!(builder.len(), 1);
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod channel_type;
 pub mod color;
 pub mod component_type;
 pub mod embed;
+pub mod entity_select;
 mod json;
 pub mod message_create;
 pub mod intents;
@@ -36,6 +37,11 @@ pub use embed::{
     MAX_EMBED_AUTHOR_NAME_LENGTH, MAX_EMBED_DESCRIPTION_LENGTH, MAX_EMBED_FIELDS,
     MAX_EMBED_FIELD_NAME_LENGTH, MAX_EMBED_FIELD_VALUE_LENGTH, MAX_EMBED_FOOTER_LENGTH,
     MAX_EMBED_TITLE_LENGTH, MAX_EMBED_TOTAL_LENGTH,
+};
+pub use entity_select::{
+    EntitySelectMenu, EntitySelectMenuBuildError, EntitySelectMenuBuilder,
+    EntitySelectType, SelectDefaultValue, MAX_ENTITY_SELECT_CUSTOM_ID_LENGTH,
+    MAX_ENTITY_SELECT_PLACEHOLDER_LENGTH, MAX_ENTITY_SELECT_VALUES,
 };
 pub use message_create::{
     MessageCreate, MessageCreateBuildError, MessageCreateBuilder,

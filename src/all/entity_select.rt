@@ -1,0 +1,420 @@
+//! Entity-backed user, role, mentionable, and channel select menus.
+
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+use super::json;
+use super::text::utf16_length;
+use crate::{ChannelType, ComponentType, Snowflake};
+
+pub const MAX_ENTITY_SELECT_CUSTOM_ID_LENGTH: usize = 100;
+pub const MAX_ENTITY_SELECT_PLACEHOLDER_LENGTH: usize = 150;
+pub const MAX_ENTITY_SELECT_VALUES: usize = 25;
+
+/// The Discord entity type selected by a menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntitySelectType {
+    User,
+    Role,
+    Mentionable,
+    Channel,
+}
+
+impl EntitySelectType {
+    const fn component_type(self) -> ComponentType {
+        match self {
+            EntitySelectType::User => ComponentType::UserSelect,
+            EntitySelectType::Role => ComponentType::RoleSelect,
+            EntitySelectType::Mentionable => ComponentType::MentionableSelect,
+            EntitySelectType::Channel => ComponentType::ChannelSelect,
+        }
+    }
+
+    const fn accepts(self, value: SelectDefaultValue) -> bool {
+        match (self, value) {
+            (EntitySelectType::User, SelectDefaultValue::User(_)) => true,
+            (EntitySelectType::Role, SelectDefaultValue::Role(_)) => true,
+            (EntitySelectType::Mentionable, SelectDefaultValue::User(_)) => true,
+            (EntitySelectType::Mentionable, SelectDefaultValue::Role(_)) => true,
+            (EntitySelectType::Channel, SelectDefaultValue::Channel(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// A preselected entity in a user, role, mentionable, or channel menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectDefaultValue {
+    User(Snowflake),
+    Role(Snowflake),
+    Channel(Snowflake),
+}
+
+impl SelectDefaultValue {
+    fn to_json(self) -> String {
+        let (id, value_type) = match self {
+            SelectDefaultValue::User(id) => (id, "user"),
+            SelectDefaultValue::Role(id) => (id, "role"),
+            SelectDefaultValue::Channel(id) => (id, "channel"),
+        };
+        let id = id.get().to_string();
+        let mut output = String::from("{");
+        let mut first = true;
+        json::key(&mut output, "id", &mut first);
+        json::string(&mut output, id.as_str());
+        json::key(&mut output, "type", &mut first);
+        json::string(&mut output, value_type);
+        output.push('}');
+        output
+    }
+}
+
+/// A validated entity select menu.
+#[derive(Drop, PartialEq, Eq)]
+pub struct EntitySelectMenu {
+    select_type: EntitySelectType,
+    custom_id: String,
+    default_values: Vec<SelectDefaultValue>,
+    placeholder: Option<String>,
+    min_values: Option<usize>,
+    max_values: Option<usize>,
+    disabled: bool,
+    channel_types: Vec<ChannelType>,
+}
+
+/// A validation failure while building an entity select menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntitySelectMenuBuildError {
+    EmptyCustomId,
+    CustomIdTooLong,
+    PlaceholderTooLong,
+    TooManyDefaultValues,
+    DefaultValueTypeNotAllowed,
+    ChannelTypesNotAllowed,
+    MinValuesOutOfRange,
+    MaxValuesOutOfRange,
+    MinValuesExceedMaxValues,
+}
+
+/// Builder for Discord's user, role, mentionable, and channel selectors.
+#[derive(Drop)]
+pub struct EntitySelectMenuBuilder {
+    select_type: EntitySelectType,
+    custom_id: String,
+    default_values: Vec<SelectDefaultValue>,
+    placeholder: Option<String>,
+    min_values: Option<usize>,
+    max_values: Option<usize>,
+    disabled: bool,
+    channel_types: Vec<ChannelType>,
+}
+
+impl EntitySelectMenu {
+    pub fn builder(select_type: EntitySelectType) -> EntitySelectMenuBuilder {
+        EntitySelectMenuBuilder::new(select_type)
+    }
+
+    pub const fn select_type(&self) -> EntitySelectType {
+        self.select_type
+    }
+
+    pub const fn component_type(&self) -> ComponentType {
+        self.select_type.component_type()
+    }
+
+    pub fn custom_id(&self) -> &str {
+        self.custom_id.as_str()
+    }
+
+    pub fn default_values(&self) -> &[SelectDefaultValue] {
+        self.default_values.as_slice()
+    }
+
+    pub fn placeholder(&self) -> Option<&str> {
+        match self.placeholder.as_ref() {
+            Some(placeholder) => Some(placeholder.as_str()),
+            None => None,
+        }
+    }
+
+    pub const fn min_values(&self) -> Option<usize> {
+        self.min_values
+    }
+
+    pub const fn max_values(&self) -> Option<usize> {
+        self.max_values
+    }
+
+    pub const fn disabled(&self) -> bool {
+        self.disabled
+    }
+
+    pub fn channel_types(&self) -> &[ChannelType] {
+        self.channel_types.as_slice()
+    }
+
+    /// Encodes this selector as a Discord entity-select component JSON object.
+    pub fn to_json(&self) -> String {
+        let mut output = String::from("{");
+        let mut first = true;
+
+        json::key(&mut output, "type", &mut first);
+        json::number(&mut output, self.component_type().raw() as u64);
+        json::key(&mut output, "custom_id", &mut first);
+        json::string(&mut output, self.custom_id.as_str());
+        if !self.default_values.is_empty() {
+            json::key(&mut output, "default_values", &mut first);
+            output.push('[');
+            let mut first_value = true;
+            for value in self.default_values.as_slice() {
+                if !first_value {
+                    output.push(',');
+                }
+                first_value = false;
+                output.push_str(value.to_json().as_str());
+            }
+            output.push(']');
+        }
+        if let Some(placeholder) = self.placeholder() {
+            json::key(&mut output, "placeholder", &mut first);
+            json::string(&mut output, placeholder);
+        }
+        if let Some(min_values) = self.min_values {
+            json::key(&mut output, "min_values", &mut first);
+            json::number(&mut output, min_values as u64);
+        }
+        if let Some(max_values) = self.max_values {
+            json::key(&mut output, "max_values", &mut first);
+            json::number(&mut output, max_values as u64);
+        }
+        if self.disabled {
+            json::key(&mut output, "disabled", &mut first);
+            json::boolean(&mut output, true);
+        }
+        if !self.channel_types.is_empty() {
+            json::key(&mut output, "channel_types", &mut first);
+            output.push('[');
+            let mut first_type = true;
+            for channel_type in self.channel_types.as_slice() {
+                if !first_type {
+                    output.push(',');
+                }
+                first_type = false;
+                json::number(&mut output, channel_type.raw() as u64);
+            }
+            output.push(']');
+        }
+
+        output.push('}');
+        output
+    }
+}
+
+impl EntitySelectMenuBuilder {
+    pub fn new(select_type: EntitySelectType) -> EntitySelectMenuBuilder {
+        EntitySelectMenuBuilder {
+            select_type,
+            custom_id: String::new(),
+            default_values: Vec::new(),
+            placeholder: None,
+            min_values: None,
+            max_values: None,
+            disabled: false,
+            channel_types: Vec::new(),
+        }
+    }
+
+    pub fn custom_id(mut self, custom_id: &str) -> EntitySelectMenuBuilder {
+        self.custom_id = String::from(custom_id);
+        self
+    }
+
+    pub fn placeholder(mut self, placeholder: &str) -> EntitySelectMenuBuilder {
+        self.placeholder = Some(String::from(placeholder));
+        self
+    }
+
+    pub const fn min_values(mut self, min_values: usize) -> EntitySelectMenuBuilder {
+        self.min_values = Some(min_values);
+        self
+    }
+
+    pub const fn max_values(mut self, max_values: usize) -> EntitySelectMenuBuilder {
+        self.max_values = Some(max_values);
+        self
+    }
+
+    pub const fn disabled(mut self, disabled: bool) -> EntitySelectMenuBuilder {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Adds a preselected value only when its entity type matches the menu.
+    pub fn add_default_value(
+        &mut self,
+        value: SelectDefaultValue,
+    ) -> Result<(), EntitySelectMenuBuildError> {
+        if !self.select_type.accepts(value) {
+            return Err(EntitySelectMenuBuildError::DefaultValueTypeNotAllowed);
+        }
+        if self.default_values.len() >= MAX_ENTITY_SELECT_VALUES {
+            return Err(EntitySelectMenuBuildError::TooManyDefaultValues);
+        }
+        self.default_values.push(value);
+        Ok(())
+    }
+
+    /// Adds a channel filter; filters are only valid on channel selectors.
+    pub fn add_channel_type(
+        &mut self,
+        channel_type: ChannelType,
+    ) -> Result<(), EntitySelectMenuBuildError> {
+        if self.select_type != EntitySelectType::Channel {
+            return Err(EntitySelectMenuBuildError::ChannelTypesNotAllowed);
+        }
+        self.channel_types.push(channel_type);
+        Ok(())
+    }
+
+    pub fn default_value_count(&self) -> usize {
+        self.default_values.len()
+    }
+
+    pub fn build(self) -> Result<EntitySelectMenu, EntitySelectMenuBuildError> {
+        let custom_id_length = utf16_length(self.custom_id.as_str());
+        if custom_id_length == 0 {
+            return Err(EntitySelectMenuBuildError::EmptyCustomId);
+        }
+        if custom_id_length > MAX_ENTITY_SELECT_CUSTOM_ID_LENGTH {
+            return Err(EntitySelectMenuBuildError::CustomIdTooLong);
+        }
+        if let Some(placeholder) = self.placeholder.as_ref() {
+            if utf16_length(placeholder.as_str()) > MAX_ENTITY_SELECT_PLACEHOLDER_LENGTH {
+                return Err(EntitySelectMenuBuildError::PlaceholderTooLong);
+            }
+        }
+
+        let min_values = self.min_values.unwrap_or(1);
+        let max_values = self.max_values.unwrap_or(1);
+        if min_values > MAX_ENTITY_SELECT_VALUES {
+            return Err(EntitySelectMenuBuildError::MinValuesOutOfRange);
+        }
+        if max_values == 0 || max_values > MAX_ENTITY_SELECT_VALUES {
+            return Err(EntitySelectMenuBuildError::MaxValuesOutOfRange);
+        }
+        if min_values > max_values {
+            return Err(EntitySelectMenuBuildError::MinValuesExceedMaxValues);
+        }
+
+        Ok(EntitySelectMenu {
+            select_type: self.select_type,
+            custom_id: self.custom_id,
+            default_values: self.default_values,
+            placeholder: self.placeholder,
+            min_values: self.min_values,
+            max_values: self.max_values,
+            disabled: self.disabled,
+            channel_types: self.channel_types,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        ChannelType, ComponentType, EntitySelectMenuBuildError, EntitySelectMenuBuilder,
+        EntitySelectType, SelectDefaultValue, Snowflake, MAX_ENTITY_SELECT_VALUES,
+    };
+
+    #[test]
+    fn serializes_user_role_mentionable_and_channel_types() {
+        let mut users = EntitySelectMenuBuilder::new(EntitySelectType::User).custom_id("users");
+        users.add_default_value(SelectDefaultValue::User(Snowflake::new(123))).unwrap();
+        let users = users.build().unwrap();
+        assert_eq!(users.component_type(), ComponentType::UserSelect);
+        assert_eq!(
+            users.to_json().as_str(),
+            "{\"type\":5,\"custom_id\":\"users\",\"default_values\":[{\"id\":\"123\",\"type\":\"user\"}]}",
+        );
+
+        let mut roles = EntitySelectMenuBuilder::new(EntitySelectType::Role).custom_id("roles");
+        roles.add_default_value(SelectDefaultValue::Role(Snowflake::new(456))).unwrap();
+        assert_eq!(roles.build().unwrap().component_type(), ComponentType::RoleSelect);
+
+        let mut mentionables = EntitySelectMenuBuilder::new(EntitySelectType::Mentionable)
+            .custom_id("mentionables");
+        mentionables.add_default_value(SelectDefaultValue::User(Snowflake::new(1))).unwrap();
+        mentionables.add_default_value(SelectDefaultValue::Role(Snowflake::new(2))).unwrap();
+        assert_eq!(
+            mentionables.build().unwrap().component_type(),
+            ComponentType::MentionableSelect,
+        );
+
+        let mut channels = EntitySelectMenuBuilder::new(EntitySelectType::Channel).custom_id("channels");
+        channels.add_channel_type(ChannelType::GuildText).unwrap();
+        channels.add_default_value(SelectDefaultValue::Channel(Snowflake::new(789))).unwrap();
+        let channels = channels.build().unwrap();
+        assert_eq!(channels.component_type(), ComponentType::ChannelSelect);
+        assert_eq!(channels.channel_types(), &[ChannelType::GuildText]);
+        assert_eq!(
+            channels.to_json().as_str(),
+            "{\"type\":8,\"custom_id\":\"channels\",\"default_values\":[{\"id\":\"789\",\"type\":\"channel\"}],\"channel_types\":[0]}",
+        );
+    }
+
+    #[test]
+    fn rejects_values_that_do_not_match_the_selector_and_preserves_state() {
+        let mut users = EntitySelectMenuBuilder::new(EntitySelectType::User).custom_id("users");
+        assert_eq!(
+            users.add_default_value(SelectDefaultValue::Role(Snowflake::new(1))),
+            Err(EntitySelectMenuBuildError::DefaultValueTypeNotAllowed),
+        );
+        assert_eq!(users.default_value_count(), 0);
+
+        let mut roles = EntitySelectMenuBuilder::new(EntitySelectType::Role).custom_id("roles");
+        assert_eq!(
+            roles.add_channel_type(ChannelType::GuildText),
+            Err(EntitySelectMenuBuildError::ChannelTypesNotAllowed),
+        );
+        assert_eq!(roles.build().unwrap().channel_types().len(), 0);
+    }
+
+    #[test]
+    fn validates_custom_id_value_limits_and_min_max_relationship() {
+        assert_eq!(
+            EntitySelectMenuBuilder::new(EntitySelectType::User).build().err(),
+            Some(EntitySelectMenuBuildError::EmptyCustomId),
+        );
+        assert_eq!(
+            EntitySelectMenuBuilder::new(EntitySelectType::User)
+                .custom_id("users")
+                .min_values(3)
+                .max_values(2)
+                .build()
+                .err(),
+            Some(EntitySelectMenuBuildError::MinValuesExceedMaxValues),
+        );
+        assert_eq!(
+            EntitySelectMenuBuilder::new(EntitySelectType::Channel)
+                .custom_id("channels")
+                .max_values(MAX_ENTITY_SELECT_VALUES + 1)
+                .build()
+                .err(),
+            Some(EntitySelectMenuBuildError::MaxValuesOutOfRange),
+        );
+
+        let mut builder = EntitySelectMenuBuilder::new(EntitySelectType::Mentionable)
+            .custom_id("mentionables");
+        for index in 0..MAX_ENTITY_SELECT_VALUES {
+            builder
+                .add_default_value(SelectDefaultValue::User(Snowflake::new(index as u64 + 1)))
+                .unwrap();
+        }
+        assert_eq!(
+            builder.add_default_value(SelectDefaultValue::User(Snowflake::new(99))),
+            Err(EntitySelectMenuBuildError::TooManyDefaultValues),
+        );
+        assert_eq!(builder.default_value_count(), MAX_ENTITY_SELECT_VALUES);
+        assert_eq!(builder.build().unwrap().default_values().len(), MAX_ENTITY_SELECT_VALUES);
+    }
+}

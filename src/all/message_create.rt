@@ -177,9 +177,10 @@ mod tests {
 
     use crate::{
         ActionRow, ActionRowBuilder, ButtonBuilder, ButtonStyle, Embed, EmbedBuilder,
-        MessageCreateBuildError, MessageCreateBuilder, StringSelectMenuBuilder,
-        StringSelectOptionBuilder, MAX_MESSAGE_ACTION_ROWS, MAX_MESSAGE_CONTENT_LENGTH,
-        MAX_MESSAGE_EMBED_TOTAL_LENGTH, MAX_MESSAGE_EMBEDS,
+        EntitySelectMenuBuilder, EntitySelectType, MessageCreateBuildError, MessageCreateBuilder,
+        SelectDefaultValue, Snowflake, StringSelectMenuBuilder, StringSelectOptionBuilder,
+        MAX_MESSAGE_ACTION_ROWS, MAX_MESSAGE_CONTENT_LENGTH, MAX_MESSAGE_EMBED_TOTAL_LENGTH,
+        MAX_MESSAGE_EMBEDS,
     };
 
     fn repeated(character: char, count: usize) -> String {
@@ -214,6 +215,15 @@ mod tests {
         menu.add_option(option).unwrap();
         let mut row = ActionRowBuilder::new();
         row.add_select_menu(menu.build().unwrap()).unwrap();
+        row.build().unwrap()
+    }
+
+    fn entity_select_action_row() -> ActionRow {
+        let mut menu = EntitySelectMenuBuilder::new(EntitySelectType::User).custom_id("members");
+        menu.add_default_value(SelectDefaultValue::User(Snowflake::new(42)))
+            .unwrap();
+        let mut row = ActionRowBuilder::new();
+        row.add_entity_select_menu(menu.build().unwrap()).unwrap();
         row.build().unwrap()
     }
 
@@ -307,6 +317,17 @@ mod tests {
         assert_eq!(
             builder.build().unwrap().to_json().as_str(),
             "{\"content\":\"choose\",\"components\":[{\"type\":1,\"components\":[{\"type\":3,\"custom_id\":\"choice\",\"options\":[{\"label\":\"One\",\"value\":\"one\"}]}]}]}",
+        );
+    }
+
+    #[test]
+    fn serializes_entity_selects_inside_message_payloads() {
+        let mut builder = MessageCreateBuilder::new().content("choose a member");
+        builder.add_action_row(entity_select_action_row()).unwrap();
+
+        assert_eq!(
+            builder.build().unwrap().to_json().as_str(),
+            "{\"content\":\"choose a member\",\"components\":[{\"type\":1,\"components\":[{\"type\":5,\"custom_id\":\"members\",\"default_values\":[{\"id\":\"42\",\"type\":\"user\"}]}]}]}",
         );
     }
 

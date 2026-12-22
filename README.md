@@ -42,12 +42,13 @@ This is an early-stage, community-driven project. The public API currently inclu
 | `ButtonStyle`, `TextInputStyle` | Typed style codes for message buttons and modal text inputs |
 | `Button`, `ButtonBuilder` | Validated message buttons with per-style field rules and Discord text limits |
 | `StringSelectMenu`, `StringSelectMenuBuilder` | String menus with 1–25 validated options, selection bounds, and JSON serialization |
-| `ActionRow`, `ActionRowBuilder` | Rows containing one to five buttons or one string select menu; incompatible additions are rejected without mutation |
+| `EntitySelectMenu`, `EntitySelectMenuBuilder` | User, role, mentionable, and channel selectors with type-safe defaults and channel filters |
+| `ActionRow`, `ActionRowBuilder` | Rows containing one to five buttons or one string/entity select menu; incompatible additions are rejected without mutation |
 | `Embed`, `EmbedBuilder` | Rich embeds with typed colors, fields, author/footer metadata, and Discord text limits |
-| `MessageCreate`, `MessageCreateBuilder` | Validated message content, embeds, button rows, and string-select rows; JSON encoding with correct escaping |
+| `MessageCreate`, `MessageCreateBuilder` | Validated message content, embeds, buttons, and string/entity select rows; JSON encoding with correct escaping |
 | `Routes` | 121 Discord REST API v10 route constructors aligned with `discord-api-types` 0.38.50; typed route alternatives and encoded dynamic segments |
 
-The full Bazel build, incremental Rattle theorem trial, and runtime `#[test]` suite pass in the Codespace. Text limits follow JavaScript's UTF-16 string length; message payloads enforce the 2,000-unit content limit, 10-embed limit, 6,000-unit aggregate embed limit, and five-row limit. The current serializer covers content, embeds, buttons, and string select menus. URLs and timestamps are not fully validated, and mentions, replies, attachments, polls, entity select menus, modals, commands, REST requests, and Gateway are still to come. The route catalog builds paths only; it does not make HTTP requests. These checks do not replace end-to-end tests against Discord.
+The full Bazel build, incremental Rattle theorem trial, and runtime `#[test]` suite pass in the Codespace. Text limits follow JavaScript's UTF-16 string length; message payloads enforce the 2,000-unit content limit, 10-embed limit, 6,000-unit aggregate embed limit, and five-row limit. The current serializer covers content, embeds, buttons, and all five select-menu component types. URLs and timestamps are not fully validated, and mentions, replies, attachments, polls, modals, commands, REST requests, and Gateway are still to come. The route catalog builds paths only; it does not make HTTP requests. These checks do not replace end-to-end tests against Discord.
 
 ## Getting started
 
