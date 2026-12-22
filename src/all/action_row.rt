@@ -1,17 +1,18 @@
-//! Action rows containing one to five message buttons.
+//! Action rows containing buttons or one select menu.
 
 use std::string::String;
 use std::vec::Vec;
 
 
-use crate::{Button, ComponentType};
+use crate::{Button, ComponentType, StringSelectMenu};
 
 pub const MAX_BUTTONS_PER_ROW: usize = 5;
 
-/// A non-empty row containing at most five buttons.
+/// A non-empty row containing up to five buttons or one select menu.
 #[derive(Drop, PartialEq, Eq)]
 pub struct ActionRow {
     buttons: Vec<Button>,
+    select_menu: Option<StringSelectMenu>,
 }
 
 /// A validation failure while constructing an action row.
@@ -19,12 +20,15 @@ pub struct ActionRow {
 pub enum ActionRowBuildError {
     EmptyRow,
     TooManyButtons,
+    TooManySelectMenus,
+    MixedComponentTypes,
 }
 
-/// Builder that keeps the row unchanged when an additional button is rejected.
+/// Builder that enforces Discord's button-versus-select row layout.
 #[derive(Drop)]
 pub struct ActionRowBuilder {
     buttons: Vec<Button>,
+    select_menu: Option<StringSelectMenu>,
 }
 
 impl ActionRow {
@@ -42,20 +46,32 @@ impl ActionRow {
         self.buttons.as_slice()
     }
 
+    pub fn select_menu(&self) -> Option<&StringSelectMenu> {
+        self.select_menu.as_ref()
+    }
+
     pub fn len(&self) -> usize {
-        self.buttons.len()
+        if self.select_menu.is_some() {
+            1
+        } else {
+            self.buttons.len()
+        }
     }
 
     /// Encodes this row as a Discord message component JSON object.
     pub fn to_json(&self) -> String {
         let mut output = String::from("{\"type\":1,\"components\":[");
-        let mut first = true;
-        for button in self.buttons.as_slice() {
-            if !first {
-                output.push(',');
+        if let Some(select_menu) = self.select_menu.as_ref() {
+            output.push_str(select_menu.to_json().as_str());
+        } else {
+            let mut first = true;
+            for button in self.buttons.as_slice() {
+                if !first {
+                    output.push(',');
+                }
+                first = false;
+                output.push_str(button.to_json().as_str());
             }
-            first = false;
-            output.push_str(button.to_json().as_str());
         }
         output.push_str("]}");
         output
@@ -66,11 +82,15 @@ impl ActionRowBuilder {
     pub fn new() -> ActionRowBuilder {
         ActionRowBuilder {
             buttons: Vec::new(),
+            select_menu: None,
         }
     }
 
     /// Adds a button, or leaves the row unchanged if it already has five.
     pub fn add_button(&mut self, button: Button) -> Result<(), ActionRowBuildError> {
+        if self.select_menu.is_some() {
+            return Err(ActionRowBuildError::MixedComponentTypes);
+        }
         if self.buttons.len() >= MAX_BUTTONS_PER_ROW {
             return Err(ActionRowBuildError::TooManyButtons);
         }
@@ -78,16 +98,36 @@ impl ActionRowBuilder {
         Ok(())
     }
 
+    /// Adds the row's single select menu; mixed rows are rejected unchanged.
+    pub fn add_select_menu(
+        &mut self,
+        select_menu: StringSelectMenu,
+    ) -> Result<(), ActionRowBuildError> {
+        if !self.buttons.is_empty() {
+            return Err(ActionRowBuildError::MixedComponentTypes);
+        }
+        if self.select_menu.is_some() {
+            return Err(ActionRowBuildError::TooManySelectMenus);
+        }
+        self.select_menu = Some(select_menu);
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
-        self.buttons.len()
+        if self.select_menu.is_some() {
+            1
+        } else {
+            self.buttons.len()
+        }
     }
 
     pub fn build(self) -> Result<ActionRow, ActionRowBuildError> {
-        if self.buttons.is_empty() {
+        if self.buttons.is_empty() && self.select_menu.is_none() {
             return Err(ActionRowBuildError::EmptyRow);
         }
         Ok(ActionRow {
             buttons: self.buttons,
+            select_menu: self.select_menu,
         })
     }
 }
@@ -96,6 +136,7 @@ impl ActionRowBuilder {
 mod tests {
     use crate::{
         ActionRowBuildError, ActionRowBuilder, Button, ButtonBuilder, ButtonStyle, ComponentType,
+        StringSelectMenu, StringSelectMenuBuilder, StringSelectOptionBuilder,
     };
 
     fn button() -> Button {
@@ -103,6 +144,20 @@ mod tests {
             .custom_id("action")
             .build()
             .unwrap()
+    }
+
+    fn select_menu(custom_id: &str) -> StringSelectMenu {
+        let mut builder = StringSelectMenuBuilder::new().custom_id(custom_id);
+        builder
+            .add_option(
+                StringSelectOptionBuilder::new()
+                    .label("One")
+                    .value("one")
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        builder.build().unwrap()
     }
 
     #[test]
@@ -128,6 +183,60 @@ mod tests {
         assert_eq!(row.component_type(), ComponentType::ActionRow);
         assert_eq!(row.len(), 5);
         assert_eq!(row.buttons().len(), 5);
+    }
+
+    #[test]
+    fn accepts_and_serializes_one_select_menu() {
+        let mut builder = ActionRowBuilder::new();
+        builder.add_select_menu(select_menu("choice")).unwrap();
+
+        let row = builder.build().unwrap();
+        assert_eq!(row.len(), 1);
+        assert!(row.buttons().is_empty());
+        assert!(row.select_menu().is_some());
+        assert_eq!(
+            row.to_json().as_str(),
+            "{\"type\":1,\"components\":[{\"type\":3,\"custom_id\":\"choice\",\"options\":[{\"label\":\"One\",\"value\":\"one\"}]}]}",
+        );
+    }
+
+    #[test]
+    fn rejects_mixed_rows_and_leaves_them_unchanged() {
+        let mut button_row = ActionRowBuilder::new();
+        button_row.add_button(button()).unwrap();
+        assert_eq!(
+            button_row.add_select_menu(select_menu("choice")),
+            Err(ActionRowBuildError::MixedComponentTypes),
+        );
+        assert_eq!(button_row.len(), 1);
+        assert_eq!(button_row.build().unwrap().buttons().len(), 1);
+
+        let mut select_row = ActionRowBuilder::new();
+        select_row.add_select_menu(select_menu("choice")).unwrap();
+        assert_eq!(
+            select_row.add_button(button()),
+            Err(ActionRowBuildError::MixedComponentTypes),
+        );
+        assert_eq!(select_row.len(), 1);
+        assert_eq!(
+            select_row.build().unwrap().select_menu().unwrap().custom_id(),
+            "choice",
+        );
+    }
+
+    #[test]
+    fn rejects_a_second_select_menu_without_replacing_the_first() {
+        let mut builder = ActionRowBuilder::new();
+        builder.add_select_menu(select_menu("first")).unwrap();
+        assert_eq!(
+            builder.add_select_menu(select_menu("second")),
+            Err(ActionRowBuildError::TooManySelectMenus),
+        );
+        assert_eq!(builder.len(), 1);
+        assert_eq!(
+            builder.build().unwrap().select_menu().unwrap().custom_id(),
+            "first",
+        );
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub mod message_type;
 pub mod permissions;
 pub mod routes;
 pub mod snowflake;
+pub mod string_select;
 pub mod text_input_style;
 
 pub use action_row::{ActionRow, ActionRowBuildError, ActionRowBuilder, MAX_BUTTONS_PER_ROW};
@@ -49,4 +50,10 @@ pub use routes::{
     REST_ROUTE_COUNT,
 };
 pub use snowflake::Snowflake;
+pub use string_select::{
+    StringSelectMenu, StringSelectMenuBuildError, StringSelectMenuBuilder,
+    StringSelectOption, StringSelectOptionBuildError, StringSelectOptionBuilder,
+    MAX_STRING_SELECT_CUSTOM_ID_LENGTH, MAX_STRING_SELECT_OPTIONS,
+    MAX_STRING_SELECT_OPTION_TEXT_LENGTH, MAX_STRING_SELECT_PLACEHOLDER_LENGTH,
+};
 pub use text_input_style::TextInputStyle;

@@ -1,0 +1,489 @@
+//! String select menus and their validated options.
+
+use std::string::String;
+use std::vec::Vec;
+
+use super::json;
+use super::text::utf16_length;
+use crate::ComponentType;
+
+pub const MAX_STRING_SELECT_CUSTOM_ID_LENGTH: usize = 100;
+pub const MAX_STRING_SELECT_PLACEHOLDER_LENGTH: usize = 150;
+pub const MAX_STRING_SELECT_OPTIONS: usize = 25;
+pub const MAX_STRING_SELECT_OPTION_TEXT_LENGTH: usize = 100;
+
+/// An option displayed by a string select menu.
+#[derive(Drop, PartialEq, Eq)]
+pub struct StringSelectOption {
+    label: String,
+    value: String,
+    description: Option<String>,
+    default: bool,
+}
+
+/// A validated string select menu for a message component row.
+#[derive(Drop, PartialEq, Eq)]
+pub struct StringSelectMenu {
+    custom_id: String,
+    options: Vec<StringSelectOption>,
+    placeholder: Option<String>,
+    min_values: Option<usize>,
+    max_values: Option<usize>,
+    disabled: bool,
+}
+
+/// A validation failure while building a string select option.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringSelectOptionBuildError {
+    MissingLabel,
+    MissingValue,
+    EmptyLabel,
+    EmptyValue,
+    LabelTooLong,
+    ValueTooLong,
+    DescriptionTooLong,
+}
+
+/// A validation failure while building a string select menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringSelectMenuBuildError {
+    MissingCustomId,
+    EmptyCustomId,
+    CustomIdTooLong,
+    NoOptions,
+    TooManyOptions,
+    PlaceholderTooLong,
+    MinValuesOutOfRange,
+    MaxValuesOutOfRange,
+    MinValuesExceedMaxValues,
+}
+
+/// Builder for a validated string select option.
+#[derive(Drop)]
+pub struct StringSelectOptionBuilder {
+    label: Option<String>,
+    value: Option<String>,
+    description: Option<String>,
+    default: bool,
+}
+
+/// Builder for a string select menu.
+#[derive(Drop)]
+pub struct StringSelectMenuBuilder {
+    custom_id: Option<String>,
+    options: Vec<StringSelectOption>,
+    placeholder: Option<String>,
+    min_values: Option<usize>,
+    max_values: Option<usize>,
+    disabled: bool,
+}
+
+impl StringSelectOption {
+    pub fn builder() -> StringSelectOptionBuilder {
+        StringSelectOptionBuilder::new()
+    }
+
+    pub fn label(&self) -> &str {
+        self.label.as_str()
+    }
+
+    pub fn value(&self) -> &str {
+        self.value.as_str()
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        match self.description.as_ref() {
+            Some(description) => Some(description.as_str()),
+            None => None,
+        }
+    }
+
+    pub const fn is_default(&self) -> bool {
+        self.default
+    }
+
+    fn to_json(&self) -> String {
+        let mut output = String::from("{");
+        let mut first = true;
+
+        json::key(&mut output, "label", &mut first);
+        json::string(&mut output, self.label.as_str());
+        json::key(&mut output, "value", &mut first);
+        json::string(&mut output, self.value.as_str());
+        if let Some(description) = self.description() {
+            json::key(&mut output, "description", &mut first);
+            json::string(&mut output, description);
+        }
+        if self.default {
+            json::key(&mut output, "default", &mut first);
+            json::boolean(&mut output, true);
+        }
+
+        output.push('}');
+        output
+    }
+}
+
+impl StringSelectMenu {
+    pub fn builder() -> StringSelectMenuBuilder {
+        StringSelectMenuBuilder::new()
+    }
+
+    pub const fn component_type(&self) -> ComponentType {
+        ComponentType::StringSelect
+    }
+
+    pub fn custom_id(&self) -> &str {
+        self.custom_id.as_str()
+    }
+
+    pub fn options(&self) -> &[StringSelectOption] {
+        self.options.as_slice()
+    }
+
+    pub fn placeholder(&self) -> Option<&str> {
+        match self.placeholder.as_ref() {
+            Some(placeholder) => Some(placeholder.as_str()),
+            None => None,
+        }
+    }
+
+    pub const fn min_values(&self) -> Option<usize> {
+        self.min_values
+    }
+
+    pub const fn max_values(&self) -> Option<usize> {
+        self.max_values
+    }
+
+    pub const fn disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// Encodes this menu as a Discord string-select component JSON object.
+    pub fn to_json(&self) -> String {
+        let mut output = String::from("{");
+        let mut first = true;
+
+        json::key(&mut output, "type", &mut first);
+        json::number(&mut output, ComponentType::StringSelect.raw() as u64);
+        json::key(&mut output, "custom_id", &mut first);
+        json::string(&mut output, self.custom_id.as_str());
+        json::key(&mut output, "options", &mut first);
+        output.push('[');
+        let mut first_option = true;
+        for option in self.options.as_slice() {
+            if !first_option {
+                output.push(',');
+            }
+            first_option = false;
+            output.push_str(option.to_json().as_str());
+        }
+        output.push(']');
+        if let Some(placeholder) = self.placeholder() {
+            json::key(&mut output, "placeholder", &mut first);
+            json::string(&mut output, placeholder);
+        }
+        if let Some(min_values) = self.min_values {
+            json::key(&mut output, "min_values", &mut first);
+            json::number(&mut output, min_values as u64);
+        }
+        if let Some(max_values) = self.max_values {
+            json::key(&mut output, "max_values", &mut first);
+            json::number(&mut output, max_values as u64);
+        }
+        if self.disabled {
+            json::key(&mut output, "disabled", &mut first);
+            json::boolean(&mut output, true);
+        }
+
+        output.push('}');
+        output
+    }
+}
+
+impl StringSelectOptionBuilder {
+    pub fn new() -> StringSelectOptionBuilder {
+        StringSelectOptionBuilder {
+            label: None,
+            value: None,
+            description: None,
+            default: false,
+        }
+    }
+
+    pub fn label(mut self, label: &str) -> StringSelectOptionBuilder {
+        self.label = Some(String::from(label));
+        self
+    }
+
+    pub fn value(mut self, value: &str) -> StringSelectOptionBuilder {
+        self.value = Some(String::from(value));
+        self
+    }
+
+    pub fn description(mut self, description: &str) -> StringSelectOptionBuilder {
+        self.description = Some(String::from(description));
+        self
+    }
+
+    pub const fn default(mut self, is_default: bool) -> StringSelectOptionBuilder {
+        self.default = is_default;
+        self
+    }
+
+    pub fn build(self) -> Result<StringSelectOption, StringSelectOptionBuildError> {
+        if self.label.is_none() {
+            return Err(StringSelectOptionBuildError::MissingLabel);
+        }
+        if self.value.is_none() {
+            return Err(StringSelectOptionBuildError::MissingValue);
+        }
+
+        let label = self.label.unwrap();
+        let value = self.value.unwrap();
+        let label_length = utf16_length(label.as_str());
+        let value_length = utf16_length(value.as_str());
+        if label_length == 0 {
+            return Err(StringSelectOptionBuildError::EmptyLabel);
+        }
+        if value_length == 0 {
+            return Err(StringSelectOptionBuildError::EmptyValue);
+        }
+        if label_length > MAX_STRING_SELECT_OPTION_TEXT_LENGTH {
+            return Err(StringSelectOptionBuildError::LabelTooLong);
+        }
+        if value_length > MAX_STRING_SELECT_OPTION_TEXT_LENGTH {
+            return Err(StringSelectOptionBuildError::ValueTooLong);
+        }
+        if let Some(description) = self.description.as_ref() {
+            if utf16_length(description.as_str()) > MAX_STRING_SELECT_OPTION_TEXT_LENGTH {
+                return Err(StringSelectOptionBuildError::DescriptionTooLong);
+            }
+        }
+
+        Ok(StringSelectOption {
+            label,
+            value,
+            description: self.description,
+            default: self.default,
+        })
+    }
+}
+
+impl StringSelectMenuBuilder {
+    pub fn new() -> StringSelectMenuBuilder {
+        StringSelectMenuBuilder {
+            custom_id: None,
+            options: Vec::new(),
+            placeholder: None,
+            min_values: None,
+            max_values: None,
+            disabled: false,
+        }
+    }
+
+    pub fn custom_id(mut self, custom_id: &str) -> StringSelectMenuBuilder {
+        self.custom_id = Some(String::from(custom_id));
+        self
+    }
+
+    pub fn placeholder(mut self, placeholder: &str) -> StringSelectMenuBuilder {
+        self.placeholder = Some(String::from(placeholder));
+        self
+    }
+
+    pub const fn min_values(mut self, min_values: usize) -> StringSelectMenuBuilder {
+        self.min_values = Some(min_values);
+        self
+    }
+
+    pub const fn max_values(mut self, max_values: usize) -> StringSelectMenuBuilder {
+        self.max_values = Some(max_values);
+        self
+    }
+
+    pub const fn disabled(mut self, disabled: bool) -> StringSelectMenuBuilder {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Adds an option, preserving the menu when the Discord option limit is reached.
+    pub fn add_option(
+        &mut self,
+        option: StringSelectOption,
+    ) -> Result<(), StringSelectMenuBuildError> {
+        if self.options.len() >= MAX_STRING_SELECT_OPTIONS {
+            return Err(StringSelectMenuBuildError::TooManyOptions);
+        }
+        self.options.push(option);
+        Ok(())
+    }
+
+    pub fn option_count(&self) -> usize {
+        self.options.len()
+    }
+
+    pub fn build(self) -> Result<StringSelectMenu, StringSelectMenuBuildError> {
+        if self.custom_id.is_none() {
+            return Err(StringSelectMenuBuildError::MissingCustomId);
+        }
+        let custom_id = self.custom_id.unwrap();
+        let custom_id_length = utf16_length(custom_id.as_str());
+        if custom_id_length == 0 {
+            return Err(StringSelectMenuBuildError::EmptyCustomId);
+        }
+        if custom_id_length > MAX_STRING_SELECT_CUSTOM_ID_LENGTH {
+            return Err(StringSelectMenuBuildError::CustomIdTooLong);
+        }
+        if self.options.is_empty() {
+            return Err(StringSelectMenuBuildError::NoOptions);
+        }
+        if let Some(placeholder) = self.placeholder.as_ref() {
+            if utf16_length(placeholder.as_str()) > MAX_STRING_SELECT_PLACEHOLDER_LENGTH {
+                return Err(StringSelectMenuBuildError::PlaceholderTooLong);
+            }
+        }
+
+        let min_values = self.min_values.unwrap_or(1);
+        let max_values = self.max_values.unwrap_or(1);
+        if min_values > MAX_STRING_SELECT_OPTIONS {
+            return Err(StringSelectMenuBuildError::MinValuesOutOfRange);
+        }
+        if max_values == 0 || max_values > MAX_STRING_SELECT_OPTIONS {
+            return Err(StringSelectMenuBuildError::MaxValuesOutOfRange);
+        }
+        if min_values > max_values {
+            return Err(StringSelectMenuBuildError::MinValuesExceedMaxValues);
+        }
+
+        Ok(StringSelectMenu {
+            custom_id,
+            options: self.options,
+            placeholder: self.placeholder,
+            min_values: self.min_values,
+            max_values: self.max_values,
+            disabled: self.disabled,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::{String, ToString};
+
+    use crate::{
+        StringSelectMenu, StringSelectMenuBuildError, StringSelectMenuBuilder,
+        StringSelectOption, StringSelectOptionBuildError, StringSelectOptionBuilder,
+        ComponentType, MAX_STRING_SELECT_OPTIONS,
+    };
+
+    fn option(label: &str, value: &str) -> StringSelectOption {
+        StringSelectOptionBuilder::new()
+            .label(label)
+            .value(value)
+            .build()
+            .unwrap()
+    }
+
+    fn repeated(character: char, count: usize) -> String {
+        let mut text = String::new();
+        for _ in 0..count {
+            text.push(character);
+        }
+        text
+    }
+
+    fn menu_builder() -> StringSelectMenuBuilder {
+        let mut builder = StringSelectMenuBuilder::new().custom_id("choice");
+        builder.add_option(option("One", "one")).unwrap();
+        builder
+    }
+
+    #[test]
+    fn validates_required_option_fields_and_utf16_limits() {
+        assert_eq!(
+            StringSelectOptionBuilder::new().build().err(),
+            Some(StringSelectOptionBuildError::MissingLabel),
+        );
+        assert_eq!(
+            StringSelectOptionBuilder::new().label("One").build().err(),
+            Some(StringSelectOptionBuildError::MissingValue),
+        );
+        assert_eq!(
+            StringSelectOptionBuilder::new().label("").value("one").build().err(),
+            Some(StringSelectOptionBuildError::EmptyLabel),
+        );
+        assert_eq!(
+            StringSelectOptionBuilder::new()
+                .label(repeated('😀', 51).as_str())
+                .value("one")
+                .build()
+                .err(),
+            Some(StringSelectOptionBuildError::LabelTooLong),
+        );
+    }
+
+    #[test]
+    fn builds_menu_json_with_escaped_text_and_optional_settings() {
+        let mut builder = StringSelectMenuBuilder::new()
+            .custom_id("pick\"one")
+            .placeholder("Choose\none")
+            .min_values(0)
+            .max_values(1)
+            .disabled(true);
+        builder.add_option(
+            StringSelectOptionBuilder::new()
+                .label("First \"option\"")
+                .value("first")
+                .description("Details\\here")
+                .default(true)
+                .build()
+                .unwrap(),
+        ).unwrap();
+
+        let menu = builder.build().unwrap();
+        assert_eq!(menu.component_type(), ComponentType::StringSelect);
+        assert_eq!(menu.custom_id(), "pick\"one");
+        assert_eq!(menu.options().len(), 1);
+        assert_eq!(menu.min_values(), Some(0));
+        assert_eq!(menu.max_values(), Some(1));
+        assert!(menu.disabled());
+        assert_eq!(
+            menu.to_json().as_str(),
+            "{\"type\":3,\"custom_id\":\"pick\\\"one\",\"options\":[{\"label\":\"First \\\"option\\\"\",\"value\":\"first\",\"description\":\"Details\\\\here\",\"default\":true}],\"placeholder\":\"Choose\\none\",\"min_values\":0,\"max_values\":1,\"disabled\":true}",
+        );
+    }
+
+    #[test]
+    fn enforces_menu_boundaries_without_mutating_on_rejection() {
+        assert_eq!(
+            StringSelectMenuBuilder::new().build().err(),
+            Some(StringSelectMenuBuildError::MissingCustomId),
+        );
+        assert_eq!(
+            StringSelectMenuBuilder::new().custom_id("choice").build().err(),
+            Some(StringSelectMenuBuildError::NoOptions),
+        );
+        assert_eq!(
+            menu_builder().min_values(2).max_values(1).build().err(),
+            Some(StringSelectMenuBuildError::MinValuesExceedMaxValues),
+        );
+        assert_eq!(
+            menu_builder().max_values(0).build().err(),
+            Some(StringSelectMenuBuildError::MaxValuesOutOfRange),
+        );
+
+        let mut builder = StringSelectMenuBuilder::new().custom_id("choice");
+        for index in 0..MAX_STRING_SELECT_OPTIONS {
+            let value = index.to_string();
+            builder.add_option(option(value.as_str(), value.as_str())).unwrap();
+        }
+        assert_eq!(
+            builder.add_option(option("extra", "extra")),
+            Err(StringSelectMenuBuildError::TooManyOptions),
+        );
+        assert_eq!(builder.option_count(), MAX_STRING_SELECT_OPTIONS);
+        assert_eq!(builder.build().unwrap().options().len(), MAX_STRING_SELECT_OPTIONS);
+    }
+}
