@@ -1,0 +1,120 @@
+//! Component types used in Discord message and modal payloads.
+
+/// A Discord component type, preserving values this version does not know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComponentType {
+    ActionRow,
+    Button,
+    StringSelect,
+    TextInput,
+    UserSelect,
+    RoleSelect,
+    MentionableSelect,
+    ChannelSelect,
+    Section,
+    TextDisplay,
+    Thumbnail,
+    MediaGallery,
+    File,
+    Separator,
+    Container,
+    Label,
+    FileUpload,
+    RadioGroup,
+    CheckboxGroup,
+    Checkbox,
+    Collapsible,
+    OverflowMenu,
+    MenuActionItem,
+    ColorPicker,
+    Unknown(u8),
+}
+
+impl ComponentType {
+    /// Converts Discord's numeric component type to a typed value.
+    pub const fn from_raw(value: u8) -> ComponentType {
+        match value {
+            1 => ComponentType::ActionRow,
+            2 => ComponentType::Button,
+            3 => ComponentType::StringSelect,
+            4 => ComponentType::TextInput,
+            5 => ComponentType::UserSelect,
+            6 => ComponentType::RoleSelect,
+            7 => ComponentType::MentionableSelect,
+            8 => ComponentType::ChannelSelect,
+            9 => ComponentType::Section,
+            10 => ComponentType::TextDisplay,
+            11 => ComponentType::Thumbnail,
+            12 => ComponentType::MediaGallery,
+            13 => ComponentType::File,
+            14 => ComponentType::Separator,
+            17 => ComponentType::Container,
+            18 => ComponentType::Label,
+            19 => ComponentType::FileUpload,
+            21 => ComponentType::RadioGroup,
+            22 => ComponentType::CheckboxGroup,
+            23 => ComponentType::Checkbox,
+            24 => ComponentType::Collapsible,
+            25 => ComponentType::OverflowMenu,
+            26 => ComponentType::MenuActionItem,
+            28 => ComponentType::ColorPicker,
+            _ => ComponentType::Unknown(value),
+        }
+    }
+
+    /// Returns the numeric value used by Discord's API.
+    pub const fn raw(self) -> u8 {
+        match self {
+            ComponentType::ActionRow => 1,
+            ComponentType::Button => 2,
+            ComponentType::StringSelect => 3,
+            ComponentType::TextInput => 4,
+            ComponentType::UserSelect => 5,
+            ComponentType::RoleSelect => 6,
+            ComponentType::MentionableSelect => 7,
+            ComponentType::ChannelSelect => 8,
+            ComponentType::Section => 9,
+            ComponentType::TextDisplay => 10,
+            ComponentType::Thumbnail => 11,
+            ComponentType::MediaGallery => 12,
+            ComponentType::File => 13,
+            ComponentType::Separator => 14,
+            ComponentType::Container => 17,
+            ComponentType::Label => 18,
+            ComponentType::FileUpload => 19,
+            ComponentType::RadioGroup => 21,
+            ComponentType::CheckboxGroup => 22,
+            ComponentType::Checkbox => 23,
+            ComponentType::Collapsible => 24,
+            ComponentType::OverflowMenu => 25,
+            ComponentType::MenuActionItem => 26,
+            ComponentType::ColorPicker => 28,
+            ComponentType::Unknown(value) => value,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ComponentType;
+
+    #[test]
+    fn known_values_round_trip() {
+        assert_eq!(ComponentType::from_raw(1), ComponentType::ActionRow);
+        assert_eq!(ComponentType::from_raw(2), ComponentType::Button);
+        assert_eq!(ComponentType::from_raw(4), ComponentType::TextInput);
+        assert_eq!(ComponentType::from_raw(19), ComponentType::FileUpload);
+        assert_eq!(ComponentType::from_raw(21), ComponentType::RadioGroup);
+        assert_eq!(ComponentType::from_raw(24), ComponentType::Collapsible);
+        assert_eq!(ComponentType::from_raw(28), ComponentType::ColorPicker);
+        assert_eq!(ComponentType::MenuActionItem.raw(), 26);
+    }
+
+    #[test]
+    fn reserved_and_future_values_are_preserved() {
+        assert_eq!(ComponentType::from_raw(15), ComponentType::Unknown(15));
+        assert_eq!(ComponentType::from_raw(20).raw(), 20);
+        assert_eq!(ComponentType::from_raw(27).raw(), 27);
+        assert_eq!(ComponentType::from_raw(255), ComponentType::Unknown(255));
+    }
+}

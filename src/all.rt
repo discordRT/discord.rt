@@ -3,17 +3,23 @@
 #![dialect(Rust)]
 
 pub mod bitfield;
+pub mod button_style;
 pub mod channel_type;
 pub mod color;
+pub mod component_type;
 pub mod intents;
 pub mod message_type;
 pub mod permissions;
 pub mod snowflake;
+pub mod text_input_style;
 
 pub use bitfield::Bitfield;
+pub use button_style::ButtonStyle;
 pub use channel_type::ChannelType;
 pub use color::Color;
+pub use component_type::ComponentType;
 pub use intents::Intents;
 pub use message_type::MessageType;
 pub use permissions::Permissions;
 pub use snowflake::Snowflake;
+pub use text_input_style::TextInputStyle;

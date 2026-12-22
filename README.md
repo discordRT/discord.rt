@@ -38,6 +38,8 @@ This is an early-stage, community-driven project. The current work is focused on
 | `Permissions` | Permission flags with bitwise composition and administrator-aware checks |
 | `Color` | RGB and hexadecimal colors, channel accessors, and standard constants |
 | `ChannelType`, `MessageType` | Typed API values that preserve unknown numeric values for forward compatibility |
+| `ComponentType` | Message and modal component codes, including newer components, with unknown-value preservation |
+| `ButtonStyle`, `TextInputStyle` | Typed style codes for message buttons and modal text inputs |
 
 These types are present in source, but **a successful compiler run has not yet been confirmed**. Unit tests are included alongside the source; their status is also pending compiler verification.
 
@@ -59,12 +61,18 @@ The local dependency override is defined in `MODULE.bazel`. The build and tests 
 A sketch of the current value types (Rust dialect; not yet compiler-verified):
 
 ```rust
-use discord::{Color, Intents, Permissions, Snowflake};
+use discord::{ButtonStyle, Color, ComponentType, Intents, Permissions, Snowflake, TextInputStyle};
 
 let intents = Intents::GUILDS | Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT;
 assert!(intents.intersects(Intents::PRIVILEGED));
 
 let admin = Permissions::ADMINISTRATOR;
+let button = ComponentType::Button;
+assert_eq!(button.raw(), 2);
+let button_style = ButtonStyle::Primary;
+assert_eq!(button_style.raw(), 1);
+let modal_style = TextInputStyle::Paragraph;
+assert_eq!(modal_style.raw(), 2);
 assert!(admin.has(Permissions::BAN_MEMBERS));
 
 let id = Snowflake::new(175928847299117063);
@@ -76,6 +84,7 @@ println!("{}", Color::BLURPLE); // #5865F2
 
 - [x] Core value types and bitfields in source
 - [x] Channel and message wire types in source
+- [x] Component type and style wire values in source
 - [ ] Complete compiler verification and stabilize the core API
 - [ ] Embed, component, modal, and command builders
 - [ ] REST client, rate limits, and retries

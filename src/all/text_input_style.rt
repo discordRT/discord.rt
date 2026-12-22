@@ -1,0 +1,46 @@
+//! Text input styles used in Discord modal payloads.
+
+/// A Discord text input style, preserving values this version does not know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextInputStyle {
+    Short,
+    Paragraph,
+    Unknown(u8),
+}
+
+impl TextInputStyle {
+    /// Converts Discord's numeric text input style to a typed value.
+    pub const fn from_raw(value: u8) -> TextInputStyle {
+        match value {
+            1 => TextInputStyle::Short,
+            2 => TextInputStyle::Paragraph,
+            _ => TextInputStyle::Unknown(value),
+        }
+    }
+
+    /// Returns the numeric value used by Discord's API.
+    pub const fn raw(self) -> u8 {
+        match self {
+            TextInputStyle::Short => 1,
+            TextInputStyle::Paragraph => 2,
+            TextInputStyle::Unknown(value) => value,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextInputStyle;
+
+    #[test]
+    fn known_values_round_trip() {
+        assert_eq!(TextInputStyle::from_raw(1), TextInputStyle::Short);
+        assert_eq!(TextInputStyle::from_raw(2), TextInputStyle::Paragraph);
+    }
+
+    #[test]
+    fn unknown_values_are_preserved() {
+        assert_eq!(TextInputStyle::from_raw(0), TextInputStyle::Unknown(0));
+        assert_eq!(TextInputStyle::from_raw(255).raw(), 255);
+    }
+}
