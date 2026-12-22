@@ -3,13 +3,17 @@
 #![dialect(Rust)]
 
 pub mod bitfield;
+pub mod channel_type;
 pub mod color;
 pub mod intents;
+pub mod message_type;
 pub mod permissions;
 pub mod snowflake;
 
 pub use bitfield::Bitfield;
+pub use channel_type::ChannelType;
 pub use color::Color;
 pub use intents::Intents;
+pub use message_type::MessageType;
 pub use permissions::Permissions;
 pub use snowflake::Snowflake;
