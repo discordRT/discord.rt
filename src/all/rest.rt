@@ -1,25 +1,46 @@
-//! Minimal blocking Discord REST transport backed by libcurl.
+//! Blocking Discord REST transport backed by libcurl.
 //!
 //! Requests are HTTPS-only, authenticate with a bot token, verify TLS
-//! certificates, use a finite timeout, and bound the response body. Non-2xx
-//! HTTP statuses are returned as responses; this layer does not retry or handle
-//! rate limits automatically.
+//! certificates, use a finite timeout, and bound response headers and body.
+//! The client tracks Discord rate-limit buckets in memory from response
+//! headers, waits for bucket and global resets, and retries 429 and selected
+//! 5xx responses. Non-2xx statuses that are not retried or whose retries are
+//! exhausted are returned as responses with their body and headers.
 
 use core::slice::from_raw_parts;
 use core::str::from_utf8;
 use std::ffi::{c_char, c_void};
 use std::string::String;
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
 
-use crate::{MessageCreate, Routes, Snowflake};
+use crate::{Collection, MessageCreate, Routes, Snowflake};
 
 /// Base URL for Discord's REST API v10.
 pub const API_BASE_URL: &str = "https://discord.com/api/v10";
 
-/// Default deadline for one request, in milliseconds.
+/// Default deadline for one HTTP attempt, in milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u32 = 30_000;
+
+/// Default number of retries after the initial attempt.
+pub const DEFAULT_MAX_RETRIES: u32 = 3;
+
+/// Default exponential-backoff base for retryable 5xx responses, in milliseconds.
+pub const DEFAULT_RETRY_BASE_MS: u32 = 500;
+
+/// Largest delay honored from a retry header or backoff, in milliseconds.
+pub const MAX_RETRY_DELAY_MS: u64 = 60_000;
 
 /// Largest response body accepted, in bytes.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Largest aggregate response-header name and value bytes accepted.
+pub const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
+
+/// Largest number of response-header fields accepted in one response.
+pub const MAX_RESPONSE_HEADERS: usize = 256;
 
 /// User agent sent with every request.
 pub const REST_USER_AGENT: &str = "DiscordBot (https://github.com/ry8h/discord.rt, 0.1.0)";
@@ -28,6 +49,7 @@ const ERR_OUT_OF_MEMORY: i32 = -1;
 const ERR_RESPONSE_TOO_LARGE: i32 = -2;
 const ERR_INVALID_ARGUMENT: i32 = -3;
 const ERR_INVALID_RESPONSE: i32 = -4;
+const ERR_HEADERS_TOO_LARGE: i32 = -5;
 
 const HTTPS_PREFIX: &str = "https://";
 const LOOPBACK_V4_PREFIX: &str = "http://127.0.0.1:";
@@ -43,6 +65,8 @@ unsafe extern "C" {
         body: &[u8],
         timeout_ms: u32,
         max_response_bytes: usize,
+        max_header_bytes: usize,
+        max_header_count: usize,
         allow_http: i32,
     ) -> *mut c_void;
 
@@ -50,6 +74,11 @@ unsafe extern "C" {
     fn discord_rest_result_status(result: *mut c_void) -> u16;
     fn discord_rest_result_body(result: *mut c_void) -> *const c_char;
     fn discord_rest_result_body_len(result: *mut c_void) -> usize;
+    fn discord_rest_result_header_count(result: *mut c_void) -> usize;
+    fn discord_rest_result_header_name(result: *mut c_void, index: usize) -> *const c_char;
+    fn discord_rest_result_header_name_len(result: *mut c_void, index: usize) -> usize;
+    fn discord_rest_result_header_value(result: *mut c_void, index: usize) -> *const c_char;
+    fn discord_rest_result_header_value_len(result: *mut c_void, index: usize) -> usize;
     fn discord_rest_result_free(result: *mut c_void);
 }
 
@@ -68,11 +97,13 @@ pub enum RestError {
     OutOfMemory,
     /// The response body exceeded the configured response limit.
     ResponseTooLarge,
-    /// The response body was not valid UTF-8.
+    /// The response headers exceeded the configured byte or field-count limit.
+    HeadersTooLarge,
+    /// A response body or header was not valid UTF-8.
     InvalidUtf8,
-    /// The transport did not return a usable HTTP status or body.
+    /// The transport did not return a usable HTTP status, body, or headers.
     InvalidResponse,
-    /// The request exceeded its timeout.
+    /// The request attempt exceeded its timeout.
     Timeout,
     /// TLS negotiation or certificate verification failed.
     Tls,
@@ -82,15 +113,35 @@ pub enum RestError {
     Transport(i32),
 }
 
+/// One HTTP response header field, with its name and value trimmed.
+#[derive(Drop, PartialEq, Eq)]
+pub struct RestHeader {
+    name: String,
+    value: String,
+}
+
+impl RestHeader {
+    /// The header field name as sent by the server.
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// The header field value with surrounding optional whitespace removed.
+    pub fn value(&self) -> &str {
+        self.value.as_str()
+    }
+}
+
 /// The raw HTTP response from a Discord REST request.
 #[derive(Drop, PartialEq, Eq)]
 pub struct RestResponse {
     status: u16,
     body: String,
+    headers: Vec<RestHeader>,
 }
 
 impl RestResponse {
-    /// The HTTP status code.
+    /// The HTTP status code of the final attempt.
     pub fn status(&self) -> u16 {
         self.status
     }
@@ -104,37 +155,127 @@ impl RestResponse {
     pub fn is_success(&self) -> bool {
         self.status >= 200 && self.status < 300
     }
+
+    /// All response-header fields in the order received, including duplicates.
+    pub fn headers(&self) -> &[RestHeader] {
+        self.headers.as_slice()
+    }
+
+    /// The first header whose name matches case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut index = 0;
+        while index < self.headers.len() {
+            if ascii_eq_ignore_case(self.headers[index].name.as_str(), name) {
+                return Some(self.headers[index].value.as_str());
+            }
+            index += 1;
+        }
+        None
+    }
 }
 
-/// A minimal, blocking Discord REST client.
+#[derive(Drop)]
+struct BucketState {
+    remaining: Option<u64>,
+    reset_at: Option<Instant>,
+}
+
+#[derive(Drop)]
+struct RateLimitState {
+    global_until: Option<Instant>,
+    buckets: Collection<String, BucketState>,
+    route_buckets: Collection<String, String>,
+}
+
+impl RateLimitState {
+    fn new() -> RateLimitState {
+        RateLimitState {
+            global_until: None,
+            buckets: Collection::new(),
+            route_buckets: Collection::new(),
+        }
+    }
+}
+
+/// A blocking Discord REST client with automatic rate-limit and retry handling.
 ///
-/// Each method performs one libcurl request with bot-token authentication,
-/// TLS verification, a finite timeout, and a bounded response body. Redirects
-/// are not followed, and rate limits and retries are left to the caller.
+/// Each request attempt uses bot-token authentication, TLS verification, a
+/// finite timeout, and bounded response headers and body. The client learns
+/// Discord's bucket hashes from response headers, waits for exhausted bucket
+/// windows and global limits, honors numeric 'Retry-After' values, and retries
+/// rate-limited requests and 500/502/503/504 responses up to the configured
+/// retry count. Redirects are not followed and transport errors are not retried.
 #[derive(Drop)]
 pub struct RestClient {
     token: String,
     base_url: String,
     timeout_ms: u32,
     max_response_bytes: usize,
+    max_header_bytes: usize,
+    max_header_count: usize,
+    max_retries: u32,
+    retry_base_ms: u32,
     allow_http: bool,
+    rate_limits: Mutex<RateLimitState>,
 }
 
 impl RestClient {
-    /// Creates a client for 'https://discord.com/api/v10' with a 30 second deadline.
+    /// Creates a client for 'https://discord.com/api/v10' with default limits.
     pub fn new(token: &str) -> Result<RestClient, RestError> {
-        RestClient::build(token, DEFAULT_TIMEOUT_MS, MAX_RESPONSE_BYTES)
+        RestClient::build_at(
+            token,
+            API_BASE_URL,
+            DEFAULT_TIMEOUT_MS,
+            MAX_RESPONSE_BYTES,
+            DEFAULT_MAX_RETRIES,
+            DEFAULT_RETRY_BASE_MS,
+            false,
+        )
     }
 
-    /// Creates a Discord client whose requests must finish within 'timeout_ms'.
+    /// Creates a Discord client whose request attempts must finish within 'timeout_ms'.
     pub fn with_timeout(token: &str, timeout_ms: u32) -> Result<RestClient, RestError> {
-        RestClient::build(token, timeout_ms, MAX_RESPONSE_BYTES)
+        RestClient::build_at(
+            token,
+            API_BASE_URL,
+            timeout_ms,
+            MAX_RESPONSE_BYTES,
+            DEFAULT_MAX_RETRIES,
+            DEFAULT_RETRY_BASE_MS,
+            false,
+        )
     }
 
-    fn build(
+    /// Creates a Discord client with a custom attempt timeout and retry policy.
+    ///
+    /// 'max_retries' counts retries after the initial attempt. Retryable 5xx
+    /// responses use exponential backoff starting at 'retry_base_ms'; 429
+    /// responses wait for Discord's numeric retry headers when present.
+    pub fn with_retry_policy(
         token: &str,
         timeout_ms: u32,
+        max_retries: u32,
+        retry_base_ms: u32,
+    ) -> Result<RestClient, RestError> {
+        RestClient::build_at(
+            token,
+            API_BASE_URL,
+            timeout_ms,
+            MAX_RESPONSE_BYTES,
+            max_retries,
+            retry_base_ms,
+            false,
+        )
+    }
+
+    fn build_at(
+        token: &str,
+        base_url: &str,
+        timeout_ms: u32,
         max_response_bytes: usize,
+        max_retries: u32,
+        retry_base_ms: u32,
+        allow_loopback: bool,
     ) -> Result<RestClient, RestError> {
         validate_token(token)?;
         if timeout_ms == 0 {
@@ -143,14 +284,18 @@ impl RestClient {
         if max_response_bytes == 0 {
             return Err(RestError::InvalidResponse);
         }
-        let base_url = String::from(API_BASE_URL);
-        validate_base_url(base_url.as_str(), false)?;
+        let allow_http = validate_base_url(base_url, allow_loopback)?;
         Ok(RestClient {
             token: String::from(token),
-            base_url,
+            base_url: String::from(base_url),
             timeout_ms,
             max_response_bytes,
-            allow_http: false,
+            max_header_bytes: MAX_RESPONSE_HEADER_BYTES,
+            max_header_count: MAX_RESPONSE_HEADERS,
+            max_retries,
+            retry_base_ms,
+            allow_http,
+            rate_limits: Mutex::new(RateLimitState::new()),
         })
     }
 
@@ -160,21 +305,34 @@ impl RestClient {
         timeout_ms: u32,
         max_response_bytes: usize,
     ) -> Result<RestClient, RestError> {
-        validate_token(token)?;
-        if timeout_ms == 0 {
-            return Err(RestError::InvalidTimeout);
-        }
-        if max_response_bytes == 0 {
-            return Err(RestError::InvalidResponse);
-        }
-        let allow_http = validate_base_url(base_url, true)?;
-        Ok(RestClient {
-            token: String::from(token),
-            base_url: String::from(base_url),
+        RestClient::build_at(
+            token,
+            base_url,
             timeout_ms,
             max_response_bytes,
-            allow_http,
-        })
+            DEFAULT_MAX_RETRIES,
+            DEFAULT_RETRY_BASE_MS,
+            true,
+        )
+    }
+
+    fn for_test_with_retries(
+        base_url: &str,
+        token: &str,
+        timeout_ms: u32,
+        max_response_bytes: usize,
+        max_retries: u32,
+        retry_base_ms: u32,
+    ) -> Result<RestClient, RestError> {
+        RestClient::build_at(
+            token,
+            base_url,
+            timeout_ms,
+            max_response_bytes,
+            max_retries,
+            retry_base_ms,
+            true,
+        )
     }
 
     /// Performs a GET request for a route that starts with '/'.
@@ -200,7 +358,274 @@ impl RestClient {
 
     fn perform(&self, method: &str, route: &str, body: &str) -> Result<RestResponse, RestError> {
         validate_route(route)?;
+        let mut retries: u32 = 0;
+        loop {
+            let wait = self.wait_for_capacity(method, route);
+            if !wait.is_zero() {
+                thread::sleep(wait);
+                continue;
+            }
 
+            let response = self.perform_once(method, route, body)?;
+            let status = response.status();
+            self.update_rate_limit_state(method, route, &response);
+
+            if status == 429 {
+                if retries >= self.max_retries {
+                    return Ok(response);
+                }
+                retries += 1;
+                continue;
+            }
+
+            if is_retryable_server_status(status) {
+                if retries >= self.max_retries {
+                    return Ok(response);
+                }
+                let retry_index = retries;
+                retries += 1;
+                let delay = self.retry_backoff(retry_index);
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                continue;
+            }
+
+            return Ok(response);
+        }
+    }
+
+    fn wait_for_capacity(&self, method: &str, route: &str) -> Duration {
+        let now = Instant::now();
+        let mut state = self.rate_limits.lock().unwrap();
+
+        let mut global_wait = Duration::ZERO;
+        let global_until = state.global_until;
+        match global_until {
+            Some(until) => {
+                if until > now {
+                    global_wait = until - now;
+                } else {
+                    state.global_until = None;
+                }
+            }
+            None => {}
+        }
+
+        let route_key = format!("{} {}", method, route);
+        let bucket_key: String = match state.route_buckets.get(&route_key) {
+            Some(mapped) => String::from(mapped.as_str()),
+            None => String::from(route_key.as_str()),
+        };
+
+        let mut bucket_wait = Duration::ZERO;
+        let mut expired = false;
+        match state.buckets.get(&bucket_key) {
+            Some(bucket) => {
+                match bucket.remaining {
+                    Some(0) => match bucket.reset_at {
+                        Some(reset) => {
+                            if reset > now {
+                                bucket_wait = reset - now;
+                            } else {
+                                expired = true;
+                            }
+                        }
+                        None => {}
+                    },
+                    _ => {}
+                }
+                match bucket.reset_at {
+                    Some(reset) => {
+                        if reset <= now {
+                            expired = true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+
+        let wait = if global_wait > bucket_wait {
+            global_wait
+        } else {
+            bucket_wait
+        };
+        if !wait.is_zero() {
+            return wait;
+        }
+
+        match state.buckets.get_mut(&bucket_key) {
+            Some(bucket) => {
+                if expired {
+                    bucket.remaining = None;
+                    bucket.reset_at = None;
+                } else {
+                    match bucket.remaining {
+                        Some(1) => {
+                            bucket.remaining = Some(0);
+                        }
+                        Some(n) => {
+                            if n > 1 {
+                                bucket.remaining = Some(n - 1);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        Duration::ZERO
+    }
+
+    fn update_rate_limit_state(&self, method: &str, route: &str, response: &RestResponse) {
+        let status = response.status();
+        let remaining_header = response.header("x-ratelimit-remaining");
+        let reset_after_header = response.header("x-ratelimit-reset-after");
+        let retry_after_header = response.header("retry-after");
+        let bucket_header = response.header("x-ratelimit-bucket");
+        let global_header = response.header("x-ratelimit-global");
+        let scope_header = response.header("x-ratelimit-scope");
+
+        let remaining: Option<u64> = match remaining_header {
+            Some(text) => parse_u64(text),
+            None => None,
+        };
+        let reset_after_ms: Option<u64> = match reset_after_header {
+            Some(text) => parse_seconds_to_ms(text),
+            None => None,
+        };
+        let retry_after_ms: Option<u64> = match retry_after_header {
+            Some(text) => parse_seconds_to_ms(text),
+            None => None,
+        };
+        let has_bucket: bool = match bucket_header {
+            Some(text) => text.len() > 0,
+            None => false,
+        };
+        let global_flag = match global_header {
+            Some(text) => ascii_eq_ignore_case(text, "true"),
+            None => false,
+        };
+        let scope_global = match scope_header {
+            Some(text) => ascii_eq_ignore_case(text, "global"),
+            None => false,
+        };
+        let is_global = global_flag || scope_global;
+
+        if status != 429 && !has_bucket && remaining.is_none() && reset_after_ms.is_none() {
+            return;
+        }
+
+        let now = Instant::now();
+        let route_key = format!("{} {}", method, route);
+        let mut state = self.rate_limits.lock().unwrap();
+        let mapped_bucket: Option<String> = match state.route_buckets.get(&route_key) {
+            Some(mapped) => Some(String::from(mapped.as_str())),
+            None => None,
+        };
+        let bucket_key: String = if has_bucket {
+            let hash = match bucket_header {
+                Some(text) => text,
+                None => "",
+            };
+            let major = major_parameter(route);
+            let key = format!("{}|{}", major.as_str(), hash);
+            drop(state.route_buckets.set(route_key, key.clone()));
+            key
+        } else {
+            match mapped_bucket {
+                Some(key) => key,
+                None => String::from(route_key.as_str()),
+            }
+        };
+
+        if status == 429 {
+            let delay_ms = match retry_after_ms {
+                Some(ms) => ms,
+                None => match reset_after_ms {
+                    Some(ms) => ms,
+                    None => self.retry_base_ms as u64,
+                },
+            };
+            let reset = now + capped_delay(delay_ms);
+            if is_global {
+                state.global_until = Some(reset);
+            } else if state.buckets.has(&bucket_key) {
+                match state.buckets.get_mut(&bucket_key) {
+                    Some(bucket) => {
+                        bucket.remaining = Some(0);
+                        bucket.reset_at = Some(reset);
+                    }
+                    None => {}
+                }
+            } else {
+                drop(state.buckets.set(
+                    bucket_key.clone(),
+                    BucketState {
+                        remaining: Some(0),
+                        reset_at: Some(reset),
+                    },
+                ));
+            }
+            return;
+        }
+
+        if remaining.is_none() && reset_after_ms.is_none() {
+            return;
+        }
+        let reset_at = match reset_after_ms {
+            Some(ms) => Some(now + capped_delay(ms)),
+            None => None,
+        };
+        if state.buckets.has(&bucket_key) {
+            match state.buckets.get_mut(&bucket_key) {
+                Some(bucket) => {
+                    if remaining.is_some() {
+                        bucket.remaining = remaining;
+                    }
+                    if reset_at.is_some() {
+                        bucket.reset_at = reset_at;
+                    }
+                }
+                None => {}
+            }
+        } else {
+            drop(state.buckets.set(
+                bucket_key.clone(),
+                BucketState {
+                    remaining,
+                    reset_at,
+                },
+            ));
+        }
+    }
+
+    fn retry_backoff(&self, retry_index: u32) -> Duration {
+        let mut delay = self.retry_base_ms as u64;
+        let mut remaining = retry_index;
+        while remaining > 0 && delay < MAX_RETRY_DELAY_MS {
+            if delay > MAX_RETRY_DELAY_MS / 2 {
+                delay = MAX_RETRY_DELAY_MS;
+            } else {
+                delay = delay * 2;
+            }
+            remaining -= 1;
+        }
+        if delay > MAX_RETRY_DELAY_MS {
+            delay = MAX_RETRY_DELAY_MS;
+        }
+        Duration::from_millis(delay)
+    }
+
+    fn perform_once(
+        &self,
+        method: &str,
+        route: &str,
+        body: &str,
+    ) -> Result<RestResponse, RestError> {
         let mut url = String::with_capacity(self.base_url.len() + route.len());
         url.push_str(self.base_url.as_str());
         url.push_str(route);
@@ -215,6 +640,8 @@ impl RestClient {
                 body.as_bytes(),
                 self.timeout_ms,
                 self.max_response_bytes,
+                self.max_header_bytes,
+                self.max_header_count,
                 allow_http,
             )
         };
@@ -231,24 +658,250 @@ impl RestClient {
         let status = unsafe { discord_rest_result_status(result) };
         let len = unsafe { discord_rest_result_body_len(result) };
         let pointer = unsafe { discord_rest_result_body(result) };
-        let body_text: Result<String, RestError> = if len == 0 {
-            Ok(String::from(""))
-        } else if pointer.is_null() {
-            Err(RestError::InvalidResponse)
-        } else {
-            let bytes = unsafe { from_raw_parts(pointer as *const u8, len) };
-            match from_utf8(bytes) {
-                Ok(text) => Ok(String::from(text)),
-                Err(_) => Err(RestError::InvalidUtf8),
+        let body_text = copy_ffi_string(pointer, len);
+        let header_count = unsafe { discord_rest_result_header_count(result) };
+        let mut headers: Vec<RestHeader> = Vec::with_capacity(header_count);
+        let mut header_error: Option<RestError> = None;
+        let mut index: usize = 0;
+        while index < header_count {
+            let name_pointer = unsafe { discord_rest_result_header_name(result, index) };
+            let name_len = unsafe { discord_rest_result_header_name_len(result, index) };
+            let value_pointer = unsafe { discord_rest_result_header_value(result, index) };
+            let value_len = unsafe { discord_rest_result_header_value_len(result, index) };
+            let name_result = copy_ffi_string(name_pointer, name_len);
+            let value_result = copy_ffi_string(value_pointer, value_len);
+            match name_result {
+                Ok(name) => match value_result {
+                    Ok(value) => headers.push(RestHeader { name, value }),
+                    Err(error) => {
+                        header_error = Some(error);
+                        break;
+                    }
+                },
+                Err(error) => {
+                    header_error = Some(error);
+                    break;
+                }
             }
-        };
+            index += 1;
+        }
         unsafe { discord_rest_result_free(result) };
 
+        match header_error {
+            Some(error) => return Err(error),
+            None => {}
+        }
         match body_text {
-            Ok(body) => Ok(RestResponse { status, body }),
+            Ok(body) => Ok(RestResponse {
+                status,
+                body,
+                headers,
+            }),
             Err(error) => Err(error),
         }
     }
+}
+
+fn copy_ffi_string(pointer: *const c_char, len: usize) -> Result<String, RestError> {
+    if len == 0 {
+        return Ok(String::from(""));
+    }
+    if pointer.is_null() {
+        return Err(RestError::InvalidResponse);
+    }
+    let bytes = unsafe { from_raw_parts(pointer as *const u8, len) };
+    match from_utf8(bytes) {
+        Ok(text) => Ok(String::from(text)),
+        Err(_) => Err(RestError::InvalidUtf8),
+    }
+}
+
+fn ascii_eq_ignore_case(left: &str, right: &str) -> bool {
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < a.len() {
+        let mut x = a[index];
+        let mut y = b[index];
+        if x >= b'A' && x <= b'Z' {
+            x += 32;
+        }
+        if y >= b'A' && y <= b'Z' {
+            y += 32;
+        }
+        if x != y {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn parse_u64(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    if text.len() == 0 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut value: u64 = 0;
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as u64;
+        if value > (u64::MAX - digit) / 10 {
+            return None;
+        }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    Some(value)
+}
+
+fn parse_seconds_to_ms(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    if text.len() == 0 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut index: usize = 0;
+    let mut whole: u64 = 0;
+    let mut whole_digits: usize = 0;
+    while index < bytes.len() && bytes[index] != b'.' {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as u64;
+        if whole > (u64::MAX - digit) / 10 {
+            whole = u64::MAX;
+        } else {
+            whole = whole * 10 + digit;
+        }
+        whole_digits += 1;
+        index += 1;
+    }
+
+    let mut frac_ms: u64 = 0;
+    let mut frac_digits: usize = 0;
+    let mut extra_nonzero = false;
+    if index < bytes.len() {
+        index += 1;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte < b'0' || byte > b'9' {
+                return None;
+            }
+            let digit = (byte - b'0') as u64;
+            if frac_digits < 3 {
+                frac_ms = frac_ms * 10 + digit;
+                frac_digits += 1;
+            } else if digit != 0 {
+                extra_nonzero = true;
+            }
+            index += 1;
+        }
+        if frac_digits == 0 && whole_digits == 0 {
+            return None;
+        }
+        while frac_digits < 3 {
+            frac_ms *= 10;
+            frac_digits += 1;
+        }
+    } else if whole_digits == 0 {
+        return None;
+    }
+
+    let mut total: u64 = if whole > u64::MAX / 1000 {
+        u64::MAX
+    } else {
+        let scaled = whole * 1000;
+        if scaled > u64::MAX - frac_ms {
+            u64::MAX
+        } else {
+            scaled + frac_ms
+        }
+    };
+    if extra_nonzero && total < u64::MAX {
+        total += 1;
+    }
+    Some(total)
+}
+
+fn capped_delay(milliseconds: u64) -> Duration {
+    let bounded = if milliseconds > MAX_RETRY_DELAY_MS {
+        MAX_RETRY_DELAY_MS
+    } else {
+        milliseconds
+    };
+    Duration::from_millis(bounded)
+}
+
+fn is_retryable_server_status(status: u16) -> bool {
+    match status {
+        500 | 502 | 503 | 504 => true,
+        _ => false,
+    }
+}
+
+fn major_parameter(route: &str) -> String {
+    let bytes = route.as_bytes();
+    if bytes.len() == 0 || bytes[0] != b'/' {
+        return String::from("/");
+    }
+    let mut first_end: usize = 1;
+    while first_end < bytes.len() && bytes[first_end] != b'/' {
+        first_end += 1;
+    }
+    let first_len = first_end - 1;
+    let is_major_scope = (first_len == 8 && ascii_range_eq(bytes, 1, b"channels")) ||
+        (first_len == 6 && ascii_range_eq(bytes, 1, b"guilds")) ||
+        (first_len == 8 && ascii_range_eq(bytes, 1, b"webhooks"));
+    if !is_major_scope || first_end >= bytes.len() {
+        return String::from("/");
+    }
+    let second_start = first_end + 1;
+    let mut second_end = second_start;
+    while second_end < bytes.len() && bytes[second_end] != b'/' {
+        second_end += 1;
+    }
+    if second_end == second_start {
+        return String::from("/");
+    }
+    let mut index = second_start;
+    while index < second_end {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return String::from("/");
+        }
+        index += 1;
+    }
+    let mut result = String::with_capacity(second_end);
+    let mut copied: usize = 0;
+    while copied < second_end {
+        result.push(bytes[copied] as char);
+        copied += 1;
+    }
+    result
+}
+
+fn ascii_range_eq(bytes: &[u8], start: usize, expected: &[u8]) -> bool {
+    if start + expected.len() > bytes.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < expected.len() {
+        if bytes[start + index] != expected[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 fn validate_token(token: &str) -> Result<(), RestError> {
@@ -362,6 +1015,7 @@ fn map_error(code: i32) -> RestError {
     match code {
         ERR_OUT_OF_MEMORY => RestError::OutOfMemory,
         ERR_RESPONSE_TOO_LARGE => RestError::ResponseTooLarge,
+        ERR_HEADERS_TOO_LARGE => RestError::HeadersTooLarge,
         ERR_INVALID_RESPONSE => RestError::InvalidResponse,
         6 | 7 => RestError::ConnectionFailed,
         28 => RestError::Timeout,
@@ -374,14 +1028,17 @@ fn map_error(code: i32) -> RestError {
 
 #[cfg(test)]
 mod tests {
-    use super::{RestClient, RestError};
+    use super::{
+        major_parameter, parse_seconds_to_ms, parse_u64, RestClient, RestError,
+        MAX_RESPONSE_HEADERS,
+    };
     use crate::{MessageCreate, Snowflake};
     use core::str::from_utf8;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::string::String;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use std::vec::Vec;
 
     fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -496,13 +1153,18 @@ mod tests {
         }
     }
 
-    fn json_response(status: &str, body: &str) -> String {
+    fn http_response(status: &str, extra_headers: &str, body: &str) -> String {
         format!(
-            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
             status,
+            extra_headers,
             body.as_bytes().len(),
             body
         )
+    }
+
+    fn json_response(status: &str, body: &str) -> String {
+        http_response(status, "", body)
     }
 
     fn spawn_server(response: String) -> (u16, thread::JoinHandle<String>) {
@@ -518,6 +1180,33 @@ mod tests {
                 }
                 Err(_) => String::from(""),
             }
+        });
+        (port, handle)
+    }
+
+    fn spawn_response_sequence(
+        responses: Vec<String>,
+    ) -> (u16, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let mut requests: Vec<String> = Vec::new();
+            let mut index: usize = 0;
+            while index < responses.len() {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let request = read_request(&mut stream);
+                        requests.push(request);
+                        let _ = stream.write_all(responses[index].as_bytes());
+                        index += 1;
+                    }
+                    Err(_) => {
+                        break;
+                    }
+                }
+            }
+            requests
         });
         (port, handle)
     }
@@ -563,14 +1252,14 @@ mod tests {
     }
 
     #[test]
-    fn get_returns_non_success_status_without_hiding_body() {
-        let body = "{\"message\":\"rate limited\",\"code\":0}";
-        let (port, handle) = spawn_server(json_response("429 Too Many Requests", body));
+    fn returns_non_success_status_without_hiding_body() {
+        let body = "{\"message\":\"Unknown Resource\",\"code\":10003}";
+        let (port, handle) = spawn_server(json_response("404 Not Found", body));
         let base_url = format!("http://127.0.0.1:{}", port);
         let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
 
         let response = client.get("/gateway/bot").unwrap();
-        assert_eq!(response.status(), 429);
+        assert_eq!(response.status(), 404);
         assert!(!response.is_success());
         assert_eq!(response.body(), body);
 
@@ -583,6 +1272,275 @@ mod tests {
             request.as_str(),
             "\r\nAuthorization: Bot test-token\r\n"
         ));
+    }
+
+    #[test]
+    fn returns_response_headers_with_case_insensitive_lookup() {
+        let response = http_response(
+            "200 OK",
+            "X-Test:  value  \r\nX-RateLimit-Bucket: bucket-a\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n",
+            "{}",
+        );
+        let (port, handle) = spawn_server(response);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+
+        let got = client.get("/gateway/bot").unwrap();
+        assert_eq!(got.headers().len(), 7);
+        assert_eq!(got.header("x-test"), Some("value"));
+        assert_eq!(got.header("X-RATELIMIT-BUCKET"), Some("bucket-a"));
+        assert_eq!(got.header("set-cookie"), Some("a=1"));
+        assert_eq!(got.headers()[3].name(), "Set-Cookie");
+        assert_eq!(got.headers()[3].value(), "a=1");
+        assert_eq!(got.headers()[4].value(), "b=2");
+        assert!(got.header("missing").is_none());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn retries_429_using_retry_after_header() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(http_response(
+            "429 Too Many Requests",
+            "Retry-After: 0.08\r\nX-RateLimit-Bucket: limit-bucket\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 0.08\r\n",
+            "{\"retry_after\":0.08}",
+        ));
+        responses.push(http_response(
+            "200 OK",
+            "X-RateLimit-Bucket: limit-bucket\r\nX-RateLimit-Remaining: 4\r\nX-RateLimit-Reset-After: 1.5\r\n",
+            "{\"ok\":true}",
+        ));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 2, 1)
+                .unwrap();
+
+        let started = Instant::now();
+        let response = client.get("/channels/123/messages").unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.body(), "{\"ok\":true}");
+        assert!(elapsed >= Duration::from_millis(60));
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(starts_with_text(
+            requests[1].as_str(),
+            "GET /channels/123/messages HTTP/1.1\r\n"
+        ));
+    }
+
+    #[test]
+    fn waits_when_a_bucket_reports_zero_remaining() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(http_response(
+            "200 OK",
+            "X-RateLimit-Bucket: b1\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 0.07\r\n",
+            "{\"n\":1}",
+        ));
+        responses.push(http_response(
+            "200 OK",
+            "X-RateLimit-Bucket: b1\r\nX-RateLimit-Remaining: 9\r\nX-RateLimit-Reset-After: 1.0\r\n",
+            "{\"n\":2}",
+        ));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 0, 1)
+                .unwrap();
+
+        let first = client.get("/channels/123/messages").unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(first.header("x-ratelimit-bucket"), Some("b1"));
+        let started = Instant::now();
+        let second = client.get("/channels/123/messages").unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(second.status(), 200);
+        assert!(elapsed >= Duration::from_millis(55));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn isolates_buckets_by_major_parameter() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(http_response(
+            "200 OK",
+            "X-RateLimit-Bucket: shared\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 2.0\r\n",
+            "{}",
+        ));
+        responses.push(http_response(
+            "200 OK",
+            "X-RateLimit-Bucket: shared\r\nX-RateLimit-Remaining: 4\r\nX-RateLimit-Reset-After: 2.0\r\n",
+            "{}",
+        ));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 0, 1)
+                .unwrap();
+
+        let first = client.get("/channels/111/messages").unwrap();
+        assert_eq!(first.status(), 200);
+        let started = Instant::now();
+        let second = client.get("/channels/222/messages").unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(second.status(), 200);
+        assert!(elapsed < Duration::from_millis(900));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn global_rate_limit_delays_other_routes() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(http_response(
+            "429 Too Many Requests",
+            "X-RateLimit-Global: true\r\nRetry-After: 0.08\r\n",
+            "{\"message\":\"global\"}",
+        ));
+        responses.push(json_response("200 OK", "{}"));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 0, 1)
+                .unwrap();
+
+        let first = client.get("/a").unwrap();
+        assert_eq!(first.status(), 429);
+        assert_eq!(first.header("x-ratelimit-global"), Some("true"));
+        let started = Instant::now();
+        let second = client.get("/b").unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(second.status(), 200);
+        assert!(elapsed >= Duration::from_millis(60));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn retries_retryable_server_errors_with_backoff() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(json_response("503 Service Unavailable", "{\"try\":1}"));
+        responses.push(json_response("502 Bad Gateway", "{\"try\":2}"));
+        responses.push(json_response("200 OK", "{\"ok\":true}"));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 2, 40)
+                .unwrap();
+
+        let started = Instant::now();
+        let response = client.get("/gateway/bot").unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.body(), "{\"ok\":true}");
+        assert!(elapsed >= Duration::from_millis(100));
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 3);
+    }
+
+    #[test]
+    fn returns_the_final_response_when_retries_are_exhausted() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(json_response("500 Internal Server Error", "{\"try\":1}"));
+        responses.push(json_response("500 Internal Server Error", "{\"try\":2}"));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 1, 1)
+                .unwrap();
+
+        let response = client.get("/gateway/bot").unwrap();
+        assert_eq!(response.status(), 500);
+        assert_eq!(response.body(), "{\"try\":2}");
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn does_not_retry_non_retryable_server_statuses() {
+        let (port, handle) = spawn_server(json_response("501 Not Implemented", "{}"));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 2, 1)
+                .unwrap();
+
+        let response = client.get("/gateway/bot").unwrap();
+        assert_eq!(response.status(), 501);
+        let request = handle.join().unwrap();
+        assert!(!request.is_empty());
+    }
+
+    #[test]
+    fn rejects_oversized_response_headers() {
+        let mut big = String::with_capacity(70_000);
+        let mut index = 0;
+        while index < 70_000 {
+            big.push('a');
+            index += 1;
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nX-Big: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            big.as_str()
+        );
+        let (port, handle) = spawn_server(response);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+
+        assert_eq!(
+            client.get("/gateway/bot").err(),
+            Some(RestError::HeadersTooLarge)
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_responses_with_too_many_headers() {
+        let mut extra = String::new();
+        let mut index = 0;
+        while index < MAX_RESPONSE_HEADERS + 1 {
+            extra.push_str("X-Fill: a\r\n");
+            index += 1;
+        }
+        let (port, handle) = spawn_server(http_response("200 OK", extra.as_str(), "{}"));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+
+        assert_eq!(
+            client.get("/gateway/bot").err(),
+            Some(RestError::HeadersTooLarge)
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_non_utf8_response_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _request = read_request(&mut stream);
+                    let prefix = "HTTP/1.1 200 OK\r\nX-Bad: ";
+                    let suffix = "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let mut response: Vec<u8> = Vec::new();
+                    response.extend_from_slice(prefix.as_bytes());
+                    response.push(0xff);
+                    response.extend_from_slice(suffix.as_bytes());
+                    let _ = stream.write_all(response.as_slice());
+                }
+                Err(_) => {}
+            }
+        });
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+
+        assert_eq!(
+            client.get("/gateway/bot").err(),
+            Some(RestError::InvalidUtf8)
+        );
+        handle.join().unwrap();
     }
 
     #[test]
@@ -698,6 +1656,48 @@ mod tests {
     }
 
     #[test]
+    fn parses_rate_limit_headers_and_major_parameters() {
+        assert_eq!(parse_seconds_to_ms("0.25"), Some(250));
+        assert_eq!(parse_seconds_to_ms("0.5"), Some(500));
+        assert_eq!(parse_seconds_to_ms(".5"), Some(500));
+        assert_eq!(parse_seconds_to_ms("1."), Some(1000));
+        assert_eq!(parse_seconds_to_ms(" 2 "), Some(2000));
+        assert_eq!(parse_seconds_to_ms("0.0001"), Some(1));
+        assert_eq!(parse_seconds_to_ms("1.0001"), Some(1001));
+        assert_eq!(parse_seconds_to_ms("999999999999999999999999999999"), Some(u64::MAX));
+        assert_eq!(parse_seconds_to_ms(""), None);
+        assert_eq!(parse_seconds_to_ms("."), None);
+        assert_eq!(parse_seconds_to_ms("-1"), None);
+        assert_eq!(parse_seconds_to_ms("+1"), None);
+        assert_eq!(parse_seconds_to_ms("1.2.3"), None);
+        assert_eq!(parse_seconds_to_ms("NaN"), None);
+        assert_eq!(parse_seconds_to_ms("0.5x"), None);
+
+        assert_eq!(parse_u64("0"), Some(0));
+        assert_eq!(parse_u64(" 42 "), Some(42));
+        assert_eq!(parse_u64("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_u64("18446744073709551616"), None);
+        assert_eq!(parse_u64(""), None);
+        assert_eq!(parse_u64("4x"), None);
+
+        assert_eq!(
+            major_parameter("/channels/123/messages").as_str(),
+            "/channels/123"
+        );
+        assert_eq!(major_parameter("/guilds/456").as_str(), "/guilds/456");
+        assert_eq!(
+            major_parameter("/webhooks/789/token").as_str(),
+            "/webhooks/789"
+        );
+        assert_eq!(
+            major_parameter("/channels/123abc/messages").as_str(),
+            "/"
+        );
+        assert_eq!(major_parameter("/gateway/bot").as_str(), "/");
+        assert_eq!(major_parameter("channels/123").as_str(), "/");
+    }
+
+    #[test]
     fn validates_tokens_timeouts_base_urls_and_routes() {
         assert_eq!(RestClient::new("").err(), Some(RestError::InvalidToken));
         assert_eq!(
@@ -718,6 +1718,11 @@ mod tests {
             Some(RestError::InvalidTimeout)
         );
         assert!(RestClient::with_timeout("valid.token", 250).is_ok());
+        assert!(RestClient::with_retry_policy("valid.token", 250, 2, 10).is_ok());
+        assert_eq!(
+            RestClient::with_retry_policy("valid.token", 0, 2, 10).err(),
+            Some(RestError::InvalidTimeout)
+        );
 
         assert_eq!(
             RestClient::for_test("http://example.com", "valid.token", 100, 64).err(),

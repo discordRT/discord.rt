@@ -26,7 +26,7 @@
 
 `discord.rt` aims to bring the concepts developers know from discord.js—clients, managers, structures, builders, REST, and Gateway—to Rattle. The long-term design keeps HTTP, WebSocket, and TLS concerns in the transport layer while building an ergonomic, typed Discord API on top.
 
-This is an early-stage, community-driven project. The public API currently includes typed API values, payload builders, a REST v10 route catalog, and a minimal blocking REST transport over libcurl. The full Discord client and Gateway are not implemented yet.
+This is an early-stage, community-driven project. The public API currently includes typed API values, payload builders, a REST v10 route catalog, and a blocking REST client with automatic rate-limit handling and retries over libcurl. The full Discord client and Gateway are not implemented yet.
 
 ## Features
 
@@ -50,9 +50,9 @@ This is an early-stage, community-driven project. The public API currently inclu
 | `Embed`, `EmbedBuilder` | Rich embeds with typed colors, fields, author/footer metadata, and Discord text limits |
 | `MessageCreate`, `MessageCreateBuilder` | Validated message content, embeds, buttons, and string/entity select rows; JSON encoding with correct escaping |
 | `Routes` | 121 Discord REST API v10 route constructors aligned with `discord-api-types` 0.38.50; typed route alternatives and encoded dynamic segments |
-| `RestClient`, `RestResponse`, `RestError` | Minimal blocking libcurl transport for explicit requests: bot-token auth, TLS verification, finite timeout, bounded UTF-8 response bodies, and `create_message`; non-2xx statuses are returned raw |
+| `RestClient`, `RestHeader`, `RestResponse`, `RestError` | Blocking libcurl REST client: bot-token auth, TLS verification, finite attempt timeout, bounded UTF-8 headers and bodies, case-insensitive header lookup, automatic bucket and global rate-limit waits, numeric `Retry-After` handling, bounded retries for 429 and 500/502/503/504, and `create_message` |
 
-Text limits follow JavaScript's UTF-16 string length. Message payloads enforce the 2,000-unit content limit, 10-embed limit, 6,000-unit aggregate embed limit, and five-row limit; modal builders validate up to five text-input rows. `Collection` keeps a separate insertion-order index over its hash map so replacement, deletion, and ordered access match Map-like behavior; it also provides transforms, set operations, reductions, sorting, and random selection. Random selection uses system entropy and is marked unconfined in Rattle. The current serializers cover messages, embeds, components, and modal callback data. URLs and timestamps are not fully validated, and mentions, replies, attachments, polls, application commands, the Discord client, and Gateway remain unported. `RestClient` is a minimal blocking libcurl transport: it sends `GET` and JSON `POST` requests with bot-token authentication, verifies TLS, enforces a finite timeout, and caps response bodies, returning non-2xx statuses with their raw body. Automatic rate-limit handling, retries, redirects, connection reuse, response deserialization, the Discord client, and Gateway are not implemented. The route catalog builds paths only; HTTP requests happen only when `RestClient` methods are called. Transport tests use local loopback mock servers rather than live Discord endpoints, and these checks do not replace end-to-end tests against Discord.
+Text limits follow JavaScript's UTF-16 string length. Message payloads enforce the 2,000-unit content limit, 10-embed limit, 6,000-unit aggregate embed limit, and five-row limit; modal builders validate up to five text-input rows. `Collection` keeps a separate insertion-order index over its hash map so replacement, deletion, and ordered access match Map-like behavior; it also provides transforms, set operations, reductions, sorting, and random selection. Random selection uses system entropy and is marked unconfined in Rattle. The current serializers cover messages, embeds, components, and modal callback data. URLs and timestamps are not fully validated, and mentions, replies, attachments, polls, application commands, the Discord client, and Gateway remain unported. `RestClient` is a blocking libcurl client with per-client in-memory rate-limit state. It learns bucket hashes from `X-RateLimit-Bucket` responses, keeps major-parameter buckets separate, waits on `X-RateLimit-Remaining: 0` until the numeric `X-RateLimit-Reset-After`, honors global scope flags, and waits on numeric `Retry-After` or reset headers for 429 responses. It retries 429 and 500/502/503/504 responses up to the configured limit, using exponential backoff (default 500 ms base) for 5xx and delays capped at 60 seconds. Retries are not attempted for transport errors; exhausted or non-retryable statuses return the final raw response with headers and body. Rate-limit tracking has no cross-process coordination or request queue, numeric delays above the 60-second cap are shortened, HTTP-date `Retry-After` values are not parsed, and concurrent requests can still receive 429 responses that are then retried. Redirects, connection reuse, response deserialization, the Discord client, and Gateway are not implemented. The route catalog builds paths only; HTTP requests happen only when `RestClient` methods are called. Transport tests use local loopback mock servers rather than live Discord endpoints, and these checks do not replace end-to-end tests against Discord.
 
 ## Getting started
 
@@ -133,8 +133,9 @@ println!("{}", Color::BLURPLE); // #5865F2
 - [x] String and entity select-menu builders
 - [x] Modal and text-input builders
 - [ ] Remaining message fields and application command builders
-- [x] Minimal blocking REST transport (bot-token auth, TLS verification, timeouts, response cap, message creation)
-- [ ] Remaining REST methods, automatic rate limits, and retries
+- [x] Blocking REST transport (bot-token auth, TLS verification, timeout, bounded headers and body, message creation)
+- [x] Automatic REST rate-limit tracking, retry waits, and bounded retries
+- [ ] Remaining REST methods and typed JSON response models
 - [ ] Gateway connection, heartbeat, shards, and resume
 - [ ] Client, events, managers, and cache
 - [ ] Voice support

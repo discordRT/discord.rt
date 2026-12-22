@@ -16,13 +16,23 @@ enum {
     DISCORD_REST_ERR_RESPONSE_TOO_LARGE = -2,
     DISCORD_REST_ERR_INVALID_ARGUMENT = -3,
     DISCORD_REST_ERR_INVALID_RESPONSE = -4,
+    DISCORD_REST_ERR_HEADERS_TOO_LARGE = -5,
 };
+
+typedef struct {
+    char *name;
+    size_t name_len;
+    char *value;
+    size_t value_len;
+} DiscordRestHeader;
 
 typedef struct {
     int32_t error;
     uint16_t status;
     char *body;
     size_t len;
+    DiscordRestHeader *headers;
+    size_t header_count;
 } DiscordRestResult;
 
 typedef struct {
@@ -32,6 +42,17 @@ typedef struct {
     bool too_large;
     bool allocation_failed;
 } BodyBuffer;
+
+typedef struct {
+    DiscordRestHeader *entries;
+    size_t count;
+    size_t capacity;
+    size_t bytes;
+    size_t max_bytes;
+    size_t max_count;
+    bool too_large;
+    bool allocation_failed;
+} HeaderBuffer;
 
 static bool has_prefix(const uint8_t *bytes, size_t len, const char *prefix) {
     size_t prefix_len = strlen(prefix);
@@ -149,6 +170,194 @@ static size_t collect_body(char *data, size_t size, size_t nmemb, void *userdata
     return chunk;
 }
 
+static void clear_header_entries(HeaderBuffer *buffer) {
+    for (size_t i = 0; i < buffer->count; i++) {
+        free(buffer->entries[i].name);
+        free(buffer->entries[i].value);
+    }
+    buffer->count = 0;
+    buffer->bytes = 0;
+}
+
+static void free_header_buffer(HeaderBuffer *buffer) {
+    clear_header_entries(buffer);
+    free(buffer->entries);
+    buffer->entries = NULL;
+    buffer->capacity = 0;
+}
+
+static bool starts_with_http_status(const char *line, size_t len) {
+    if (len < 5 || line[4] != '/') {
+        return false;
+    }
+    char h = line[0];
+    char t1 = line[1];
+    char t2 = line[2];
+    char p = line[3];
+    return (h == 'H' || h == 'h') &&
+        (t1 == 'T' || t1 == 't') &&
+        (t2 == 'T' || t2 == 't') &&
+        (p == 'P' || p == 'p');
+}
+
+static bool valid_response_name(const char *bytes, size_t len) {
+    if (len == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t byte = (uint8_t)bytes[i];
+        if (byte <= 0x20 || byte >= 0x7f || byte == ':') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool valid_response_value(const char *bytes, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        uint8_t byte = (uint8_t)bytes[i];
+        if ((byte < 0x20 && byte != '\t') || byte == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void process_header_line(HeaderBuffer *buffer, const char *line, size_t len) {
+    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) {
+        len--;
+    }
+    if (len == 0) {
+        return;
+    }
+    if (starts_with_http_status(line, len)) {
+        clear_header_entries(buffer);
+        return;
+    }
+
+    size_t colon = 0;
+    while (colon < len && line[colon] != ':') {
+        colon++;
+    }
+    if (colon == 0 || colon == len) {
+        return;
+    }
+
+    size_t name_start = 0;
+    size_t name_end = colon;
+    while (name_start < name_end && (line[name_start] == ' ' || line[name_start] == '\t')) {
+        name_start++;
+    }
+    while (name_end > name_start && (line[name_end - 1] == ' ' || line[name_end - 1] == '\t')) {
+        name_end--;
+    }
+    size_t name_len = name_end - name_start;
+    if (!valid_response_name(line + name_start, name_len)) {
+        return;
+    }
+
+    size_t value_start = colon + 1;
+    size_t value_end = len;
+    while (value_start < value_end && (line[value_start] == ' ' || line[value_start] == '\t')) {
+        value_start++;
+    }
+    while (value_end > value_start && (line[value_end - 1] == ' ' || line[value_end - 1] == '\t')) {
+        value_end--;
+    }
+    size_t value_len = value_end - value_start;
+    if (!valid_response_value(line + value_start, value_len)) {
+        return;
+    }
+
+    if (buffer->count >= buffer->max_count || buffer->bytes > buffer->max_bytes) {
+        buffer->too_large = true;
+        return;
+    }
+    size_t available = buffer->max_bytes - buffer->bytes;
+    if (name_len > available) {
+        buffer->too_large = true;
+        return;
+    }
+    available -= name_len;
+    if (value_len > available) {
+        buffer->too_large = true;
+        return;
+    }
+
+    if (buffer->count == buffer->capacity) {
+        size_t next = buffer->capacity == 0 ? 8 : buffer->capacity * 2;
+        if (next < buffer->capacity || next > buffer->max_count) {
+            next = buffer->max_count;
+        }
+        if (next <= buffer->count) {
+            buffer->too_large = true;
+            return;
+        }
+        if (next > SIZE_MAX / sizeof(DiscordRestHeader)) {
+            buffer->allocation_failed = true;
+            return;
+        }
+        DiscordRestHeader *grown = (DiscordRestHeader *)realloc(
+            buffer->entries,
+            next * sizeof(DiscordRestHeader)
+        );
+        if (grown == NULL) {
+            buffer->allocation_failed = true;
+            return;
+        }
+        buffer->entries = grown;
+        buffer->capacity = next;
+    }
+
+    char *name = copy_bytes((const uint8_t *)(line + name_start), name_len);
+    if (name == NULL) {
+        buffer->allocation_failed = true;
+        return;
+    }
+    char *value = copy_bytes((const uint8_t *)(line + value_start), value_len);
+    if (value == NULL) {
+        free(name);
+        buffer->allocation_failed = true;
+        return;
+    }
+
+    buffer->entries[buffer->count].name = name;
+    buffer->entries[buffer->count].name_len = name_len;
+    buffer->entries[buffer->count].value = value;
+    buffer->entries[buffer->count].value_len = value_len;
+    buffer->count++;
+    buffer->bytes += name_len + value_len;
+}
+
+static size_t collect_header(char *data, size_t size, size_t nmemb, void *userdata) {
+    HeaderBuffer *buffer = (HeaderBuffer *)userdata;
+    if (size != 0 && nmemb > SIZE_MAX / size) {
+        buffer->too_large = true;
+        return 0;
+    }
+    size_t len = size * nmemb;
+    if (len == 0) {
+        return 0;
+    }
+
+    size_t start = 0;
+    while (start < len) {
+        size_t end = start;
+        while (end < len && data[end] != '\n') {
+            end++;
+        }
+        process_header_line(buffer, data + start, end - start);
+        if (buffer->too_large || buffer->allocation_failed) {
+            return 0;
+        }
+        if (end == len) {
+            break;
+        }
+        start = end + 1;
+    }
+    return len;
+}
+
 void *discord_rest_perform(
     const uint8_t *method,
     size_t method_len,
@@ -162,6 +371,8 @@ void *discord_rest_perform(
     size_t body_len,
     uint32_t timeout_ms,
     size_t max_response_bytes,
+    size_t max_header_bytes,
+    size_t max_header_count,
     int32_t allow_http
 ) {
     DiscordRestResult *result = (DiscordRestResult *)calloc(1, sizeof(DiscordRestResult));
@@ -176,8 +387,12 @@ void *discord_rest_perform(
     struct curl_slist *headers = NULL;
     char *url_text = NULL;
     BodyBuffer buffer;
+    HeaderBuffer header_buffer;
     memset(&buffer, 0, sizeof(buffer));
+    memset(&header_buffer, 0, sizeof(header_buffer));
     buffer.max_bytes = max_response_bytes;
+    header_buffer.max_bytes = max_header_bytes;
+    header_buffer.max_count = max_header_count;
 
     bool is_get = method != NULL && method_len == 3 && memcmp(method, "GET", 3) == 0;
     bool is_post = method != NULL && method_len == 4 && memcmp(method, "POST", 4) == 0;
@@ -198,6 +413,8 @@ void *discord_rest_perform(
         !valid_header_value(user_agent, user_agent_len) ||
         timeout_ms == 0 ||
         max_response_bytes == 0 ||
+        max_header_bytes == 0 ||
+        max_header_count == 0 ||
         (body_len > 0 && body == NULL) ||
         (!is_post && body_len > 0)) {
         error = DISCORD_REST_ERR_INVALID_ARGUMENT;
@@ -243,6 +460,8 @@ void *discord_rest_perform(
     DISCORD_REST_SETOPT(CURLOPT_HTTPHEADER, headers);
     DISCORD_REST_SETOPT(CURLOPT_WRITEFUNCTION, collect_body);
     DISCORD_REST_SETOPT(CURLOPT_WRITEDATA, &buffer);
+    DISCORD_REST_SETOPT(CURLOPT_HEADERFUNCTION, collect_header);
+    DISCORD_REST_SETOPT(CURLOPT_HEADERDATA, &header_buffer);
     DISCORD_REST_SETOPT(CURLOPT_TIMEOUT_MS, (long)timeout_ms);
     DISCORD_REST_SETOPT(CURLOPT_CONNECTTIMEOUT_MS, (long)timeout_ms);
     DISCORD_REST_SETOPT(CURLOPT_NOSIGNAL, 1L);
@@ -266,7 +485,11 @@ void *discord_rest_perform(
 
     {
         CURLcode perform_result = curl_easy_perform(curl);
-        if (buffer.too_large) {
+        if (header_buffer.too_large) {
+            error = DISCORD_REST_ERR_HEADERS_TOO_LARGE;
+        } else if (header_buffer.allocation_failed) {
+            error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+        } else if (buffer.too_large) {
             error = DISCORD_REST_ERR_RESPONSE_TOO_LARGE;
         } else if (buffer.allocation_failed) {
             error = DISCORD_REST_ERR_OUT_OF_MEMORY;
@@ -294,6 +517,11 @@ cleanup:
         result->len = buffer.len;
         buffer.body = NULL;
         buffer.len = 0;
+        result->headers = header_buffer.entries;
+        result->header_count = header_buffer.count;
+        header_buffer.entries = NULL;
+        header_buffer.count = 0;
+        header_buffer.capacity = 0;
     }
     result->error = error;
     if (curl != NULL) {
@@ -304,6 +532,7 @@ cleanup:
     }
     free(url_text);
     free(buffer.body);
+    free_header_buffer(&header_buffer);
     return result;
 }
 
@@ -323,11 +552,56 @@ size_t discord_rest_result_body_len(const void *result) {
     return ((const DiscordRestResult *)result)->len;
 }
 
+size_t discord_rest_result_header_count(const void *result) {
+    if (result == NULL) {
+        return 0;
+    }
+    return ((const DiscordRestResult *)result)->header_count;
+}
+
+static const DiscordRestHeader *header_at(const void *result, size_t index) {
+    if (result == NULL) {
+        return NULL;
+    }
+    const DiscordRestResult *owned = (const DiscordRestResult *)result;
+    if (index >= owned->header_count || owned->headers == NULL) {
+        return NULL;
+    }
+    return &owned->headers[index];
+}
+
+const char *discord_rest_result_header_name(const void *result, size_t index) {
+    const DiscordRestHeader *header = header_at(result, index);
+    return header == NULL ? NULL : header->name;
+}
+
+size_t discord_rest_result_header_name_len(const void *result, size_t index) {
+    const DiscordRestHeader *header = header_at(result, index);
+    return header == NULL ? 0 : header->name_len;
+}
+
+const char *discord_rest_result_header_value(const void *result, size_t index) {
+    const DiscordRestHeader *header = header_at(result, index);
+    return header == NULL ? NULL : header->value;
+}
+
+size_t discord_rest_result_header_value_len(const void *result, size_t index) {
+    const DiscordRestHeader *header = header_at(result, index);
+    return header == NULL ? 0 : header->value_len;
+}
+
 void discord_rest_result_free(void *result) {
     if (result == NULL) {
         return;
     }
     DiscordRestResult *owned = (DiscordRestResult *)result;
+    if (owned->headers != NULL) {
+        for (size_t i = 0; i < owned->header_count; i++) {
+            free(owned->headers[i].name);
+            free(owned->headers[i].value);
+        }
+        free(owned->headers);
+    }
     free(owned->body);
     free(owned);
 }
