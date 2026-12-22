@@ -42,8 +42,10 @@ This is an early-stage, community-driven project. The current work focuses on ty
 | `ButtonStyle`, `TextInputStyle` | Typed style codes for message buttons and modal text inputs |
 | `Button`, `ButtonBuilder` | Validated message buttons with per-style field rules and Discord text limits |
 | `ActionRow`, `ActionRowBuilder` | Rows containing one to five buttons; a rejected sixth button leaves the row unchanged |
+| `Embed`, `EmbedBuilder` | Rich embeds with typed colors, fields, author/footer metadata, and Discord text limits |
+| `MessageCreate`, `MessageCreateBuilder` | Validated message content, embeds, and button rows; JSON encoding with correct escaping |
 
-These types and builders are present in source. The incremental compiler trial passes, but **a complete build has not yet been confirmed** and the unit tests have not yet been executed. Button builders validate style-specific fields and enforce 80-character labels, 1–100-character custom IDs, and 1–512-character URLs (Unicode scalar values). They do not serialize payloads or validate URL syntax.
+The full Bazel build, incremental Rattle theorem trial, and runtime `#[test]` suite pass in the Codespace. Text limits follow JavaScript's UTF-16 string length; message payloads enforce the 2,000-unit content limit, 10-embed limit, 6,000-unit aggregate embed limit, and five-row limit. The current serializer covers content, embeds, and button rows only. URLs and timestamps are not fully validated, and mentions, replies, attachments, polls, select menus, modals, commands, REST, and Gateway are still to come. These checks do not replace end-to-end tests against Discord.
 
 ## Getting started
 
@@ -54,18 +56,19 @@ git clone https://github.com/ry8h/discord.rt
 cd discord.rt
 git clone https://github.com/anthropics/rattle ../rattle
 bazel build //...
+bazel test //:discord_test
 ```
 
-The local dependency override is defined in `MODULE.bazel`. The build and tests are not yet confirmed to pass, and there is no published package or stable installation workflow. Treat the API as experimental and expect breaking changes.
+The local dependency override is defined in `MODULE.bazel`. A full Bazel build, incremental theorem trial, and `bazel test //:discord_test` have passed in the current Codespace. There is no published package or stable installation workflow, and no live Discord REST or Gateway integration yet. Treat the API as experimental and expect breaking changes.
 
 ## Example
 
-A sketch of the current value types (Rust dialect; not yet compiler-verified):
+A sketch of the current API in Rattle's Rust dialect:
 
 ```rust
 use discord::{
-    ActionRowBuilder, ButtonBuilder, ButtonStyle, Color, ComponentType, Intents, Permissions,
-    Snowflake, TextInputStyle,
+    ActionRowBuilder, ButtonBuilder, ButtonStyle, Color, ComponentType, EmbedBuilder, Intents,
+    MessageCreateBuilder, Permissions, Snowflake, TextInputStyle,
 };
 
 let intents = Intents::GUILDS | Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT;
@@ -86,6 +89,22 @@ let mut row = ActionRowBuilder::new();
 row.add_button(confirm).unwrap();
 let row = row.build().unwrap();
 assert_eq!(row.buttons().len(), 1);
+
+let mut embed_builder = EmbedBuilder::new()
+    .title("Release notes")
+    .description("Version 1.0 is available.")
+    .color(Color::BLURPLE)
+    .footer("VYRRON");
+embed_builder.add_field("Status", "Released", false).unwrap();
+let embed = embed_builder.build().unwrap();
+assert_eq!(embed.fields().len(), 1);
+
+let mut message = MessageCreateBuilder::new().content("Release notes are ready.");
+message.add_embed(embed).unwrap();
+message.add_action_row(row).unwrap();
+let message = message.build().unwrap();
+println!("{}", message.to_json());
+
 let modal_style = TextInputStyle::Paragraph;
 assert_eq!(modal_style.raw(), 2);
 assert!(admin.has(Permissions::BAN_MEMBERS));
@@ -102,7 +121,9 @@ println!("{}", Color::BLURPLE); // #5865F2
 - [x] Component type and style wire values in source
 - [ ] Complete compiler verification and stabilize the core API
 - [x] Button and action-row builders in source (compiler verification pending)
-- [ ] Embed, select-menu, modal, and command builders
+- [x] Embed model and builder in source (compiler verification pending)
+- [x] Basic message-create payload and JSON serialization for content, embeds, and button rows
+- [ ] Remaining message fields, select menus, modals, and commands
 - [ ] REST client, rate limits, and retries
 - [ ] Gateway connection, heartbeat, shards, and resume
 - [ ] Client, events, managers, and cache

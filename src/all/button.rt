@@ -1,7 +1,9 @@
 //! Message buttons and their validated builder.
 
-use std::string::String;
+use std::string::{String, ToString};
 
+use super::json;
+use super::text::utf16_length;
 use crate::{ButtonStyle, ComponentType, Snowflake};
 
 pub const MAX_BUTTON_LABEL_LENGTH: usize = 80;
@@ -91,6 +93,41 @@ impl Button {
     pub const fn disabled(&self) -> bool {
         self.disabled
     }
+
+    /// Encodes this button as a Discord component JSON object.
+    pub fn to_json(&self) -> String {
+        let mut output = String::from("{");
+        let mut first = true;
+
+        json::key(&mut output, "type", &mut first);
+        json::number(&mut output, 2);
+        json::key(&mut output, "style", &mut first);
+        json::number(&mut output, self.style.raw() as u64);
+        if let Some(label) = self.label() {
+            json::key(&mut output, "label", &mut first);
+            json::string(&mut output, label);
+        }
+        if let Some(custom_id) = self.custom_id() {
+            json::key(&mut output, "custom_id", &mut first);
+            json::string(&mut output, custom_id);
+        }
+        if let Some(url) = self.url() {
+            json::key(&mut output, "url", &mut first);
+            json::string(&mut output, url);
+        }
+        if let Some(sku_id) = self.sku_id() {
+            let id = sku_id.get().to_string();
+            json::key(&mut output, "sku_id", &mut first);
+            json::string(&mut output, id.as_str());
+        }
+        if self.disabled {
+            json::key(&mut output, "disabled", &mut first);
+            json::boolean(&mut output, true);
+        }
+
+        output.push('}');
+        output
+    }
 }
 
 impl ButtonBuilder {
@@ -132,13 +169,13 @@ impl ButtonBuilder {
 
     pub fn build(self) -> Result<Button, ButtonBuildError> {
         if let Some(label) = self.label.as_ref() {
-            if label.as_str().chars().count() > MAX_BUTTON_LABEL_LENGTH {
+            if utf16_length(label.as_str()) > MAX_BUTTON_LABEL_LENGTH {
                 return Err(ButtonBuildError::LabelTooLong);
             }
         }
 
         if let Some(custom_id) = self.custom_id.as_ref() {
-            let length = custom_id.as_str().chars().count();
+            let length = utf16_length(custom_id.as_str());
             if length == 0 {
                 return Err(ButtonBuildError::EmptyCustomId);
             }
@@ -148,7 +185,7 @@ impl ButtonBuilder {
         }
 
         if let Some(url) = self.url.as_ref() {
-            let length = url.as_str().chars().count();
+            let length = utf16_length(url.as_str());
             if length == 0 {
                 return Err(ButtonBuildError::EmptyUrl);
             }
@@ -309,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_text_limits_by_unicode_character_count() {
+    fn enforces_text_limits_by_utf16_code_unit_count() {
         let label_80 = repeated('界', 80);
         let label_81 = repeated('界', 81);
         let id_100 = repeated('é', 100);
@@ -351,6 +388,75 @@ mod tests {
                 .build()
                 .err(),
             Some(ButtonBuildError::UrlTooLong),
+        );
+    }
+
+    #[test]
+    fn counts_supplementary_characters_as_two_utf16_units() {
+        let label_80 = repeated('😀', 40);
+        let label_82 = repeated('😀', 41);
+        let id_100 = repeated('😀', 50);
+        let id_102 = repeated('😀', 51);
+        let url_512 = repeated('😀', 256);
+        let url_514 = repeated('😀', 257);
+
+        assert!(ButtonBuilder::new(ButtonStyle::Primary)
+            .label(label_80.as_str())
+            .custom_id("ok")
+            .build()
+            .is_ok());
+        assert_eq!(
+            ButtonBuilder::new(ButtonStyle::Primary)
+                .label(label_82.as_str())
+                .custom_id("ok")
+                .build()
+                .err(),
+            Some(ButtonBuildError::LabelTooLong),
+        );
+        assert!(ButtonBuilder::new(ButtonStyle::Primary)
+            .custom_id(id_100.as_str())
+            .build()
+            .is_ok());
+        assert_eq!(
+            ButtonBuilder::new(ButtonStyle::Primary)
+                .custom_id(id_102.as_str())
+                .build()
+                .err(),
+            Some(ButtonBuildError::CustomIdTooLong),
+        );
+        assert!(ButtonBuilder::new(ButtonStyle::Link)
+            .url(url_512.as_str())
+            .build()
+            .is_ok());
+        assert_eq!(
+            ButtonBuilder::new(ButtonStyle::Link)
+                .url(url_514.as_str())
+                .build()
+                .err(),
+            Some(ButtonBuildError::UrlTooLong),
+        );
+    }
+
+    #[test]
+    fn serializes_button_fields_and_escapes_strings() {
+        let button = ButtonBuilder::new(ButtonStyle::Primary)
+            .label("Say \"hi\"\n")
+            .custom_id("run\\now")
+            .disabled(true)
+            .build()
+            .unwrap();
+        assert_eq!(
+            button.to_json().as_str(),
+            "{\"type\":2,\"style\":1,\"label\":\"Say \\\"hi\\\"\\n\",\"custom_id\":\"run\\\\now\",\"disabled\":true}",
+        );
+
+        let premium = ButtonBuilder::new(ButtonStyle::Premium)
+            .sku_id(Snowflake::new(42))
+            .build()
+            .unwrap();
+        assert_eq!(
+            premium.to_json().as_str(),
+            "{\"type\":2,\"style\":6,\"sku_id\":\"42\"}",
         );
     }
 

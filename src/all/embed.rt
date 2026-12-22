@@ -1,0 +1,831 @@
+//! Rich message embeds and their validated builder.
+
+use std::string::String;
+use std::vec::Vec;
+
+use super::json;
+use super::text::utf16_length;
+use crate::Color;
+
+pub const MAX_EMBED_TITLE_LENGTH: usize = 256;
+pub const MAX_EMBED_DESCRIPTION_LENGTH: usize = 4096;
+pub const MAX_EMBED_FIELDS: usize = 25;
+pub const MAX_EMBED_FIELD_NAME_LENGTH: usize = 256;
+pub const MAX_EMBED_FIELD_VALUE_LENGTH: usize = 1024;
+pub const MAX_EMBED_FOOTER_LENGTH: usize = 2048;
+pub const MAX_EMBED_AUTHOR_NAME_LENGTH: usize = 256;
+pub const MAX_EMBED_TOTAL_LENGTH: usize = 6000;
+
+/// A rich embed made from fields accepted by Discord's message API.
+#[derive(Drop, PartialEq, Eq)]
+pub struct Embed {
+    title: Option<String>,
+    description: Option<String>,
+    url: Option<String>,
+    timestamp: Option<String>,
+    color: Option<Color>,
+    author: Option<EmbedAuthor>,
+    footer: Option<EmbedFooter>,
+    image_url: Option<String>,
+    thumbnail_url: Option<String>,
+    fields: Vec<EmbedField>,
+}
+
+/// Author metadata displayed at the top of an embed.
+#[derive(Drop, PartialEq, Eq)]
+pub struct EmbedAuthor {
+    name: String,
+    url: Option<String>,
+    icon_url: Option<String>,
+}
+
+/// Footer metadata displayed at the bottom of an embed.
+#[derive(Drop, PartialEq, Eq)]
+pub struct EmbedFooter {
+    text: String,
+    icon_url: Option<String>,
+}
+
+/// A name/value pair displayed in an embed.
+#[derive(Drop, PartialEq, Eq)]
+pub struct EmbedField {
+    name: String,
+    value: String,
+    inline: bool,
+}
+
+/// A validation failure while constructing a rich embed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedBuildError {
+    EmptyEmbed,
+    EmptyTitle,
+    TitleTooLong,
+    EmptyDescription,
+    DescriptionTooLong,
+    EmptyUrl,
+    EmptyTimestamp,
+    EmptyAuthorName,
+    AuthorNameTooLong,
+    EmptyFooterText,
+    FooterTextTooLong,
+    EmptyFieldName,
+    FieldNameTooLong,
+    EmptyFieldValue,
+    FieldValueTooLong,
+    TooManyFields,
+    TotalTextTooLong,
+}
+
+/// Builder for rich embeds accepted by Discord's message API.
+#[derive(Drop)]
+pub struct EmbedBuilder {
+    title: Option<String>,
+    description: Option<String>,
+    url: Option<String>,
+    timestamp: Option<String>,
+    color: Option<Color>,
+    author: Option<EmbedAuthor>,
+    footer: Option<EmbedFooter>,
+    image_url: Option<String>,
+    thumbnail_url: Option<String>,
+    fields: Vec<EmbedField>,
+}
+
+impl Embed {
+    pub fn builder() -> EmbedBuilder {
+        EmbedBuilder::new()
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        optional_text(&self.title)
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        optional_text(&self.description)
+    }
+
+    pub fn url(&self) -> Option<&str> {
+        optional_text(&self.url)
+    }
+
+    pub fn timestamp(&self) -> Option<&str> {
+        optional_text(&self.timestamp)
+    }
+
+    pub const fn color(&self) -> Option<Color> {
+        self.color
+    }
+
+    pub fn author(&self) -> Option<&EmbedAuthor> {
+        self.author.as_ref()
+    }
+
+    pub fn footer(&self) -> Option<&EmbedFooter> {
+        self.footer.as_ref()
+    }
+
+    pub fn image_url(&self) -> Option<&str> {
+        optional_text(&self.image_url)
+    }
+
+    pub fn thumbnail_url(&self) -> Option<&str> {
+        optional_text(&self.thumbnail_url)
+    }
+
+    pub fn fields(&self) -> &[EmbedField] {
+        self.fields.as_slice()
+    }
+
+    /// Returns UTF-16 code units counted toward Discord's 6,000-unit embed limit.
+    pub fn text_length(&self) -> usize {
+        let mut total = 0;
+
+        if let Some(title) = self.title.as_ref() {
+            total += text_length(title.as_str());
+        }
+        if let Some(description) = self.description.as_ref() {
+            total += text_length(description.as_str());
+        }
+        if let Some(author) = self.author.as_ref() {
+            total += text_length(author.name.as_str());
+        }
+        if let Some(footer) = self.footer.as_ref() {
+            total += text_length(footer.text.as_str());
+        }
+        for field in self.fields.as_slice() {
+            total += text_length(field.name.as_str());
+            total += text_length(field.value.as_str());
+        }
+
+        total
+    }
+
+    /// Encodes this embed as a Discord API JSON object.
+    pub fn to_json(&self) -> String {
+        let mut output = String::from("{");
+        let mut first = true;
+
+        if let Some(title) = self.title() {
+            json::key(&mut output, "title", &mut first);
+            json::string(&mut output, title);
+        }
+        if let Some(description) = self.description() {
+            json::key(&mut output, "description", &mut first);
+            json::string(&mut output, description);
+        }
+        if let Some(url) = self.url() {
+            json::key(&mut output, "url", &mut first);
+            json::string(&mut output, url);
+        }
+        if let Some(timestamp) = self.timestamp() {
+            json::key(&mut output, "timestamp", &mut first);
+            json::string(&mut output, timestamp);
+        }
+        if let Some(color) = self.color() {
+            json::key(&mut output, "color", &mut first);
+            json::number(&mut output, color.into_inner() as u64);
+        }
+        if let Some(author) = self.author() {
+            json::key(&mut output, "author", &mut first);
+            output.push('{');
+            let mut first_author = true;
+            json::key(&mut output, "name", &mut first_author);
+            json::string(&mut output, author.name());
+            if let Some(url) = author.url() {
+                json::key(&mut output, "url", &mut first_author);
+                json::string(&mut output, url);
+            }
+            if let Some(icon_url) = author.icon_url() {
+                json::key(&mut output, "icon_url", &mut first_author);
+                json::string(&mut output, icon_url);
+            }
+            output.push('}');
+        }
+        if let Some(footer) = self.footer() {
+            json::key(&mut output, "footer", &mut first);
+            output.push('{');
+            let mut first_footer = true;
+            json::key(&mut output, "text", &mut first_footer);
+            json::string(&mut output, footer.text());
+            if let Some(icon_url) = footer.icon_url() {
+                json::key(&mut output, "icon_url", &mut first_footer);
+                json::string(&mut output, icon_url);
+            }
+            output.push('}');
+        }
+        if let Some(url) = self.image_url() {
+            json::key(&mut output, "image", &mut first);
+            output.push('{');
+            let mut first_image = true;
+            json::key(&mut output, "url", &mut first_image);
+            json::string(&mut output, url);
+            output.push('}');
+        }
+        if let Some(url) = self.thumbnail_url() {
+            json::key(&mut output, "thumbnail", &mut first);
+            output.push('{');
+            let mut first_thumbnail = true;
+            json::key(&mut output, "url", &mut first_thumbnail);
+            json::string(&mut output, url);
+            output.push('}');
+        }
+        if !self.fields().is_empty() {
+            json::key(&mut output, "fields", &mut first);
+            output.push('[');
+            let mut first_field = true;
+            for field in self.fields() {
+                if !first_field {
+                    output.push(',');
+                }
+                first_field = false;
+                output.push('{');
+                let mut first_value = true;
+                json::key(&mut output, "name", &mut first_value);
+                json::string(&mut output, field.name());
+                json::key(&mut output, "value", &mut first_value);
+                json::string(&mut output, field.value());
+                json::key(&mut output, "inline", &mut first_value);
+                json::boolean(&mut output, field.inline());
+                output.push('}');
+            }
+            output.push(']');
+        }
+
+        output.push('}');
+        output
+    }
+}
+
+impl EmbedAuthor {
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub fn url(&self) -> Option<&str> {
+        optional_text(&self.url)
+    }
+
+    pub fn icon_url(&self) -> Option<&str> {
+        optional_text(&self.icon_url)
+    }
+}
+
+impl EmbedFooter {
+    pub fn text(&self) -> &str {
+        self.text.as_str()
+    }
+
+    pub fn icon_url(&self) -> Option<&str> {
+        optional_text(&self.icon_url)
+    }
+}
+
+impl EmbedField {
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub fn value(&self) -> &str {
+        self.value.as_str()
+    }
+
+    pub const fn inline(&self) -> bool {
+        self.inline
+    }
+}
+
+impl EmbedBuilder {
+    pub fn new() -> EmbedBuilder {
+        EmbedBuilder {
+            title: None,
+            description: None,
+            url: None,
+            timestamp: None,
+            color: None,
+            author: None,
+            footer: None,
+            image_url: None,
+            thumbnail_url: None,
+            fields: Vec::new(),
+        }
+    }
+
+    pub fn title(mut self, title: &str) -> EmbedBuilder {
+        self.title = Some(String::from(title));
+        self
+    }
+
+    pub fn description(mut self, description: &str) -> EmbedBuilder {
+        self.description = Some(String::from(description));
+        self
+    }
+
+    pub fn url(mut self, url: &str) -> EmbedBuilder {
+        self.url = Some(String::from(url));
+        self
+    }
+
+    /// Stores an ISO-8601 timestamp string without parsing its format.
+    pub fn timestamp(mut self, timestamp: &str) -> EmbedBuilder {
+        self.timestamp = Some(String::from(timestamp));
+        self
+    }
+
+    pub fn color(mut self, color: Color) -> EmbedBuilder {
+        self.color = Some(color);
+        self
+    }
+
+    pub fn author(mut self, name: &str) -> EmbedBuilder {
+        match self.author.as_mut() {
+            Some(author) => author.name = String::from(name),
+            None => {
+                self.author = Some(EmbedAuthor {
+                    name: String::from(name),
+                    url: None,
+                    icon_url: None,
+                });
+            }
+        }
+        self
+    }
+
+    pub fn author_url(mut self, url: &str) -> EmbedBuilder {
+        match self.author.as_mut() {
+            Some(author) => author.url = Some(String::from(url)),
+            None => {
+                self.author = Some(EmbedAuthor {
+                    name: String::new(),
+                    url: Some(String::from(url)),
+                    icon_url: None,
+                });
+            }
+        }
+        self
+    }
+
+    pub fn author_icon_url(mut self, url: &str) -> EmbedBuilder {
+        match self.author.as_mut() {
+            Some(author) => author.icon_url = Some(String::from(url)),
+            None => {
+                self.author = Some(EmbedAuthor {
+                    name: String::new(),
+                    url: None,
+                    icon_url: Some(String::from(url)),
+                });
+            }
+        }
+        self
+    }
+
+    pub fn footer(mut self, text: &str) -> EmbedBuilder {
+        match self.footer.as_mut() {
+            Some(footer) => footer.text = String::from(text),
+            None => {
+                self.footer = Some(EmbedFooter {
+                    text: String::from(text),
+                    icon_url: None,
+                });
+            }
+        }
+        self
+    }
+
+    pub fn footer_icon_url(mut self, url: &str) -> EmbedBuilder {
+        match self.footer.as_mut() {
+            Some(footer) => footer.icon_url = Some(String::from(url)),
+            None => {
+                self.footer = Some(EmbedFooter {
+                    text: String::new(),
+                    icon_url: Some(String::from(url)),
+                });
+            }
+        }
+        self
+    }
+
+    pub fn image_url(mut self, url: &str) -> EmbedBuilder {
+        self.image_url = Some(String::from(url));
+        self
+    }
+
+    pub fn thumbnail_url(mut self, url: &str) -> EmbedBuilder {
+        self.thumbnail_url = Some(String::from(url));
+        self
+    }
+
+    /// Adds a field, leaving the builder unchanged if the field is invalid.
+    pub fn add_field(
+        &mut self,
+        name: &str,
+        value: &str,
+        inline: bool,
+    ) -> Result<(), EmbedBuildError> {
+        if name.trim().is_empty() {
+            return Err(EmbedBuildError::EmptyFieldName);
+        }
+        if text_length(name) > MAX_EMBED_FIELD_NAME_LENGTH {
+            return Err(EmbedBuildError::FieldNameTooLong);
+        }
+        if value.trim().is_empty() {
+            return Err(EmbedBuildError::EmptyFieldValue);
+        }
+        if text_length(value) > MAX_EMBED_FIELD_VALUE_LENGTH {
+            return Err(EmbedBuildError::FieldValueTooLong);
+        }
+        if self.fields.len() >= MAX_EMBED_FIELDS {
+            return Err(EmbedBuildError::TooManyFields);
+        }
+
+        self.fields.push(EmbedField {
+            name: String::from(name),
+            value: String::from(value),
+            inline,
+        });
+        Ok(())
+    }
+
+    pub fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+
+    pub fn build(self) -> Result<Embed, EmbedBuildError> {
+        if let Some(title) = self.title.as_ref() {
+            if title.as_str().trim().is_empty() {
+                return Err(EmbedBuildError::EmptyTitle);
+            }
+            if text_length(title.as_str()) > MAX_EMBED_TITLE_LENGTH {
+                return Err(EmbedBuildError::TitleTooLong);
+            }
+        }
+
+        if let Some(description) = self.description.as_ref() {
+            if description.as_str().trim().is_empty() {
+                return Err(EmbedBuildError::EmptyDescription);
+            }
+            if text_length(description.as_str()) > MAX_EMBED_DESCRIPTION_LENGTH {
+                return Err(EmbedBuildError::DescriptionTooLong);
+            }
+        }
+
+        if let Some(url) = self.url.as_ref() {
+            if url.as_str().trim().is_empty() {
+                return Err(EmbedBuildError::EmptyUrl);
+            }
+        }
+        if let Some(timestamp) = self.timestamp.as_ref() {
+            if timestamp.as_str().trim().is_empty() {
+                return Err(EmbedBuildError::EmptyTimestamp);
+            }
+        }
+        if let Some(author) = self.author.as_ref() {
+            if author.name.as_str().trim().is_empty() {
+                return Err(EmbedBuildError::EmptyAuthorName);
+            }
+            if text_length(author.name.as_str()) > MAX_EMBED_AUTHOR_NAME_LENGTH {
+                return Err(EmbedBuildError::AuthorNameTooLong);
+            }
+            if let Some(url) = author.url.as_ref() {
+                if url.as_str().trim().is_empty() {
+                    return Err(EmbedBuildError::EmptyUrl);
+                }
+            }
+            if let Some(url) = author.icon_url.as_ref() {
+                if url.as_str().trim().is_empty() {
+                    return Err(EmbedBuildError::EmptyUrl);
+                }
+            }
+        }
+        if let Some(footer) = self.footer.as_ref() {
+            if footer.text.as_str().trim().is_empty() {
+                return Err(EmbedBuildError::EmptyFooterText);
+            }
+            if text_length(footer.text.as_str()) > MAX_EMBED_FOOTER_LENGTH {
+                return Err(EmbedBuildError::FooterTextTooLong);
+            }
+            if let Some(url) = footer.icon_url.as_ref() {
+                if url.as_str().trim().is_empty() {
+                    return Err(EmbedBuildError::EmptyUrl);
+                }
+            }
+        }
+        if let Some(url) = self.image_url.as_ref() {
+            if url.as_str().trim().is_empty() {
+                return Err(EmbedBuildError::EmptyUrl);
+            }
+        }
+        if let Some(url) = self.thumbnail_url.as_ref() {
+            if url.as_str().trim().is_empty() {
+                return Err(EmbedBuildError::EmptyUrl);
+            }
+        }
+
+        let has_display_content = self.title.is_some()
+            || self.description.is_some()
+            || self.author.is_some()
+            || self.footer.is_some()
+            || self.image_url.is_some()
+            || self.thumbnail_url.is_some()
+            || !self.fields.is_empty();
+        if !has_display_content {
+            return Err(EmbedBuildError::EmptyEmbed);
+        }
+
+        let embed = Embed {
+            title: self.title,
+            description: self.description,
+            url: self.url,
+            timestamp: self.timestamp,
+            color: self.color,
+            author: self.author,
+            footer: self.footer,
+            image_url: self.image_url,
+            thumbnail_url: self.thumbnail_url,
+            fields: self.fields,
+        };
+        if embed.text_length() > MAX_EMBED_TOTAL_LENGTH {
+            return Err(EmbedBuildError::TotalTextTooLong);
+        }
+        Ok(embed)
+    }
+}
+
+fn optional_text(value: &Option<String>) -> Option<&str> {
+    match value.as_ref() {
+        Some(text) => Some(text.as_str()),
+        None => None,
+    }
+}
+
+fn text_length(text: &str) -> usize {
+    utf16_length(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::String;
+
+    use crate::{
+        Color, EmbedBuildError, EmbedBuilder, MAX_EMBED_FIELDS, MAX_EMBED_TOTAL_LENGTH,
+    };
+
+    fn repeated(character: char, count: usize) -> String {
+        let mut text = String::new();
+        for _ in 0..count {
+            text.push(character);
+        }
+        text
+    }
+
+    #[test]
+    fn builds_common_embed_fields() {
+        let mut builder = EmbedBuilder::new()
+            .title("Release notes")
+            .description("A new version is available.")
+            .url("https://example.com/releases")
+            .timestamp("2026-12-22T10:00:00Z")
+            .color(Color::BLURPLE)
+            .author("VYRRON")
+            .author_url("https://example.com")
+            .author_icon_url("attachment://avatar.png")
+            .footer("Version 1.0")
+            .footer_icon_url("attachment://footer.png")
+            .image_url("attachment://release.png")
+            .thumbnail_url("https://example.com/icon.png");
+        builder.add_field("Status", "Available", false).unwrap();
+
+        let embed = builder.build().unwrap();
+        assert_eq!(embed.title(), Some("Release notes"));
+        assert_eq!(embed.description(), Some("A new version is available."));
+        assert_eq!(embed.url(), Some("https://example.com/releases"));
+        assert_eq!(embed.timestamp(), Some("2026-12-22T10:00:00Z"));
+        assert_eq!(embed.color(), Some(Color::BLURPLE));
+        assert_eq!(embed.author().unwrap().name(), "VYRRON");
+        assert_eq!(
+            embed.author().unwrap().url(),
+            Some("https://example.com"),
+        );
+        assert_eq!(
+            embed.author().unwrap().icon_url(),
+            Some("attachment://avatar.png"),
+        );
+        assert_eq!(embed.footer().unwrap().text(), "Version 1.0");
+        assert_eq!(
+            embed.footer().unwrap().icon_url(),
+            Some("attachment://footer.png"),
+        );
+        assert_eq!(embed.image_url(), Some("attachment://release.png"));
+        assert_eq!(
+            embed.thumbnail_url(),
+            Some("https://example.com/icon.png"),
+        );
+        assert_eq!(embed.fields().len(), 1);
+        assert_eq!(embed.fields()[0].name(), "Status");
+        assert_eq!(embed.fields()[0].value(), "Available");
+        assert!(!embed.fields()[0].inline());
+    }
+
+    #[test]
+    fn enforces_per_property_character_limits() {
+        let title_256 = repeated('界', 256);
+        let title_257 = repeated('界', 257);
+        let description_4096 = repeated('x', 4096);
+        let description_4097 = repeated('x', 4097);
+        let field_name_256 = repeated('n', 256);
+        let field_name_257 = repeated('n', 257);
+        let field_value_1024 = repeated('v', 1024);
+        let field_value_1025 = repeated('v', 1025);
+        let author_256 = repeated('a', 256);
+        let author_257 = repeated('a', 257);
+        let footer_2048 = repeated('f', 2048);
+        let footer_2049 = repeated('f', 2049);
+
+        assert!(EmbedBuilder::new()
+            .title(title_256.as_str())
+            .build()
+            .is_ok());
+        assert_eq!(
+            EmbedBuilder::new()
+                .title(title_257.as_str())
+                .build()
+                .err(),
+            Some(EmbedBuildError::TitleTooLong),
+        );
+        assert!(EmbedBuilder::new()
+            .description(description_4096.as_str())
+            .build()
+            .is_ok());
+        assert_eq!(
+            EmbedBuilder::new()
+                .description(description_4097.as_str())
+                .build()
+                .err(),
+            Some(EmbedBuildError::DescriptionTooLong),
+        );
+        let mut valid_field = EmbedBuilder::new();
+        assert!(valid_field
+            .add_field(field_name_256.as_str(), field_value_1024.as_str(), false)
+            .is_ok());
+        let mut invalid_name = EmbedBuilder::new();
+        assert_eq!(
+            invalid_name
+                .add_field(field_name_257.as_str(), "value", false)
+                .err(),
+            Some(EmbedBuildError::FieldNameTooLong),
+        );
+        let mut invalid_value = EmbedBuilder::new();
+        assert_eq!(
+            invalid_value
+                .add_field("name", field_value_1025.as_str(), false)
+                .err(),
+            Some(EmbedBuildError::FieldValueTooLong),
+        );
+        assert!(EmbedBuilder::new().author(author_256.as_str()).build().is_ok());
+        assert_eq!(
+            EmbedBuilder::new().author(author_257.as_str()).build().err(),
+            Some(EmbedBuildError::AuthorNameTooLong),
+        );
+        assert!(EmbedBuilder::new().footer(footer_2048.as_str()).build().is_ok());
+        assert_eq!(
+            EmbedBuilder::new().footer(footer_2049.as_str()).build().err(),
+            Some(EmbedBuildError::FooterTextTooLong),
+        );
+    }
+
+    #[test]
+    fn counts_utf16_units_including_edge_whitespace() {
+        let title_254 = repeated('😀', 127);
+        let mut padded = String::new();
+        padded.push(' ');
+        padded.push_str(title_254.as_str());
+        padded.push(' ');
+
+        let embed = EmbedBuilder::new().title(padded.as_str()).build().unwrap();
+        assert_eq!(embed.text_length(), 256);
+
+        let title_256 = repeated('😀', 128);
+        let mut over_limit = String::new();
+        over_limit.push(' ');
+        over_limit.push_str(title_256.as_str());
+        over_limit.push(' ');
+        assert_eq!(
+            EmbedBuilder::new().title(over_limit.as_str()).build().err(),
+            Some(EmbedBuildError::TitleTooLong),
+        );
+    }
+
+    #[test]
+    fn limits_field_count_and_does_not_mutate_on_failure() {
+        let mut builder = EmbedBuilder::new().title("Fields");
+        for _ in 0..MAX_EMBED_FIELDS {
+            builder.add_field("name", "value", true).unwrap();
+        }
+        assert_eq!(builder.field_count(), MAX_EMBED_FIELDS);
+        assert_eq!(
+            builder.add_field("extra", "value", false),
+            Err(EmbedBuildError::TooManyFields),
+        );
+        assert_eq!(builder.field_count(), MAX_EMBED_FIELDS);
+        assert_eq!(builder.build().unwrap().fields().len(), MAX_EMBED_FIELDS);
+    }
+
+    #[test]
+    fn enforces_the_six_thousand_character_total() {
+        let description = repeated('d', 4096);
+        let footer_1904 = repeated('f', 1904);
+        let footer_1905 = repeated('f', 1905);
+
+        let exact_limit = EmbedBuilder::new()
+            .description(description.as_str())
+            .footer(footer_1904.as_str())
+            .build()
+            .unwrap();
+        assert_eq!(exact_limit.text_length(), MAX_EMBED_TOTAL_LENGTH);
+        assert_eq!(
+            EmbedBuilder::new()
+                .description(description.as_str())
+                .footer(footer_1905.as_str())
+                .build()
+                .err(),
+            Some(EmbedBuildError::TotalTextTooLong),
+        );
+    }
+
+    #[test]
+    fn serializes_embed_fields_in_discord_api_shape() {
+        let mut builder = EmbedBuilder::new()
+            .title("Release")
+            .description("line\nbreak")
+            .url("https://example.com")
+            .timestamp("2026-12-22T10:00:00Z")
+            .color(Color::from_rgb(1, 2, 3))
+            .author("VYRRON")
+            .author_url("https://example.com/author")
+            .author_icon_url("https://example.com/avatar.png")
+            .footer("v1")
+            .footer_icon_url("https://example.com/footer.png")
+            .image_url("https://example.com/image.png")
+            .thumbnail_url("https://example.com/thumb.png");
+        builder.add_field("status", "ready", true).unwrap();
+
+        let embed = builder.build().unwrap();
+        assert_eq!(
+            embed.to_json().as_str(),
+            "{\"title\":\"Release\",\"description\":\"line\\nbreak\",\"url\":\"https://example.com\",\"timestamp\":\"2026-12-22T10:00:00Z\",\"color\":66051,\"author\":{\"name\":\"VYRRON\",\"url\":\"https://example.com/author\",\"icon_url\":\"https://example.com/avatar.png\"},\"footer\":{\"text\":\"v1\",\"icon_url\":\"https://example.com/footer.png\"},\"image\":{\"url\":\"https://example.com/image.png\"},\"thumbnail\":{\"url\":\"https://example.com/thumb.png\"},\"fields\":[{\"name\":\"status\",\"value\":\"ready\",\"inline\":true}]}",
+        );
+    }
+
+    #[test]
+    fn rejects_blank_required_text_and_contentless_embeds() {
+        assert_eq!(
+            EmbedBuilder::new().build().err(),
+            Some(EmbedBuildError::EmptyEmbed),
+        );
+        assert_eq!(
+            EmbedBuilder::new().title("  ").build().err(),
+            Some(EmbedBuildError::EmptyTitle),
+        );
+        assert_eq!(
+            EmbedBuilder::new().description("\n\t").build().err(),
+            Some(EmbedBuildError::EmptyDescription),
+        );
+        assert_eq!(
+            EmbedBuilder::new().author_url("https://example.com").build().err(),
+            Some(EmbedBuildError::EmptyAuthorName),
+        );
+        assert_eq!(
+            EmbedBuilder::new().footer_icon_url("attachment://icon.png").build().err(),
+            Some(EmbedBuildError::EmptyFooterText),
+        );
+        let mut builder = EmbedBuilder::new().title("Fields");
+        assert_eq!(
+            builder.add_field("  ", "value", false),
+            Err(EmbedBuildError::EmptyFieldName),
+        );
+        assert_eq!(
+            builder.add_field("name", "\n", false),
+            Err(EmbedBuildError::EmptyFieldValue),
+        );
+        assert_eq!(builder.field_count(), 0);
+    }
+
+    #[test]
+    fn rejects_empty_urls_and_timestamps() {
+        assert_eq!(
+            EmbedBuilder::new()
+                .title("Title")
+                .url(" ")
+                .build()
+                .err(),
+            Some(EmbedBuildError::EmptyUrl),
+        );
+        assert_eq!(
+            EmbedBuilder::new()
+                .title("Title")
+                .timestamp("")
+                .build()
+                .err(),
+            Some(EmbedBuildError::EmptyTimestamp),
+        );
+    }
+}

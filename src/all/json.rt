@@ -1,0 +1,72 @@
+//! Minimal JSON string and primitive writers for Discord payloads.
+
+use std::string::{String, ToString};
+
+pub(super) fn key(output: &mut String, name: &str, first: &mut bool) {
+    if !*first {
+        output.push(',');
+    }
+    *first = false;
+    string(output, name);
+    output.push(':');
+}
+
+pub(super) fn string(output: &mut String, value: &str) {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+    output.push('"');
+    for character in value.chars() {
+        let scalar = character as u32;
+        match scalar {
+            0x08 => output.push_str("\\b"),
+            0x09 => output.push_str("\\t"),
+            0x0a => output.push_str("\\n"),
+            0x0c => output.push_str("\\f"),
+            0x0d => output.push_str("\\r"),
+            0x00..=0x1f => {
+                output.push_str("\\u00");
+                output.push(HEX_DIGITS[((scalar >> 4) & 0x0f) as usize] as char);
+                output.push(HEX_DIGITS[(scalar & 0x0f) as usize] as char);
+            }
+            _ => match character {
+                '"' => output.push_str("\\\""),
+                '\\' => output.push_str("\\\\"),
+                _ => output.push(character),
+            },
+        }
+    }
+    output.push('"');
+}
+
+pub(super) fn number(output: &mut String, value: u64) {
+    let text = value.to_string();
+    output.push_str(text.as_str());
+}
+
+pub(super) fn boolean(output: &mut String, value: bool) {
+    if value {
+        output.push_str("true");
+    } else {
+        output.push_str("false");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::String;
+
+    use super::string;
+
+    #[test]
+    fn escapes_json_strings_and_preserves_unicode() {
+        let mut output = String::new();
+        string(
+            &mut output,
+            "quote \" slash \\ newline\n tab\t backspace\u{0008} control\u{0001} café 😀",
+        );
+        assert_eq!(
+            output.as_str(),
+            "\"quote \\\" slash \\\\ newline\\n tab\\t backspace\\b control\\u0001 café 😀\"",
+        );
+    }
+}

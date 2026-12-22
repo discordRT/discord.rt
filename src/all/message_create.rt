@@ -1,0 +1,306 @@
+//! Validated outbound message payloads for Discord's create-message endpoint.
+
+use std::string::String;
+use std::vec::Vec;
+
+use super::json;
+use super::text::utf16_length;
+use crate::{ActionRow, Embed};
+
+pub const MAX_MESSAGE_CONTENT_LENGTH: usize = 2000;
+pub const MAX_MESSAGE_EMBEDS: usize = 10;
+pub const MAX_MESSAGE_EMBED_TOTAL_LENGTH: usize = 6000;
+pub const MAX_MESSAGE_ACTION_ROWS: usize = 5;
+
+/// A validated subset of Discord's Create Message payload.
+#[derive(Drop, PartialEq, Eq)]
+pub struct MessageCreate {
+    content: Option<String>,
+    embeds: Vec<Embed>,
+    action_rows: Vec<ActionRow>,
+}
+
+/// A validation failure while constructing an outbound message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageCreateBuildError {
+    EmptyMessage,
+    ContentTooLong,
+    TooManyEmbeds,
+    EmbedTextTooLong,
+    TooManyActionRows,
+}
+
+/// Builder for content, embeds, and button action rows in a message.
+#[derive(Drop)]
+pub struct MessageCreateBuilder {
+    content: Option<String>,
+    embeds: Vec<Embed>,
+    action_rows: Vec<ActionRow>,
+}
+
+impl MessageCreate {
+    pub fn builder() -> MessageCreateBuilder {
+        MessageCreateBuilder::new()
+    }
+
+    pub fn content(&self) -> Option<&str> {
+        match self.content.as_ref() {
+            Some(content) => Some(content.as_str()),
+            None => None,
+        }
+    }
+
+    pub fn embeds(&self) -> &[Embed] {
+        self.embeds.as_slice()
+    }
+
+    pub fn action_rows(&self) -> &[ActionRow] {
+        self.action_rows.as_slice()
+    }
+
+    /// Encodes this validated payload as a Discord-compatible JSON object.
+    pub fn to_json(&self) -> String {
+        let mut output = String::from("{");
+        let mut first = true;
+
+        if let Some(content) = self.content.as_ref() {
+            json::key(&mut output, "content", &mut first);
+            json::string(&mut output, content.as_str());
+        }
+        if !self.embeds.is_empty() {
+            json::key(&mut output, "embeds", &mut first);
+            output.push('[');
+            let mut first_embed = true;
+            for embed in self.embeds.as_slice() {
+                if !first_embed {
+                    output.push(',');
+                }
+                first_embed = false;
+                output.push_str(embed.to_json().as_str());
+            }
+            output.push(']');
+        }
+        if !self.action_rows.is_empty() {
+            json::key(&mut output, "components", &mut first);
+            output.push('[');
+            let mut first_row = true;
+            for row in self.action_rows.as_slice() {
+                if !first_row {
+                    output.push(',');
+                }
+                first_row = false;
+                output.push_str(row.to_json().as_str());
+            }
+            output.push(']');
+        }
+
+        output.push('}');
+        output
+    }
+}
+
+impl MessageCreateBuilder {
+    pub fn new() -> MessageCreateBuilder {
+        MessageCreateBuilder {
+            content: None,
+            embeds: Vec::new(),
+            action_rows: Vec::new(),
+        }
+    }
+
+    pub fn content(mut self, content: &str) -> MessageCreateBuilder {
+        self.content = Some(String::from(content));
+        self
+    }
+
+    /// Adds an embed without changing the builder when a Discord limit is exceeded.
+    pub fn add_embed(&mut self, embed: Embed) -> Result<(), MessageCreateBuildError> {
+        if self.embeds.len() >= MAX_MESSAGE_EMBEDS {
+            return Err(MessageCreateBuildError::TooManyEmbeds);
+        }
+
+        let mut total_text = embed.text_length();
+        for existing in self.embeds.as_slice() {
+            total_text += existing.text_length();
+        }
+        if total_text > MAX_MESSAGE_EMBED_TOTAL_LENGTH {
+            return Err(MessageCreateBuildError::EmbedTextTooLong);
+        }
+
+        self.embeds.push(embed);
+        Ok(())
+    }
+
+    /// Adds an action row without changing the builder when all five rows are used.
+    pub fn add_action_row(&mut self, row: ActionRow) -> Result<(), MessageCreateBuildError> {
+        if self.action_rows.len() >= MAX_MESSAGE_ACTION_ROWS {
+            return Err(MessageCreateBuildError::TooManyActionRows);
+        }
+        self.action_rows.push(row);
+        Ok(())
+    }
+
+    pub fn embed_count(&self) -> usize {
+        self.embeds.len()
+    }
+
+    pub fn action_row_count(&self) -> usize {
+        self.action_rows.len()
+    }
+
+    pub fn build(self) -> Result<MessageCreate, MessageCreateBuildError> {
+        if let Some(content) = self.content.as_ref() {
+            if utf16_length(content.as_str()) > MAX_MESSAGE_CONTENT_LENGTH {
+                return Err(MessageCreateBuildError::ContentTooLong);
+            }
+        }
+
+        let has_content = match self.content.as_ref() {
+            Some(content) => !content.is_empty(),
+            None => false,
+        };
+        if !has_content && self.embeds.is_empty() && self.action_rows.is_empty() {
+            return Err(MessageCreateBuildError::EmptyMessage);
+        }
+
+        Ok(MessageCreate {
+            content: self.content,
+            embeds: self.embeds,
+            action_rows: self.action_rows,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::String;
+
+    use crate::{
+        ActionRow, ActionRowBuilder, ButtonBuilder, ButtonStyle, Embed, EmbedBuilder,
+        MessageCreateBuildError, MessageCreateBuilder,
+        MAX_MESSAGE_ACTION_ROWS, MAX_MESSAGE_CONTENT_LENGTH, MAX_MESSAGE_EMBED_TOTAL_LENGTH,
+        MAX_MESSAGE_EMBEDS,
+    };
+
+    fn repeated(character: char, count: usize) -> String {
+        let mut text = String::new();
+        for _ in 0..count {
+            text.push(character);
+        }
+        text
+    }
+
+    fn embed_with_description(description: &str) -> Embed {
+        EmbedBuilder::new().description(description).build().unwrap()
+    }
+
+    fn action_row() -> ActionRow {
+        let button = ButtonBuilder::new(ButtonStyle::Primary)
+            .custom_id("run\\now")
+            .build()
+            .unwrap();
+        let mut builder = ActionRowBuilder::new();
+        builder.add_button(button).unwrap();
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn rejects_an_empty_message() {
+        assert_eq!(
+            MessageCreateBuilder::new().build().err(),
+            Some(MessageCreateBuildError::EmptyMessage),
+        );
+        assert_eq!(
+            MessageCreateBuilder::new()
+                .content("")
+                .build()
+                .err(),
+            Some(MessageCreateBuildError::EmptyMessage),
+        );
+    }
+
+    #[test]
+    fn validates_content_length_in_utf16_units() {
+        let at_limit = repeated('😀', MAX_MESSAGE_CONTENT_LENGTH / 2);
+        assert!(MessageCreateBuilder::new()
+            .content(at_limit.as_str())
+            .build()
+            .is_ok());
+
+        let over_limit = repeated('😀', (MAX_MESSAGE_CONTENT_LENGTH / 2) + 1);
+        assert_eq!(
+            MessageCreateBuilder::new()
+                .content(over_limit.as_str())
+                .build()
+                .err(),
+            Some(MessageCreateBuildError::ContentTooLong),
+        );
+        assert!(MessageCreateBuilder::new()
+            .content(repeated('x', MAX_MESSAGE_CONTENT_LENGTH).as_str())
+            .build()
+            .is_ok());
+    }
+
+    #[test]
+    fn limits_embed_count_and_aggregate_text_without_mutating_on_failure() {
+        let mut builder = MessageCreateBuilder::new().content("status");
+        let description_4000 = repeated('a', 4000);
+        let description_2000 = repeated('b', 2000);
+        builder
+            .add_embed(embed_with_description(description_4000.as_str()))
+            .unwrap();
+        builder
+            .add_embed(embed_with_description(description_2000.as_str()))
+            .unwrap();
+        assert_eq!(builder.embed_count(), 2);
+        assert_eq!(
+            builder.add_embed(embed_with_description("x")),
+            Err(MessageCreateBuildError::EmbedTextTooLong),
+        );
+        assert_eq!(builder.embed_count(), 2);
+
+        let mut many = MessageCreateBuilder::new().content("status");
+        for _ in 0..MAX_MESSAGE_EMBEDS {
+            many.add_embed(embed_with_description("x")).unwrap();
+        }
+        assert_eq!(
+            many.add_embed(embed_with_description("extra")),
+            Err(MessageCreateBuildError::TooManyEmbeds),
+        );
+        assert_eq!(many.embed_count(), MAX_MESSAGE_EMBEDS);
+        assert_eq!(MAX_MESSAGE_EMBED_TOTAL_LENGTH, 6000);
+    }
+
+    #[test]
+    fn limits_action_rows_without_mutating_on_failure() {
+        let mut builder = MessageCreateBuilder::new();
+        for _ in 0..MAX_MESSAGE_ACTION_ROWS {
+            builder.add_action_row(action_row()).unwrap();
+        }
+        assert_eq!(builder.action_row_count(), MAX_MESSAGE_ACTION_ROWS);
+        assert_eq!(
+            builder.add_action_row(action_row()),
+            Err(MessageCreateBuildError::TooManyActionRows),
+        );
+        assert_eq!(builder.action_row_count(), MAX_MESSAGE_ACTION_ROWS);
+        assert!(builder.build().is_ok());
+    }
+
+    #[test]
+    fn serializes_message_content_embeds_and_components() {
+        let mut builder = MessageCreateBuilder::new().content("say \"hi\"\n");
+        builder
+            .add_embed(embed_with_description("ready"))
+            .unwrap();
+        builder.add_action_row(action_row()).unwrap();
+
+        let message = builder.build().unwrap();
+        assert_eq!(message.content(), Some("say \"hi\"\n"));
+        assert_eq!(message.embeds().len(), 1);
+        assert_eq!(message.action_rows().len(), 1);
+        assert_eq!(
+            message.to_json().as_str(),
+            "{\"content\":\"say \\\"hi\\\"\\n\",\"embeds\":[{\"description\":\"ready\"}],\"components\":[{\"type\":1,\"components\":[{\"type\":2,\"style\":1,\"custom_id\":\"run\\\\now\"}]}]}",
+        );
+    }
+}

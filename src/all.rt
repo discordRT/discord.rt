@@ -9,7 +9,11 @@ pub mod button_style;
 pub mod channel_type;
 pub mod color;
 pub mod component_type;
+pub mod embed;
+mod json;
+pub mod message_create;
 pub mod intents;
+mod text;
 pub mod message_type;
 pub mod permissions;
 pub mod snowflake;
@@ -25,6 +29,17 @@ pub use button_style::ButtonStyle;
 pub use channel_type::ChannelType;
 pub use color::Color;
 pub use component_type::ComponentType;
+pub use embed::{
+    Embed, EmbedAuthor, EmbedBuildError, EmbedBuilder, EmbedField, EmbedFooter,
+    MAX_EMBED_AUTHOR_NAME_LENGTH, MAX_EMBED_DESCRIPTION_LENGTH, MAX_EMBED_FIELDS,
+    MAX_EMBED_FIELD_NAME_LENGTH, MAX_EMBED_FIELD_VALUE_LENGTH, MAX_EMBED_FOOTER_LENGTH,
+    MAX_EMBED_TITLE_LENGTH, MAX_EMBED_TOTAL_LENGTH,
+};
+pub use message_create::{
+    MessageCreate, MessageCreateBuildError, MessageCreateBuilder,
+    MAX_MESSAGE_ACTION_ROWS, MAX_MESSAGE_CONTENT_LENGTH, MAX_MESSAGE_EMBED_TOTAL_LENGTH,
+    MAX_MESSAGE_EMBEDS,
+};
 pub use intents::Intents;
 pub use message_type::MessageType;
 pub use permissions::Permissions;
