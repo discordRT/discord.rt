@@ -1,0 +1,757 @@
+//! Minimal blocking Discord REST transport backed by libcurl.
+//!
+//! Requests are HTTPS-only, authenticate with a bot token, verify TLS
+//! certificates, use a finite timeout, and bound the response body. Non-2xx
+//! HTTP statuses are returned as responses; this layer does not retry or handle
+//! rate limits automatically.
+
+use core::slice::from_raw_parts;
+use core::str::from_utf8;
+use std::ffi::{c_char, c_void};
+use std::string::String;
+
+use crate::{MessageCreate, Routes, Snowflake};
+
+/// Base URL for Discord's REST API v10.
+pub const API_BASE_URL: &str = "https://discord.com/api/v10";
+
+/// Default deadline for one request, in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u32 = 30_000;
+
+/// Largest response body accepted, in bytes.
+pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// User agent sent with every request.
+pub const REST_USER_AGENT: &str = "DiscordBot (https://github.com/ry8h/discord.rt, 0.1.0)";
+
+const ERR_OUT_OF_MEMORY: i32 = -1;
+const ERR_RESPONSE_TOO_LARGE: i32 = -2;
+const ERR_INVALID_ARGUMENT: i32 = -3;
+const ERR_INVALID_RESPONSE: i32 = -4;
+
+const HTTPS_PREFIX: &str = "https://";
+const LOOPBACK_V4_PREFIX: &str = "http://127.0.0.1:";
+const LOOPBACK_HOST_PREFIX: &str = "http://localhost:";
+const LOOPBACK_V6_PREFIX: &str = "http://[::1]:";
+
+unsafe extern "C" {
+    fn discord_rest_perform(
+        method: &[u8],
+        url: &[u8],
+        token: &[u8],
+        user_agent: &[u8],
+        body: &[u8],
+        timeout_ms: u32,
+        max_response_bytes: usize,
+        allow_http: i32,
+    ) -> *mut c_void;
+
+    fn discord_rest_result_error(result: *mut c_void) -> i32;
+    fn discord_rest_result_status(result: *mut c_void) -> u16;
+    fn discord_rest_result_body(result: *mut c_void) -> *const c_char;
+    fn discord_rest_result_body_len(result: *mut c_void) -> usize;
+    fn discord_rest_result_free(result: *mut c_void);
+}
+
+/// Why a REST request failed at the transport layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestError {
+    /// The bot token was empty or contained whitespace or non-ASCII characters.
+    InvalidToken,
+    /// The base URL was not HTTPS, or a test-only loopback URL was malformed.
+    InvalidBaseUrl,
+    /// A route was empty, did not start with '/', or contained unsafe characters.
+    InvalidRoute,
+    /// A timeout of zero was requested.
+    InvalidTimeout,
+    /// The request or response buffers could not be allocated.
+    OutOfMemory,
+    /// The response body exceeded the configured response limit.
+    ResponseTooLarge,
+    /// The response body was not valid UTF-8.
+    InvalidUtf8,
+    /// The transport did not return a usable HTTP status or body.
+    InvalidResponse,
+    /// The request exceeded its timeout.
+    Timeout,
+    /// TLS negotiation or certificate verification failed.
+    Tls,
+    /// The host could not be resolved or connected to.
+    ConnectionFailed,
+    /// Another libcurl failure, as its CURLcode; negative values are internal errors.
+    Transport(i32),
+}
+
+/// The raw HTTP response from a Discord REST request.
+#[derive(Drop, PartialEq, Eq)]
+pub struct RestResponse {
+    status: u16,
+    body: String,
+}
+
+impl RestResponse {
+    /// The HTTP status code.
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// The response body decoded as UTF-8; Discord normally returns JSON here.
+    pub fn body(&self) -> &str {
+        self.body.as_str()
+    }
+
+    /// Whether the HTTP status code is in the 2xx range.
+    pub fn is_success(&self) -> bool {
+        self.status >= 200 && self.status < 300
+    }
+}
+
+/// A minimal, blocking Discord REST client.
+///
+/// Each method performs one libcurl request with bot-token authentication,
+/// TLS verification, a finite timeout, and a bounded response body. Redirects
+/// are not followed, and rate limits and retries are left to the caller.
+#[derive(Drop)]
+pub struct RestClient {
+    token: String,
+    base_url: String,
+    timeout_ms: u32,
+    max_response_bytes: usize,
+    allow_http: bool,
+}
+
+impl RestClient {
+    /// Creates a client for 'https://discord.com/api/v10' with a 30 second deadline.
+    pub fn new(token: &str) -> Result<RestClient, RestError> {
+        RestClient::build(token, DEFAULT_TIMEOUT_MS, MAX_RESPONSE_BYTES)
+    }
+
+    /// Creates a Discord client whose requests must finish within 'timeout_ms'.
+    pub fn with_timeout(token: &str, timeout_ms: u32) -> Result<RestClient, RestError> {
+        RestClient::build(token, timeout_ms, MAX_RESPONSE_BYTES)
+    }
+
+    fn build(
+        token: &str,
+        timeout_ms: u32,
+        max_response_bytes: usize,
+    ) -> Result<RestClient, RestError> {
+        validate_token(token)?;
+        if timeout_ms == 0 {
+            return Err(RestError::InvalidTimeout);
+        }
+        if max_response_bytes == 0 {
+            return Err(RestError::InvalidResponse);
+        }
+        let base_url = String::from(API_BASE_URL);
+        validate_base_url(base_url.as_str(), false)?;
+        Ok(RestClient {
+            token: String::from(token),
+            base_url,
+            timeout_ms,
+            max_response_bytes,
+            allow_http: false,
+        })
+    }
+
+    fn for_test(
+        base_url: &str,
+        token: &str,
+        timeout_ms: u32,
+        max_response_bytes: usize,
+    ) -> Result<RestClient, RestError> {
+        validate_token(token)?;
+        if timeout_ms == 0 {
+            return Err(RestError::InvalidTimeout);
+        }
+        if max_response_bytes == 0 {
+            return Err(RestError::InvalidResponse);
+        }
+        let allow_http = validate_base_url(base_url, true)?;
+        Ok(RestClient {
+            token: String::from(token),
+            base_url: String::from(base_url),
+            timeout_ms,
+            max_response_bytes,
+            allow_http,
+        })
+    }
+
+    /// Performs a GET request for a route that starts with '/'.
+    pub fn get(&self, route: &str) -> Result<RestResponse, RestError> {
+        self.perform("GET", route, "")
+    }
+
+    /// Performs a POST request with a pre-serialized JSON body.
+    pub fn post_json(&self, route: &str, body: &str) -> Result<RestResponse, RestError> {
+        self.perform("POST", route, body)
+    }
+
+    /// Posts a validated message payload to '/channels/{channel_id}/messages'.
+    pub fn create_message(
+        &self,
+        channel_id: Snowflake,
+        message: &MessageCreate,
+    ) -> Result<RestResponse, RestError> {
+        let route = Routes::channel_messages(channel_id);
+        let body = message.to_json();
+        self.post_json(route.as_str(), body.as_str())
+    }
+
+    fn perform(&self, method: &str, route: &str, body: &str) -> Result<RestResponse, RestError> {
+        validate_route(route)?;
+
+        let mut url = String::with_capacity(self.base_url.len() + route.len());
+        url.push_str(self.base_url.as_str());
+        url.push_str(route);
+
+        let allow_http = if self.allow_http { 1 } else { 0 };
+        let result = unsafe {
+            discord_rest_perform(
+                method.as_bytes(),
+                url.as_bytes(),
+                self.token.as_bytes(),
+                REST_USER_AGENT.as_bytes(),
+                body.as_bytes(),
+                self.timeout_ms,
+                self.max_response_bytes,
+                allow_http,
+            )
+        };
+        if result.is_null() {
+            return Err(RestError::OutOfMemory);
+        }
+
+        let code = unsafe { discord_rest_result_error(result) };
+        if code != 0 {
+            unsafe { discord_rest_result_free(result) };
+            return Err(map_error(code));
+        }
+
+        let status = unsafe { discord_rest_result_status(result) };
+        let len = unsafe { discord_rest_result_body_len(result) };
+        let pointer = unsafe { discord_rest_result_body(result) };
+        let body_text: Result<String, RestError> = if len == 0 {
+            Ok(String::from(""))
+        } else if pointer.is_null() {
+            Err(RestError::InvalidResponse)
+        } else {
+            let bytes = unsafe { from_raw_parts(pointer as *const u8, len) };
+            match from_utf8(bytes) {
+                Ok(text) => Ok(String::from(text)),
+                Err(_) => Err(RestError::InvalidUtf8),
+            }
+        };
+        unsafe { discord_rest_result_free(result) };
+
+        match body_text {
+            Ok(body) => Ok(RestResponse { status, body }),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn validate_token(token: &str) -> Result<(), RestError> {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() {
+        return Err(RestError::InvalidToken);
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte <= 0x20 || byte >= 0x7f {
+            return Err(RestError::InvalidToken);
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+fn starts_with_bytes(bytes: &[u8], prefix: &str) -> bool {
+    let expected = prefix.as_bytes();
+    if bytes.len() < expected.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < expected.len() {
+        if bytes[index] != expected[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn loopback_http_prefix_len(bytes: &[u8]) -> usize {
+    if starts_with_bytes(bytes, LOOPBACK_V4_PREFIX) {
+        return LOOPBACK_V4_PREFIX.len();
+    }
+    if starts_with_bytes(bytes, LOOPBACK_HOST_PREFIX) {
+        return LOOPBACK_HOST_PREFIX.len();
+    }
+    if starts_with_bytes(bytes, LOOPBACK_V6_PREFIX) {
+        return LOOPBACK_V6_PREFIX.len();
+    }
+    0
+}
+
+fn validate_base_url(base_url: &str, allow_loopback_http: bool) -> Result<bool, RestError> {
+    let bytes = base_url.as_bytes();
+    if bytes.is_empty() {
+        return Err(RestError::InvalidBaseUrl);
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte <= 0x20 || byte >= 0x7f || byte == b'?' || byte == b'#' || byte == b'\\' {
+            return Err(RestError::InvalidBaseUrl);
+        }
+        index += 1;
+    }
+
+    if starts_with_bytes(bytes, HTTPS_PREFIX) {
+        let prefix_len = HTTPS_PREFIX.len();
+        if bytes.len() <= prefix_len || bytes[prefix_len] == b'/' {
+            return Err(RestError::InvalidBaseUrl);
+        }
+        return Ok(false);
+    }
+
+    if allow_loopback_http {
+        let prefix_len = loopback_http_prefix_len(bytes);
+        if prefix_len > 0 && bytes.len() > prefix_len && bytes.len() <= prefix_len + 5 {
+            let mut port_index = prefix_len;
+            let mut digits = true;
+            while port_index < bytes.len() {
+                let byte = bytes[port_index];
+                if byte < b'0' || byte > b'9' {
+                    digits = false;
+                    break;
+                }
+                port_index += 1;
+            }
+            if digits {
+                return Ok(true);
+            }
+        }
+    }
+
+    Err(RestError::InvalidBaseUrl)
+}
+
+fn validate_route(route: &str) -> Result<(), RestError> {
+    let bytes = route.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'/' {
+        return Err(RestError::InvalidRoute);
+    }
+    if bytes.len() > 1 && bytes[1] == b'/' {
+        return Err(RestError::InvalidRoute);
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte <= 0x20 || byte >= 0x7f || byte == b'#' || byte == b'\\' {
+            return Err(RestError::InvalidRoute);
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+fn map_error(code: i32) -> RestError {
+    match code {
+        ERR_OUT_OF_MEMORY => RestError::OutOfMemory,
+        ERR_RESPONSE_TOO_LARGE => RestError::ResponseTooLarge,
+        ERR_INVALID_RESPONSE => RestError::InvalidResponse,
+        6 | 7 => RestError::ConnectionFailed,
+        28 => RestError::Timeout,
+        35 | 51 | 53 | 54 | 58 | 59 | 60 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 | 98 => {
+            RestError::Tls
+        }
+        _ => RestError::Transport(code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RestClient, RestError};
+    use crate::{MessageCreate, Snowflake};
+    use core::str::from_utf8;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::string::String;
+    use std::thread;
+    use std::time::Duration;
+    use std::vec::Vec;
+
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        if haystack.len() < needle.len() {
+            return None;
+        }
+        let mut start = 0;
+        while start + needle.len() <= haystack.len() {
+            let mut offset = 0;
+            let mut matched = true;
+            while offset < needle.len() {
+                if haystack[start + offset] != needle[offset] {
+                    matched = false;
+                    break;
+                }
+                offset += 1;
+            }
+            if matched {
+                return Some(start);
+            }
+            start += 1;
+        }
+        None
+    }
+
+    fn contains_text(haystack: &str, needle: &str) -> bool {
+        match find_bytes(haystack.as_bytes(), needle.as_bytes()) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    fn starts_with_text(haystack: &str, needle: &str) -> bool {
+        match find_bytes(haystack.as_bytes(), needle.as_bytes()) {
+            Some(position) => position == 0,
+            None => false,
+        }
+    }
+
+    fn read_from(stream: &mut TcpStream, chunk: &mut [u8]) -> usize {
+        match stream.read(chunk) {
+            Ok(count) => count,
+            Err(_) => 0,
+        }
+    }
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let separator: &[u8] = "\r\n\r\n".as_bytes();
+        let length_header: &[u8] = "Content-Length: ".as_bytes();
+        let mut request: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let mut found = false;
+        let mut header_end: usize = 0;
+
+        while !found {
+            let count = read_from(stream, &mut chunk);
+            if count == 0 {
+                break;
+            }
+            let mut index = 0;
+            while index < count {
+                request.push(chunk[index]);
+                index += 1;
+            }
+            match find_bytes(request.as_slice(), separator) {
+                Some(position) => {
+                    header_end = position + separator.len();
+                    found = true;
+                }
+                None => {}
+            }
+        }
+
+        if found {
+            let mut content_length: usize = 0;
+            match find_bytes(request.as_slice(), length_header) {
+                Some(position) => {
+                    let mut index = position + length_header.len();
+                    let mut length: usize = 0;
+                    while index < request.len() {
+                        let byte = request[index];
+                        if byte < b'0' || byte > b'9' {
+                            break;
+                        }
+                        length = length * 10 + (byte - b'0') as usize;
+                        index += 1;
+                    }
+                    content_length = length;
+                }
+                None => {}
+            }
+            let target = header_end + content_length;
+            while request.len() < target {
+                let count = read_from(stream, &mut chunk);
+                if count == 0 {
+                    break;
+                }
+                let mut index = 0;
+                while index < count {
+                    request.push(chunk[index]);
+                    index += 1;
+                }
+            }
+        }
+
+        match from_utf8(request.as_slice()) {
+            Ok(text) => String::from(text),
+            Err(_) => String::from(""),
+        }
+    }
+
+    fn json_response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            status,
+            body.as_bytes().len(),
+            body
+        )
+    }
+
+    fn spawn_server(response: String) -> (u16, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let request = read_request(&mut stream);
+                    let _ = stream.write_all(response.as_bytes());
+                    request
+                }
+                Err(_) => String::from(""),
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn posts_json_with_bot_auth_and_returns_response() {
+        let (port, handle) = spawn_server(json_response("200 OK", "{\"id\":\"42\"}"));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+        let message = MessageCreate::builder()
+            .content("hola desde discord.rt")
+            .build()
+            .unwrap();
+
+        let response = client
+            .create_message(Snowflake::new(123456789), &message)
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.is_success());
+        assert_eq!(response.body(), "{\"id\":\"42\"}");
+
+        let request = handle.join().unwrap();
+        assert!(starts_with_text(
+            request.as_str(),
+            "POST /channels/123456789/messages HTTP/1.1\r\n"
+        ));
+        assert!(contains_text(
+            request.as_str(),
+            "\r\nAuthorization: Bot test-token\r\n"
+        ));
+        assert!(contains_text(
+            request.as_str(),
+            "\r\nContent-Type: application/json\r\n"
+        ));
+        assert!(contains_text(
+            request.as_str(),
+            "\r\nUser-Agent: DiscordBot (https://github.com/ry8h/discord.rt, 0.1.0)\r\n"
+        ));
+        assert!(contains_text(
+            request.as_str(),
+            "\r\n\r\n{\"content\":\"hola desde discord.rt\"}"
+        ));
+    }
+
+    #[test]
+    fn get_returns_non_success_status_without_hiding_body() {
+        let body = "{\"message\":\"rate limited\",\"code\":0}";
+        let (port, handle) = spawn_server(json_response("429 Too Many Requests", body));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+
+        let response = client.get("/gateway/bot").unwrap();
+        assert_eq!(response.status(), 429);
+        assert!(!response.is_success());
+        assert_eq!(response.body(), body);
+
+        let request = handle.join().unwrap();
+        assert!(starts_with_text(
+            request.as_str(),
+            "GET /gateway/bot HTTP/1.1\r\n"
+        ));
+        assert!(contains_text(
+            request.as_str(),
+            "\r\nAuthorization: Bot test-token\r\n"
+        ));
+    }
+
+    #[test]
+    fn rejects_responses_that_exceed_the_body_limit() {
+        let response = String::from(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n0123456789abcdef0123456789abcdef",
+        );
+        let (port, handle) = spawn_server(response);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 16).unwrap();
+
+        assert_eq!(
+            client.get("/channels/1/messages").err(),
+            Some(RestError::ResponseTooLarge)
+        );
+        let _request = handle.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_non_utf8_response_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _request = read_request(&mut stream);
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
+                    let mut response: Vec<u8> = Vec::new();
+                    response.extend_from_slice(header.as_bytes());
+                    response.push(0xff);
+                    response.push(0xfe);
+                    let _ = stream.write_all(response.as_slice());
+                }
+                Err(_) => {}
+            }
+        });
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+
+        assert_eq!(
+            client.get("/gateway/bot").err(),
+            Some(RestError::InvalidUtf8)
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn times_out_when_the_server_does_not_respond() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let request = read_request(&mut stream);
+                    let mut extra = [0u8; 1];
+                    let _ = stream.read(&mut extra);
+                    request
+                }
+                Err(_) => String::from(""),
+            }
+        });
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 250, 1024).unwrap();
+
+        assert_eq!(client.get("/gateway/bot").err(), Some(RestError::Timeout));
+        let _request = handle.join().unwrap();
+    }
+
+    #[test]
+    fn refuses_plain_http_peers_for_https_urls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let plaintext = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(plaintext.as_bytes());
+                    let mut drain = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut drain) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        });
+        let base_url = format!("https://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 3_000, 1024).unwrap();
+
+        assert_eq!(client.get("/gateway/bot").err(), Some(RestError::Tls));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn reports_refused_connections() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 2_000, 1024).unwrap();
+
+        assert_eq!(
+            client.get("/gateway/bot").err(),
+            Some(RestError::ConnectionFailed)
+        );
+    }
+
+    #[test]
+    fn validates_tokens_timeouts_base_urls_and_routes() {
+        assert_eq!(RestClient::new("").err(), Some(RestError::InvalidToken));
+        assert_eq!(
+            RestClient::new("bad token").err(),
+            Some(RestError::InvalidToken)
+        );
+        assert_eq!(
+            RestClient::new("line\r\nbreak").err(),
+            Some(RestError::InvalidToken)
+        );
+        assert_eq!(
+            RestClient::new("café").err(),
+            Some(RestError::InvalidToken)
+        );
+        assert!(RestClient::new("valid.token").is_ok());
+        assert_eq!(
+            RestClient::with_timeout("valid.token", 0).err(),
+            Some(RestError::InvalidTimeout)
+        );
+        assert!(RestClient::with_timeout("valid.token", 250).is_ok());
+
+        assert_eq!(
+            RestClient::for_test("http://example.com", "valid.token", 100, 64).err(),
+            Some(RestError::InvalidBaseUrl)
+        );
+        assert_eq!(
+            RestClient::for_test("http://127.0.0.1:abc", "valid.token", 100, 64).err(),
+            Some(RestError::InvalidBaseUrl)
+        );
+        assert_eq!(
+            RestClient::for_test("ftp://127.0.0.1:80", "valid.token", 100, 64).err(),
+            Some(RestError::InvalidBaseUrl)
+        );
+        assert!(RestClient::for_test("http://127.0.0.1:8080", "valid.token", 100, 64).is_ok());
+        assert!(RestClient::for_test("https://example.com/api/v10", "valid.token", 100, 64).is_ok());
+
+        let client = RestClient::for_test("http://127.0.0.1:9", "valid.token", 100, 64).unwrap();
+        assert_eq!(client.get("").err(), Some(RestError::InvalidRoute));
+        assert_eq!(
+            client.get("channels/1/messages").err(),
+            Some(RestError::InvalidRoute)
+        );
+        assert_eq!(client.get("//evil").err(), Some(RestError::InvalidRoute));
+        assert_eq!(
+            client.get("/bad route").err(),
+            Some(RestError::InvalidRoute)
+        );
+        assert_eq!(
+            client.get("/bad#fragment").err(),
+            Some(RestError::InvalidRoute)
+        );
+        assert_eq!(
+            client.post_json("/bad\\path", "{}").err(),
+            Some(RestError::InvalidRoute)
+        );
+    }
+}

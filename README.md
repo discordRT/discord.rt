@@ -26,7 +26,7 @@
 
 `discord.rt` aims to bring the concepts developers know from discord.js—clients, managers, structures, builders, REST, and Gateway—to Rattle. The long-term design keeps HTTP, WebSocket, and TLS concerns in the transport layer while building an ergonomic, typed Discord API on top.
 
-This is an early-stage, community-driven project. The public API currently includes typed API values, payload builders, and a REST v10 route catalog. The HTTP REST client, Discord client, and Gateway are not implemented yet.
+This is an early-stage, community-driven project. The public API currently includes typed API values, payload builders, a REST v10 route catalog, and a minimal blocking REST transport over libcurl. The full Discord client and Gateway are not implemented yet.
 
 ## Features
 
@@ -50,12 +50,13 @@ This is an early-stage, community-driven project. The public API currently inclu
 | `Embed`, `EmbedBuilder` | Rich embeds with typed colors, fields, author/footer metadata, and Discord text limits |
 | `MessageCreate`, `MessageCreateBuilder` | Validated message content, embeds, buttons, and string/entity select rows; JSON encoding with correct escaping |
 | `Routes` | 121 Discord REST API v10 route constructors aligned with `discord-api-types` 0.38.50; typed route alternatives and encoded dynamic segments |
+| `RestClient`, `RestResponse`, `RestError` | Minimal blocking libcurl transport for explicit requests: bot-token auth, TLS verification, finite timeout, bounded UTF-8 response bodies, and `create_message`; non-2xx statuses are returned raw |
 
-Text limits follow JavaScript's UTF-16 string length. Message payloads enforce the 2,000-unit content limit, 10-embed limit, 6,000-unit aggregate embed limit, and five-row limit; modal builders validate up to five text-input rows. `Collection` keeps a separate insertion-order index over its hash map so replacement, deletion, and ordered access match Map-like behavior; it also provides transforms, set operations, reductions, sorting, and random selection. Random selection uses system entropy and is marked unconfined in Rattle. The current serializers cover messages, embeds, components, and modal callback data. URLs and timestamps are not fully validated, and mentions, replies, attachments, polls, application commands, REST transport, the Discord client, and Gateway remain unported. The route catalog builds paths only; it does not make HTTP requests. These checks do not replace end-to-end tests against Discord.
+Text limits follow JavaScript's UTF-16 string length. Message payloads enforce the 2,000-unit content limit, 10-embed limit, 6,000-unit aggregate embed limit, and five-row limit; modal builders validate up to five text-input rows. `Collection` keeps a separate insertion-order index over its hash map so replacement, deletion, and ordered access match Map-like behavior; it also provides transforms, set operations, reductions, sorting, and random selection. Random selection uses system entropy and is marked unconfined in Rattle. The current serializers cover messages, embeds, components, and modal callback data. URLs and timestamps are not fully validated, and mentions, replies, attachments, polls, application commands, the Discord client, and Gateway remain unported. `RestClient` is a minimal blocking libcurl transport: it sends `GET` and JSON `POST` requests with bot-token authentication, verifies TLS, enforces a finite timeout, and caps response bodies, returning non-2xx statuses with their raw body. Automatic rate-limit handling, retries, redirects, connection reuse, response deserialization, the Discord client, and Gateway are not implemented. The route catalog builds paths only; HTTP requests happen only when `RestClient` methods are called. Transport tests use local loopback mock servers rather than live Discord endpoints, and these checks do not replace end-to-end tests against Discord.
 
 ## Getting started
 
-Requirements: **x86_64 Linux**, **Bazel 9.3.1**, and a Rattle checkout whose module is available at `../rattle/rattle` relative to this repository. Windows is not a supported Rattle compilation target.
+Requirements: **x86_64 Linux**, **Bazel 9.3.1**, **libcurl 7.85 or newer** development headers and library for the system C compiler (`-lcurl`), and a Rattle checkout whose module is available at `../rattle/rattle` relative to this repository. Windows is not a supported Rattle compilation target.
 
 ```sh
 git clone https://github.com/ry8h/discord.rt
@@ -65,7 +66,7 @@ bazel build //...
 bazel test //:discord_test
 ```
 
-The local dependency override is defined in `MODULE.bazel`. A full Bazel build, incremental theorem trial, and `bazel test //:discord_test` have passed in the current Codespace. There is no published package or stable installation workflow, and no live Discord REST or Gateway integration yet. Treat the API as experimental and expect breaking changes.
+The local dependency override is defined in `MODULE.bazel`. A full Bazel build, incremental theorem trial, and `bazel test //:discord_test` have passed in the current Codespace. There is no published package or stable installation workflow, and no live Discord REST or Gateway integration is tested. Treat the API as experimental and expect breaking changes.
 
 ## Example
 
@@ -132,7 +133,8 @@ println!("{}", Color::BLURPLE); // #5865F2
 - [x] String and entity select-menu builders
 - [x] Modal and text-input builders
 - [ ] Remaining message fields and application command builders
-- [ ] REST client, rate limits, and retries
+- [x] Minimal blocking REST transport (bot-token auth, TLS verification, timeouts, response cap, message creation)
+- [ ] Remaining REST methods, automatic rate limits, and retries
 - [ ] Gateway connection, heartbeat, shards, and resume
 - [ ] Client, events, managers, and cache
 - [ ] Voice support

@@ -19,6 +19,7 @@ pub mod intents;
 mod text;
 pub mod message_type;
 pub mod permissions;
+pub mod rest;
 pub mod routes;
 pub mod snowflake;
 pub mod string_select;
@@ -59,6 +60,10 @@ pub use modal::{
 pub use intents::Intents;
 pub use message_type::MessageType;
 pub use permissions::Permissions;
+pub use rest::{
+    RestClient, RestError, RestResponse, API_BASE_URL, DEFAULT_TIMEOUT_MS,
+    MAX_RESPONSE_BYTES, REST_USER_AGENT,
+};
 pub use routes::{
     ArchivedThreadType, Routes, ThreadMemberTarget, WebhookPlatform, API_VERSION,
     REST_ROUTE_COUNT,
