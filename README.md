@@ -8,10 +8,10 @@
   <p><b>A Discord library for <a href="https://github.com/anthropics/rattle">Rattle</a>, inspired by <a href="https://github.com/discordjs/discord.js">discord.js</a>.</b></p>
   <p>
     <img src="https://img.shields.io/badge/status-early%20development-F32C18" alt="Status: early development">
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/J3lk5d0x3l/discord%2Ert.svg" alt="License"></a>
-    <a href="https://github.com/J3lk5d0x3l/discord.rt/commits/main"><img src="https://img.shields.io/github/last-commit/J3lk5d0x3l/discord%2Ert.svg" alt="Last commit"></a>
-    <a href="https://github.com/J3lk5d0x3l/discord.rt/stargazers"><img src="https://img.shields.io/github/stars/J3lk5d0x3l/discord%2Ert.svg" alt="Stars"></a>
-    <a href="https://github.com/sponsors/J3lk5d0x3l"><img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/ry8h/discord%2Ert.svg" alt="License"></a>
+    <a href="https://github.com/ry8h/discord.rt/commits/main"><img src="https://img.shields.io/github/last-commit/ry8h/discord%2Ert.svg" alt="Last commit"></a>
+    <a href="https://github.com/ry8h/discord.rt/stargazers"><img src="https://img.shields.io/github/stars/ry8h/discord%2Ert.svg" alt="Stars"></a>
+    <a href="https://github.com/sponsors/ry8h"><img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
   </p>
 </div>
 
@@ -48,7 +48,7 @@ These types are present in source, but **a successful compiler run has not yet b
 Requirements: **x86_64 Linux**, **Bazel 9.3.1**, and a Rattle checkout whose module is available at `../rattle/rattle` relative to this repository. Windows is not a supported Rattle compilation target.
 
 ```sh
-git clone https://github.com/J3lk5d0x3l/discord.rt
+git clone https://github.com/ry8h/discord.rt
 cd discord.rt
 git clone https://github.com/anthropics/rattle ../rattle
 bazel build //...
@@ -96,15 +96,15 @@ Roadmap items are directional, not release promises. Feedback on priorities is w
 
 ## Contributing
 
-Feedback, bug reports, documentation, and code contributions are welcome. For larger changes, please [open an issue](https://github.com/J3lk5d0x3l/discord.rt/issues) first so the API direction can be discussed.
+Feedback, bug reports, documentation, and code contributions are welcome. For larger changes, please [open an issue](https://github.com/ry8h/discord.rt/issues) first so the API direction can be discussed.
 
-- [Browse the source](https://github.com/J3lk5d0x3l/discord.rt/tree/main/src)
+- [Browse the source](https://github.com/ry8h/discord.rt/tree/main/src)
 - [Read the Discord API documentation](https://discord.com/developers/docs/intro)
 - [Explore Rattle](https://github.com/anthropics/rattle)
 
 ## Support the project
 
-If you like the idea, please **star the repository**, share it with Rattle or Discord developers, or open an issue with a use case. If you would like to help fund development, [sponsor the maintainer on GitHub](https://github.com/sponsors/J3lk5d0x3l).
+If you like the idea, please **star the repository**, share it with Rattle or Discord developers, or open an issue with a use case. If you would like to help fund development, [sponsor the maintainer on GitHub](https://github.com/sponsors/ry8h).
 
 ## License
 
