@@ -20,7 +20,7 @@
 
 ## Contents
 
-[About](#about) · [Features](#features) · [Getting started](#getting-started) · [Example](#example) · [Roadmap](#roadmap) · [Contributing](#contributing) · [Support](#support-the-project)
+[About](#about) · [Features](#features) · [Getting started](#getting-started) · [Example](#example) · [Roadmap](#roadmap) · [Contributing](#contributing) · [Community](#community) · [Support](#support-the-project)
 
 ## About
 
@@ -141,11 +141,16 @@ Roadmap items are directional, not release promises. Feedback on priorities is w
 
 ## Contributing
 
-Feedback, bug reports, documentation, and code contributions are welcome. For larger changes, please [open an issue](https://github.com/ry8h/discord.rt/issues) first so the API direction can be discussed.
+Feedback, bug reports, documentation, and code contributions are welcome. For larger changes or API changes, please [open an issue](https://github.com/ry8h/discord.rt/issues) first so the API direction can be discussed. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 - [Browse the source](https://github.com/ry8h/discord.rt/tree/main/src)
 - [Read the Discord API documentation](https://discord.com/developers/docs/intro)
 - [Explore Rattle](https://github.com/anthropics/rattle)
+
+## Community
+
+Please follow the [Code of Conduct](CODE_OF_CONDUCT.md). Use the [bug report](.github/ISSUE_TEMPLATE/bug_report.yml) and [feature request](.github/ISSUE_TEMPLATE/feature_request.yml) forms. Report vulnerabilities privately according to [SECURITY.md](SECURITY.md), and never include a real bot token in an issue or pull request.
+
 
 ## Support the project
 

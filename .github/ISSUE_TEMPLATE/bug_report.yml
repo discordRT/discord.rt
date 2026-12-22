@@ -1,0 +1,21 @@
+name: Bug report
+description: Something does not build or behaves incorrectly
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: Include what you expected. Remove any tokens.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Commit, Bazel version and operating system
+    validations:
+      required: true
