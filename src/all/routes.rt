@@ -1,0 +1,657 @@
+//! Discord API v10 routes, aligned with discord-api-types 0.38.50.
+//! Route paths are built as owned strings and encode dynamic URL segments.
+
+use std::string::String;
+
+use super::snowflake::Snowflake;
+
+pub const API_VERSION: &str = "10";
+pub const REST_ROUTE_COUNT: usize = 121;
+
+/// The visibility of an archived-thread route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchivedThreadType {
+    Private,
+    Public,
+}
+
+impl ArchivedThreadType {
+    const fn as_str(self) -> &'static str {
+        match self {
+            ArchivedThreadType::Private => "private",
+            ArchivedThreadType::Public => "public",
+        }
+    }
+}
+
+/// A thread member path target supported by Discord's route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadMemberTarget {
+    CurrentUser,
+    User(Snowflake),
+}
+
+/// A webhook integration supported by Discord's platform endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebhookPlatform {
+    GitHub,
+    Slack,
+}
+
+impl WebhookPlatform {
+    const fn as_str(self) -> &'static str {
+        match self {
+            WebhookPlatform::GitHub => "github",
+            WebhookPlatform::Slack => "slack",
+        }
+    }
+}
+
+/// Namespace containing the Discord REST API v10 route constructors.
+pub struct Routes;
+
+impl Routes {
+    pub fn application_role_connection_metadata(application_id: Snowflake) -> String {
+        format!("/applications/{}/role-connections/metadata", application_id)
+    }
+
+    pub fn guild_auto_moderation_rules(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/auto-moderation/rules", guild_id)
+    }
+
+    pub fn guild_auto_moderation_rule(guild_id: Snowflake, rule_id: Snowflake) -> String {
+        format!("/guilds/{}/auto-moderation/rules/{}", guild_id, rule_id)
+    }
+
+    pub fn guild_audit_log(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/audit-logs", guild_id)
+    }
+
+    pub fn channel(channel_id: Snowflake) -> String {
+        format!("/channels/{}", channel_id)
+    }
+
+    pub fn channel_messages(channel_id: Snowflake) -> String {
+        format!("/channels/{}/messages", channel_id)
+    }
+
+    pub fn channel_message(channel_id: Snowflake, message_id: Snowflake) -> String {
+        format!("/channels/{}/messages/{}", channel_id, message_id)
+    }
+
+    pub fn channel_message_crosspost(channel_id: Snowflake, message_id: Snowflake) -> String {
+        format!("/channels/{}/messages/{}/crosspost", channel_id, message_id)
+    }
+
+    pub fn channel_message_own_reaction(channel_id: Snowflake, message_id: Snowflake, emoji: &str) -> String {
+        format!("/channels/{}/messages/{}/reactions/{}/@me", channel_id, message_id, encode_path_segment(emoji))
+    }
+
+    pub fn channel_message_user_reaction(channel_id: Snowflake, message_id: Snowflake, emoji: &str, user_id: Snowflake) -> String {
+        format!("/channels/{}/messages/{}/reactions/{}/{}", channel_id, message_id, encode_path_segment(emoji), user_id)
+    }
+
+    pub fn channel_message_reaction(channel_id: Snowflake, message_id: Snowflake, emoji: &str) -> String {
+        format!("/channels/{}/messages/{}/reactions/{}", channel_id, message_id, encode_path_segment(emoji))
+    }
+
+    pub fn channel_message_all_reactions(channel_id: Snowflake, message_id: Snowflake) -> String {
+        format!("/channels/{}/messages/{}/reactions", channel_id, message_id)
+    }
+
+    pub fn channel_bulk_delete(channel_id: Snowflake) -> String {
+        format!("/channels/{}/messages/bulk-delete", channel_id)
+    }
+
+    pub fn channel_permission(channel_id: Snowflake, overwrite_id: Snowflake) -> String {
+        format!("/channels/{}/permissions/{}", channel_id, overwrite_id)
+    }
+
+    pub fn channel_invites(channel_id: Snowflake) -> String {
+        format!("/channels/{}/invites", channel_id)
+    }
+
+    pub fn channel_followers(channel_id: Snowflake) -> String {
+        format!("/channels/{}/followers", channel_id)
+    }
+
+    pub fn channel_typing(channel_id: Snowflake) -> String {
+        format!("/channels/{}/typing", channel_id)
+    }
+
+    pub fn channel_messages_pins(channel_id: Snowflake) -> String {
+        format!("/channels/{}/messages/pins", channel_id)
+    }
+
+    pub fn channel_messages_pin(channel_id: Snowflake, message_id: Snowflake) -> String {
+        format!("/channels/{}/messages/pins/{}", channel_id, message_id)
+    }
+
+    pub fn channel_pins(channel_id: Snowflake) -> String {
+        format!("/channels/{}/pins", channel_id)
+    }
+
+    pub fn channel_pin(channel_id: Snowflake, message_id: Snowflake) -> String {
+        format!("/channels/{}/pins/{}", channel_id, message_id)
+    }
+
+    pub fn channel_recipient(channel_id: Snowflake, user_id: Snowflake) -> String {
+        format!("/channels/{}/recipients/{}", channel_id, user_id)
+    }
+
+    pub fn channel_voice_status(channel_id: Snowflake) -> String {
+        format!("/channels/{}/voice-status", channel_id)
+    }
+
+    pub fn guild_emojis(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/emojis", guild_id)
+    }
+
+    pub fn guild_emoji(guild_id: Snowflake, emoji_id: Snowflake) -> String {
+        format!("/guilds/{}/emojis/{}", guild_id, emoji_id)
+    }
+
+    pub fn guilds() -> String {
+        String::from("/guilds")
+    }
+
+    pub fn guild(guild_id: Snowflake) -> String {
+        format!("/guilds/{}", guild_id)
+    }
+
+    pub fn guild_preview(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/preview", guild_id)
+    }
+
+    pub fn guild_channels(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/channels", guild_id)
+    }
+
+    pub fn guild_members(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/members", guild_id)
+    }
+
+    pub fn guild_members_search(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/members/search", guild_id)
+    }
+
+    pub fn guild_messages_search(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/messages/search", guild_id)
+    }
+
+    pub fn guild_current_member_nickname(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/members/@me/nick", guild_id)
+    }
+
+    pub fn guild_member_role(guild_id: Snowflake, member_id: Snowflake, role_id: Snowflake) -> String {
+        format!("/guilds/{}/members/{}/roles/{}", guild_id, member_id, role_id)
+    }
+
+    pub fn guild_mfa(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/mfa", guild_id)
+    }
+
+    pub fn guild_bans(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/bans", guild_id)
+    }
+
+    pub fn guild_ban(guild_id: Snowflake, user_id: Snowflake) -> String {
+        format!("/guilds/{}/bans/{}", guild_id, user_id)
+    }
+
+    pub fn guild_roles(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/roles", guild_id)
+    }
+
+    pub fn guild_role(guild_id: Snowflake, role_id: Snowflake) -> String {
+        format!("/guilds/{}/roles/{}", guild_id, role_id)
+    }
+
+    pub fn guild_role_member_counts(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/roles/member-counts", guild_id)
+    }
+
+    pub fn guild_prune(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/prune", guild_id)
+    }
+
+    pub fn guild_voice_regions(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/regions", guild_id)
+    }
+
+    pub fn guild_invites(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/invites", guild_id)
+    }
+
+    pub fn guild_integrations(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/integrations", guild_id)
+    }
+
+    pub fn guild_integration(guild_id: Snowflake, integration_id: Snowflake) -> String {
+        format!("/guilds/{}/integrations/{}", guild_id, integration_id)
+    }
+
+    pub fn guild_widget_settings(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/widget", guild_id)
+    }
+
+    pub fn guild_widget_json(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/widget.json", guild_id)
+    }
+
+    pub fn guild_vanity_url(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/vanity-url", guild_id)
+    }
+
+    pub fn guild_widget_image(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/widget.png", guild_id)
+    }
+
+    pub fn invite(code: &str) -> String {
+        format!("/invites/{}", encode_path_segment(code))
+    }
+
+    pub fn invite_target_users(code: &str) -> String {
+        format!("/invites/{}/target-users", encode_path_segment(code))
+    }
+
+    pub fn invite_target_users_job_status(code: &str) -> String {
+        format!("/invites/{}/target-users/job-status", encode_path_segment(code))
+    }
+
+    pub fn template(code: &str) -> String {
+        format!("/guilds/templates/{}", encode_path_segment(code))
+    }
+
+    pub fn guild_templates(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/templates", guild_id)
+    }
+
+    pub fn guild_template(guild_id: Snowflake, code: &str) -> String {
+        format!("/guilds/{}/templates/{}", guild_id, encode_path_segment(code))
+    }
+
+    pub fn poll_answer_voters(channel_id: Snowflake, message_id: Snowflake, answer_id: u64) -> String {
+        format!("/channels/{}/polls/{}/answers/{}", channel_id, message_id, answer_id)
+    }
+
+    pub fn expire_poll(channel_id: Snowflake, message_id: Snowflake) -> String {
+        format!("/channels/{}/polls/{}/expire", channel_id, message_id)
+    }
+
+    pub fn guild_active_threads(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/threads/active", guild_id)
+    }
+
+    pub fn channel_joined_archived_threads(channel_id: Snowflake) -> String {
+        format!("/channels/{}/users/@me/threads/archived/private", channel_id)
+    }
+
+    pub fn user_application_role_connection(application_id: Snowflake) -> String {
+        format!("/users/@me/applications/{}/role-connection", application_id)
+    }
+
+    pub fn user_guilds() -> String {
+        String::from("/users/@me/guilds")
+    }
+
+    pub fn user_guild_member(guild_id: Snowflake) -> String {
+        format!("/users/@me/guilds/{}/member", guild_id)
+    }
+
+    pub fn user_guild(guild_id: Snowflake) -> String {
+        format!("/users/@me/guilds/{}", guild_id)
+    }
+
+    pub fn user_channels() -> String {
+        String::from("/users/@me/channels")
+    }
+
+    pub fn user_connections() -> String {
+        String::from("/users/@me/connections")
+    }
+
+    pub fn voice_regions() -> String {
+        String::from("/voice/regions")
+    }
+
+    pub fn channel_webhooks(channel_id: Snowflake) -> String {
+        format!("/channels/{}/webhooks", channel_id)
+    }
+
+    pub fn guild_webhooks(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/webhooks", guild_id)
+    }
+
+    pub fn gateway() -> String {
+        String::from("/gateway")
+    }
+
+    pub fn gateway_bot() -> String {
+        String::from("/gateway/bot")
+    }
+
+    pub fn oauth2_current_application() -> String {
+        String::from("/oauth2/applications/@me")
+    }
+
+    pub fn oauth2_current_authorization() -> String {
+        String::from("/oauth2/@me")
+    }
+
+    pub fn oauth2_authorization() -> String {
+        String::from("/oauth2/authorize")
+    }
+
+    pub fn oauth2_token_exchange() -> String {
+        String::from("/oauth2/token")
+    }
+
+    pub fn oauth2_token_revocation() -> String {
+        String::from("/oauth2/token/revoke")
+    }
+
+    pub fn application_commands(application_id: Snowflake) -> String {
+        format!("/applications/{}/commands", application_id)
+    }
+
+    pub fn application_command(application_id: Snowflake, command_id: Snowflake) -> String {
+        format!("/applications/{}/commands/{}", application_id, command_id)
+    }
+
+    pub fn application_guild_commands(application_id: Snowflake, guild_id: Snowflake) -> String {
+        format!("/applications/{}/guilds/{}/commands", application_id, guild_id)
+    }
+
+    pub fn application_guild_command(application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake) -> String {
+        format!("/applications/{}/guilds/{}/commands/{}", application_id, guild_id, command_id)
+    }
+
+    pub fn interaction_callback(interaction_id: Snowflake, interaction_token: &str) -> String {
+        format!("/interactions/{}/{}/callback", interaction_id, encode_path_segment(interaction_token))
+    }
+
+    pub fn guild_member_verification(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/member-verification", guild_id)
+    }
+
+    pub fn guild_application_commands_permissions(application_id: Snowflake, guild_id: Snowflake) -> String {
+        format!("/applications/{}/guilds/{}/commands/permissions", application_id, guild_id)
+    }
+
+    pub fn application_command_permissions(application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake) -> String {
+        format!("/applications/{}/guilds/{}/commands/{}/permissions", application_id, guild_id, command_id)
+    }
+
+    pub fn guild_welcome_screen(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/welcome-screen", guild_id)
+    }
+
+    pub fn stage_instances() -> String {
+        String::from("/stage-instances")
+    }
+
+    pub fn stage_instance(channel_id: Snowflake) -> String {
+        format!("/stage-instances/{}", channel_id)
+    }
+
+    pub fn sticker(sticker_id: Snowflake) -> String {
+        format!("/stickers/{}", sticker_id)
+    }
+
+    pub fn sticker_packs() -> String {
+        String::from("/sticker-packs")
+    }
+
+    pub fn sticker_pack(pack_id: Snowflake) -> String {
+        format!("/sticker-packs/{}", pack_id)
+    }
+
+    pub fn nitro_sticker_packs() -> String {
+        String::from("/sticker-packs")
+    }
+
+    pub fn guild_stickers(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/stickers", guild_id)
+    }
+
+    pub fn guild_sticker(guild_id: Snowflake, sticker_id: Snowflake) -> String {
+        format!("/guilds/{}/stickers/{}", guild_id, sticker_id)
+    }
+
+    pub fn guild_scheduled_events(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/scheduled-events", guild_id)
+    }
+
+    pub fn guild_scheduled_event(guild_id: Snowflake, guild_scheduled_event_id: Snowflake) -> String {
+        format!("/guilds/{}/scheduled-events/{}", guild_id, guild_scheduled_event_id)
+    }
+
+    pub fn guild_scheduled_event_users(guild_id: Snowflake, guild_scheduled_event_id: Snowflake) -> String {
+        format!("/guilds/{}/scheduled-events/{}/users", guild_id, guild_scheduled_event_id)
+    }
+
+    pub fn guild_onboarding(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/onboarding", guild_id)
+    }
+
+    pub fn guild_incident_actions(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/incident-actions", guild_id)
+    }
+
+    pub fn current_application() -> String {
+        String::from("/applications/@me")
+    }
+
+    pub fn application_activity_instance(application_id: Snowflake, instance_id: &str) -> String {
+        format!("/applications/{}/activity-instances/{}", application_id, encode_path_segment(instance_id))
+    }
+
+    pub fn entitlements(application_id: Snowflake) -> String {
+        format!("/applications/{}/entitlements", application_id)
+    }
+
+    pub fn entitlement(application_id: Snowflake, entitlement_id: Snowflake) -> String {
+        format!("/applications/{}/entitlements/{}", application_id, entitlement_id)
+    }
+
+    pub fn skus(application_id: Snowflake) -> String {
+        format!("/applications/{}/skus", application_id)
+    }
+
+    pub fn guild_bulk_ban(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/bulk-ban", guild_id)
+    }
+
+    pub fn consume_entitlement(application_id: Snowflake, entitlement_id: Snowflake) -> String {
+        format!("/applications/{}/entitlements/{}/consume", application_id, entitlement_id)
+    }
+
+    pub fn application_emojis(application_id: Snowflake) -> String {
+        format!("/applications/{}/emojis", application_id)
+    }
+
+    pub fn application_emoji(application_id: Snowflake, emoji_id: Snowflake) -> String {
+        format!("/applications/{}/emojis/{}", application_id, emoji_id)
+    }
+
+    pub fn sku_subscriptions(sku_id: Snowflake) -> String {
+        format!("/skus/{}/subscriptions", sku_id)
+    }
+
+    pub fn sku_subscription(sku_id: Snowflake, subscription_id: Snowflake) -> String {
+        format!("/skus/{}/subscriptions/{}", sku_id, subscription_id)
+    }
+
+    pub fn send_soundboard_sound(channel_id: Snowflake) -> String {
+        format!("/channels/{}/send-soundboard-sound", channel_id)
+    }
+
+    pub fn soundboard_default_sounds() -> String {
+        String::from("/soundboard-default-sounds")
+    }
+
+    pub fn guild_soundboard_sounds(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/soundboard-sounds", guild_id)
+    }
+
+    pub fn guild_soundboard_sound(guild_id: Snowflake, sound_id: Snowflake) -> String {
+        format!("/guilds/{}/soundboard-sounds/{}", guild_id, sound_id)
+    }
+
+    /// Route to a guild member; `None` selects the current bot member.
+    pub fn guild_member(guild_id: Snowflake, user_id: Option<Snowflake>) -> String {
+        match user_id {
+            Some(user_id) => format!("/guilds/{}/members/{}", guild_id, user_id),
+            None => format!("/guilds/{}/members/@me", guild_id),
+        }
+    }
+
+    /// Route to the current bot's guild member.
+    pub fn current_guild_member(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/members/@me", guild_id)
+    }
+
+    /// Route to a thread or a thread created from a message.
+    pub fn threads(parent_id: Snowflake, message_id: Option<Snowflake>) -> String {
+        match message_id {
+            Some(message_id) => format!("/channels/{}/messages/{}/threads", parent_id, message_id),
+            None => format!("/channels/{}/threads", parent_id),
+        }
+    }
+
+    /// Route to a channel's archived threads.
+    pub fn channel_threads(channel_id: Snowflake, archived_status: ArchivedThreadType) -> String {
+        format!("/channels/{}/threads/archived/{}", channel_id, archived_status.as_str())
+    }
+
+    /// Route to thread members; `None` selects the collection endpoint.
+    pub fn thread_members(thread_id: Snowflake, target: Option<ThreadMemberTarget>) -> String {
+        match target {
+            Some(ThreadMemberTarget::User(user_id)) => {
+                format!("/channels/{}/thread-members/{}", thread_id, user_id)
+            }
+            Some(ThreadMemberTarget::CurrentUser) => {
+                format!("/channels/{}/thread-members/@me", thread_id)
+            }
+            None => format!("/channels/{}/thread-members", thread_id),
+        }
+    }
+
+    /// Route to a user; `None` selects the current bot user.
+    pub fn user(user_id: Option<Snowflake>) -> String {
+        match user_id {
+            Some(user_id) => format!("/users/{}", user_id),
+            None => String::from("/users/@me"),
+        }
+    }
+
+    /// Route to the current bot user.
+    pub fn current_user() -> String {
+        String::from("/users/@me")
+    }
+
+    /// Route to a webhook, optionally including its token.
+    pub fn webhook(webhook_id: Snowflake, webhook_token: Option<&str>) -> String {
+        match webhook_token {
+            Some(token) if !token.is_empty() => format!("/webhooks/{}/{}", webhook_id, encode_path_segment(token)),
+            _ => format!("/webhooks/{}", webhook_id),
+        }
+    }
+
+    /// Route to a webhook message; `None` selects `@original`.
+    pub fn webhook_message(webhook_id: Snowflake, webhook_token: &str, message_id: Option<Snowflake>) -> String {
+        let message_segment = match message_id {
+            Some(message_id) => message_id.to_string(),
+            None => String::from("@original"),
+        };
+        format!("/webhooks/{}/{}/messages/{}", webhook_id, encode_path_segment(webhook_token), message_segment)
+    }
+
+    /// Route to a webhook platform integration.
+    pub fn webhook_platform(webhook_id: Snowflake, webhook_token: &str, platform: WebhookPlatform) -> String {
+        format!("/webhooks/{}/{}/{}", webhook_id, encode_path_segment(webhook_token), platform.as_str())
+    }
+
+    /// Route to a guild voice state; `None` selects the current bot member.
+    pub fn guild_voice_state(guild_id: Snowflake, user_id: Option<Snowflake>) -> String {
+        match user_id {
+            Some(user_id) => format!("/guilds/{}/voice-states/{}", guild_id, user_id),
+            None => format!("/guilds/{}/voice-states/@me", guild_id),
+        }
+    }
+
+    /// Route to the current bot's voice state in a guild.
+    pub fn current_guild_voice_state(guild_id: Snowflake) -> String {
+        format!("/guilds/{}/voice-states/@me", guild_id)
+    }
+}
+
+fn encode_path_segment(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut output = String::new();
+    for byte in value.as_bytes().iter().copied() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'(' | b')' | b'\'' => output.push(byte as char),
+            _ => {
+                output.push('%');
+                output.push(HEX[(byte >> 4) as usize] as char);
+                output.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ArchivedThreadType, Routes, ThreadMemberTarget, WebhookPlatform, API_VERSION,
+        REST_ROUTE_COUNT,
+    };
+    use crate::Snowflake;
+
+    #[test]
+    fn tracks_the_upstream_v10_route_surface() {
+        assert_eq!(API_VERSION, "10");
+        assert_eq!(REST_ROUTE_COUNT, 121);
+    }
+
+    #[test]
+    fn builds_channel_and_command_routes() {
+        assert_eq!(Routes::channel_messages(Snowflake::new(123)), "/channels/123/messages");
+        assert_eq!(Routes::application_command(Snowflake::new(1), Snowflake::new(2)), "/applications/1/commands/2");
+        assert_eq!(Routes::gateway_bot(), "/gateway/bot");
+    }
+
+    #[test]
+    fn handles_current_user_defaults_and_optional_thread_routes() {
+        assert_eq!(Routes::current_user(), "/users/@me");
+        assert_eq!(Routes::guild_member(Snowflake::new(1), None), "/guilds/1/members/@me");
+        assert_eq!(Routes::threads(Snowflake::new(1), Some(Snowflake::new(2))), "/channels/1/messages/2/threads");
+        assert_eq!(Routes::thread_members(Snowflake::new(1), None), "/channels/1/thread-members");
+        assert_eq!(
+            Routes::thread_members(
+                Snowflake::new(1),
+                Some(ThreadMemberTarget::CurrentUser),
+            ),
+            "/channels/1/thread-members/@me",
+        );
+        assert_eq!(
+            Routes::thread_members(
+                Snowflake::new(1),
+                Some(ThreadMemberTarget::User(Snowflake::new(2))),
+            ),
+            "/channels/1/thread-members/2",
+        );
+        assert_eq!(Routes::webhook_message(Snowflake::new(1), "token", None), "/webhooks/1/token/messages/@original");
+    }
+
+    #[test]
+    fn encodes_dynamic_segments_and_restricts_route_unions() {
+        assert_eq!(Routes::channel_message_own_reaction(Snowflake::new(1), Snowflake::new(2), "wave:123"), "/channels/1/messages/2/reactions/wave%3A123/@me");
+        assert_eq!(Routes::webhook(Snowflake::new(1), Some("a/b")), "/webhooks/1/a%2Fb");
+        assert_eq!(Routes::channel_threads(Snowflake::new(1), ArchivedThreadType::Private), "/channels/1/threads/archived/private");
+        assert_eq!(Routes::webhook_platform(Snowflake::new(1), "token", WebhookPlatform::GitHub), "/webhooks/1/token/github");
+    }
+}

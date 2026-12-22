@@ -26,7 +26,7 @@
 
 `discord.rt` aims to bring the concepts developers know from discord.js—clients, managers, structures, builders, REST, and Gateway—to Rattle. The long-term design keeps HTTP, WebSocket, and TLS concerns in the transport layer while building an ergonomic, typed Discord API on top.
 
-This is an early-stage, community-driven project. The current work focuses on typed API values and payload builders. The client, REST layer, and Gateway are not implemented yet.
+This is an early-stage, community-driven project. The public API currently includes typed API values, payload builders, and a REST v10 route catalog. The HTTP REST client, Discord client, and Gateway are not implemented yet.
 
 ## Features
 
@@ -44,8 +44,9 @@ This is an early-stage, community-driven project. The current work focuses on ty
 | `ActionRow`, `ActionRowBuilder` | Rows containing one to five buttons; a rejected sixth button leaves the row unchanged |
 | `Embed`, `EmbedBuilder` | Rich embeds with typed colors, fields, author/footer metadata, and Discord text limits |
 | `MessageCreate`, `MessageCreateBuilder` | Validated message content, embeds, and button rows; JSON encoding with correct escaping |
+| `Routes` | 121 Discord REST API v10 route constructors aligned with `discord-api-types` 0.38.50; typed route alternatives and encoded dynamic segments |
 
-The full Bazel build, incremental Rattle theorem trial, and runtime `#[test]` suite pass in the Codespace. Text limits follow JavaScript's UTF-16 string length; message payloads enforce the 2,000-unit content limit, 10-embed limit, 6,000-unit aggregate embed limit, and five-row limit. The current serializer covers content, embeds, and button rows only. URLs and timestamps are not fully validated, and mentions, replies, attachments, polls, select menus, modals, commands, REST, and Gateway are still to come. These checks do not replace end-to-end tests against Discord.
+The full Bazel build, incremental Rattle theorem trial, and runtime `#[test]` suite pass in the Codespace. Text limits follow JavaScript's UTF-16 string length; message payloads enforce the 2,000-unit content limit, 10-embed limit, 6,000-unit aggregate embed limit, and five-row limit. The current serializer covers content, embeds, and button rows only. URLs and timestamps are not fully validated, and mentions, replies, attachments, polls, select menus, modals, commands, REST requests, and Gateway are still to come. The route catalog builds paths only; it does not make HTTP requests. These checks do not replace end-to-end tests against Discord.
 
 ## Getting started
 
