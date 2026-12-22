@@ -6,6 +6,7 @@ pub mod action_row;
 pub mod bitfield;
 pub mod button;
 pub mod button_style;
+pub mod collection;
 pub mod channel_type;
 pub mod color;
 pub mod component_type;
@@ -31,6 +32,7 @@ pub use button::{
     MAX_BUTTON_URL_LENGTH,
 };
 pub use button_style::ButtonStyle;
+pub use collection::Collection;
 pub use channel_type::ChannelType;
 pub use color::Color;
 pub use component_type::ComponentType;

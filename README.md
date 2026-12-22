@@ -33,6 +33,7 @@ This is an early-stage, community-driven project. The public API currently inclu
 | Type | What it does |
 | --- | --- |
 | `Snowflake` | Discord IDs with timestamp, worker, process, and increment fields |
+| `Collection<Key, Value>` | Insertion-ordered map with transforms, set operations, reductions, sorting, and random selection |
 | `Bitfield` | Shared operations for packed flags |
 | `Intents` | Gateway intents, including privileged ones and default sets |
 | `Permissions` | Permission flags with bitwise composition and administrator-aware checks |
@@ -50,7 +51,7 @@ This is an early-stage, community-driven project. The public API currently inclu
 | `MessageCreate`, `MessageCreateBuilder` | Validated message content, embeds, buttons, and string/entity select rows; JSON encoding with correct escaping |
 | `Routes` | 121 Discord REST API v10 route constructors aligned with `discord-api-types` 0.38.50; typed route alternatives and encoded dynamic segments |
 
-Text limits follow JavaScript's UTF-16 string length. Message payloads enforce the 2,000-unit content limit, 10-embed limit, 6,000-unit aggregate embed limit, and five-row limit; modal builders validate up to five text-input rows. The current serializers cover messages, embeds, components, and modal callback data. URLs and timestamps are not fully validated, and mentions, replies, attachments, polls, application commands, REST requests, the Discord client, and Gateway are still to come. The route catalog builds paths only; it does not make HTTP requests. These checks do not replace end-to-end tests against Discord.
+Text limits follow JavaScript's UTF-16 string length. Message payloads enforce the 2,000-unit content limit, 10-embed limit, 6,000-unit aggregate embed limit, and five-row limit; modal builders validate up to five text-input rows. `Collection` keeps a separate insertion-order index over its hash map so replacement, deletion, and ordered access match Map-like behavior; it also provides transforms, set operations, reductions, sorting, and random selection. Random selection uses system entropy and is marked unconfined in Rattle. The current serializers cover messages, embeds, components, and modal callback data. URLs and timestamps are not fully validated, and mentions, replies, attachments, polls, application commands, REST transport, the Discord client, and Gateway remain unported. The route catalog builds paths only; it does not make HTTP requests. These checks do not replace end-to-end tests against Discord.
 
 ## Getting started
 

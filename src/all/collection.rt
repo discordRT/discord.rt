@@ -1,0 +1,1005 @@
+//! Ordered, keyed collection utilities ported from @discordjs/collection.
+
+use std::cmp::Ordering;
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::vec::Vec;
+
+fn bounded_count(amount: isize, length: usize) -> usize {
+    let requested = if amount < 0 {
+        (-(amount + 1)) as usize + 1
+    } else {
+        amount as usize
+    };
+    if requested < length { requested } else { length }
+}
+
+/// A hash-backed collection that preserves JavaScript Map insertion order.
+///
+/// Keys are stored in a separate order vector; replacing a value does not move
+/// its key, and deleting a key removes it from both internal stores.
+#[derive(Drop)]
+pub struct Collection<Key, Value>
+where
+    Key: Eq + Hash + Clone,
+{
+    values: HashMap<Key, Value>,
+    order: Vec<Key>,
+}
+
+impl<Key, Value> Collection<Key, Value>
+where
+    Key: Eq + Hash + Clone,
+{
+    pub fn new() -> Collection<Key, Value> {
+        Collection {
+            values: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+
+    pub fn size(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn has(&self, key: &Key) -> bool {
+        self.values.contains_key(key)
+    }
+
+    pub fn get(&self, key: &Key) -> Option<&Value> {
+        self.values.get(key)
+    }
+
+    pub fn get_mut(&mut self, key: &Key) -> Option<&mut Value> {
+        self.values.get_mut(key)
+    }
+
+    /// Inserts or replaces a value; replacing a key preserves its position.
+    pub fn set(&mut self, key: Key, value: Value) -> Option<Value> {
+        if !self.values.contains_key(&key) {
+            self.order.push(key.clone());
+        }
+        self.values.insert(key, value)
+    }
+
+    /// Removes a key and its insertion-order entry atomically.
+    pub fn delete(&mut self, key: &Key) -> Option<Value> {
+        let removed = self.values.remove(key);
+        if removed.is_some() {
+            let mut index = 0;
+            while index < self.order.len() {
+                if self.order[index].eq(key) {
+                    self.order.remove(index);
+                    break;
+                }
+                index += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn clear(&mut self) {
+        self.values.clear();
+        self.order.clear();
+    }
+
+    /// Creates and inserts a value only when the key is absent.
+    pub fn ensure<F>(&mut self, key: Key, default_value: F) -> &Value
+    where
+        F: FnOnce(&Key, &Collection<Key, Value>) -> Value,
+    {
+        if !self.values.contains_key(&key) {
+            let value = default_value(&key, self);
+            self.set(key.clone(), value);
+        }
+        self.values.get(&key).unwrap()
+    }
+
+    pub fn has_all(&self, keys: &[Key]) -> bool {
+        for key in keys {
+            if !self.values.contains_key(key) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn has_any(&self, keys: &[Key]) -> bool {
+        for key in keys {
+            if self.values.contains_key(key) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn keys(&self) -> &[Key] {
+        self.order.as_slice()
+    }
+
+    /// Returns values in insertion order. The references remain tied to `self`.
+    pub fn values(&self) -> Vec<&Value> {
+        let mut result = Vec::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                result.push(value);
+            }
+        }
+        result
+    }
+
+    /// Returns key/value references in insertion order.
+    pub fn entries(&self) -> Vec<(&Key, &Value)> {
+        let mut result = Vec::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                result.push((key, value));
+            }
+        }
+        result
+    }
+
+    pub fn first(&self) -> Option<&Value> {
+        match self.order.first() {
+            Some(key) => self.values.get(key),
+            None => None,
+        }
+    }
+
+    /// A negative amount selects from the end, matching `Array`-style helpers.
+    pub fn first_n(&self, amount: isize) -> Vec<&Value> {
+        let count = bounded_count(amount, self.order.len());
+        let start = if amount < 0 { self.order.len() - count } else { 0 };
+        let mut result = Vec::new();
+        for index in start..start + count {
+            let key = &self.order[index];
+            if let Some(value) = self.values.get(key) {
+                result.push(value);
+            }
+        }
+        result
+    }
+
+    pub fn last(&self) -> Option<&Value> {
+        match self.order.last() {
+            Some(key) => self.values.get(key),
+            None => None,
+        }
+    }
+
+    /// A negative amount selects from the beginning, matching `Array`-style helpers.
+    pub fn last_n(&self, amount: isize) -> Vec<&Value> {
+        let count = bounded_count(amount, self.order.len());
+        let start = if amount < 0 { 0 } else { self.order.len() - count };
+        let mut result = Vec::new();
+        for index in start..start + count {
+            let key = &self.order[index];
+            if let Some(value) = self.values.get(key) {
+                result.push(value);
+            }
+        }
+        result
+    }
+
+    pub fn key_at(&self, index: isize) -> Option<&Key> {
+        let length = self.order.len() as isize;
+        let resolved = if index < 0 { length + index } else { index };
+        if resolved < 0 || resolved >= length {
+            return None;
+        }
+        self.order.get(resolved as usize)
+    }
+
+    pub fn value_at(&self, index: isize) -> Option<&Value> {
+        let key = self.key_at(index)?;
+        self.values.get(key)
+    }
+
+    pub fn reverse(&mut self) {
+        self.order.reverse();
+    }
+
+    pub fn find<F>(&self, mut predicate: F) -> Option<&Value>
+    where
+        F: FnMut(&Value, &Key) -> bool,
+    {
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                if predicate(value, key) {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_key<F>(&self, mut predicate: F) -> Option<&Key>
+    where
+        F: FnMut(&Value, &Key) -> bool,
+    {
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                if predicate(value, key) {
+                    return Some(key);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn some<F>(&self, mut predicate: F) -> bool
+    where
+        F: FnMut(&Value, &Key) -> bool,
+    {
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                if predicate(value, key) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn every<F>(&self, mut predicate: F) -> bool
+    where
+        F: FnMut(&Value, &Key) -> bool,
+    {
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                if !predicate(value, key) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Removes matching entries only after predicate evaluation has completed.
+    pub fn sweep<F>(&mut self, mut predicate: F) -> usize
+    where
+        F: FnMut(&Value, &Key) -> bool,
+    {
+        let mut remove = Vec::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                if predicate(value, key) {
+                    remove.push(key.clone());
+                }
+            }
+        }
+        let count = remove.len();
+        for key in remove.as_slice() {
+            self.delete(key);
+        }
+        count
+    }
+
+    pub fn map<Output, F>(&self, mut mapper: F) -> Vec<Output>
+    where
+        F: FnMut(&Value, &Key) -> Output,
+    {
+        let mut result = Vec::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                result.push(mapper(value, key));
+            }
+        }
+        result
+    }
+
+    pub fn filter<F>(&self, mut predicate: F) -> Collection<Key, Value>
+    where
+        Key: Clone,
+        Value: Clone,
+        F: FnMut(&Value, &Key) -> bool,
+    {
+        let mut result = Collection::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                if predicate(value, key) {
+                    result.set(key.clone(), value.clone());
+                }
+            }
+        }
+        result
+    }
+
+    pub fn map_values<Output, F>(&self, mut mapper: F) -> Collection<Key, Output>
+    where
+        F: FnMut(&Value, &Key) -> Output,
+    {
+        let mut result = Collection::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                result.set(key.clone(), mapper(value, key));
+            }
+        }
+        result
+    }
+
+    pub fn clone(&self) -> Collection<Key, Value>
+    where
+        Key: Clone,
+        Value: Clone,
+    {
+        let mut result = Collection::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                result.set(key.clone(), value.clone());
+            }
+        }
+        result
+    }
+
+    pub fn equals(&self, other: &Collection<Key, Value>) -> bool
+    where
+        Value: PartialEq,
+    {
+        if self.size() != other.size() {
+            return false;
+        }
+        for key in self.order.as_slice() {
+            match (self.values.get(key), other.values.get(key)) {
+                (Some(value), Some(other_value)) if value == other_value => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    pub fn partition<F>(&self, mut predicate: F) -> (Collection<Key, Value>, Collection<Key, Value>)
+    where
+        Key: Clone,
+        Value: Clone,
+        F: FnMut(&Value, &Key) -> bool,
+    {
+        let mut matching = Collection::new();
+        let mut non_matching = Collection::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                if predicate(value, key) {
+                    matching.set(key.clone(), value.clone());
+                } else {
+                    non_matching.set(key.clone(), value.clone());
+                }
+            }
+        }
+        (matching, non_matching)
+    }
+
+    /// Maps each entry to a vector and flattens those vectors in insertion order.
+    pub fn flat_map<Output, F>(&self, mut mapper: F) -> Vec<Output>
+    where
+        F: FnMut(&Value, &Key) -> Vec<Output>,
+    {
+        let mut result = Vec::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                for mapped_value in mapper(value, key) {
+                    result.push(mapped_value);
+                }
+            }
+        }
+        result
+    }
+
+    pub fn first_keys_n(&self, amount: isize) -> Vec<&Key> {
+        let count = bounded_count(amount, self.order.len());
+        let start = if amount < 0 { self.order.len() - count } else { 0 };
+        let mut result = Vec::new();
+        for index in start..start + count {
+            result.push(&self.order[index]);
+        }
+        result
+    }
+
+    pub fn last_keys_n(&self, amount: isize) -> Vec<&Key> {
+        let count = bounded_count(amount, self.order.len());
+        let start = if amount < 0 { 0 } else { self.order.len() - count };
+        let mut result = Vec::new();
+        for index in start..start + count {
+            result.push(&self.order[index]);
+        }
+        result
+    }
+
+    /// Uses OS entropy; callers must account for this unconfined effect.
+    #[unconfined]
+    fn random_indices(&self, amount: usize) -> Vec<usize> {
+        let mut hasher = RandomState::new().build_hasher();
+        for key in self.order.as_slice() {
+            key.hash(&mut hasher);
+        }
+        let mut state = hasher.finish();
+        if state == 0 {
+            state = 0x9e3779b97f4a7c15;
+        }
+
+        let count = if amount < self.order.len() { amount } else { self.order.len() };
+        let mut available = Vec::new();
+        for index in 0..self.order.len() {
+            available.push(index);
+        }
+        let mut result = Vec::new();
+        for _ in 0..count {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let selected = (state as usize) % available.len();
+            result.push(available.remove(selected));
+        }
+        result
+    }
+
+    /// Returns one value selected with OS entropy.
+    #[unconfined]
+    pub fn random(&self) -> Option<&Value> {
+        let indices = self.random_indices(1);
+        match indices.first() {
+            Some(index) => self.values.get(&self.order[*index]),
+            None => None,
+        }
+    }
+
+    /// Returns up to `amount` unique values selected with OS entropy.
+    #[unconfined]
+    pub fn random_n(&self, amount: usize) -> Vec<&Value> {
+        let indices = self.random_indices(amount);
+        let mut result = Vec::new();
+        for index in indices.as_slice() {
+            let key = &self.order[*index];
+            if let Some(value) = self.values.get(key) {
+                result.push(value);
+            }
+        }
+        result
+    }
+
+    /// Returns one key selected with OS entropy.
+    #[unconfined]
+    pub fn random_key(&self) -> Option<&Key> {
+        let indices = self.random_indices(1);
+        match indices.first() {
+            Some(index) => self.order.get(*index),
+            None => None,
+        }
+    }
+
+    /// Returns up to `amount` unique keys selected with OS entropy.
+    #[unconfined]
+    pub fn random_keys(&self, amount: usize) -> Vec<&Key> {
+        let indices = self.random_indices(amount);
+        let mut result = Vec::new();
+        for index in indices.as_slice() {
+            result.push(&self.order[*index]);
+        }
+        result
+    }
+
+    pub fn sort(&mut self)
+    where
+        Value: Ord,
+    {
+        self.sort_by(|first, second, _, _| first.cmp(second));
+    }
+
+    pub fn to_sorted(&self) -> Collection<Key, Value>
+    where
+        Value: Clone + Ord,
+    {
+        self.to_sorted_by(|first, second, _, _| first.cmp(second))
+    }
+
+    pub fn to_entries(&self) -> Vec<(Key, Value)>
+    where
+        Key: Clone,
+        Value: Clone,
+    {
+        let mut result = Vec::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                result.push((key.clone(), value.clone()));
+            }
+        }
+        result
+    }
+
+    pub fn to_json(&self) -> Vec<(Key, Value)>
+    where
+        Key: Clone,
+        Value: Clone,
+    {
+        self.to_entries()
+    }
+
+    pub fn first_key(&self) -> Option<&Key> {
+        self.order.first()
+    }
+
+    pub fn last_key(&self) -> Option<&Key> {
+        self.order.last()
+    }
+
+    pub fn at(&self, index: isize) -> Option<&Value> {
+        self.value_at(index)
+    }
+
+    pub fn find_last<F>(&self, mut predicate: F) -> Option<&Value>
+    where
+        F: FnMut(&Value, &Key) -> bool,
+    {
+        let mut index = self.order.len();
+        while index > 0 {
+            index -= 1;
+            let key = &self.order[index];
+            if let Some(value) = self.values.get(key) {
+                if predicate(value, key) {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_last_key<F>(&self, mut predicate: F) -> Option<&Key>
+    where
+        F: FnMut(&Value, &Key) -> bool,
+    {
+        let mut index = self.order.len();
+        while index > 0 {
+            index -= 1;
+            let key = &self.order[index];
+            if let Some(value) = self.values.get(key) {
+                if predicate(value, key) {
+                    return Some(key);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn each<F>(&self, mut action: F) -> &Collection<Key, Value>
+    where
+        F: FnMut(&Value, &Key),
+    {
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                action(value, key);
+            }
+        }
+        self
+    }
+
+    pub fn tap<F>(&self, action: F) -> &Collection<Key, Value>
+    where
+        F: FnOnce(&Collection<Key, Value>),
+    {
+        action(self);
+        self
+    }
+
+    pub fn reduce<Accumulator, F>(&self, mut accumulator: Accumulator, mut reducer: F) -> Accumulator
+    where
+        F: FnMut(Accumulator, &Value, &Key) -> Accumulator,
+    {
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                accumulator = reducer(accumulator, value, key);
+            }
+        }
+        accumulator
+    }
+
+    pub fn reduce_right<Accumulator, F>(
+        &self,
+        mut accumulator: Accumulator,
+        mut reducer: F,
+    ) -> Accumulator
+    where
+        F: FnMut(Accumulator, &Value, &Key) -> Accumulator,
+    {
+        let mut index = self.order.len();
+        while index > 0 {
+            index -= 1;
+            let key = &self.order[index];
+            if let Some(value) = self.values.get(key) {
+                accumulator = reducer(accumulator, value, key);
+            }
+        }
+        accumulator
+    }
+
+    pub fn concat(&self, other: &Collection<Key, Value>) -> Collection<Key, Value>
+    where
+        Value: Clone,
+    {
+        self.concat_many(&[other])
+    }
+
+    /// Concatenates multiple collections in order; later values replace earlier ones.
+    pub fn concat_many(&self, others: &[&Collection<Key, Value>]) -> Collection<Key, Value>
+    where
+        Value: Clone,
+    {
+        let mut result = self.clone();
+        for other in others {
+            for key in other.order.as_slice() {
+                if let Some(value) = other.values.get(key) {
+                    result.set(key.clone(), value.clone());
+                }
+            }
+        }
+        result
+    }
+
+    pub fn intersection(&self, other: &Collection<Key, Value>) -> Collection<Key, Value>
+    where
+        Value: Clone,
+    {
+        let mut result = Collection::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                if other.has(key) {
+                    result.set(key.clone(), value.clone());
+                }
+            }
+        }
+        result
+    }
+
+    pub fn union(&self, other: &Collection<Key, Value>) -> Collection<Key, Value>
+    where
+        Value: Clone,
+    {
+        let mut result = self.clone();
+        for key in other.order.as_slice() {
+            if !result.has(key) {
+                if let Some(value) = other.values.get(key) {
+                    result.set(key.clone(), value.clone());
+                }
+            }
+        }
+        result
+    }
+
+    pub fn difference(&self, other: &Collection<Key, Value>) -> Collection<Key, Value>
+    where
+        Value: Clone,
+    {
+        let mut result = Collection::new();
+        for key in self.order.as_slice() {
+            if !other.has(key) {
+                if let Some(value) = self.values.get(key) {
+                    result.set(key.clone(), value.clone());
+                }
+            }
+        }
+        result
+    }
+
+    pub fn symmetric_difference(&self, other: &Collection<Key, Value>) -> Collection<Key, Value>
+    where
+        Value: Clone,
+    {
+        let mut result = self.difference(other);
+        let other_only = other.difference(self);
+        for key in other_only.order.as_slice() {
+            if let Some(value) = other_only.values.get(key) {
+                result.set(key.clone(), value.clone());
+            }
+        }
+        result
+    }
+
+    pub fn merge<F1, F2, F3>(
+        &self,
+        other: &Collection<Key, Value>,
+        mut when_in_self: F1,
+        mut when_in_other: F2,
+        mut when_in_both: F3,
+    ) -> Collection<Key, Value>
+    where
+        F1: FnMut(&Value, &Key) -> Option<Value>,
+        F2: FnMut(&Value, &Key) -> Option<Value>,
+        F3: FnMut(&Value, &Value, &Key) -> Option<Value>,
+    {
+        let mut result = Collection::new();
+        for key in self.order.as_slice() {
+            if let Some(value) = self.values.get(key) {
+                let merged = match other.values.get(key) {
+                    Some(other_value) => when_in_both(value, other_value, key),
+                    None => when_in_self(value, key),
+                };
+                if let Some(merged) = merged {
+                    result.set(key.clone(), merged);
+                }
+            }
+        }
+        for key in other.order.as_slice() {
+            if !self.has(key) {
+                if let Some(value) = other.values.get(key) {
+                    if let Some(merged) = when_in_other(value, key) {
+                        result.set(key.clone(), merged);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    pub fn sort_by<F>(&mut self, mut compare: F)
+    where
+        F: FnMut(&Value, &Value, &Key, &Key) -> Ordering,
+    {
+        let mut order = self.order.clone();
+        order.sort_by(|first_key, second_key| {
+            let first_value = self.values.get(first_key).unwrap();
+            let second_value = self.values.get(second_key).unwrap();
+            compare(first_value, second_value, first_key, second_key)
+        });
+        self.order = order;
+    }
+
+    pub fn to_sorted_by<F>(&self, compare: F) -> Collection<Key, Value>
+    where
+        Value: Clone,
+        F: FnMut(&Value, &Value, &Key, &Key) -> Ordering,
+    {
+        let mut result = self.clone();
+        result.sort_by(compare);
+        result
+    }
+
+    pub fn to_reversed(&self) -> Collection<Key, Value>
+    where
+        Value: Clone,
+    {
+        let mut result = self.clone();
+        result.reverse();
+        result
+    }
+
+    /// Combines duplicate keys in input order and preserves the first-seen key order.
+    pub fn combine_entries<F>(entries: &[(Key, Value)], mut combine: F) -> Collection<Key, Value>
+    where
+        Value: Clone,
+        F: FnMut(&Value, &Value, &Key) -> Value,
+    {
+        let mut result = Collection::new();
+        for (key, value) in entries {
+            if let Some(existing) = result.values.get(key) {
+                let combined = combine(existing, value, key);
+                result.set(key.clone(), combined);
+            } else {
+                result.set(key.clone(), value.clone());
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Collection;
+    use std::string::{String, ToString};
+
+    fn collection() -> Collection<String, i32> {
+        let mut result = Collection::new();
+        result.set("alpha".to_string(), 1);
+        result.set("beta".to_string(), 2);
+        result.set("gamma".to_string(), 3);
+        result
+    }
+
+    #[test]
+    fn preserves_insertion_order_when_replacing_and_deleting() {
+        let mut values = collection();
+        assert_eq!(values.set("beta".to_string(), 20), Some(2));
+        assert_eq!(values.keys().len(), 3);
+        assert_eq!(values.keys()[0].as_str(), "alpha");
+        assert_eq!(values.keys()[1].as_str(), "beta");
+        assert_eq!(values.keys()[2].as_str(), "gamma");
+        assert_eq!(values.delete(&"alpha".to_string()), Some(1));
+        assert_eq!(values.keys().len(), 2);
+        assert_eq!(values.keys()[0].as_str(), "beta");
+        assert_eq!(values.keys()[1].as_str(), "gamma");
+        assert_eq!(values.size(), 2);
+        assert!(values.delete(&"missing".to_string()).is_none());
+    }
+
+    #[test]
+    fn provides_ordered_access_and_negative_indices() {
+        let values = collection();
+        assert_eq!(values.first(), Some(&1));
+        assert_eq!(values.last(), Some(&3));
+        assert_eq!(values.key_at(1).unwrap().as_str(), "beta");
+        assert_eq!(values.key_at(-1).unwrap().as_str(), "gamma");
+        assert!(values.key_at(-4).is_none());
+        assert_eq!(values.value_at(-2), Some(&2));
+        assert_eq!(values.first_n(2).as_slice(), [&1, &2]);
+        assert_eq!(values.last_n(2).as_slice(), [&2, &3]);
+        assert_eq!(values.first_n(-2).as_slice(), [&2, &3]);
+        assert_eq!(values.last_n(-2).as_slice(), [&1, &2]);
+        assert_eq!(values.first_n(isize::MIN).as_slice(), [&1, &2, &3]);
+        assert_eq!(values.first_keys_n(-2)[0].as_str(), "beta");
+        assert_eq!(values.last_keys_n(-2)[1].as_str(), "beta");
+    }
+
+    #[test]
+    fn ensure_calls_generator_only_for_missing_keys() {
+        let mut values = collection();
+        let existing = values.ensure("beta".to_string(), |_, _| 99);
+        assert_eq!(*existing, 2);
+        let inserted = values.ensure("delta".to_string(), |key, current| {
+            assert!(!current.has(key));
+            4
+        });
+        assert_eq!(*inserted, 4);
+        assert_eq!(values.size(), 4);
+    }
+
+    #[test]
+    fn query_transform_and_sweep_operations_preserve_order() {
+        let mut values = collection();
+        assert!(values.has_all(&["alpha".to_string(), "gamma".to_string()]));
+        assert!(!values.has_all(&["alpha".to_string(), "missing".to_string()]));
+        assert!(values.has_any(&["missing".to_string(), "beta".to_string()]));
+        assert_eq!(values.find(|value, key| *value == 2 && key.as_str() == "beta"), Some(&2));
+        assert_eq!(values.find_key(|value, _| *value == 2).unwrap().as_str(), "beta");
+        assert!(values.some(|value, _| *value == 2));
+        assert!(values.every(|value, _| *value > 0));
+        assert_eq!(values.map(|value, _| *value * 2), [2, 4, 6]);
+        let filtered = values.filter(|value, _| *value > 1);
+        assert_eq!(filtered.keys().len(), 2);
+        assert_eq!(filtered.keys()[0].as_str(), "beta");
+        assert_eq!(filtered.keys()[1].as_str(), "gamma");
+        let mapped = values.map_values(|value, _| value.to_string());
+        assert_eq!(mapped.get(&"gamma".to_string()).unwrap().as_str(), "3");
+        let mut visited = Vec::new();
+        let chained = values.each(|value, key| {
+            visited.push(if key.as_str() == "beta" { *value + 10 } else { *value });
+        });
+        assert_eq!(visited.as_slice(), [1, 12, 3]);
+        assert_eq!(chained.size(), 3);
+        assert_eq!(values.tap(|current| assert_eq!(current.size(), 3)).size(), 3);
+        assert_eq!(values.sweep(|value, _| *value % 2 == 1), 2);
+        assert_eq!(values.keys().len(), 1);
+        assert_eq!(values.keys()[0].as_str(), "beta");
+    }
+
+    #[test]
+    fn reverse_and_clear_keep_internal_stores_consistent() {
+        let mut values = collection();
+        values.reverse();
+        assert_eq!(values.keys().len(), 3);
+        assert_eq!(values.keys()[0].as_str(), "gamma");
+        assert_eq!(values.keys()[1].as_str(), "beta");
+        assert_eq!(values.keys()[2].as_str(), "alpha");
+        assert_eq!(values.values().as_slice(), [&3, &2, &1]);
+        values.clear();
+        assert!(values.is_empty());
+        assert!(values.keys().is_empty());
+        assert!(values.values().is_empty());
+    }
+
+    #[test]
+    fn set_operations_merge_and_cloning_preserve_map_semantics() {
+        let values = collection();
+        let mut other = Collection::new();
+        other.set("beta".to_string(), 20);
+        other.set("delta".to_string(), 4);
+
+        let intersection = values.intersection(&other);
+        assert_eq!(intersection.size(), 1);
+        assert_eq!(intersection.get(&"beta".to_string()), Some(&2));
+        let difference = values.difference(&other);
+        assert_eq!(difference.size(), 2);
+        assert_eq!(difference.first_key().unwrap().as_str(), "alpha");
+        let union = values.union(&other);
+        assert_eq!(union.get(&"beta".to_string()), Some(&2));
+        assert_eq!(union.get(&"delta".to_string()), Some(&4));
+        let concatenated = values.concat(&other);
+        assert_eq!(concatenated.get(&"beta".to_string()), Some(&20));
+        assert_eq!(concatenated.first_key().unwrap().as_str(), "alpha");
+        let mut third = Collection::new();
+        third.set("beta".to_string(), 200);
+        third.set("epsilon".to_string(), 5);
+        let concatenated_many = values.concat_many(&[&other, &third]);
+        assert_eq!(concatenated_many.get(&"beta".to_string()), Some(&200));
+        assert_eq!(concatenated_many.last_key().unwrap().as_str(), "epsilon");
+        let symmetric = values.symmetric_difference(&other);
+        assert_eq!(symmetric.size(), 3);
+        assert_eq!(symmetric.last_key().unwrap().as_str(), "delta");
+        assert!(values.equals(&values.to_reversed()));
+
+        let merged = values.merge(
+            &other,
+            |value, _| Some(*value),
+            |value, _| Some(*value),
+            |left, right, _| Some(*left + *right),
+        );
+        assert_eq!(merged.get(&"beta".to_string()), Some(&22));
+        assert_eq!(merged.get(&"delta".to_string()), Some(&4));
+    }
+
+    #[test]
+    fn reductions_search_sort_and_combine_entries_follow_order() {
+        let values = collection();
+        assert_eq!(values.reduce(0, |total, value, _| total + *value), 6);
+        assert_eq!(values.reduce_right(0, |total, value, _| total * 10 + *value), 321);
+        assert_eq!(values.find_last(|value, _| *value < 3), Some(&2));
+        assert_eq!(values.find_last_key(|value, _| *value == 1).unwrap().as_str(), "alpha");
+
+        let mut reversed = values.to_reversed();
+        reversed.sort();
+        assert_eq!(reversed.first(), Some(&1));
+        reversed.reverse();
+        reversed.sort_by(|left, right, _, _| left.cmp(right));
+        assert_eq!(reversed.first(), Some(&1));
+        let sorted = values.to_sorted_by(|left, right, _, _| right.cmp(left));
+        assert_eq!(sorted.first(), Some(&3));
+        assert_eq!(values.first(), Some(&1));
+        assert_eq!(values.to_json().as_slice(), [("alpha".to_string(), 1), ("beta".to_string(), 2), ("gamma".to_string(), 3)]);
+
+        let entries = [
+            ("x".to_string(), 1),
+            ("y".to_string(), 2),
+            ("x".to_string(), 3),
+        ];
+        let combined = Collection::combine_entries(&entries, |first, second, _| first + second);
+        assert_eq!(combined.get(&"x".to_string()), Some(&4));
+        assert_eq!(combined.keys().len(), 2);
+    }
+
+    #[test]
+    fn partition_flat_map_and_key_slices_preserve_insertion_order() {
+        let values = collection();
+        let (matching, non_matching) = values.partition(|value, _| *value % 2 == 1);
+        assert_eq!(matching.keys()[0].as_str(), "alpha");
+        assert_eq!(matching.keys()[1].as_str(), "gamma");
+        assert_eq!(non_matching.keys()[0].as_str(), "beta");
+
+        let flattened = values.flat_map(|value, _| {
+            let mut mapped = Vec::new();
+            mapped.push(*value);
+            mapped.push(*value * 10);
+            mapped
+        });
+        assert_eq!(flattened.as_slice(), [1, 10, 2, 20, 3, 30]);
+        assert_eq!(values.first_keys_n(2)[1].as_str(), "beta");
+        assert_eq!(values.last_keys_n(2)[0].as_str(), "beta");
+    }
+
+    #[test]
+    #[unconfined]
+    fn random_selection_handles_empty_and_caps_amount_without_replacement() {
+        let empty: Collection<String, i32> = Collection::new();
+        assert!(empty.random().is_none());
+        assert!(empty.random_key().is_none());
+        assert!(empty.random_n(2).is_empty());
+        assert!(empty.random_keys(2).is_empty());
+
+        let values = collection();
+        assert!(values.random().is_some());
+        let key = values.random_key().unwrap();
+        assert!(values.has(key));
+
+        let selected_values = values.random_n(10);
+        assert_eq!(selected_values.len(), values.size());
+        assert_ne!(selected_values[0], selected_values[1]);
+        assert_ne!(selected_values[0], selected_values[2]);
+        assert_ne!(selected_values[1], selected_values[2]);
+
+        let selected_keys = values.random_keys(2);
+        assert_eq!(selected_keys.len(), 2);
+        assert_ne!(selected_keys[0], selected_keys[1]);
+        assert!(values.has(selected_keys[0]));
+        assert!(values.has(selected_keys[1]));
+    }
+}
