@@ -8,9 +8,9 @@
   <p><b>A Discord library for <a href="https://github.com/anthropics/rattle">Rattle</a>, inspired by <a href="https://github.com/discordjs/discord.js">discord.js</a>.</b></p>
   <p>
     <img src="https://img.shields.io/badge/status-early%20development-F32C18" alt="Status: early development">
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/J3lk5d0x3l/discord.rt" alt="License"></a>
-    <a href="https://github.com/J3lk5d0x3l/discord.rt/commits/main"><img src="https://img.shields.io/github/last-commit/J3lk5d0x3l/discord.rt" alt="Last commit"></a>
-    <a href="https://github.com/J3lk5d0x3l/discord.rt/stargazers"><img src="https://img.shields.io/github/stars/J3lk5d0x3l/discord.rt" alt="Stars"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/J3lk5d0x3l/discord%2Ert.svg" alt="License"></a>
+    <a href="https://github.com/J3lk5d0x3l/discord.rt/commits/main"><img src="https://img.shields.io/github/last-commit/J3lk5d0x3l/discord%2Ert.svg" alt="Last commit"></a>
+    <a href="https://github.com/J3lk5d0x3l/discord.rt/stargazers"><img src="https://img.shields.io/github/stars/J3lk5d0x3l/discord%2Ert.svg" alt="Stars"></a>
     <a href="https://github.com/sponsors/J3lk5d0x3l"><img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
   </p>
 </div>
