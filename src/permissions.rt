@@ -1,0 +1,165 @@
+//! Guild and channel permissions.
+
+use super::bitfield::Bitfield;
+
+/// What a member or role may do, as Discord lists it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Permissions(Bitfield);
+
+impl Permissions {
+    pub const CREATE_INSTANT_INVITE: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 0));
+    pub const KICK_MEMBERS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 1));
+    pub const BAN_MEMBERS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 2));
+    pub const ADMINISTRATOR: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 3));
+    pub const MANAGE_CHANNELS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 4));
+    pub const MANAGE_GUILD: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 5));
+    pub const ADD_REACTIONS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 6));
+    pub const VIEW_AUDIT_LOG: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 7));
+    pub const PRIORITY_SPEAKER: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 8));
+    pub const STREAM: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 9));
+    pub const VIEW_CHANNEL: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 10));
+    pub const SEND_MESSAGES: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 11));
+    pub const SEND_TTS_MESSAGES: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 12));
+    pub const MANAGE_MESSAGES: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 13));
+    pub const EMBED_LINKS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 14));
+    pub const ATTACH_FILES: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 15));
+    pub const READ_MESSAGE_HISTORY: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 16));
+    pub const MENTION_EVERYONE: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 17));
+    pub const USE_EXTERNAL_EMOJIS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 18));
+    pub const VIEW_GUILD_INSIGHTS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 19));
+    pub const CONNECT: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 20));
+    pub const SPEAK: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 21));
+    pub const MUTE_MEMBERS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 22));
+    pub const DEAFEN_MEMBERS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 23));
+    pub const MOVE_MEMBERS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 24));
+    pub const USE_VAD: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 25));
+    pub const CHANGE_NICKNAME: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 26));
+    pub const MANAGE_NICKNAMES: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 27));
+    pub const MANAGE_ROLES: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 28));
+    pub const MANAGE_WEBHOOKS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 29));
+    pub const MANAGE_GUILD_EXPRESSIONS: Permissions =
+        Permissions(Bitfield::from_bits_truncate(1 << 30));
+    pub const USE_APPLICATION_COMMANDS: Permissions =
+        Permissions(Bitfield::from_bits_truncate(1 << 31));
+    pub const REQUEST_TO_SPEAK: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 32));
+    pub const MANAGE_EVENTS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 33));
+    pub const MANAGE_THREADS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 34));
+    pub const CREATE_PUBLIC_THREADS: Permissions =
+        Permissions(Bitfield::from_bits_truncate(1 << 35));
+    pub const CREATE_PRIVATE_THREADS: Permissions =
+        Permissions(Bitfield::from_bits_truncate(1 << 36));
+    pub const USE_EXTERNAL_STICKERS: Permissions =
+        Permissions(Bitfield::from_bits_truncate(1 << 37));
+    pub const SEND_MESSAGES_IN_THREADS: Permissions =
+        Permissions(Bitfield::from_bits_truncate(1 << 38));
+    pub const USE_EMBEDDED_ACTIVITIES: Permissions =
+        Permissions(Bitfield::from_bits_truncate(1 << 39));
+    pub const MODERATE_MEMBERS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 40));
+    pub const VIEW_CREATOR_MONETIZATION_ANALYTICS: Permissions =
+        Permissions(Bitfield::from_bits_truncate(1 << 41));
+    pub const USE_SOUNDBOARD: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 42));
+    pub const CREATE_GUILD_EXPRESSIONS: Permissions =
+        Permissions(Bitfield::from_bits_truncate(1 << 43));
+    pub const CREATE_EVENTS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 44));
+    pub const USE_EXTERNAL_SOUNDS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 45));
+    pub const SEND_VOICE_MESSAGES: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 46));
+    pub const SET_VOICE_CHANNEL_STATUS: Permissions =
+        Permissions(Bitfield::from_bits_truncate(1 << 48));
+    pub const SEND_POLLS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 49));
+    pub const USE_EXTERNAL_APPS: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 50));
+    pub const PIN_MESSAGES: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 51));
+    pub const BYPASS_SLOWMODE: Permissions = Permissions(Bitfield::from_bits_truncate(1 << 52));
+
+    /// No permissions.
+    pub const NONE: Permissions = Permissions(Bitfield::empty());
+
+    /// Every permission that Discord defines.
+    pub const ALL: Permissions = Permissions(Bitfield::from_bits_truncate(
+        0x001F_7FFF_FFFF_FFFF,
+    ));
+
+    /// The raw bits.
+    pub const fn bits(self) -> u64 {
+        self.0.bits()
+    }
+
+    /// The permissions in `bits`, including unknown ones.
+    pub const fn from_bits_truncate(bits: u64) -> Permissions {
+        Permissions(Bitfield::from_bits_truncate(bits))
+    }
+
+    /// Whether every permission in `other` is granted.
+    pub const fn contains(self, other: Permissions) -> bool {
+        self.0.contains(other.0)
+    }
+
+    /// Whether the member may do `other`, since an administrator may do anything.
+    pub const fn has(self, other: Permissions) -> bool {
+        self.contains(Permissions::ADMINISTRATOR) || self.contains(other)
+    }
+
+    /// Both sets' permissions.
+    pub const fn union(self, other: Permissions) -> Permissions {
+        Permissions(self.0.union(other.0))
+    }
+
+    /// Only the permissions that both have.
+    pub const fn intersection(self, other: Permissions) -> Permissions {
+        Permissions(self.0.intersection(other.0))
+    }
+
+    /// This set without `other`'s permissions.
+    pub const fn difference(self, other: Permissions) -> Permissions {
+        Permissions(self.0.difference(other.0))
+    }
+
+    /// Whether any permission in `other` is granted.
+    pub const fn intersects(self, other: Permissions) -> bool {
+        self.0.intersects(other.0)
+    }
+
+    /// Whether nothing is granted.
+    pub const fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::ops::BitOr for Permissions {
+    type Output = Permissions;
+
+    fn bitor(self, other: Permissions) -> Permissions {
+        self.union(other)
+    }
+}
+
+impl std::ops::BitAnd for Permissions {
+    type Output = Permissions;
+
+    fn bitand(self, other: Permissions) -> Permissions {
+        self.intersection(other)
+    }
+}
+
+impl std::ops::BitOrAssign for Permissions {
+    fn bitor_assign(&mut self, other: Permissions) {
+        self.0.insert(other.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Permissions;
+
+    #[test]
+    fn administrator_has_everything() {
+        let admin = Permissions::ADMINISTRATOR;
+        assert!(admin.has(Permissions::BAN_MEMBERS));
+        assert!(!Permissions::SEND_MESSAGES.has(Permissions::BAN_MEMBERS));
+    }
+
+    #[test]
+    fn bits_round_trip() {
+        let permissions = Permissions::SEND_MESSAGES | Permissions::VIEW_CHANNEL;
+        assert_eq!(Permissions::from_bits_truncate(permissions.bits()), permissions);
+    }
+}

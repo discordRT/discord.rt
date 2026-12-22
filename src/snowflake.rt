@@ -1,0 +1,89 @@
+//! Snowflakes: the 64-bit identifiers that Discord gives every object.
+
+use std::fmt;
+
+/// Milliseconds from the Unix epoch to Discord's epoch, 2015-01-01.
+pub const EPOCH: u64 = 1_420_070_400_000;
+
+const TIMESTAMP_SHIFT: u64 = 22;
+const WORKER_SHIFT: u64 = 17;
+const PROCESS_SHIFT: u64 = 12;
+
+/// A Discord snowflake.
+///
+/// It holds a timestamp, a worker id, a process id and a counter, which is
+/// what makes each one unique.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Snowflake(u64);
+
+impl Snowflake {
+    /// The snowflake with this value.
+    pub const fn new(value: u64) -> Snowflake {
+        Snowflake(value)
+    }
+
+    /// The raw number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// When the object was made, in milliseconds since the Unix epoch.
+    pub fn timestamp(self) -> u64 {
+        (self.0 >> TIMESTAMP_SHIFT) + EPOCH
+    }
+
+    /// Which Discord worker made it.
+    pub const fn worker_id(self) -> u8 {
+        ((self.0 >> WORKER_SHIFT) & 0x1F) as u8
+    }
+
+    /// Which process on that worker made it.
+    pub const fn process_id(self) -> u8 {
+        ((self.0 >> PROCESS_SHIFT) & 0x1F) as u8
+    }
+
+    /// The counter that tells apart snowflakes from the same millisecond.
+    pub const fn increment(self) -> u16 {
+        (self.0 & 0xFFF) as u16
+    }
+}
+
+impl From<u64> for Snowflake {
+    fn from(value: u64) -> Snowflake {
+        Snowflake(value)
+    }
+}
+
+impl From<Snowflake> for u64 {
+    fn from(snowflake: Snowflake) -> u64 {
+        snowflake.0
+    }
+}
+
+impl fmt::Display for Snowflake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EPOCH, Snowflake};
+
+    #[test]
+    fn parts_come_back_out() {
+        let value = (1_234_567_890u64 << 22) | (3u64 << 17) | (7u64 << 12) | 42;
+        let id = Snowflake::new(value);
+        assert_eq!(id.timestamp(), 1_234_567_890 + EPOCH);
+        assert_eq!(id.worker_id(), 3);
+        assert_eq!(id.process_id(), 7);
+        assert_eq!(id.increment(), 42);
+        assert_eq!(id.get(), value);
+    }
+
+    #[test]
+    fn converts_to_and_from_u64() {
+        let id = Snowflake::from(123456789012345678u64);
+        assert_eq!(u64::from(id), 123456789012345678u64);
+    }
+}

@@ -4,7 +4,7 @@ A Discord library for [Rattle](https://github.com/anthropics/rattle), modeled af
 
 ## Status
 
-Bootstrapping. This repository starts with the Bazel/Rattle module skeleton; crates are added as they are built.
+Early. The first primitives are in `src/`: `Snowflake`, `Bitfield`, `Intents`, `Permissions` and `Color`. The client, REST and gateway crates come next.
 
 ## Design
 

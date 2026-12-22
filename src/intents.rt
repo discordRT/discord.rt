@@ -1,0 +1,152 @@
+//! Gateway intents: which events the client asks Discord to send.
+
+use super::bitfield::Bitfield;
+
+/// The events that a gateway connection subscribes to.
+///
+/// Three of them are privileged: `GUILD_MEMBERS`, `GUILD_PRESENCES` and
+/// `MESSAGE_CONTENT`. They need to be enabled for the app in the Discord
+/// developer portal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Intents(Bitfield);
+
+impl Intents {
+    pub const GUILDS: Intents = Intents(Bitfield::from_bits_truncate(1 << 0));
+    pub const GUILD_MEMBERS: Intents = Intents(Bitfield::from_bits_truncate(1 << 1));
+    pub const GUILD_MODERATION: Intents = Intents(Bitfield::from_bits_truncate(1 << 2));
+    pub const GUILD_EMOJIS_AND_STICKERS: Intents = Intents(Bitfield::from_bits_truncate(1 << 3));
+    pub const GUILD_INTEGRATIONS: Intents = Intents(Bitfield::from_bits_truncate(1 << 4));
+    pub const GUILD_WEBHOOKS: Intents = Intents(Bitfield::from_bits_truncate(1 << 5));
+    pub const GUILD_INVITES: Intents = Intents(Bitfield::from_bits_truncate(1 << 6));
+    pub const GUILD_VOICE_STATES: Intents = Intents(Bitfield::from_bits_truncate(1 << 7));
+    pub const GUILD_PRESENCES: Intents = Intents(Bitfield::from_bits_truncate(1 << 8));
+    pub const GUILD_MESSAGES: Intents = Intents(Bitfield::from_bits_truncate(1 << 9));
+    pub const GUILD_MESSAGE_REACTIONS: Intents = Intents(Bitfield::from_bits_truncate(1 << 10));
+    pub const GUILD_MESSAGE_TYPING: Intents = Intents(Bitfield::from_bits_truncate(1 << 11));
+    pub const DIRECT_MESSAGES: Intents = Intents(Bitfield::from_bits_truncate(1 << 12));
+    pub const DIRECT_MESSAGE_REACTIONS: Intents = Intents(Bitfield::from_bits_truncate(1 << 13));
+    pub const DIRECT_MESSAGE_TYPING: Intents = Intents(Bitfield::from_bits_truncate(1 << 14));
+    pub const MESSAGE_CONTENT: Intents = Intents(Bitfield::from_bits_truncate(1 << 15));
+    pub const GUILD_SCHEDULED_EVENTS: Intents = Intents(Bitfield::from_bits_truncate(1 << 16));
+    pub const GUILD_AUTO_MODERATION_CONFIGURATION: Intents =
+        Intents(Bitfield::from_bits_truncate(1 << 20));
+    pub const GUILD_AUTO_MODERATION_EXECUTION: Intents =
+        Intents(Bitfield::from_bits_truncate(1 << 21));
+    pub const GUILD_MESSAGE_POLLS: Intents = Intents(Bitfield::from_bits_truncate(1 << 24));
+    pub const DIRECT_MESSAGE_POLLS: Intents = Intents(Bitfield::from_bits_truncate(1 << 25));
+
+    /// The intents that need no permission from the developer portal.
+    pub const NON_PRIVILEGED: Intents = Intents::GUILDS
+        .union(Intents::GUILD_MODERATION)
+        .union(Intents::GUILD_EMOJIS_AND_STICKERS)
+        .union(Intents::GUILD_INTEGRATIONS)
+        .union(Intents::GUILD_WEBHOOKS)
+        .union(Intents::GUILD_INVITES)
+        .union(Intents::GUILD_VOICE_STATES)
+        .union(Intents::GUILD_MESSAGES)
+        .union(Intents::GUILD_MESSAGE_REACTIONS)
+        .union(Intents::GUILD_MESSAGE_TYPING)
+        .union(Intents::DIRECT_MESSAGES)
+        .union(Intents::DIRECT_MESSAGE_REACTIONS)
+        .union(Intents::DIRECT_MESSAGE_TYPING)
+        .union(Intents::GUILD_SCHEDULED_EVENTS)
+        .union(Intents::GUILD_AUTO_MODERATION_CONFIGURATION)
+        .union(Intents::GUILD_AUTO_MODERATION_EXECUTION)
+        .union(Intents::GUILD_MESSAGE_POLLS)
+        .union(Intents::DIRECT_MESSAGE_POLLS);
+
+    /// The three that the developer portal has to enable.
+    pub const PRIVILEGED: Intents = Intents::GUILD_MEMBERS
+        .union(Intents::GUILD_PRESENCES)
+        .union(Intents::MESSAGE_CONTENT);
+
+    /// Every intent.
+    pub const ALL: Intents = Intents::NON_PRIVILEGED.union(Intents::PRIVILEGED);
+
+    /// What a client asks for when it is given none, as in discord.js.
+    pub const DEFAULT: Intents = Intents::NON_PRIVILEGED;
+
+    /// No intents: the gateway sends almost nothing.
+    pub const NONE: Intents = Intents(Bitfield::empty());
+
+    /// The raw bits that Identify sends.
+    pub const fn bits(self) -> u64 {
+        self.0.bits()
+    }
+
+    /// The intents in `bits`, including unknown ones.
+    pub const fn from_bits_truncate(bits: u64) -> Intents {
+        Intents(Bitfield::from_bits_truncate(bits))
+    }
+
+    /// Whether every intent in `other` is on.
+    pub const fn contains(self, other: Intents) -> bool {
+        self.0.contains(other.0)
+    }
+
+    /// Both sets' intents.
+    pub const fn union(self, other: Intents) -> Intents {
+        Intents(self.0.union(other.0))
+    }
+
+    /// Only the intents that both have.
+    pub const fn intersection(self, other: Intents) -> Intents {
+        Intents(self.0.intersection(other.0))
+    }
+
+    /// This set without `other`'s intents.
+    pub const fn difference(self, other: Intents) -> Intents {
+        Intents(self.0.difference(other.0))
+    }
+
+    /// Whether any intent in `other` is on.
+    pub const fn intersects(self, other: Intents) -> bool {
+        self.0.intersects(other.0)
+    }
+
+    /// Whether no intent is on.
+    pub const fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::ops::BitOr for Intents {
+    type Output = Intents;
+
+    fn bitor(self, other: Intents) -> Intents {
+        self.union(other)
+    }
+}
+
+impl std::ops::BitAnd for Intents {
+    type Output = Intents;
+
+    fn bitand(self, other: Intents) -> Intents {
+        self.intersection(other)
+    }
+}
+
+impl std::ops::BitOrAssign for Intents {
+    fn bitor_assign(&mut self, other: Intents) {
+        self.0.insert(other.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Intents;
+
+    #[test]
+    fn default_leaves_out_privileged() {
+        assert!(Intents::DEFAULT.contains(Intents::GUILD_MESSAGES));
+        assert!(!Intents::DEFAULT.intersects(Intents::PRIVILEGED));
+        assert_eq!(Intents::DEFAULT.union(Intents::PRIVILEGED), Intents::ALL);
+    }
+
+    #[test]
+    fn bits_round_trip() {
+        let intents = Intents::GUILDS | Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT;
+        assert_eq!(Intents::from_bits_truncate(intents.bits()), intents);
+        assert_eq!(intents.bits(), (1 << 0) | (1 << 9) | (1 << 15));
+    }
+}

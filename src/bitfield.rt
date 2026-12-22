@@ -1,0 +1,168 @@
+//! A set of flags packed into one integer.
+
+/// A set of flags, stored as bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bitfield(u64);
+
+impl Bitfield {
+    /// No flags at all.
+    pub const fn empty() -> Bitfield {
+        Bitfield(0)
+    }
+
+    /// Every bit of `bits` set, including ones that mean nothing.
+    pub const fn from_bits_truncate(bits: u64) -> Bitfield {
+        Bitfield(bits)
+    }
+
+    /// The raw bits.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Whether every flag in `other` is set.
+    pub const fn contains(self, other: Bitfield) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether any flag in `other` is set.
+    pub const fn intersects(self, other: Bitfield) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// Whether no flag is set.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Both sets' flags.
+    pub const fn union(self, other: Bitfield) -> Bitfield {
+        Bitfield(self.0 | other.0)
+    }
+
+    /// Only the flags that both have.
+    pub const fn intersection(self, other: Bitfield) -> Bitfield {
+        Bitfield(self.0 & other.0)
+    }
+
+    /// This set without `other`'s flags.
+    pub const fn difference(self, other: Bitfield) -> Bitfield {
+        Bitfield(self.0 & !other.0)
+    }
+
+    /// This set with `other`'s flags flipped.
+    pub const fn symmetric_difference(self, other: Bitfield) -> Bitfield {
+        Bitfield(self.0 ^ other.0)
+    }
+
+    /// Adds `other`'s flags.
+    pub fn insert(&mut self, other: Bitfield) {
+        self.0 |= other.0;
+    }
+
+    /// Removes `other`'s flags.
+    pub fn remove(&mut self, other: Bitfield) {
+        self.0 &= !other.0;
+    }
+
+    /// Flips `other`'s flags.
+    pub fn toggle(&mut self, other: Bitfield) {
+        self.0 ^= other.0;
+    }
+
+    /// Keeps only `other`'s flags.
+    pub fn retain(&mut self, other: Bitfield) {
+        self.0 &= other.0;
+    }
+
+    /// Sets `other`'s flags, or clears them.
+    pub fn set(&mut self, other: Bitfield, on: bool) {
+        if on {
+            self.insert(other);
+        } else {
+            self.remove(other);
+        }
+    }
+}
+
+impl std::ops::BitOr for Bitfield {
+    type Output = Bitfield;
+
+    fn bitor(self, other: Bitfield) -> Bitfield {
+        self.union(other)
+    }
+}
+
+impl std::ops::BitAnd for Bitfield {
+    type Output = Bitfield;
+
+    fn bitand(self, other: Bitfield) -> Bitfield {
+        self.intersection(other)
+    }
+}
+
+impl std::ops::BitXor for Bitfield {
+    type Output = Bitfield;
+
+    fn bitxor(self, other: Bitfield) -> Bitfield {
+        self.symmetric_difference(other)
+    }
+}
+
+impl std::ops::Not for Bitfield {
+    type Output = Bitfield;
+
+    fn not(self) -> Bitfield {
+        Bitfield(!self.0)
+    }
+}
+
+impl std::ops::BitOrAssign for Bitfield {
+    fn bitor_assign(&mut self, other: Bitfield) {
+        self.insert(other);
+    }
+}
+
+impl std::ops::BitAndAssign for Bitfield {
+    fn bitand_assign(&mut self, other: Bitfield) {
+        self.retain(other);
+    }
+}
+
+impl std::ops::BitXorAssign for Bitfield {
+    fn bitxor_assign(&mut self, other: Bitfield) {
+        self.toggle(other);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Bitfield;
+
+    const A: Bitfield = Bitfield::from_bits_truncate(1 << 0);
+    const B: Bitfield = Bitfield::from_bits_truncate(1 << 1);
+
+    #[test]
+    fn union_contains_both() {
+        let both = A.union(B);
+        assert!(both.contains(A));
+        assert!(both.contains(B));
+        assert!(!A.contains(B));
+    }
+
+    #[test]
+    fn difference_removes_flags() {
+        let both = A | B;
+        let only_a = both.difference(B);
+        assert_eq!(only_a, A);
+    }
+
+    #[test]
+    fn insert_and_remove() {
+        let mut flags = Bitfield::empty();
+        flags.insert(A);
+        assert!(flags.contains(A));
+        flags.remove(A);
+        assert!(flags.is_empty());
+    }
+}

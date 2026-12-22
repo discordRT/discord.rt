@@ -1,0 +1,15 @@
+//! The public modules of the library.
+
+#![dialect(Rust)]
+
+pub mod bitfield;
+pub mod color;
+pub mod intents;
+pub mod permissions;
+pub mod snowflake;
+
+pub use bitfield::Bitfield;
+pub use color::Color;
+pub use intents::Intents;
+pub use permissions::Permissions;
+pub use snowflake::Snowflake;

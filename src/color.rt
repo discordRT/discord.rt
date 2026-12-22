@@ -1,0 +1,77 @@
+//! Colors, as Discord writes them in embeds, roles and components.
+
+use std::fmt;
+
+/// An RGB color, packed as `0xRRGGBB`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Color(u32);
+
+impl Color {
+    /// The color that Discord shows when none is set.
+    pub const DEFAULT: Color = Color(0x000000);
+    /// discord.js's `#Random`: a color picked at random.
+    pub const RANDOM: Color = Color(0xFFFFFF);
+    pub const WHITE: Color = Color(0xFFFFFF);
+    pub const BLACK: Color = Color(0x000000);
+    pub const BLURPLE: Color = Color(0x5865F2);
+    pub const GREEN: Color = Color(0x57F287);
+    pub const YELLOW: Color = Color(0xFEE75C);
+    pub const RED: Color = Color(0xED4245);
+    pub const FUCHSIA: Color = Color(0xEB459E);
+
+    /// A color from its red, green and blue parts.
+    pub const fn from_rgb(red: u8, green: u8, blue: u8) -> Color {
+        Color(((red as u32) << 16) | ((green as u32) << 8) | (blue as u32))
+    }
+
+    /// A color from `0xRRGGBB`, ignoring any higher bits.
+    pub const fn from_hex(hex: u32) -> Color {
+        Color(hex & 0xFFFFFF)
+    }
+
+    /// The number that an embed's `color` field takes.
+    pub const fn into_inner(self) -> u32 {
+        self.0
+    }
+
+    /// The red part.
+    pub const fn r(self) -> u8 {
+        ((self.0 >> 16) & 0xFF) as u8
+    }
+
+    /// The green part.
+    pub const fn g(self) -> u8 {
+        ((self.0 >> 8) & 0xFF) as u8
+    }
+
+    /// The blue part.
+    pub const fn b(self) -> u8 {
+        (self.0 & 0xFF) as u8
+    }
+}
+
+impl fmt::Display for Color {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:06X}", self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Color;
+
+    #[test]
+    fn rgb_and_parts_agree() {
+        let color = Color::from_rgb(0x58, 0x65, 0xF2);
+        assert_eq!(color, Color::BLURPLE);
+        assert_eq!(color.r(), 0x58);
+        assert_eq!(color.g(), 0x65);
+        assert_eq!(color.b(), 0xF2);
+        assert_eq!(color.into_inner(), 0x5865F2);
+    }
+
+    #[test]
+    fn hex_ignores_high_bits() {
+        assert_eq!(Color::from_hex(0xFF5865F2), Color::BLURPLE);
+    }
+}

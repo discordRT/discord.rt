@@ -1,3 +1,10 @@
 //! A Discord library for Rattle, modeled after discord.js.
+//!
+//! Everything that the library exports comes from [`all`], which is in the
+//! Rust dialect for now.
 
 #![targets("x86_64-linux")]
+
+mod all;
+
+pub use all::*;
