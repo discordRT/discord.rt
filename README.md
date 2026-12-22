@@ -26,7 +26,7 @@
 
 `discord.rt` aims to bring the concepts developers know from discord.js—clients, managers, structures, builders, REST, and Gateway—to Rattle. The long-term design keeps HTTP, WebSocket, and TLS concerns in the transport layer while building an ergonomic, typed Discord API on top.
 
-This is an early-stage, community-driven project. The current work is focused on core API values; the client, builders, REST layer, and Gateway are not implemented yet.
+This is an early-stage, community-driven project. The current work focuses on typed API values and payload builders. The client, REST layer, and Gateway are not implemented yet.
 
 ## Features
 
@@ -40,8 +40,10 @@ This is an early-stage, community-driven project. The current work is focused on
 | `ChannelType`, `MessageType` | Typed API values that preserve unknown numeric values for forward compatibility |
 | `ComponentType` | Message and modal component codes, including newer components, with unknown-value preservation |
 | `ButtonStyle`, `TextInputStyle` | Typed style codes for message buttons and modal text inputs |
+| `Button`, `ButtonBuilder` | Validated message buttons with per-style field rules and Discord text limits |
+| `ActionRow`, `ActionRowBuilder` | Rows containing one to five buttons; a rejected sixth button leaves the row unchanged |
 
-These types are present in source, but **a successful compiler run has not yet been confirmed**. Unit tests are included alongside the source; their status is also pending compiler verification.
+These types and builders are present in source. The incremental compiler trial passes, but **a complete build has not yet been confirmed** and the unit tests have not yet been executed. Button builders validate style-specific fields and enforce 80-character labels, 1–100-character custom IDs, and 1–512-character URLs (Unicode scalar values). They do not serialize payloads or validate URL syntax.
 
 ## Getting started
 
@@ -61,7 +63,10 @@ The local dependency override is defined in `MODULE.bazel`. The build and tests 
 A sketch of the current value types (Rust dialect; not yet compiler-verified):
 
 ```rust
-use discord::{ButtonStyle, Color, ComponentType, Intents, Permissions, Snowflake, TextInputStyle};
+use discord::{
+    ActionRowBuilder, ButtonBuilder, ButtonStyle, Color, ComponentType, Intents, Permissions,
+    Snowflake, TextInputStyle,
+};
 
 let intents = Intents::GUILDS | Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT;
 assert!(intents.intersects(Intents::PRIVILEGED));
@@ -71,6 +76,16 @@ let button = ComponentType::Button;
 assert_eq!(button.raw(), 2);
 let button_style = ButtonStyle::Primary;
 assert_eq!(button_style.raw(), 1);
+
+let confirm = ButtonBuilder::new(ButtonStyle::Success)
+    .label("Confirm")
+    .custom_id("confirm")
+    .build()
+    .unwrap();
+let mut row = ActionRowBuilder::new();
+row.add_button(confirm).unwrap();
+let row = row.build().unwrap();
+assert_eq!(row.buttons().len(), 1);
 let modal_style = TextInputStyle::Paragraph;
 assert_eq!(modal_style.raw(), 2);
 assert!(admin.has(Permissions::BAN_MEMBERS));
@@ -86,7 +101,8 @@ println!("{}", Color::BLURPLE); // #5865F2
 - [x] Channel and message wire types in source
 - [x] Component type and style wire values in source
 - [ ] Complete compiler verification and stabilize the core API
-- [ ] Embed, component, modal, and command builders
+- [x] Button and action-row builders in source (compiler verification pending)
+- [ ] Embed, select-menu, modal, and command builders
 - [ ] REST client, rate limits, and retries
 - [ ] Gateway connection, heartbeat, shards, and resume
 - [ ] Client, events, managers, and cache

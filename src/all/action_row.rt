@@ -1,0 +1,130 @@
+//! Action rows containing one to five message buttons.
+
+use std::vec::Vec;
+
+use crate::{Button, ComponentType};
+
+pub const MAX_BUTTONS_PER_ROW: usize = 5;
+
+/// A non-empty row containing at most five buttons.
+#[derive(Drop, PartialEq, Eq)]
+pub struct ActionRow {
+    buttons: Vec<Button>,
+}
+
+/// A validation failure while constructing an action row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionRowBuildError {
+    EmptyRow,
+    TooManyButtons,
+}
+
+/// Builder that keeps the row unchanged when an additional button is rejected.
+#[derive(Drop)]
+pub struct ActionRowBuilder {
+    buttons: Vec<Button>,
+}
+
+impl ActionRow {
+    /// Starts building an action row.
+    pub fn builder() -> ActionRowBuilder {
+        ActionRowBuilder::new()
+    }
+
+    /// Returns the component type for this value.
+    pub const fn component_type(&self) -> ComponentType {
+        ComponentType::ActionRow
+    }
+
+    pub fn buttons(&self) -> &[Button] {
+        self.buttons.as_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.buttons.len()
+    }
+}
+
+impl ActionRowBuilder {
+    pub fn new() -> ActionRowBuilder {
+        ActionRowBuilder {
+            buttons: Vec::new(),
+        }
+    }
+
+    /// Adds a button, or leaves the row unchanged if it already has five.
+    pub fn add_button(&mut self, button: Button) -> Result<(), ActionRowBuildError> {
+        if self.buttons.len() >= MAX_BUTTONS_PER_ROW {
+            return Err(ActionRowBuildError::TooManyButtons);
+        }
+        self.buttons.push(button);
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.buttons.len()
+    }
+
+    pub fn build(self) -> Result<ActionRow, ActionRowBuildError> {
+        if self.buttons.is_empty() {
+            return Err(ActionRowBuildError::EmptyRow);
+        }
+        Ok(ActionRow {
+            buttons: self.buttons,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        ActionRowBuildError, ActionRowBuilder, Button, ButtonBuilder, ButtonStyle, ComponentType,
+    };
+
+    fn button() -> Button {
+        ButtonBuilder::new(ButtonStyle::Primary)
+            .custom_id("action")
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn rejects_empty_rows() {
+        assert_eq!(
+            ActionRowBuilder::new().build().err(),
+            Some(ActionRowBuildError::EmptyRow),
+        );
+    }
+
+    #[test]
+    fn accepts_one_to_five_buttons() {
+        let mut builder = ActionRowBuilder::new();
+        assert_eq!(builder.len(), 0);
+        builder.add_button(button()).unwrap();
+        assert_eq!(builder.len(), 1);
+        builder.add_button(button()).unwrap();
+        builder.add_button(button()).unwrap();
+        builder.add_button(button()).unwrap();
+        builder.add_button(button()).unwrap();
+
+        let row = builder.build().unwrap();
+        assert_eq!(row.component_type(), ComponentType::ActionRow);
+        assert_eq!(row.len(), 5);
+        assert_eq!(row.buttons().len(), 5);
+    }
+
+    #[test]
+    fn rejecting_a_sixth_button_does_not_change_the_row() {
+        let mut builder = ActionRowBuilder::new();
+        for _ in 0..5 {
+            builder.add_button(button()).unwrap();
+        }
+
+        assert_eq!(
+            builder.add_button(button()),
+            Err(ActionRowBuildError::TooManyButtons),
+        );
+        assert_eq!(builder.len(), 5);
+        assert_eq!(builder.build().unwrap().len(), 5);
+    }
+}
