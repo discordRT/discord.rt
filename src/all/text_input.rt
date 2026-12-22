@@ -1,0 +1,425 @@
+//! Text inputs and their validated builder for Discord modal payloads.
+
+use std::string::String;
+
+use super::json;
+use super::text::utf16_length;
+use crate::{ComponentType, TextInputStyle};
+
+pub const MAX_TEXT_INPUT_CUSTOM_ID_LENGTH: usize = 100;
+pub const MAX_TEXT_INPUT_LABEL_LENGTH: usize = 45;
+pub const MAX_TEXT_INPUT_PLACEHOLDER_LENGTH: usize = 100;
+pub const MAX_TEXT_INPUT_VALUE_LENGTH: usize = 4000;
+pub const MAX_TEXT_INPUT_MIN_LENGTH: usize = 4000;
+pub const MAX_TEXT_INPUT_MAX_LENGTH: usize = 4000;
+
+/// A validated text input component for a Discord modal.
+#[derive(Drop, PartialEq, Eq)]
+pub struct TextInput {
+    style: TextInputStyle,
+    custom_id: String,
+    label: String,
+    placeholder: Option<String>,
+    value: Option<String>,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+    required: bool,
+}
+
+/// A validation failure while constructing a text input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextInputBuildError {
+    UnsupportedStyle,
+    MissingCustomId,
+    EmptyCustomId,
+    CustomIdTooLong,
+    MissingLabel,
+    EmptyLabel,
+    LabelTooLong,
+    PlaceholderTooLong,
+    ValueTooLong,
+    MinLengthOutOfRange,
+    MaxLengthOutOfRange,
+    MinLengthExceedsMaxLength,
+}
+
+/// Builder for a validated modal text input.
+#[derive(Drop)]
+pub struct TextInputBuilder {
+    style: TextInputStyle,
+    custom_id: Option<String>,
+    label: Option<String>,
+    placeholder: Option<String>,
+    value: Option<String>,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+    required: bool,
+}
+
+impl TextInput {
+    pub const fn builder(style: TextInputStyle) -> TextInputBuilder {
+        TextInputBuilder::new(style)
+    }
+
+    pub const fn component_type(&self) -> ComponentType {
+        ComponentType::TextInput
+    }
+
+    pub const fn style(&self) -> TextInputStyle {
+        self.style
+    }
+
+    pub fn custom_id(&self) -> &str {
+        self.custom_id.as_str()
+    }
+
+    pub fn label(&self) -> &str {
+        self.label.as_str()
+    }
+
+    pub fn placeholder(&self) -> Option<&str> {
+        match self.placeholder.as_ref() {
+            Some(placeholder) => Some(placeholder.as_str()),
+            None => None,
+        }
+    }
+
+    pub fn value(&self) -> Option<&str> {
+        match self.value.as_ref() {
+            Some(value) => Some(value.as_str()),
+            None => None,
+        }
+    }
+
+    pub const fn min_length(&self) -> Option<usize> {
+        self.min_length
+    }
+
+    pub const fn max_length(&self) -> Option<usize> {
+        self.max_length
+    }
+
+    pub const fn required(&self) -> bool {
+        self.required
+    }
+
+    pub(super) fn to_json(&self) -> String {
+        let mut output = String::from("{");
+        let mut first = true;
+
+        json::key(&mut output, "type", &mut first);
+        json::number(&mut output, ComponentType::TextInput.raw() as u64);
+        json::key(&mut output, "custom_id", &mut first);
+        json::string(&mut output, self.custom_id.as_str());
+        json::key(&mut output, "style", &mut first);
+        json::number(&mut output, self.style.raw() as u64);
+        json::key(&mut output, "label", &mut first);
+        json::string(&mut output, self.label.as_str());
+        if let Some(placeholder) = self.placeholder() {
+            json::key(&mut output, "placeholder", &mut first);
+            json::string(&mut output, placeholder);
+        }
+        if let Some(value) = self.value() {
+            json::key(&mut output, "value", &mut first);
+            json::string(&mut output, value);
+        }
+        if let Some(min_length) = self.min_length {
+            json::key(&mut output, "min_length", &mut first);
+            json::number(&mut output, min_length as u64);
+        }
+        if let Some(max_length) = self.max_length {
+            json::key(&mut output, "max_length", &mut first);
+            json::number(&mut output, max_length as u64);
+        }
+        if !self.required {
+            json::key(&mut output, "required", &mut first);
+            json::boolean(&mut output, false);
+        }
+
+        output.push('}');
+        output
+    }
+}
+
+impl TextInputBuilder {
+    pub const fn new(style: TextInputStyle) -> TextInputBuilder {
+        TextInputBuilder {
+            style,
+            custom_id: None,
+            label: None,
+            placeholder: None,
+            value: None,
+            min_length: None,
+            max_length: None,
+            required: true,
+        }
+    }
+
+    pub fn custom_id(mut self, custom_id: &str) -> TextInputBuilder {
+        self.custom_id = Some(String::from(custom_id));
+        self
+    }
+
+    pub fn label(mut self, label: &str) -> TextInputBuilder {
+        self.label = Some(String::from(label));
+        self
+    }
+
+    pub fn placeholder(mut self, placeholder: &str) -> TextInputBuilder {
+        self.placeholder = Some(String::from(placeholder));
+        self
+    }
+
+    pub fn value(mut self, value: &str) -> TextInputBuilder {
+        self.value = Some(String::from(value));
+        self
+    }
+
+    pub const fn min_length(mut self, min_length: usize) -> TextInputBuilder {
+        self.min_length = Some(min_length);
+        self
+    }
+
+    pub const fn max_length(mut self, max_length: usize) -> TextInputBuilder {
+        self.max_length = Some(max_length);
+        self
+    }
+
+    pub const fn required(mut self, required: bool) -> TextInputBuilder {
+        self.required = required;
+        self
+    }
+
+    pub fn build(self) -> Result<TextInput, TextInputBuildError> {
+        match self.style {
+            TextInputStyle::Short | TextInputStyle::Paragraph => {}
+            TextInputStyle::Unknown(_) => return Err(TextInputBuildError::UnsupportedStyle),
+        }
+
+        if self.custom_id.is_none() {
+            return Err(TextInputBuildError::MissingCustomId);
+        }
+        let custom_id = self.custom_id.unwrap();
+        let custom_id_length = utf16_length(custom_id.as_str());
+        if custom_id_length == 0 {
+            return Err(TextInputBuildError::EmptyCustomId);
+        }
+        if custom_id_length > MAX_TEXT_INPUT_CUSTOM_ID_LENGTH {
+            return Err(TextInputBuildError::CustomIdTooLong);
+        }
+
+        if self.label.is_none() {
+            return Err(TextInputBuildError::MissingLabel);
+        }
+        let label = self.label.unwrap();
+        let label_length = utf16_length(label.as_str());
+        if label_length == 0 {
+            return Err(TextInputBuildError::EmptyLabel);
+        }
+        if label_length > MAX_TEXT_INPUT_LABEL_LENGTH {
+            return Err(TextInputBuildError::LabelTooLong);
+        }
+
+        if let Some(placeholder) = self.placeholder.as_ref() {
+            if utf16_length(placeholder.as_str()) > MAX_TEXT_INPUT_PLACEHOLDER_LENGTH {
+                return Err(TextInputBuildError::PlaceholderTooLong);
+            }
+        }
+        if let Some(value) = self.value.as_ref() {
+            if utf16_length(value.as_str()) > MAX_TEXT_INPUT_VALUE_LENGTH {
+                return Err(TextInputBuildError::ValueTooLong);
+            }
+        }
+        if let Some(min_length) = self.min_length {
+            if min_length > MAX_TEXT_INPUT_MIN_LENGTH {
+                return Err(TextInputBuildError::MinLengthOutOfRange);
+            }
+        }
+        if let Some(max_length) = self.max_length {
+            if max_length == 0 || max_length > MAX_TEXT_INPUT_MAX_LENGTH {
+                return Err(TextInputBuildError::MaxLengthOutOfRange);
+            }
+        }
+        if let (Some(min_length), Some(max_length)) = (self.min_length, self.max_length) {
+            if min_length > max_length {
+                return Err(TextInputBuildError::MinLengthExceedsMaxLength);
+            }
+        }
+
+        Ok(TextInput {
+            style: self.style,
+            custom_id,
+            label,
+            placeholder: self.placeholder,
+            value: self.value,
+            min_length: self.min_length,
+            max_length: self.max_length,
+            required: self.required,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::String;
+
+    use crate::{
+        ComponentType, TextInput, TextInputBuildError, TextInputBuilder, TextInputStyle,
+        MAX_TEXT_INPUT_CUSTOM_ID_LENGTH, MAX_TEXT_INPUT_LABEL_LENGTH,
+        MAX_TEXT_INPUT_MAX_LENGTH, MAX_TEXT_INPUT_MIN_LENGTH,
+        MAX_TEXT_INPUT_PLACEHOLDER_LENGTH, MAX_TEXT_INPUT_VALUE_LENGTH,
+    };
+
+    fn repeated(character: char, count: usize) -> String {
+        let mut text = String::new();
+        for _ in 0..count {
+            text.push(character);
+        }
+        text
+    }
+
+    fn input_builder() -> TextInputBuilder {
+        TextInputBuilder::new(TextInputStyle::Short)
+            .custom_id("name")
+            .label("Your name")
+    }
+
+    #[test]
+    fn validates_required_fields_and_supported_styles() {
+        assert_eq!(
+            TextInputBuilder::new(TextInputStyle::Short).build().err(),
+            Some(TextInputBuildError::MissingCustomId),
+        );
+        assert_eq!(
+            TextInputBuilder::new(TextInputStyle::Short)
+                .custom_id("name")
+                .build()
+                .err(),
+            Some(TextInputBuildError::MissingLabel),
+        );
+        assert_eq!(
+            TextInputBuilder::new(TextInputStyle::Short)
+                .custom_id("")
+                .label("Name")
+                .build()
+                .err(),
+            Some(TextInputBuildError::EmptyCustomId),
+        );
+        assert_eq!(
+            TextInputBuilder::new(TextInputStyle::Short)
+                .custom_id("name")
+                .label("")
+                .build()
+                .err(),
+            Some(TextInputBuildError::EmptyLabel),
+        );
+        assert_eq!(
+            TextInputBuilder::new(TextInputStyle::Unknown(99))
+                .custom_id("name")
+                .label("Name")
+                .build()
+                .err(),
+            Some(TextInputBuildError::UnsupportedStyle),
+        );
+    }
+
+    #[test]
+    fn enforces_text_limits_in_utf16_units() {
+        let id_at_limit = repeated('é', MAX_TEXT_INPUT_CUSTOM_ID_LENGTH);
+        let id_over_limit = repeated('😀', (MAX_TEXT_INPUT_CUSTOM_ID_LENGTH / 2) + 1);
+        let label_at_limit = repeated('é', MAX_TEXT_INPUT_LABEL_LENGTH);
+        let label_over_limit = repeated('😀', (MAX_TEXT_INPUT_LABEL_LENGTH / 2) + 1);
+        let placeholder_at_limit = repeated('é', MAX_TEXT_INPUT_PLACEHOLDER_LENGTH);
+        let value_at_limit = repeated('é', MAX_TEXT_INPUT_VALUE_LENGTH);
+
+        assert!(TextInputBuilder::new(TextInputStyle::Short)
+            .custom_id(id_at_limit.as_str())
+            .label(label_at_limit.as_str())
+            .placeholder(placeholder_at_limit.as_str())
+            .value(value_at_limit.as_str())
+            .build()
+            .is_ok());
+        assert_eq!(
+            TextInputBuilder::new(TextInputStyle::Short)
+                .custom_id(id_over_limit.as_str())
+                .label("Name")
+                .build()
+                .err(),
+            Some(TextInputBuildError::CustomIdTooLong),
+        );
+        assert_eq!(
+            TextInputBuilder::new(TextInputStyle::Short)
+                .custom_id("name")
+                .label(label_over_limit.as_str())
+                .build()
+                .err(),
+            Some(TextInputBuildError::LabelTooLong),
+        );
+        assert_eq!(
+            input_builder()
+                .placeholder(repeated('😀', 51).as_str())
+                .build()
+                .err(),
+            Some(TextInputBuildError::PlaceholderTooLong),
+        );
+        assert_eq!(
+            input_builder()
+                .value(repeated('😀', 2001).as_str())
+                .build()
+                .err(),
+            Some(TextInputBuildError::ValueTooLong),
+        );
+    }
+
+    #[test]
+    fn validates_length_ranges_and_serializes_optional_fields() {
+        assert_eq!(
+            input_builder().min_length(MAX_TEXT_INPUT_MIN_LENGTH + 1).build().err(),
+            Some(TextInputBuildError::MinLengthOutOfRange),
+        );
+        assert_eq!(
+            input_builder().max_length(0).build().err(),
+            Some(TextInputBuildError::MaxLengthOutOfRange),
+        );
+        assert_eq!(
+            input_builder().max_length(MAX_TEXT_INPUT_MAX_LENGTH + 1).build().err(),
+            Some(TextInputBuildError::MaxLengthOutOfRange),
+        );
+        assert_eq!(
+            input_builder().min_length(20).max_length(10).build().err(),
+            Some(TextInputBuildError::MinLengthExceedsMaxLength),
+        );
+
+        let input = TextInputBuilder::new(TextInputStyle::Paragraph)
+            .custom_id("about\"me")
+            .label("Tell us")
+            .placeholder("Write\\here")
+            .value("hello\nworld")
+            .min_length(1)
+            .max_length(200)
+            .required(false)
+            .build()
+            .unwrap();
+        assert_eq!(input.component_type(), ComponentType::TextInput);
+        assert_eq!(input.style(), TextInputStyle::Paragraph);
+        assert_eq!(input.custom_id(), "about\"me");
+        assert_eq!(input.label(), "Tell us");
+        assert_eq!(input.min_length(), Some(1));
+        assert_eq!(input.max_length(), Some(200));
+        assert!(!input.required());
+        assert_eq!(
+            input.to_json().as_str(),
+            "{\"type\":4,\"custom_id\":\"about\\\"me\",\"style\":2,\"label\":\"Tell us\",\"placeholder\":\"Write\\\\here\",\"value\":\"hello\\nworld\",\"min_length\":1,\"max_length\":200,\"required\":false}",
+        );
+    }
+
+    #[test]
+    fn default_required_setting_is_omitted_from_json() {
+        let input = input_builder().build().unwrap();
+        assert!(input.required());
+        assert_eq!(
+            input.to_json().as_str(),
+            "{\"type\":4,\"custom_id\":\"name\",\"style\":1,\"label\":\"Your name\"}",
+        );
+    }
+}

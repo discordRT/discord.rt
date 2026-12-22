@@ -1,0 +1,295 @@
+//! Modal callback data and its validated text-input builder.
+
+use std::string::String;
+use std::vec::Vec;
+
+use super::json;
+use super::text::utf16_length;
+use crate::{TextInput, ComponentType};
+
+pub const MAX_MODAL_CUSTOM_ID_LENGTH: usize = 100;
+pub const MAX_MODAL_TITLE_LENGTH: usize = 45;
+pub const MAX_MODAL_TEXT_INPUTS: usize = 5;
+
+/// A validated modal callback-data payload.
+#[derive(Drop, PartialEq, Eq)]
+pub struct Modal {
+    custom_id: String,
+    title: String,
+    text_inputs: Vec<TextInput>,
+}
+
+/// A validation failure while constructing modal callback data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalBuildError {
+    MissingCustomId,
+    EmptyCustomId,
+    CustomIdTooLong,
+    MissingTitle,
+    EmptyTitle,
+    TitleTooLong,
+    NoTextInputs,
+    TooManyTextInputs,
+}
+
+/// Builder for modal callback data containing one to five text inputs.
+#[derive(Drop)]
+pub struct ModalBuilder {
+    custom_id: Option<String>,
+    title: Option<String>,
+    text_inputs: Vec<TextInput>,
+}
+
+impl Modal {
+    pub fn builder() -> ModalBuilder {
+        ModalBuilder::new()
+    }
+
+    pub fn custom_id(&self) -> &str {
+        self.custom_id.as_str()
+    }
+
+    pub fn title(&self) -> &str {
+        self.title.as_str()
+    }
+
+    pub fn text_inputs(&self) -> &[TextInput] {
+        self.text_inputs.as_slice()
+    }
+
+    /// Encodes modal callback data; the interaction callback type is supplied by the caller.
+    pub fn to_json(&self) -> String {
+        let mut output = String::from("{");
+        let mut first = true;
+
+        json::key(&mut output, "custom_id", &mut first);
+        json::string(&mut output, self.custom_id.as_str());
+        json::key(&mut output, "title", &mut first);
+        json::string(&mut output, self.title.as_str());
+        json::key(&mut output, "components", &mut first);
+        output.push('[');
+        let mut first_input = true;
+        for text_input in self.text_inputs.as_slice() {
+            if !first_input {
+                output.push(',');
+            }
+            first_input = false;
+            output.push_str("{\"type\":1,\"components\":[");
+            output.push_str(text_input.to_json().as_str());
+            output.push_str("]}");
+        }
+        output.push(']');
+        output.push('}');
+        output
+    }
+}
+
+impl ModalBuilder {
+    pub fn new() -> ModalBuilder {
+        ModalBuilder {
+            custom_id: None,
+            title: None,
+            text_inputs: Vec::new(),
+        }
+    }
+
+    pub fn custom_id(mut self, custom_id: &str) -> ModalBuilder {
+        self.custom_id = Some(String::from(custom_id));
+        self
+    }
+
+    pub fn title(mut self, title: &str) -> ModalBuilder {
+        self.title = Some(String::from(title));
+        self
+    }
+
+    /// Adds an input, leaving the builder unchanged when Discord's five-row limit is reached.
+    pub fn add_text_input(&mut self, text_input: TextInput) -> Result<(), ModalBuildError> {
+        if self.text_inputs.len() >= MAX_MODAL_TEXT_INPUTS {
+            return Err(ModalBuildError::TooManyTextInputs);
+        }
+        self.text_inputs.push(text_input);
+        Ok(())
+    }
+
+    pub fn text_input_count(&self) -> usize {
+        self.text_inputs.len()
+    }
+
+    pub fn build(self) -> Result<Modal, ModalBuildError> {
+        if self.custom_id.is_none() {
+            return Err(ModalBuildError::MissingCustomId);
+        }
+        let custom_id = self.custom_id.unwrap();
+        let custom_id_length = utf16_length(custom_id.as_str());
+        if custom_id_length == 0 {
+            return Err(ModalBuildError::EmptyCustomId);
+        }
+        if custom_id_length > MAX_MODAL_CUSTOM_ID_LENGTH {
+            return Err(ModalBuildError::CustomIdTooLong);
+        }
+
+        if self.title.is_none() {
+            return Err(ModalBuildError::MissingTitle);
+        }
+        let title = self.title.unwrap();
+        let title_length = utf16_length(title.as_str());
+        if title_length == 0 {
+            return Err(ModalBuildError::EmptyTitle);
+        }
+        if title_length > MAX_MODAL_TITLE_LENGTH {
+            return Err(ModalBuildError::TitleTooLong);
+        }
+        if self.text_inputs.is_empty() {
+            return Err(ModalBuildError::NoTextInputs);
+        }
+
+        Ok(Modal {
+            custom_id,
+            title,
+            text_inputs: self.text_inputs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::String;
+
+    use crate::{
+        Modal, ModalBuildError, ModalBuilder, TextInputBuilder, TextInputStyle,
+        MAX_MODAL_CUSTOM_ID_LENGTH, MAX_MODAL_TEXT_INPUTS, MAX_MODAL_TITLE_LENGTH,
+    };
+
+    fn repeated(character: char, count: usize) -> String {
+        let mut text = String::new();
+        for _ in 0..count {
+            text.push(character);
+        }
+        text
+    }
+
+    fn text_input(custom_id: &str) -> crate::TextInput {
+        TextInputBuilder::new(TextInputStyle::Short)
+            .custom_id(custom_id)
+            .label("Name")
+            .build()
+            .unwrap()
+    }
+
+    fn modal_builder() -> ModalBuilder {
+        let mut builder = ModalBuilder::new().custom_id("profile").title("Edit profile");
+        builder.add_text_input(text_input("display_name")).unwrap();
+        builder
+    }
+
+    #[test]
+    fn validates_required_fields_and_nonempty_components() {
+        assert_eq!(
+            ModalBuilder::new().build().err(),
+            Some(ModalBuildError::MissingCustomId),
+        );
+        assert_eq!(
+            ModalBuilder::new().custom_id("profile").build().err(),
+            Some(ModalBuildError::MissingTitle),
+        );
+        assert_eq!(
+            ModalBuilder::new()
+                .custom_id("")
+                .title("Profile")
+                .build()
+                .err(),
+            Some(ModalBuildError::EmptyCustomId),
+        );
+        assert_eq!(
+            ModalBuilder::new()
+                .custom_id("profile")
+                .title("")
+                .build()
+                .err(),
+            Some(ModalBuildError::EmptyTitle),
+        );
+        assert_eq!(
+            ModalBuilder::new()
+                .custom_id("profile")
+                .title("Profile")
+                .build()
+                .err(),
+            Some(ModalBuildError::NoTextInputs),
+        );
+    }
+
+    #[test]
+    fn validates_custom_id_and_title_lengths_in_utf16_units() {
+        assert!(ModalBuilder::new()
+            .custom_id(repeated('é', MAX_MODAL_CUSTOM_ID_LENGTH).as_str())
+            .title(repeated('界', MAX_MODAL_TITLE_LENGTH).as_str())
+            .build()
+            .err()
+            == Some(ModalBuildError::NoTextInputs));
+        assert_eq!(
+            ModalBuilder::new()
+                .custom_id(repeated('😀', (MAX_MODAL_CUSTOM_ID_LENGTH / 2) + 1).as_str())
+                .title("Profile")
+                .build()
+                .err(),
+            Some(ModalBuildError::CustomIdTooLong),
+        );
+        assert_eq!(
+            ModalBuilder::new()
+                .custom_id("profile")
+                .title(repeated('😀', (MAX_MODAL_TITLE_LENGTH / 2) + 1).as_str())
+                .build()
+                .err(),
+            Some(ModalBuildError::TitleTooLong),
+        );
+    }
+
+    #[test]
+    fn accepts_five_inputs_and_rejects_a_sixth_without_mutation() {
+        let mut builder = ModalBuilder::new().custom_id("survey").title("Survey");
+        for index in 0..MAX_MODAL_TEXT_INPUTS {
+            let custom_id = index.to_string();
+            builder.add_text_input(text_input(custom_id.as_str())).unwrap();
+        }
+        assert_eq!(builder.text_input_count(), MAX_MODAL_TEXT_INPUTS);
+        assert_eq!(
+            builder.add_text_input(text_input("extra")),
+            Err(ModalBuildError::TooManyTextInputs),
+        );
+        assert_eq!(builder.text_input_count(), MAX_MODAL_TEXT_INPUTS);
+        assert_eq!(builder.build().unwrap().text_inputs().len(), MAX_MODAL_TEXT_INPUTS);
+    }
+
+    #[test]
+    fn serializes_modal_data_as_one_text_input_per_action_row() {
+        let mut builder = ModalBuilder::new()
+            .custom_id("edit\"profile")
+            .title("Edit profile");
+        builder.add_text_input(
+            TextInputBuilder::new(TextInputStyle::Short)
+                .custom_id("display_name")
+                .label("Display name")
+                .required(false)
+                .build()
+                .unwrap(),
+        ).unwrap();
+        builder.add_text_input(
+            TextInputBuilder::new(TextInputStyle::Paragraph)
+                .custom_id("bio")
+                .label("Biography")
+                .placeholder("Write\\something")
+                .build()
+                .unwrap(),
+        ).unwrap();
+
+        let modal = builder.build().unwrap();
+        assert_eq!(modal.custom_id(), "edit\"profile");
+        assert_eq!(modal.title(), "Edit profile");
+        assert_eq!(modal.text_inputs().len(), 2);
+        assert_eq!(
+            modal.to_json().as_str(),
+            "{\"custom_id\":\"edit\\\"profile\",\"title\":\"Edit profile\",\"components\":[{\"type\":1,\"components\":[{\"type\":4,\"custom_id\":\"display_name\",\"style\":1,\"label\":\"Display name\",\"required\":false}]},{\"type\":1,\"components\":[{\"type\":4,\"custom_id\":\"bio\",\"style\":2,\"label\":\"Biography\",\"placeholder\":\"Write\\\\something\"}]}]}",
+        );
+    }
+}
