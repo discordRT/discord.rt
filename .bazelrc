@@ -1,0 +1,2 @@
+# Local options can go in user.bazelrc (ignored by git).
+try-import %workspace%/user.bazelrc
