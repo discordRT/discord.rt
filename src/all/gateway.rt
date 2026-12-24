@@ -136,6 +136,43 @@ pub enum GatewayAction {
     FatalClose(u16),
 }
 
+
+/// Parsed READY dispatch data (official Gateway READY event fields used by session setup).
+#[derive(Drop, PartialEq, Eq)]
+pub struct ReadyEvent {
+    session_id: String,
+    resume_gateway_url: String,
+    application_id: Option<String>,
+    user_id: Option<String>,
+}
+
+impl ReadyEvent {
+    /// Parses READY event data JSON.
+    pub fn from_data_json(text: &str) -> Result<ReadyEvent, GatewayError> {
+        let value = match parse(text) { Ok(v) => v, Err(e) => return Err(GatewayError::InvalidJson(e)) };
+        let session_id = match value.get("session_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(GatewayError::InvalidPayload) };
+        let resume_gateway_url = match value.get("resume_gateway_url") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(GatewayError::InvalidPayload) };
+        let application_id = match value.get("application") {
+            Some(JsonValue::Object(_)) => match value.get("application").and_then(|a| a.get("id")) {
+                Some(JsonValue::String(s)) => Some(String::from(s.as_str())),
+                _ => None,
+            },
+            _ => None,
+        };
+        let user_id = match value.get("user") {
+            Some(JsonValue::Object(_)) => match value.get("user").and_then(|u| u.get("id")) {
+                Some(JsonValue::String(s)) => Some(String::from(s.as_str())),
+                _ => None,
+            },
+            _ => None,
+        };
+        Ok(ReadyEvent { session_id, resume_gateway_url, application_id, user_id })
+    }
+    pub fn session_id(&self) -> &str { self.session_id.as_str() }
+    pub fn resume_gateway_url(&self) -> &str { self.resume_gateway_url.as_str() }
+    pub fn application_id(&self) -> Option<&str> { option_str(&self.application_id) }
+    pub fn user_id(&self) -> Option<&str> { option_str(&self.user_id) }
+}
 /// Client-side Gateway session state.
 #[derive(Drop)]
 pub struct GatewayState {
