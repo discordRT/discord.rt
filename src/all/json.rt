@@ -9,7 +9,7 @@ use std::string::String;
 use std::vec::Vec;
 
 /// Maximum nesting depth accepted while reading JSON.
-pub const MAX_JSON_DEPTH: usize = 16;
+pub const MAX_JSON_DEPTH: usize = 64;
 
 /// Why a JSON document was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,20 +128,161 @@ impl JsonValue {
     }
 }
 
-/// Parses one complete RFC 8259 JSON document.
+#[derive(Drop)]
+enum Frame {
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>, Option<String>),
+}
+
+/// Parses one complete RFC 8259 JSON document using an explicit stack.
 pub fn parse(text: &str) -> Result<JsonValue, JsonError> {
     let bytes = text.as_bytes();
     if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
         return Err(JsonError::InvalidSyntax);
     }
     let mut index: usize = 0;
-    skip_whitespace(bytes, &mut index);
-    let value = parse_value(bytes, &mut index, 0)?;
-    skip_whitespace(bytes, &mut index);
-    if index != bytes.len() {
-        return Err(JsonError::TrailingData);
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut value: Option<JsonValue> = None;
+
+    loop {
+        skip_whitespace(bytes, &mut index);
+        match value {
+            Some(completed) => {
+                if stack.len() == 0 {
+                    if index != bytes.len() {
+                        return Err(JsonError::TrailingData);
+                    }
+                    return Ok(completed);
+                }
+                let frame = stack.pop().unwrap();
+                match frame {
+                    Frame::Array(mut items) => {
+                        items.push(completed);
+                        skip_whitespace(bytes, &mut index);
+                        if index >= bytes.len() {
+                            return Err(JsonError::InvalidSyntax);
+                        }
+                        match bytes[index] {
+                            b',' => {
+                                index += 1;
+                                stack.push(Frame::Array(items));
+                                value = None;
+                            }
+                            b']' => {
+                                index += 1;
+                                value = Some(JsonValue::Array(items));
+                            }
+                            _ => return Err(JsonError::InvalidSyntax),
+                        }
+                    }
+                    Frame::Object(mut members, key) => {
+                        let name = match key {
+                            Some(text) => text,
+                            None => return Err(JsonError::InvalidSyntax),
+                        };
+                        members.push((name, completed));
+                        skip_whitespace(bytes, &mut index);
+                        if index >= bytes.len() {
+                            return Err(JsonError::InvalidSyntax);
+                        }
+                        match bytes[index] {
+                            b',' => {
+                                index += 1;
+                                stack.push(Frame::Object(members, None));
+                                value = None;
+                            }
+                            b'}' => {
+                                index += 1;
+                                value = Some(JsonValue::Object(members));
+                            }
+                            _ => return Err(JsonError::InvalidSyntax),
+                        }
+                    }
+                }
+            }
+            None => {
+                if index >= bytes.len() {
+                    return Err(JsonError::InvalidSyntax);
+                }
+                let needs_key = match stack.last() {
+                    Some(Frame::Object(_, key)) => key.is_none(),
+                    _ => false,
+                };
+                if needs_key {
+                    let name = parse_string(bytes, &mut index)?;
+                    skip_whitespace(bytes, &mut index);
+                    if index >= bytes.len() || bytes[index] != b':' {
+                        return Err(JsonError::InvalidSyntax);
+                    }
+                    index += 1;
+                    let frame = stack.pop().unwrap();
+                    match frame {
+                        Frame::Object(members, _) => {
+                            stack.push(Frame::Object(members, Some(name)));
+                        }
+                        Frame::Array(_) => return Err(JsonError::InvalidSyntax),
+                    }
+                    continue;
+                }
+                match bytes[index] {
+                    b'[' => {
+                        if stack.len() >= MAX_JSON_DEPTH {
+                            return Err(JsonError::DepthExceeded);
+                        }
+                        index += 1;
+                        skip_whitespace(bytes, &mut index);
+                        if index < bytes.len() && bytes[index] == b']' {
+                            index += 1;
+                            value = Some(JsonValue::Array(Vec::new()));
+                        } else {
+                            stack.push(Frame::Array(Vec::new()));
+                        }
+                    }
+                    b'{' => {
+                        if stack.len() >= MAX_JSON_DEPTH {
+                            return Err(JsonError::DepthExceeded);
+                        }
+                        index += 1;
+                        skip_whitespace(bytes, &mut index);
+                        if index < bytes.len() && bytes[index] == b'}' {
+                            index += 1;
+                            value = Some(JsonValue::Object(Vec::new()));
+                        } else {
+                            stack.push(Frame::Object(Vec::new(), None));
+                        }
+                    }
+                    b'n' => {
+                        value = Some(parse_literal(bytes, &mut index, b"null", JsonValue::Null)?);
+                    }
+                    b't' => {
+                        value = Some(parse_literal(
+                            bytes,
+                            &mut index,
+                            b"true",
+                            JsonValue::Bool(true),
+                        )?);
+                    }
+                    b'f' => {
+                        value = Some(parse_literal(
+                            bytes,
+                            &mut index,
+                            b"false",
+                            JsonValue::Bool(false),
+                        )?);
+                    }
+                    b'"' => {
+                        let text = parse_string(bytes, &mut index)?;
+                        value = Some(JsonValue::String(text));
+                    }
+                    b'-' | b'0'..=b'9' => {
+                        let text = parse_number(bytes, &mut index)?;
+                        value = Some(JsonValue::Number(text));
+                    }
+                    _ => return Err(JsonError::InvalidSyntax),
+                }
+            }
+        }
     }
-    Ok(value)
 }
 
 pub(super) fn key(output: &mut String, name: &str, first: &mut bool) {
@@ -199,31 +340,6 @@ fn skip_whitespace(bytes: &[u8], index: &mut usize) {
             b' ' | b'\t' | b'\n' | b'\r' => *index += 1,
             _ => break,
         }
-    }
-}
-
-fn parse_value(bytes: &[u8], index: &mut usize, depth: usize) -> Result<JsonValue, JsonError> {
-    if depth > MAX_JSON_DEPTH {
-        return Err(JsonError::DepthExceeded);
-    }
-    if *index >= bytes.len() {
-        return Err(JsonError::InvalidSyntax);
-    }
-    match bytes[*index] {
-        b'n' => parse_literal(bytes, index, b"null", JsonValue::Null),
-        b't' => parse_literal(bytes, index, b"true", JsonValue::Bool(true)),
-        b'f' => parse_literal(bytes, index, b"false", JsonValue::Bool(false)),
-        b'"' => {
-            let text = parse_string(bytes, index)?;
-            Ok(JsonValue::String(text))
-        }
-        b'[' => parse_array(bytes, index, depth),
-        b'{' => parse_object(bytes, index, depth),
-        b'-' | b'0'..=b'9' => {
-            let text = parse_number(bytes, index)?;
-            Ok(JsonValue::Number(text))
-        }
-        _ => Err(JsonError::InvalidSyntax),
     }
 }
 
@@ -422,71 +538,6 @@ fn parse_number(bytes: &[u8], index: &mut usize) -> Result<String, JsonError> {
         cursor += 1;
     }
     Ok(text)
-}
-
-fn parse_array(bytes: &[u8], index: &mut usize, depth: usize) -> Result<JsonValue, JsonError> {
-    *index += 1;
-    let mut items: Vec<JsonValue> = Vec::new();
-    skip_whitespace(bytes, index);
-    if *index < bytes.len() && bytes[*index] == b']' {
-        *index += 1;
-        return Ok(JsonValue::Array(items));
-    }
-    loop {
-        let value = parse_value(bytes, index, depth + 1)?;
-        items.push(value);
-        skip_whitespace(bytes, index);
-        if *index >= bytes.len() {
-            return Err(JsonError::InvalidSyntax);
-        }
-        match bytes[*index] {
-            b',' => {
-                *index += 1;
-                skip_whitespace(bytes, index);
-            }
-            b']' => {
-                *index += 1;
-                return Ok(JsonValue::Array(items));
-            }
-            _ => return Err(JsonError::InvalidSyntax),
-        }
-    }
-}
-
-fn parse_object(bytes: &[u8], index: &mut usize, depth: usize) -> Result<JsonValue, JsonError> {
-    *index += 1;
-    let mut members: Vec<(String, JsonValue)> = Vec::new();
-    skip_whitespace(bytes, index);
-    if *index < bytes.len() && bytes[*index] == b'}' {
-        *index += 1;
-        return Ok(JsonValue::Object(members));
-    }
-    loop {
-        skip_whitespace(bytes, index);
-        let name = parse_string(bytes, index)?;
-        skip_whitespace(bytes, index);
-        if *index >= bytes.len() || bytes[*index] != b':' {
-            return Err(JsonError::InvalidSyntax);
-        }
-        *index += 1;
-        skip_whitespace(bytes, index);
-        let value = parse_value(bytes, index, depth + 1)?;
-        members.push((name, value));
-        skip_whitespace(bytes, index);
-        if *index >= bytes.len() {
-            return Err(JsonError::InvalidSyntax);
-        }
-        match bytes[*index] {
-            b',' => {
-                *index += 1;
-            }
-            b'}' => {
-                *index += 1;
-                return Ok(JsonValue::Object(members));
-            }
-            _ => return Err(JsonError::InvalidSyntax),
-        }
-    }
 }
 
 #[cfg(test)]
