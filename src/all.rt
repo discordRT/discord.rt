@@ -60,7 +60,7 @@ pub use entity_select::{
 };
 pub use model::{
     Application, ApplicationCommand, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, Attachment, AuditLog, AuditLogEntry, AutoModerationAction, AutoModerationRule, Channel, DiscordApiError, Emoji, Entitlement, Guild,
-    GuildBan, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEvent, GuildTemplate, GuildWidgetSettings, Integration, IntegrationAccount, Interaction, Invite, Message, ModelError, Poll, PollAnswer, Role, Sku, SoundboardSound, StageInstance, Sticker, Subscription, ThreadMember,
+    GuildBan, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEvent, GuildTemplate, GuildWidget, GuildWidgetSettings, Integration, IntegrationAccount, Interaction, Invite, Message, ModelError, Poll, PollAnswer, Role, Sku, SoundboardSound, StageInstance, Sticker, Subscription, ThreadMember,
     User, VoiceRegion, VoiceState, Webhook, OnboardingPrompt, OnboardingPromptOption, WelcomeScreen, WelcomeScreenChannel,
 };
 pub use rest_api::{ApiFailure, DiscordRest};

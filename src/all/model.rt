@@ -1715,6 +1715,29 @@ impl GuildPreview {
     pub fn approximate_member_count(&self) -> Option<u32> { self.approximate_member_count }
     pub fn approximate_presence_count(&self) -> Option<u32> { self.approximate_presence_count }
 }
+
+/// Guild Widget object (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildWidget {
+    id: Snowflake,
+    name: String,
+    instant_invite: Option<String>,
+    presence_count: Option<u32>,
+}
+
+impl GuildWidget {
+    pub fn from_json(value: &JsonValue) -> Result<GuildWidget, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let name = require_string(value, "name")?;
+        let instant_invite = optional_string(value, "instant_invite")?;
+        let presence_count = optional_u32(value, "presence_count")?;
+        Ok(GuildWidget { id, name, instant_invite, presence_count })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn instant_invite(&self) -> Option<&str> { option_str(&self.instant_invite) }
+    pub fn presence_count(&self) -> Option<u32> { self.presence_count }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
