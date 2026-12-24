@@ -1,0 +1,71 @@
+//! Typed Gateway dispatch event payload helpers.
+//! Decodes official Gateway dispatch `d` payloads into typed models.
+
+use crate::{gateway::{GatewayDispatch, GatewayError}, json::parse, model::{Interaction, Message, ModelError}, JsonValue};
+
+/// Decodes a MESSAGE_CREATE dispatch into a Message.
+pub fn message_create(dispatch: &GatewayDispatch) -> Result<Message, ModelError> {
+    let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+    Message::from_json(&value)
+}
+
+/// Decodes a MESSAGE_UPDATE dispatch into a Message (partial fields may be absent; best-effort).
+pub fn message_update(dispatch: &GatewayDispatch) -> Result<Message, ModelError> {
+    let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+    Message::from_json(&value)
+}
+
+/// Decodes an INTERACTION_CREATE dispatch into an Interaction.
+pub fn interaction_create(dispatch: &GatewayDispatch) -> Result<Interaction, ModelError> {
+    let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+    Interaction::from_json(&value)
+}
+
+/// Returns the dispatch data as parsed JSON.
+pub fn data_json(dispatch: &GatewayDispatch) -> Result<JsonValue, GatewayError> {
+    match parse(dispatch.data_json()) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GatewayError::InvalidJson(e)),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{interaction_create, message_create};
+    use crate::{GatewayAction, GatewayPayload, GatewayState, Intents};
+
+    #[test]
+    fn decodes_message_create_dispatch() {
+        let mut state = GatewayState::new("t", Intents::default());
+        let hello = GatewayPayload::parse(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#).unwrap();
+        let _ = state.handle(&hello, 0).unwrap();
+        let ready = GatewayPayload::parse(r#"{"t":"READY","s":1,"op":0,"d":{"session_id":"s","resume_gateway_url":"wss://x"}}"#).unwrap();
+        let _ = state.handle(&ready, 1).unwrap();
+        let msg = GatewayPayload::parse(r#"{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{"id":"1","channel_id":"2","author":{"id":"3","username":"u","discriminator":"0001"},"content":"hi","timestamp":"t","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"pinned":false}}"#).unwrap();
+        match state.handle(&msg, 2).unwrap() {
+            GatewayAction::Dispatch(dispatch) => {
+                let message = message_create(&dispatch).unwrap();
+                assert_eq!(message.content(), "hi");
+            }
+            _ => panic!("expected dispatch"),
+        }
+    }
+
+    #[test]
+    fn decodes_interaction_create_dispatch() {
+        let mut state = GatewayState::new("t", Intents::default());
+        let hello = GatewayPayload::parse(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#).unwrap();
+        let _ = state.handle(&hello, 0).unwrap();
+        let ready = GatewayPayload::parse(r#"{"t":"READY","s":1,"op":0,"d":{"session_id":"s","resume_gateway_url":"wss://x"}}"#).unwrap();
+        let _ = state.handle(&ready, 1).unwrap();
+        let interaction = GatewayPayload::parse(r#"{"t":"INTERACTION_CREATE","s":2,"op":0,"d":{"id":"10","application_id":"20","type":2,"token":"tok","version":1}}"#).unwrap();
+        match state.handle(&interaction, 2).unwrap() {
+            GatewayAction::Dispatch(dispatch) => {
+                let i = interaction_create(&dispatch).unwrap();
+                assert_eq!(i.token(), "tok");
+            }
+            _ => panic!("expected dispatch"),
+        }
+    }
+}

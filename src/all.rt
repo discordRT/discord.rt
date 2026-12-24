@@ -12,6 +12,7 @@ pub mod color;
 pub mod component_type;
 pub mod embed;
 pub mod gateway;
+pub mod gateway_events;
 pub mod gateway_session;
 pub mod gateway_ws;
 pub mod entity_select;
