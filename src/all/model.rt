@@ -1803,6 +1803,26 @@ impl ThreadList {
     pub fn threads(&self) -> &[Channel] { self.threads.as_slice() }
     pub fn members(&self) -> &[ThreadMember] { self.members.as_slice() }
 }
+
+/// Guild Scheduled Event User (core fields).
+#[derive(Drop)]
+pub struct GuildScheduledEventUser {
+    guild_scheduled_event_id: Snowflake,
+    user: Option<User>,
+    member: Option<GuildMember>,
+}
+
+impl GuildScheduledEventUser {
+    pub fn from_json(value: &JsonValue) -> Result<GuildScheduledEventUser, ModelError> {
+        let guild_scheduled_event_id = require_snowflake(value, "guild_scheduled_event_id")?;
+        let user = match value.get("user") { Some(v) if !matches!(v, JsonValue::Null) => Some(User::from_json(v)?), _ => None };
+        let member = match value.get("member") { Some(v) if !matches!(v, JsonValue::Null) => Some(GuildMember::from_json(v)?), _ => None };
+        Ok(GuildScheduledEventUser { guild_scheduled_event_id, user, member })
+    }
+    pub fn guild_scheduled_event_id(&self) -> Snowflake { self.guild_scheduled_event_id }
+    pub fn user(&self) -> Option<&User> { self.user.as_ref() }
+    pub fn member(&self) -> Option<&GuildMember> { self.member.as_ref() }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
