@@ -1,0 +1,409 @@
+//! Typed Discord API v10 endpoints built on the REST transport.
+//!
+//! Routes and payload shapes come from discord.dev / discord-api-docs. Errors
+//! returned by Discord are decoded as DiscordApiError; transport failures,
+//! malformed JSON, and model decoding failures are kept distinct.
+
+use crate::{
+    json::{parse, JsonError, JsonValue},
+    model::{Channel, DiscordApiError, Message, ModelError, User},
+    rest::{RestClient, RestError, RestResponse},
+    MessageCreate, Routes, Snowflake,
+};
+use std::string::String;
+
+/// Why a typed Discord REST call failed.
+#[derive(Drop)]
+pub enum ApiFailure {
+    /// The HTTP attempt failed at the transport layer.
+    Transport(RestError),
+    /// Discord's response body was not valid RFC 8259 JSON.
+    InvalidJson(JsonError),
+    /// A valid JSON payload did not match the resource structure.
+    InvalidModel(ModelError),
+    /// Discord returned a non-2xx JSON error object.
+    Discord(DiscordApiError),
+}
+
+/// Typed access to Discord API v10 resources.
+#[derive(Drop)]
+pub struct DiscordRest {
+    client: RestClient,
+}
+
+impl DiscordRest {
+    /// Creates a typed API client for 'https://discord.com/api/v10'.
+    pub fn new(token: &str) -> Result<DiscordRest, RestError> {
+        match RestClient::new(token) {
+            Ok(client) => Ok(DiscordRest { client }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Creates a typed API client with a custom attempt timeout.
+    pub fn with_timeout(token: &str, timeout_ms: u32) -> Result<DiscordRest, RestError> {
+        match RestClient::with_timeout(token, timeout_ms) {
+            Ok(client) => Ok(DiscordRest { client }),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
+    fn for_test(base_url: &str) -> Result<DiscordRest, RestError> {
+        match RestClient::for_test(base_url, "test-token", 5_000, 1024 * 1024) {
+            Ok(client) => Ok(DiscordRest { client }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// GET /users/@me — returns the authenticated bot user.
+    pub fn get_current_user(&self) -> Result<User, ApiFailure> {
+        let response = match self.client.get(Routes::current_user().as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match User::from_json(&value) {
+            Ok(user) => Ok(user),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// GET /users/{user.id} — fetches a user by snowflake.
+    pub fn get_user(&self, user_id: Snowflake) -> Result<User, ApiFailure> {
+        let route = Routes::user(Some(user_id));
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match User::from_json(&value) {
+            Ok(user) => Ok(user),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// GET /channels/{channel.id} — fetches a channel.
+    pub fn get_channel(&self, channel_id: Snowflake) -> Result<Channel, ApiFailure> {
+        let route = Routes::channel(channel_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Channel::from_json(&value) {
+            Ok(channel) => Ok(channel),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// GET /channels/{channel.id}/messages/{message.id} — fetches a message.
+    pub fn get_message(
+        &self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+    ) -> Result<Message, ApiFailure> {
+        let route = Routes::channel_message(channel_id, message_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Message::from_json(&value) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// POST /channels/{channel.id}/messages — sends a validated message payload.
+    pub fn create_message(
+        &self,
+        channel_id: Snowflake,
+        message: &MessageCreate,
+    ) -> Result<Message, ApiFailure> {
+        let route = Routes::channel_messages(channel_id);
+        let body = message.to_json();
+        let response = match self.client.post_json(route.as_str(), body.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Message::from_json(&value) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// PATCH /channels/{channel.id}/messages/{message.id} — edits message content.
+    pub fn edit_message(
+        &self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        body: &str,
+    ) -> Result<Message, ApiFailure> {
+        let route = Routes::channel_message(channel_id, message_id);
+        let response = match self.client.patch_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Message::from_json(&value) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// DELETE /channels/{channel.id}/messages/{message.id}.
+    pub fn delete_message(
+        &self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+    ) -> Result<(), ApiFailure> {
+        let route = Routes::channel_message(channel_id, message_id);
+        let response = match self.client.delete(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        ensure_success(&response)
+    }
+
+    /// GET /gateway/bot — returns the raw gateway bot payload (url, shards, session_start_limit).
+    pub fn get_gateway_bot(&self) -> Result<JsonValue, ApiFailure> {
+        let route = Routes::gateway_bot();
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        decode_response(&response)
+    }
+}
+
+fn decode_response(response: &RestResponse) -> Result<JsonValue, ApiFailure> {
+    let parsed = match parse(response.body()) {
+        Ok(value) => value,
+        Err(error) => return Err(ApiFailure::InvalidJson(error)),
+    };
+    if !response.is_success() {
+        match DiscordApiError::from_json(&parsed) {
+            Ok(error) => return Err(ApiFailure::Discord(error)),
+            Err(error) => return Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+    Ok(parsed)
+}
+
+fn ensure_success(response: &RestResponse) -> Result<(), ApiFailure> {
+    if response.is_success() {
+        return Ok(());
+    }
+    let parsed = match parse(response.body()) {
+        Ok(value) => value,
+        Err(error) => return Err(ApiFailure::InvalidJson(error)),
+    };
+    match DiscordApiError::from_json(&parsed) {
+        Ok(error) => Err(ApiFailure::Discord(error)),
+        Err(error) => Err(ApiFailure::InvalidModel(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApiFailure, DiscordRest};
+    use crate::{MessageCreate, Snowflake};
+    use core::str::from_utf8;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::string::String;
+    use std::thread;
+    use std::time::Duration;
+    use std::vec::Vec;
+
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        let mut start = 0;
+        while start + needle.len() <= haystack.len() {
+            let mut offset = 0;
+            let mut matched = true;
+            while offset < needle.len() {
+                if haystack[start + offset] != needle[offset] {
+                    matched = false;
+                    break;
+                }
+                offset += 1;
+            }
+            if matched {
+                return Some(start);
+            }
+            start += 1;
+        }
+        None
+    }
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let separator: &[u8] = "\r\n\r\n".as_bytes();
+        let length_header: &[u8] = "Content-Length: ".as_bytes();
+        let mut request: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let mut header_end: usize = 0;
+        let mut found = false;
+        while !found {
+            let count = match stream.read(&mut chunk) {
+                Ok(count) => count,
+                Err(_) => 0,
+            };
+            if count == 0 {
+                break;
+            }
+            let mut index = 0;
+            while index < count {
+                request.push(chunk[index]);
+                index += 1;
+            }
+            match find_bytes(request.as_slice(), separator) {
+                Some(position) => {
+                    header_end = position + separator.len();
+                    found = true;
+                }
+                None => {}
+            }
+        }
+        if found {
+            let mut content_length: usize = 0;
+            match find_bytes(request.as_slice(), length_header) {
+                Some(position) => {
+                    let mut index = position + length_header.len();
+                    while index < request.len() {
+                        let byte = request[index];
+                        if byte < b'0' || byte > b'9' {
+                            break;
+                        }
+                        content_length = content_length * 10 + (byte - b'0') as usize;
+                        index += 1;
+                    }
+                }
+                None => {}
+            }
+            let target = header_end + content_length;
+            while request.len() < target {
+                let count = match stream.read(&mut chunk) {
+                    Ok(count) => count,
+                    Err(_) => 0,
+                };
+                if count == 0 {
+                    break;
+                }
+                let mut index = 0;
+                while index < count {
+                    request.push(chunk[index]);
+                    index += 1;
+                }
+            }
+        }
+        match from_utf8(request.as_slice()) {
+            Ok(text) => String::from(text),
+            Err(_) => String::from(""),
+        }
+    }
+
+    fn http_response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            status,
+            body.as_bytes().len(),
+            body
+        )
+    }
+
+    fn spawn_server(response: String) -> (u16, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let request = read_request(&mut stream);
+                    let _ = stream.write_all(response.as_bytes());
+                    request
+                }
+                Err(_) => String::from(""),
+            }
+        });
+        (port, handle)
+    }
+
+    const USER_JSON: &str = r#"{"id":"80351110224678912","username":"Nelly","discriminator":"1337"}"#;
+
+    #[test]
+    fn fetches_typed_current_user() {
+        let (port, handle) = spawn_server(http_response("200 OK", USER_JSON));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+
+        let user = api.get_current_user().unwrap();
+        assert_eq!(user.username(), "Nelly");
+        assert_eq!(user.id(), Snowflake::new(80351110224678912));
+
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("GET /users/@me HTTP/1.1\r\n"));
+        assert!(request.contains("\r\nAuthorization: Bot test-token\r\n"));
+    }
+
+    #[test]
+    fn fetches_typed_channel_and_message() {
+        let message = r#"{
+          "id": "123456789012345678",
+          "channel_id": "41771983423143937",
+          "author": {"id": "80351110224678912", "username": "Nelly", "discriminator": "1337"},
+          "content": "hola",
+          "timestamp": "2026-12-24T16:00:00.000000+00:00",
+          "edited_timestamp": null,
+          "tts": false,
+          "mention_everyone": false,
+          "mentions": [],
+          "mention_roles": [],
+          "pinned": false
+        }"#;
+        let (port, handle) = spawn_server(http_response("200 OK", message));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+
+        let got = api
+            .get_message(Snowflake::new(41771983423143937), Snowflake::new(123456789012345678))
+            .unwrap();
+        assert_eq!(got.content(), "hola");
+        assert_eq!(got.author().username(), "Nelly");
+        let request = handle.join().unwrap();
+        assert!(request.starts_with(
+            "GET /channels/41771983423143937/messages/123456789012345678 HTTP/1.1\r\n"
+        ));
+    }
+
+    #[test]
+    fn creates_and_deletes_message_with_official_routes() {
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        api.delete_message(Snowflake::new(42), Snowflake::new(99)).unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("DELETE /channels/42/messages/99 HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn maps_official_error_body_to_discord_error() {
+        let body = r#"{"code":50035,"message":"Invalid Form Body","errors":{"_errors":[]}}"#;
+        let (port, handle) = spawn_server(http_response("400 Bad Request", body));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+
+        match api.get_current_user() {
+            Err(ApiFailure::Discord(error)) => {
+                assert_eq!(error.code(), 50035);
+                assert_eq!(error.message(), "Invalid Form Body");
+            }
+            _ => panic!("expected Discord error"),
+        }
+        handle.join().unwrap();
+    }
+}

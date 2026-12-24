@@ -1,0 +1,528 @@
+//! Discord API v10 resource structures decoded from official JSON payloads.
+//!
+//! Field names, nullability and types follow discord.dev / discord-api-docs
+//! (developers/resources/user, channel, message and developers/reference).
+//! Unknown fields are ignored; missing required fields and type mismatches are
+//! reported as ModelError.
+
+use crate::{json::{parse, JsonError, JsonValue}, Snowflake};
+use std::string::String;
+use std::vec::Vec;
+
+/// Why a Discord JSON payload could not be decoded.
+#[derive(Drop, PartialEq, Eq)]
+pub enum ModelError {
+    /// The body was not valid RFC 8259 JSON.
+    InvalidJson(JsonError),
+    /// A required object member was absent.
+    MissingField(String),
+    /// An object member had the wrong JSON type.
+    WrongType(String),
+    /// A snowflake string was empty, non-numeric or exceeded u64.
+    InvalidSnowflake(String),
+    /// An integer field was negative, non-numeric or exceeded u32.
+    InvalidInteger(String),
+}
+
+/// Error body returned by Discord for a non-2xx HTTP response.
+#[derive(Drop, PartialEq, Eq)]
+pub struct DiscordApiError {
+    code: u32,
+    message: String,
+    errors_json: Option<String>,
+}
+
+impl DiscordApiError {
+    /// Parses an official error response body ({ code, message, errors? }).
+    pub fn from_json_text(body: &str) -> Result<DiscordApiError, ModelError> {
+        let value = match parse(body) {
+            Ok(value) => value,
+            Err(error) => return Err(ModelError::InvalidJson(error)),
+        };
+        DiscordApiError::from_json(&value)
+    }
+
+    /// Decodes an official error object from an already parsed JsonValue.
+    pub fn from_json(value: &JsonValue) -> Result<DiscordApiError, ModelError> {
+        let errors_json = match value.get("errors") {
+            Some(errors) => {
+                let mut text = String::new();
+                errors.to_json(&mut text);
+                Some(text)
+            }
+            None => None,
+        };
+        Ok(DiscordApiError {
+            code: require_u32(&value, "code")?,
+            message: require_string(&value, "message")?,
+            errors_json,
+        })
+    }
+
+    /// Discord's numeric JSON error code (for example 50035).
+    pub fn code(&self) -> u32 {
+        self.code
+    }
+
+    /// Human-readable error message from Discord.
+    pub fn message(&self) -> &str {
+        self.message.as_str()
+    }
+
+    /// Raw JSON of the optional form-error details, when present.
+    pub fn errors_json(&self) -> Option<&str> {
+        match &self.errors_json {
+            Some(text) => Some(text.as_str()),
+            None => None,
+        }
+    }
+}
+
+/// User object (developers/resources/user.mdx#user-object-user-structure).
+#[derive(Drop)]
+pub struct User {
+    id: Snowflake,
+    username: String,
+    discriminator: String,
+    global_name: Option<String>,
+    avatar: Option<String>,
+    bot: bool,
+    system: bool,
+    mfa_enabled: bool,
+    banner: Option<String>,
+    accent_color: Option<u32>,
+    locale: Option<String>,
+    verified: bool,
+    email: Option<String>,
+    flags: Option<u32>,
+    premium_type: Option<u32>,
+    public_flags: Option<u32>,
+}
+
+impl User {
+    /// Decodes a User object from a JsonValue.
+    pub fn from_json(value: &JsonValue) -> Result<User, ModelError> {
+        Ok(User {
+            id: require_snowflake(value, "id")?,
+            username: require_string(value, "username")?,
+            discriminator: require_string(value, "discriminator")?,
+            global_name: optional_string(value, "global_name")?,
+            avatar: optional_string(value, "avatar")?,
+            bot: optional_bool_or(value, "bot", false)?,
+            system: optional_bool_or(value, "system", false)?,
+            mfa_enabled: optional_bool_or(value, "mfa_enabled", false)?,
+            banner: optional_string(value, "banner")?,
+            accent_color: optional_u32(value, "accent_color")?,
+            locale: optional_string(value, "locale")?,
+            verified: optional_bool_or(value, "verified", false)?,
+            email: optional_string(value, "email")?,
+            flags: optional_u32(value, "flags")?,
+            premium_type: optional_u32(value, "premium_type")?,
+            public_flags: optional_u32(value, "public_flags")?,
+        })
+    }
+
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn username(&self) -> &str { self.username.as_str() }
+    pub fn discriminator(&self) -> &str { self.discriminator.as_str() }
+    pub fn global_name(&self) -> Option<&str> { option_str(&self.global_name) }
+    pub fn avatar(&self) -> Option<&str> { option_str(&self.avatar) }
+    pub fn bot(&self) -> bool { self.bot }
+    pub fn system(&self) -> bool { self.system }
+    pub fn mfa_enabled(&self) -> bool { self.mfa_enabled }
+    pub fn banner(&self) -> Option<&str> { option_str(&self.banner) }
+    pub fn accent_color(&self) -> Option<u32> { self.accent_color }
+    pub fn locale(&self) -> Option<&str> { option_str(&self.locale) }
+    pub fn verified(&self) -> bool { self.verified }
+    pub fn email(&self) -> Option<&str> { option_str(&self.email) }
+    pub fn flags(&self) -> Option<u32> { self.flags }
+    pub fn premium_type(&self) -> Option<u32> { self.premium_type }
+    pub fn public_flags(&self) -> Option<u32> { self.public_flags }
+}
+
+/// Channel object (developers/resources/channel.mdx#channel-object-channel-structure).
+#[derive(Drop)]
+pub struct Channel {
+    id: Snowflake,
+    kind: u16,
+    guild_id: Option<Snowflake>,
+    position: Option<u32>,
+    name: Option<String>,
+    topic: Option<String>,
+    nsfw: Option<bool>,
+    last_message_id: Option<Snowflake>,
+    bitrate: Option<u32>,
+    user_limit: Option<u32>,
+    rate_limit_per_user: Option<u32>,
+    parent_id: Option<Snowflake>,
+    last_pin_timestamp: Option<String>,
+}
+
+impl Channel {
+    /// Decodes a Channel object from a JsonValue.
+    pub fn from_json(value: &JsonValue) -> Result<Channel, ModelError> {
+        Ok(Channel {
+            id: require_snowflake(value, "id")?,
+            kind: require_u16(value, "type")?,
+            guild_id: optional_snowflake(value, "guild_id")?,
+            position: optional_u32(value, "position")?,
+            name: optional_string(value, "name")?,
+            topic: optional_string(value, "topic")?,
+            nsfw: optional_bool(value, "nsfw")?,
+            last_message_id: optional_snowflake(value, "last_message_id")?,
+            bitrate: optional_u32(value, "bitrate")?,
+            user_limit: optional_u32(value, "user_limit")?,
+            rate_limit_per_user: optional_u32(value, "rate_limit_per_user")?,
+            parent_id: optional_snowflake(value, "parent_id")?,
+            last_pin_timestamp: optional_string(value, "last_pin_timestamp")?,
+        })
+    }
+
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn kind(&self) -> u16 { self.kind }
+    pub fn guild_id(&self) -> Option<Snowflake> { self.guild_id }
+    pub fn position(&self) -> Option<u32> { self.position }
+    pub fn name(&self) -> Option<&str> { option_str(&self.name) }
+    pub fn topic(&self) -> Option<&str> { option_str(&self.topic) }
+    pub fn nsfw(&self) -> Option<bool> { self.nsfw }
+    pub fn last_message_id(&self) -> Option<Snowflake> { self.last_message_id }
+    pub fn bitrate(&self) -> Option<u32> { self.bitrate }
+    pub fn user_limit(&self) -> Option<u32> { self.user_limit }
+    pub fn rate_limit_per_user(&self) -> Option<u32> { self.rate_limit_per_user }
+    pub fn parent_id(&self) -> Option<Snowflake> { self.parent_id }
+    pub fn last_pin_timestamp(&self) -> Option<&str> { option_str(&self.last_pin_timestamp) }
+}
+
+/// Message object (developers/resources/message.mdx#message-object-message-structure).
+#[derive(Drop)]
+pub struct Message {
+    id: Snowflake,
+    channel_id: Snowflake,
+    author: User,
+    content: String,
+    timestamp: String,
+    edited_timestamp: Option<String>,
+    tts: bool,
+    mention_everyone: bool,
+    mentions: Vec<User>,
+    mention_roles: Vec<Snowflake>,
+    pinned: bool,
+    guild_id: Option<Snowflake>,
+    kind: Option<u16>,
+}
+
+impl Message {
+    /// Decodes a Message object from a JsonValue.
+    pub fn from_json(value: &JsonValue) -> Result<Message, ModelError> {
+        let author = match value.get("author") {
+            Some(object) => User::from_json(object)?,
+            None => return Err(ModelError::MissingField(String::from("author"))),
+        };
+        let mut mentions: Vec<User> = Vec::new();
+        match value.get("mentions") {
+            Some(JsonValue::Array(items)) => {
+                let mut index = 0;
+                while index < items.len() {
+                    mentions.push(User::from_json(&items[index])?);
+                    index += 1;
+                }
+            }
+            Some(_) => return Err(ModelError::WrongType(String::from("mentions"))),
+            None => {}
+        }
+        let mut mention_roles: Vec<Snowflake> = Vec::new();
+        match value.get("mention_roles") {
+            Some(JsonValue::Array(items)) => {
+                let mut index = 0;
+                while index < items.len() {
+                    match &items[index] {
+                        JsonValue::String(text) => {
+                            mention_roles.push(parse_snowflake(text.as_str(), "mention_roles")?);
+                        }
+                        _ => return Err(ModelError::WrongType(String::from("mention_roles"))),
+                    }
+                    index += 1;
+                }
+            }
+            Some(_) => return Err(ModelError::WrongType(String::from("mention_roles"))),
+            None => {}
+        }
+        Ok(Message {
+            id: require_snowflake(value, "id")?,
+            channel_id: require_snowflake(value, "channel_id")?,
+            author,
+            content: require_string(value, "content")?,
+            timestamp: require_string(value, "timestamp")?,
+            edited_timestamp: optional_string(value, "edited_timestamp")?,
+            tts: optional_bool_or(value, "tts", false)?,
+            mention_everyone: optional_bool_or(value, "mention_everyone", false)?,
+            mentions,
+            mention_roles,
+            pinned: optional_bool_or(value, "pinned", false)?,
+            guild_id: optional_snowflake(value, "guild_id")?,
+            kind: optional_u16(value, "type")?,
+        })
+    }
+
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn channel_id(&self) -> Snowflake { self.channel_id }
+    pub fn author(&self) -> &User { &self.author }
+    pub fn content(&self) -> &str { self.content.as_str() }
+    pub fn timestamp(&self) -> &str { self.timestamp.as_str() }
+    pub fn edited_timestamp(&self) -> Option<&str> { option_str(&self.edited_timestamp) }
+    pub fn tts(&self) -> bool { self.tts }
+    pub fn mention_everyone(&self) -> bool { self.mention_everyone }
+    pub fn mentions(&self) -> &[User] { self.mentions.as_slice() }
+    pub fn mention_roles(&self) -> &[Snowflake] { self.mention_roles.as_slice() }
+    pub fn pinned(&self) -> bool { self.pinned }
+    pub fn guild_id(&self) -> Option<Snowflake> { self.guild_id }
+    pub fn kind(&self) -> Option<u16> { self.kind }
+}
+
+fn option_str(value: &Option<String>) -> Option<&str> {
+    match value {
+        Some(text) => Some(text.as_str()),
+        None => None,
+    }
+}
+
+fn require_string(value: &JsonValue, name: &str) -> Result<String, ModelError> {
+    match value.get(name) {
+        Some(JsonValue::String(text)) => Ok(String::from(text.as_str())),
+        Some(_) => Err(ModelError::WrongType(String::from(name))),
+        None => Err(ModelError::MissingField(String::from(name))),
+    }
+}
+
+fn optional_string(value: &JsonValue, name: &str) -> Result<Option<String>, ModelError> {
+    match value.get(name) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(text)) => Ok(Some(String::from(text.as_str()))),
+        Some(_) => Err(ModelError::WrongType(String::from(name))),
+    }
+}
+
+fn parse_snowflake(text: &str, name: &str) -> Result<Snowflake, ModelError> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return Err(ModelError::InvalidSnowflake(String::from(name)));
+    }
+    let mut number: u64 = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return Err(ModelError::InvalidSnowflake(String::from(name)));
+        }
+        let digit = (byte - b'0') as u64;
+        if number > (u64::MAX - digit) / 10 {
+            return Err(ModelError::InvalidSnowflake(String::from(name)));
+        }
+        number = number * 10 + digit;
+        index += 1;
+    }
+    Ok(Snowflake::new(number))
+}
+
+fn require_snowflake(value: &JsonValue, name: &str) -> Result<Snowflake, ModelError> {
+    match value.get(name) {
+        Some(JsonValue::String(text)) => parse_snowflake(text.as_str(), name),
+        Some(_) => Err(ModelError::WrongType(String::from(name))),
+        None => Err(ModelError::MissingField(String::from(name))),
+    }
+}
+
+fn optional_snowflake(value: &JsonValue, name: &str) -> Result<Option<Snowflake>, ModelError> {
+    match value.get(name) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(text)) => Ok(Some(parse_snowflake(text.as_str(), name)?)),
+        Some(_) => Err(ModelError::WrongType(String::from(name))),
+    }
+}
+
+fn parse_u32_text(text: &str, name: &str) -> Result<u32, ModelError> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return Err(ModelError::InvalidInteger(String::from(name)));
+    }
+    let mut number: u32 = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return Err(ModelError::InvalidInteger(String::from(name)));
+        }
+        let digit = (byte - b'0') as u32;
+        if number > (u32::MAX - digit) / 10 {
+            return Err(ModelError::InvalidInteger(String::from(name)));
+        }
+        number = number * 10 + digit;
+        index += 1;
+    }
+    Ok(number)
+}
+
+fn integer_text(value: &JsonValue, name: &str) -> Result<Option<String>, ModelError> {
+    match value.get(name) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Number(text)) => Ok(Some(String::from(text.as_str()))),
+        Some(_) => Err(ModelError::WrongType(String::from(name))),
+    }
+}
+
+fn require_u32(value: &JsonValue, name: &str) -> Result<u32, ModelError> {
+    match integer_text(value, name)? {
+        Some(text) => parse_u32_text(text.as_str(), name),
+        None => Err(ModelError::MissingField(String::from(name))),
+    }
+}
+
+fn optional_u32(value: &JsonValue, name: &str) -> Result<Option<u32>, ModelError> {
+    match integer_text(value, name)? {
+        Some(text) => Ok(Some(parse_u32_text(text.as_str(), name)?)),
+        None => Ok(None),
+    }
+}
+
+fn require_u16(value: &JsonValue, name: &str) -> Result<u16, ModelError> {
+    let number = require_u32(value, name)?;
+    if number > u16::MAX as u32 {
+        return Err(ModelError::InvalidInteger(String::from(name)));
+    }
+    Ok(number as u16)
+}
+
+fn optional_u16(value: &JsonValue, name: &str) -> Result<Option<u16>, ModelError> {
+    match optional_u32(value, name)? {
+        Some(number) => {
+            if number > u16::MAX as u32 {
+                return Err(ModelError::InvalidInteger(String::from(name)));
+            }
+            Ok(Some(number as u16))
+        }
+        None => Ok(None),
+    }
+}
+
+fn optional_bool(value: &JsonValue, name: &str) -> Result<Option<bool>, ModelError> {
+    match value.get(name) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(ModelError::WrongType(String::from(name))),
+    }
+}
+
+fn optional_bool_or(value: &JsonValue, name: &str, default: bool) -> Result<bool, ModelError> {
+    match optional_bool(value, name)? {
+        Some(flag) => Ok(flag),
+        None => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Channel, DiscordApiError, Message, ModelError, User};
+    use crate::json::parse;
+    use crate::Snowflake;
+    use std::string::String;
+
+    #[test]
+    fn decodes_official_user_example() {
+        let body = r#"{
+          "id": "80351110224678912",
+          "username": "Nelly",
+          "global_name": null,
+          "discriminator": "1337",
+          "avatar": "8342729096ea3675442027381ff50dfe",
+          "verified": true,
+          "email": "nelly@discord.com",
+          "flags": 64,
+          "banner": "06c16474723fe537c283b8efa61a30c8",
+          "accent_color": 16711680,
+          "premium_type": 0,
+          "public_flags": 64
+        }"#;
+        let value = parse(body).unwrap();
+        let user = User::from_json(&value).unwrap();
+        assert_eq!(user.id(), Snowflake::new(80351110224678912));
+        assert_eq!(user.username(), "Nelly");
+        assert_eq!(user.discriminator(), "1337");
+        assert_eq!(user.global_name(), None);
+        assert_eq!(user.avatar(), Some("8342729096ea3675442027381ff50dfe"));
+        assert_eq!(user.accent_color(), Some(16711680));
+        assert_eq!(user.flags(), Some(64));
+        assert!(user.verified());
+        assert!(!user.bot());
+    }
+
+    #[test]
+    fn decodes_channel_and_message_objects() {
+        let channel = parse(r#"{
+          "id": "41771983423143937",
+          "type": 0,
+          "guild_id": "41771983423143937",
+          "position": 5,
+          "name": "general",
+          "nsfw": false,
+          "rate_limit_per_user": 0,
+          "parent_id": null
+        }"#).unwrap();
+        let channel = Channel::from_json(&channel).unwrap();
+        assert_eq!(channel.kind(), 0);
+        assert_eq!(channel.name(), Some("general"));
+        assert_eq!(channel.position(), Some(5));
+        assert_eq!(channel.parent_id(), None);
+
+        let message = parse(r#"{
+          "id": "123456789012345678",
+          "channel_id": "41771983423143937",
+          "author": {"id": "80351110224678912", "username": "Nelly", "discriminator": "1337"},
+          "content": "hola",
+          "timestamp": "2026-12-24T16:00:00.000000+00:00",
+          "edited_timestamp": null,
+          "tts": false,
+          "mention_everyone": false,
+          "mentions": [],
+          "mention_roles": ["999"],
+          "pinned": false
+        }"#).unwrap();
+        let message = Message::from_json(&message).unwrap();
+        assert_eq!(message.id(), Snowflake::new(123456789012345678));
+        assert_eq!(message.author().username(), "Nelly");
+        assert_eq!(message.content(), "hola");
+        assert_eq!(message.mention_roles().len(), 1);
+        assert_eq!(message.mention_roles()[0], Snowflake::new(999));
+    }
+
+    #[test]
+    fn rejects_missing_and_mistyped_fields() {
+        let missing = parse(r#"{"username":"Nelly","discriminator":"0"}"#).unwrap();
+        assert_eq!(
+            User::from_json(&missing).err(),
+            Some(ModelError::MissingField(String::from("id")))
+        );
+        let wrong = parse(r#"{"id":123,"username":"Nelly","discriminator":"0"}"#).unwrap();
+        assert_eq!(
+            User::from_json(&wrong).err(),
+            Some(ModelError::WrongType(String::from("id")))
+        );
+        let snow = parse(r#"{"id":"12ab","username":"Nelly","discriminator":"0"}"#).unwrap();
+        assert_eq!(
+            User::from_json(&snow).err(),
+            Some(ModelError::InvalidSnowflake(String::from("id")))
+        );
+    }
+
+    #[test]
+    fn decodes_official_error_responses() {
+        let body = r#"{
+          "code": 50035,
+          "errors": {"access_token": {"_errors": [{"code": "BASE_TYPE_REQUIRED", "message": "This field is required"}]}},
+          "message": "Invalid Form Body"
+        }"#;
+        let error = DiscordApiError::from_json_text(body).unwrap();
+        assert_eq!(error.code(), 50035);
+        assert_eq!(error.message(), "Invalid Form Body");
+        assert!(error.errors_json().unwrap().contains("BASE_TYPE_REQUIRED"));
+    }
+}

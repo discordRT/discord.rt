@@ -345,6 +345,21 @@ impl RestClient {
         self.perform("POST", route, body)
     }
 
+    /// Performs a PATCH request with a pre-serialized JSON body.
+    pub fn patch_json(&self, route: &str, body: &str) -> Result<RestResponse, RestError> {
+        self.perform("PATCH", route, body)
+    }
+
+    /// Performs a PUT request with a pre-serialized JSON body.
+    pub fn put_json(&self, route: &str, body: &str) -> Result<RestResponse, RestError> {
+        self.perform("PUT", route, body)
+    }
+
+    /// Performs a DELETE request.
+    pub fn delete(&self, route: &str) -> Result<RestResponse, RestError> {
+        self.perform("DELETE", route, "")
+    }
+
     /// Posts a validated message payload to '/channels/{channel_id}/messages'.
     pub fn create_message(
         &self,
