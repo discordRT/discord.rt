@@ -1,0 +1,64 @@
+//! Voice RTP packet framing (pure, no sockets).
+//! Implements the RTP header layout used by Discord voice (RFC 3550).
+
+use std::vec::Vec;
+
+/// RTP payload type used for Opus voice packets.
+pub const RTP_PAYLOAD_TYPE_OPUS: u8 = 120;
+/// RTP header size in bytes.
+pub const RTP_HEADER_BYTES: usize = 12;
+
+/// Supported official Discord voice encryption mode names.
+pub const MODE_AEAD_AES256_GCM_RTPSIZE: &str = "aead_aes256_gcm_rtpsize";
+pub const MODE_AEAD_XCHACHA20_POLY1305_RTPSIZE: &str = "aead_xchacha20_poly1305_rtpsize";
+pub const MODE_XSALSA20_POLY1305_LITE_RTPSIZE: &str = "xsalsa20_poly1305_lite_rtpsize";
+
+/// A minimal RTP header for Discord voice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtpHeader {
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+}
+
+/// Builds a 12-byte RTP header (version=2, payload type 120).
+pub fn build_rtp_header(header: RtpHeader) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(0x80); // V=2,P=0,X=0,CC=0
+    out.push(RTP_PAYLOAD_TYPE_OPUS);
+    out.push(((header.sequence >> 8) & 0xff) as u8);
+    out.push((header.sequence & 0xff) as u8);
+    out.push(((header.timestamp >> 24) & 0xff) as u8);
+    out.push(((header.timestamp >> 16) & 0xff) as u8);
+    out.push(((header.timestamp >> 8) & 0xff) as u8);
+    out.push((header.timestamp & 0xff) as u8);
+    out.push(((header.ssrc >> 24) & 0xff) as u8);
+    out.push(((header.ssrc >> 16) & 0xff) as u8);
+    out.push(((header.ssrc >> 8) & 0xff) as u8);
+    out.push((header.ssrc & 0xff) as u8);
+    out
+}
+
+/// Parses a 12-byte RTP header.
+pub fn parse_rtp_header(packet: &[u8]) -> Option<RtpHeader> {
+    if packet.len() < RTP_HEADER_BYTES { return None; }
+    if (packet[0] & 0xC0) != 0x80 { return None; }
+    let sequence = ((packet[2] as u16) << 8) | (packet[3] as u16);
+    let timestamp = ((packet[4] as u32) << 24) | ((packet[5] as u32) << 16) | ((packet[6] as u32) << 8) | (packet[7] as u32);
+    let ssrc = ((packet[8] as u32) << 24) | ((packet[9] as u32) << 16) | ((packet[10] as u32) << 8) | (packet[11] as u32);
+    Some(RtpHeader { sequence, timestamp, ssrc })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_rtp_header, parse_rtp_header, RtpHeader, RTP_HEADER_BYTES};
+
+    #[test]
+    fn round_trips_rtp_header() {
+        let header = RtpHeader { sequence: 42, timestamp: 960, ssrc: 12345 };
+        let bytes = build_rtp_header(header);
+        assert_eq!(bytes.len(), RTP_HEADER_BYTES);
+        let parsed = parse_rtp_header(bytes.as_slice()).unwrap();
+        assert_eq!(parsed, header);
+    }
+}

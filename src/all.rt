@@ -34,6 +34,7 @@ pub mod string_select;
 pub mod text_input;
 pub mod text_input_style;
 pub mod voice_gateway;
+pub mod voice_rtp;
 pub mod voice_udp;
 
 pub use action_row::{ActionRow, ActionRowBuildError, ActionRowBuilder, MAX_BUTTONS_PER_ROW};
