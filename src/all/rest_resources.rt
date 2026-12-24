@@ -1,0 +1,758 @@
+//! Typed Discord REST v10 resource methods built on DiscordRest::request_json
+//! and request_empty. Every route comes from the official v10 route catalog
+//! (src/all/routes.rt) and every JSON shape from discord.dev / discord-api-docs.
+
+use crate::{
+    model::{
+        AuditLogEntry, Channel, Emoji, GuildBan, Interaction, Invite, Message, ModelError,
+        Sticker, ThreadMember, User,
+    },
+    ApiFailure, DiscordRest, JsonValue, Routes, Snowflake,
+};
+use std::string::String;
+use std::vec::Vec;
+
+fn array_items<'a>(value: &'a JsonValue, name: &str) -> Result<&'a [JsonValue], ApiFailure> {
+    match value {
+        JsonValue::Array(items) => Ok(items.as_slice()),
+        _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from(name)))),
+    }
+}
+
+impl DiscordRest {
+    // ---- Invites ----
+
+    /// GET /invites/{code} — fetches an invite.
+    pub fn get_invite(&self, code: &str) -> Result<Invite, ApiFailure> {
+        let value = self.request_json("GET", Routes::invite(code).as_str(), None)?;
+        match Invite::from_json(&value) {
+            Ok(invite) => Ok(invite),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// DELETE /invites/{code} — deletes an invite.
+    pub fn delete_invite(&self, code: &str) -> Result<Invite, ApiFailure> {
+        let value = self.request_json("DELETE", Routes::invite(code).as_str(), None)?;
+        match Invite::from_json(&value) {
+            Ok(invite) => Ok(invite),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// GET /channels/{channel.id}/invites — lists channel invites.
+    pub fn list_channel_invites(&self, channel_id: Snowflake) -> Result<Vec<Invite>, ApiFailure> {
+        let value = self.request_json("GET", Routes::channel_invites(channel_id).as_str(), None)?;
+        let items = array_items(&value, "invites")?;
+        let mut out: Vec<Invite> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match Invite::from_json(&items[index]) {
+                Ok(invite) => out.push(invite),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    /// POST /channels/{channel.id}/invites — creates a channel invite.
+    pub fn create_channel_invite(&self, channel_id: Snowflake, body: &str) -> Result<Invite, ApiFailure> {
+        let value = self.request_json("POST", Routes::channel_invites(channel_id).as_str(), Some(body))?;
+        match Invite::from_json(&value) {
+            Ok(invite) => Ok(invite),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// GET /guilds/{guild.id}/invites — lists guild invites.
+    pub fn list_guild_invites(&self, guild_id: Snowflake) -> Result<Vec<Invite>, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_invites(guild_id).as_str(), None)?;
+        let items = array_items(&value, "invites")?;
+        let mut out: Vec<Invite> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match Invite::from_json(&items[index]) {
+                Ok(invite) => out.push(invite),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    // ---- Emojis ----
+
+    /// GET /guilds/{guild.id}/emojis — lists guild emojis.
+    pub fn list_guild_emojis(&self, guild_id: Snowflake) -> Result<Vec<Emoji>, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_emojis(guild_id).as_str(), None)?;
+        let items = array_items(&value, "emojis")?;
+        let mut out: Vec<Emoji> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match Emoji::from_json(&items[index]) {
+                Ok(emoji) => out.push(emoji),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    /// GET /guilds/{guild.id}/emojis/{emoji.id} — fetches a guild emoji.
+    pub fn get_guild_emoji(&self, guild_id: Snowflake, emoji_id: Snowflake) -> Result<Emoji, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_emoji(guild_id, emoji_id).as_str(), None)?;
+        match Emoji::from_json(&value) {
+            Ok(emoji) => Ok(emoji),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// POST /guilds/{guild.id}/emojis — creates a guild emoji.
+    pub fn create_guild_emoji(&self, guild_id: Snowflake, body: &str) -> Result<Emoji, ApiFailure> {
+        let value = self.request_json("POST", Routes::guild_emojis(guild_id).as_str(), Some(body))?;
+        match Emoji::from_json(&value) {
+            Ok(emoji) => Ok(emoji),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// PATCH /guilds/{guild.id}/emojis/{emoji.id} — modifies a guild emoji.
+    pub fn modify_guild_emoji(&self, guild_id: Snowflake, emoji_id: Snowflake, body: &str) -> Result<Emoji, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::guild_emoji(guild_id, emoji_id).as_str(), Some(body))?;
+        match Emoji::from_json(&value) {
+            Ok(emoji) => Ok(emoji),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// DELETE /guilds/{guild.id}/emojis/{emoji.id} — deletes a guild emoji.
+    pub fn delete_guild_emoji(&self, guild_id: Snowflake, emoji_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::guild_emoji(guild_id, emoji_id).as_str(), None)
+    }
+
+    /// GET /applications/{application.id}/emojis — lists application emojis.
+    pub fn list_application_emojis(&self, application_id: Snowflake) -> Result<Vec<Emoji>, ApiFailure> {
+        let value = self.request_json("GET", Routes::application_emojis(application_id).as_str(), None)?;
+        let items = array_items(&value, "items")?;
+        let mut out: Vec<Emoji> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match Emoji::from_json(&items[index]) {
+                Ok(emoji) => out.push(emoji),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    // ---- Stickers ----
+
+    /// GET /stickers/{sticker.id} — fetches a sticker.
+    pub fn get_sticker(&self, sticker_id: Snowflake) -> Result<Sticker, ApiFailure> {
+        let value = self.request_json("GET", Routes::sticker(sticker_id).as_str(), None)?;
+        match Sticker::from_json(&value) {
+            Ok(sticker) => Ok(sticker),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// GET /guilds/{guild.id}/stickers — lists guild stickers.
+    pub fn list_guild_stickers(&self, guild_id: Snowflake) -> Result<Vec<Sticker>, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_stickers(guild_id).as_str(), None)?;
+        let items = array_items(&value, "stickers")?;
+        let mut out: Vec<Sticker> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match Sticker::from_json(&items[index]) {
+                Ok(sticker) => out.push(sticker),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    /// GET /guilds/{guild.id}/stickers/{sticker.id} — fetches a guild sticker.
+    pub fn get_guild_sticker(&self, guild_id: Snowflake, sticker_id: Snowflake) -> Result<Sticker, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_sticker(guild_id, sticker_id).as_str(), None)?;
+        match Sticker::from_json(&value) {
+            Ok(sticker) => Ok(sticker),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// POST /guilds/{guild.id}/stickers — creates a guild sticker.
+    pub fn create_guild_sticker(&self, guild_id: Snowflake, body: &str) -> Result<Sticker, ApiFailure> {
+        let value = self.request_json("POST", Routes::guild_stickers(guild_id).as_str(), Some(body))?;
+        match Sticker::from_json(&value) {
+            Ok(sticker) => Ok(sticker),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// PATCH /guilds/{guild.id}/stickers/{sticker.id} — modifies a guild sticker.
+    pub fn modify_guild_sticker(&self, guild_id: Snowflake, sticker_id: Snowflake, body: &str) -> Result<Sticker, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::guild_sticker(guild_id, sticker_id).as_str(), Some(body))?;
+        match Sticker::from_json(&value) {
+            Ok(sticker) => Ok(sticker),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// DELETE /guilds/{guild.id}/stickers/{sticker.id} — deletes a guild sticker.
+    pub fn delete_guild_sticker(&self, guild_id: Snowflake, sticker_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::guild_sticker(guild_id, sticker_id).as_str(), None)
+    }
+
+    /// GET /sticker-packs — lists nitro sticker packs.
+    pub fn list_sticker_packs(&self) -> Result<JsonValue, ApiFailure> {
+        self.request_json("GET", Routes::sticker_packs().as_str(), None)
+    }
+
+    // ---- Audit log ----
+
+    /// GET /guilds/{guild.id}/audit-logs — returns the raw audit log object.
+    pub fn get_audit_log(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
+        self.request_json("GET", Routes::guild_audit_log(guild_id).as_str(), None)
+    }
+
+    /// GET /guilds/{guild.id}/audit-logs — decodes audit_log_entries only.
+    pub fn list_audit_log_entries(&self, guild_id: Snowflake) -> Result<Vec<AuditLogEntry>, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_audit_log(guild_id).as_str(), None)?;
+        let entries = match value.get("audit_log_entries") {
+            Some(JsonValue::Array(items)) => items.as_slice(),
+            _ => return Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("audit_log_entries")))),
+        };
+        let mut out: Vec<AuditLogEntry> = Vec::new();
+        let mut index = 0;
+        while index < entries.len() {
+            match AuditLogEntry::from_json(&entries[index]) {
+                Ok(entry) => out.push(entry),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    // ---- Application commands & interactions ----
+
+    /// GET /applications/{application.id}/commands — lists global commands.
+    pub fn list_global_commands(&self, application_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
+        let value = self.request_json("GET", Routes::application_commands(application_id).as_str(), None)?;
+        let items = array_items(&value, "commands")?;
+        let mut out: Vec<JsonValue> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            let mut text = String::new();
+            items[index].to_json(&mut text);
+            match crate::json::parse(text.as_str()) {
+                Ok(parsed) => out.push(parsed),
+                Err(error) => return Err(ApiFailure::InvalidJson(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    /// POST /applications/{application.id}/commands — bulk overwrites global commands.
+    pub fn bulk_overwrite_global_commands(&self, application_id: Snowflake, body: &str) -> Result<Vec<JsonValue>, ApiFailure> {
+        let value = self.request_json("PUT", Routes::application_commands(application_id).as_str(), Some(body))?;
+        let items = array_items(&value, "commands")?;
+        let mut out: Vec<JsonValue> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            let mut text = String::new();
+            items[index].to_json(&mut text);
+            match crate::json::parse(text.as_str()) {
+                Ok(parsed) => out.push(parsed),
+                Err(error) => return Err(ApiFailure::InvalidJson(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    /// GET /applications/{application.id}/commands/{command.id} — fetches one global command.
+    pub fn get_global_command(&self, application_id: Snowflake, command_id: Snowflake) -> Result<JsonValue, ApiFailure> {
+        self.request_json("GET", Routes::application_command(application_id, command_id).as_str(), None)
+    }
+
+    /// POST /applications/{application.id}/commands — creates one global command.
+    pub fn create_global_command(&self, application_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
+        self.request_json("POST", Routes::application_commands(application_id).as_str(), Some(body))
+    }
+
+    /// PATCH /applications/{application.id}/commands/{command.id} — edits a global command.
+    pub fn edit_global_command(&self, application_id: Snowflake, command_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
+        self.request_json("PATCH", Routes::application_command(application_id, command_id).as_str(), Some(body))
+    }
+
+    /// DELETE /applications/{application.id}/commands/{command.id} — deletes a global command.
+    pub fn delete_global_command(&self, application_id: Snowflake, command_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::application_command(application_id, command_id).as_str(), None)
+    }
+
+    /// GET /applications/{application.id}/guilds/{guild.id}/commands — lists guild commands.
+    pub fn list_guild_commands(&self, application_id: Snowflake, guild_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
+        self.request_json("GET", Routes::application_guild_commands(application_id, guild_id).as_str(), None)
+            .and_then(|v| match v { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("commands")))) })
+    }
+
+    /// PUT /applications/{application.id}/guilds/{guild.id}/commands — bulk overwrites guild commands.
+    pub fn bulk_overwrite_guild_commands(&self, application_id: Snowflake, guild_id: Snowflake, body: &str) -> Result<Vec<JsonValue>, ApiFailure> {
+        self.request_json("PUT", Routes::application_guild_commands(application_id, guild_id).as_str(), Some(body))
+            .and_then(|v| match v { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("commands")))) })
+    }
+
+    /// POST /interactions/{interaction.id}/{interaction.token}/callback — creates an interaction response.
+    pub fn create_interaction_response(&self, interaction_id: Snowflake, token: &str, body: &str) -> Result<(), ApiFailure> {
+        self.request_empty("POST", Routes::interaction_callback(interaction_id, token).as_str(), Some(body))
+    }
+
+    /// GET /interactions/{interaction.id}/{interaction.token}/messages/@original — fetches original response.
+    pub fn get_original_interaction_response(&self, interaction_id: Snowflake, token: &str) -> Result<Message, ApiFailure> {
+        let route = format!("/interactions/{}/{}/messages/@original", interaction_id, token);
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match Message::from_json(&value) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// PATCH /interactions/{interaction.id}/{interaction.token}/messages/@original — edits original response.
+    pub fn edit_original_interaction_response(&self, interaction_id: Snowflake, token: &str, body: &str) -> Result<Message, ApiFailure> {
+        let route = format!("/interactions/{}/{}/messages/@original", interaction_id, token);
+        let value = self.request_json("PATCH", route.as_str(), Some(body))?;
+        match Message::from_json(&value) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// DELETE /interactions/{interaction.id}/{interaction.token}/messages/@original — deletes original response.
+    pub fn delete_original_interaction_response(&self, interaction_id: Snowflake, token: &str) -> Result<(), ApiFailure> {
+        let route = format!("/interactions/{}/{}/messages/@original", interaction_id, token);
+        self.request_empty("DELETE", route.as_str(), None)
+    }
+
+    // ---- Messages: reactions, pins, threads ----
+
+    /// PUT /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/@me
+    pub fn create_own_reaction(&self, channel_id: Snowflake, message_id: Snowflake, emoji: &str) -> Result<(), ApiFailure> {
+        self.request_empty("PUT", Routes::channel_message_own_reaction(channel_id, message_id, emoji).as_str(), None)
+    }
+
+    /// DELETE /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/@me
+    pub fn delete_own_reaction(&self, channel_id: Snowflake, message_id: Snowflake, emoji: &str) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::channel_message_own_reaction(channel_id, message_id, emoji).as_str(), None)
+    }
+
+    /// DELETE /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/{user.id}
+    pub fn delete_user_reaction(&self, channel_id: Snowflake, message_id: Snowflake, emoji: &str, user_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::channel_message_user_reaction(channel_id, message_id, emoji, user_id).as_str(), None)
+    }
+
+    /// GET /channels/{channel.id}/messages/{message.id}/reactions/{emoji}
+    pub fn get_reactions(&self, channel_id: Snowflake, message_id: Snowflake, emoji: &str) -> Result<Vec<User>, ApiFailure> {
+        let value = self.request_json("GET", Routes::channel_message_reaction(channel_id, message_id, emoji).as_str(), None)?;
+        let items = array_items(&value, "users")?;
+        let mut out: Vec<User> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match User::from_json(&items[index]) {
+                Ok(user) => out.push(user),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    /// DELETE /channels/{channel.id}/messages/{message.id}/reactions
+    pub fn delete_all_reactions(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::channel_message_all_reactions(channel_id, message_id).as_str(), None)
+    }
+
+    /// POST /channels/{channel.id}/messages/{message.id}/crosspost
+    pub fn crosspost_message(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<Message, ApiFailure> {
+        let value = self.request_json("POST", Routes::channel_message_crosspost(channel_id, message_id).as_str(), None)?;
+        match Message::from_json(&value) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// POST /channels/{channel.id}/messages/bulk-delete
+    pub fn bulk_delete_messages(&self, channel_id: Snowflake, body: &str) -> Result<(), ApiFailure> {
+        self.request_empty("POST", Routes::channel_bulk_delete(channel_id).as_str(), Some(body))
+    }
+
+    /// PUT /channels/{channel.id}/pins/{message.id}
+    pub fn pin_message(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("PUT", Routes::channel_pin(channel_id, message_id).as_str(), None)
+    }
+
+    /// DELETE /channels/{channel.id}/pins/{message.id}
+    pub fn unpin_message(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::channel_pin(channel_id, message_id).as_str(), None)
+    }
+
+    /// GET /channels/{channel.id}/pins — lists pinned messages.
+    pub fn list_pinned_messages(&self, channel_id: Snowflake) -> Result<Vec<Message>, ApiFailure> {
+        let value = self.request_json("GET", Routes::channel_pins(channel_id).as_str(), None)?;
+        let items = array_items(&value, "messages")?;
+        let mut out: Vec<Message> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match Message::from_json(&items[index]) {
+                Ok(message) => out.push(message),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    /// POST /channels/{channel.id}/typing — triggers a typing indicator.
+    pub fn trigger_typing(&self, channel_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("POST", Routes::channel_typing(channel_id).as_str(), None)
+    }
+
+    /// POST /channels/{parent.id}/threads or /channels/{parent.id}/messages/{message.id}/threads
+    pub fn start_thread(&self, parent_id: Snowflake, message_id: Option<Snowflake>, body: &str) -> Result<Channel, ApiFailure> {
+        let value = self.request_json("POST", Routes::threads(parent_id, message_id).as_str(), Some(body))?;
+        match Channel::from_json(&value) {
+            Ok(channel) => Ok(channel),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// PUT /channels/{thread.id}/thread-members/@me — joins a thread.
+    pub fn join_thread(&self, thread_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("PUT", Routes::thread_members(thread_id, Some(crate::ThreadMemberTarget::CurrentUser)).as_str(), None)
+    }
+
+    /// DELETE /channels/{thread.id}/thread-members/@me — leaves a thread.
+    pub fn leave_thread(&self, thread_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::thread_members(thread_id, Some(crate::ThreadMemberTarget::CurrentUser)).as_str(), None)
+    }
+
+    /// PUT /channels/{thread.id}/thread-members/{user.id} — adds a thread member.
+    pub fn add_thread_member(&self, thread_id: Snowflake, user_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("PUT", Routes::thread_members(thread_id, Some(crate::ThreadMemberTarget::User(user_id))).as_str(), None)
+    }
+
+    /// DELETE /channels/{thread.id}/thread-members/{user.id} — removes a thread member.
+    pub fn remove_thread_member(&self, thread_id: Snowflake, user_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::thread_members(thread_id, Some(crate::ThreadMemberTarget::User(user_id))).as_str(), None)
+    }
+
+    /// GET /channels/{thread.id}/thread-members — lists thread members.
+    pub fn list_thread_members(&self, thread_id: Snowflake) -> Result<Vec<ThreadMember>, ApiFailure> {
+        let value = self.request_json("GET", Routes::thread_members(thread_id, None).as_str(), None)?;
+        let items = array_items(&value, "thread_members")?;
+        let mut out: Vec<ThreadMember> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match ThreadMember::from_json(&items[index]) {
+                Ok(member) => out.push(member),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    // ---- Guild bans, threads, pruning ----
+
+    /// GET /guilds/{guild.id}/bans — lists guild bans.
+    pub fn list_guild_bans(&self, guild_id: Snowflake) -> Result<Vec<GuildBan>, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_bans(guild_id).as_str(), None)?;
+        let items = array_items(&value, "bans")?;
+        let mut out: Vec<GuildBan> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match GuildBan::from_json(&items[index]) {
+                Ok(ban) => out.push(ban),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    /// GET /guilds/{guild.id}/bans/{user.id} — fetches one guild ban.
+    pub fn get_guild_ban(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<GuildBan, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_ban(guild_id, user_id).as_str(), None)?;
+        match GuildBan::from_json(&value) {
+            Ok(ban) => Ok(ban),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// PUT /guilds/{guild.id}/bans/{user.id} — bans a user.
+    pub fn create_guild_ban(&self, guild_id: Snowflake, user_id: Snowflake, body: &str) -> Result<(), ApiFailure> {
+        self.request_empty("PUT", Routes::guild_ban(guild_id, user_id).as_str(), Some(body))
+    }
+
+    /// DELETE /guilds/{guild.id}/bans/{user.id} — unbans a user.
+    pub fn remove_guild_ban(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::guild_ban(guild_id, user_id).as_str(), None)
+    }
+
+    /// POST /guilds/{guild.id}/bulk-ban — bulk bans users.
+    pub fn bulk_ban_users(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
+        self.request_json("POST", Routes::guild_bulk_ban(guild_id).as_str(), Some(body))
+    }
+
+    /// GET /guilds/{guild.id}/threads/active — lists active threads.
+    pub fn list_active_threads(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
+        self.request_json("GET", Routes::guild_active_threads(guild_id).as_str(), None)
+    }
+
+    /// POST /guilds/{guild.id}/prune — begins a guild prune.
+    pub fn begin_guild_prune(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
+        self.request_json("POST", Routes::guild_prune(guild_id).as_str(), Some(body))
+    }
+
+    /// PATCH /guilds/{guild.id}/members/@me/nick — changes the bot's nickname.
+    pub fn modify_current_member_nickname(&self, guild_id: Snowflake, body: &str) -> Result<String, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::guild_current_member_nickname(guild_id).as_str(), Some(body))?;
+        match value.get("nick") {
+            Some(JsonValue::String(text)) => Ok(String::from(text.as_str())),
+            _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("nick")))),
+        }
+    }
+
+    // ---- Auto moderation, scheduled events, stage instances ----
+
+    /// GET /guilds/{guild.id}/auto-moderation/rules — lists auto moderation rules.
+    pub fn list_auto_moderation_rules(&self, guild_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
+        self.request_json("GET", Routes::guild_auto_moderation_rules(guild_id).as_str(), None)
+            .and_then(|v| match v { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("auto_moderation_rules")))) })
+    }
+
+    /// POST /guilds/{guild.id}/auto-moderation/rules — creates an auto moderation rule.
+    pub fn create_auto_moderation_rule(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
+        self.request_json("POST", Routes::guild_auto_moderation_rules(guild_id).as_str(), Some(body))
+    }
+
+    /// PATCH /guilds/{guild.id}/auto-moderation/rules/{rule.id} — modifies a rule.
+    pub fn modify_auto_moderation_rule(&self, guild_id: Snowflake, rule_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
+        self.request_json("PATCH", Routes::guild_auto_moderation_rule(guild_id, rule_id).as_str(), Some(body))
+    }
+
+    /// DELETE /guilds/{guild.id}/auto-moderation/rules/{rule.id} — deletes a rule.
+    pub fn delete_auto_moderation_rule(&self, guild_id: Snowflake, rule_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::guild_auto_moderation_rule(guild_id, rule_id).as_str(), None)
+    }
+
+    /// GET /guilds/{guild.id}/scheduled-events — lists scheduled events.
+    pub fn list_guild_scheduled_events(&self, guild_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
+        self.request_json("GET", Routes::guild_scheduled_events(guild_id).as_str(), None)
+            .and_then(|v| match v { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("guild_scheduled_events")))) })
+    }
+
+    /// POST /guilds/{guild.id}/scheduled-events — creates a scheduled event.
+    pub fn create_guild_scheduled_event(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
+        self.request_json("POST", Routes::guild_scheduled_events(guild_id).as_str(), Some(body))
+    }
+
+    /// GET /guilds/{guild.id}/scheduled-events/{event.id} — fetches a scheduled event.
+    pub fn get_guild_scheduled_event(&self, guild_id: Snowflake, event_id: Snowflake) -> Result<JsonValue, ApiFailure> {
+        self.request_json("GET", Routes::guild_scheduled_event(guild_id, event_id).as_str(), None)
+    }
+
+    /// PATCH /guilds/{guild.id}/scheduled-events/{event.id} — modifies a scheduled event.
+    pub fn modify_guild_scheduled_event(&self, guild_id: Snowflake, event_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
+        self.request_json("PATCH", Routes::guild_scheduled_event(guild_id, event_id).as_str(), Some(body))
+    }
+
+    /// DELETE /guilds/{guild.id}/scheduled-events/{event.id} — deletes a scheduled event.
+    pub fn delete_guild_scheduled_event(&self, guild_id: Snowflake, event_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::guild_scheduled_event(guild_id, event_id).as_str(), None)
+    }
+
+    /// GET /stage-instances — lists stage instances.
+    pub fn list_stage_instances(&self) -> Result<Vec<JsonValue>, ApiFailure> {
+        self.request_json("GET", Routes::stage_instances().as_str(), None)
+            .and_then(|v| match v { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("stage_instances")))) })
+    }
+
+    /// POST /stage-instances — creates a stage instance.
+    pub fn create_stage_instance(&self, body: &str) -> Result<JsonValue, ApiFailure> {
+        self.request_json("POST", Routes::stage_instances().as_str(), Some(body))
+    }
+
+    /// PATCH /stage-instances/{channel.id} — modifies a stage instance.
+    pub fn modify_stage_instance(&self, channel_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
+        self.request_json("PATCH", Routes::stage_instance(channel_id).as_str(), Some(body))
+    }
+
+    /// DELETE /stage-instances/{channel.id} — deletes a stage instance.
+    pub fn delete_stage_instance(&self, channel_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::stage_instance(channel_id).as_str(), None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DiscordRest, Snowflake};
+    use core::str::from_utf8;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::string::String;
+    use std::thread;
+    use std::time::Duration;
+    use std::vec::Vec;
+
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() { return Some(0); }
+        let mut start = 0;
+        while start + needle.len() <= haystack.len() {
+            let mut offset = 0;
+            let mut matched = true;
+            while offset < needle.len() {
+                if haystack[start + offset] != needle[offset] { matched = false; break; }
+                offset += 1;
+            }
+            if matched { return Some(start); }
+            start += 1;
+        }
+        None
+    }
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let separator: &[u8] = "\r\n\r\n".as_bytes();
+        let length_header: &[u8] = "Content-Length: ".as_bytes();
+        let mut request: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let mut header_end: usize = 0;
+        let mut found = false;
+        while !found {
+            let count = match stream.read(&mut chunk) { Ok(count) => count, Err(_) => 0 };
+            if count == 0 { break; }
+            let mut index = 0;
+            while index < count { request.push(chunk[index]); index += 1; }
+            match find_bytes(request.as_slice(), separator) {
+                Some(position) => { header_end = position + separator.len(); found = true; }
+                None => {}
+            }
+        }
+        if found {
+            let mut content_length: usize = 0;
+            match find_bytes(request.as_slice(), length_header) {
+                Some(position) => {
+                    let mut index = position + length_header.len();
+                    while index < request.len() {
+                        let byte = request[index];
+                        if byte < b'0' || byte > b'9' { break; }
+                        content_length = content_length * 10 + (byte - b'0') as usize;
+                        index += 1;
+                    }
+                }
+                None => {}
+            }
+            let target = header_end + content_length;
+            while request.len() < target {
+                let count = match stream.read(&mut chunk) { Ok(count) => count, Err(_) => 0 };
+                if count == 0 { break; }
+                let mut index = 0;
+                while index < count { request.push(chunk[index]); index += 1; }
+            }
+        }
+        match from_utf8(request.as_slice()) { Ok(text) => String::from(text), Err(_) => String::from("") }
+    }
+
+    fn http_response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            status, body.as_bytes().len(), body
+        )
+    }
+
+    fn spawn_server(response: String) -> (u16, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let request = read_request(&mut stream);
+                    let _ = stream.write_all(response.as_bytes());
+                    request
+                }
+                Err(_) => String::from(""),
+            }
+        });
+        (port, handle)
+    }
+
+    fn test_api(port: u16) -> DiscordRest {
+        let base_url = format!("http://127.0.0.1:{}", port);
+        DiscordRest::for_test(base_url.as_str()).unwrap()
+    }
+
+    #[test]
+    fn fetches_invite_and_emojis() {
+        let invite = r#"{"type":0,"code":"abc123","approximate_presence_count":5,"approximate_member_count":42}"#;
+        let (port, handle) = spawn_server(http_response("200 OK", invite));
+        let got = test_api(port).get_invite("abc123").unwrap();
+        assert_eq!(got.code(), "abc123");
+        assert_eq!(got.approximate_member_count(), Some(42));
+        assert!(handle.join().unwrap().starts_with("GET /invites/abc123 HTTP/1.1\r\n"));
+
+        let emojis = r#"[{"id":"123","name":"wave","animated":false,"available":true,"roles":[]}]"#;
+        let (port, handle) = spawn_server(http_response("200 OK", emojis));
+        let got = test_api(port).list_guild_emojis(Snowflake::new(42)).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name(), Some("wave"));
+        assert!(handle.join().unwrap().starts_with("GET /guilds/42/emojis HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn fetches_stickers_and_audit_log_entries() {
+        let stickers = r#"[{"id":"99","name":"hi","tags":"hi","type":2,"format_type":1,"available":true}]"#;
+        let (port, handle) = spawn_server(http_response("200 OK", stickers));
+        let got = test_api(port).list_guild_stickers(Snowflake::new(42)).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name(), "hi");
+        assert_eq!(got[0].format_type(), 1);
+        assert!(handle.join().unwrap().starts_with("GET /guilds/42/stickers HTTP/1.1\r\n"));
+
+        let audit = r#"{"audit_log_entries":[{"id":"100","action_type":1,"user_id":"7","reason":"cleanup"}]}"#;
+        let (port, handle) = spawn_server(http_response("200 OK", audit));
+        let got = test_api(port).list_audit_log_entries(Snowflake::new(42)).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].reason(), Some("cleanup"));
+        assert!(handle.join().unwrap().starts_with("GET /guilds/42/audit-logs HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn creates_reaction_and_interaction_response() {
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).create_own_reaction(Snowflake::new(1), Snowflake::new(2), "wave:123").unwrap();
+        assert!(handle.join().unwrap().starts_with("PUT /channels/1/messages/2/reactions/wave%3A123/@me HTTP/1.1\r\n"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).create_interaction_response(Snowflake::new(10), "tok", r#"{"type":4}"#).unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("POST /interactions/10/tok/callback HTTP/1.1\r\n"));
+        assert!(request.contains("type"));
+    }
+
+    #[test]
+    fn generic_request_dispatch_covers_all_methods() {
+        let (port, handle) = spawn_server(http_response("200 OK", r#"{"ok":true}"#));
+        let value = test_api(port).request_json("GET", "/gateway", None).unwrap();
+        assert_eq!(value.get("ok").is_some(), true);
+        assert!(handle.join().unwrap().starts_with("GET /gateway HTTP/1.1\r\n"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).request_empty("DELETE", "/channels/1/messages/2", None).unwrap();
+        assert!(handle.join().unwrap().starts_with("DELETE /channels/1/messages/2 HTTP/1.1\r\n"));
+    }
+}

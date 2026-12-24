@@ -517,7 +517,54 @@ impl DiscordRest {
         };
         ensure_success(&response)
     }
+
+    /// Sends any REST v10 method from the official route catalog and returns raw JSON.
+    /// Supported methods: GET, POST, PATCH, PUT, DELETE.
+    pub fn request_json(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&str>,
+    ) -> Result<JsonValue, ApiFailure> {
+        let response = match self.request_raw(method, route, body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        decode_response(&response)
+    }
+
+    /// Sends any REST v10 method from the official route catalog and expects 2xx.
+    /// Supported methods: GET, POST, PATCH, PUT, DELETE.
+    pub fn request_empty(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&str>,
+    ) -> Result<(), ApiFailure> {
+        let response = match self.request_raw(method, route, body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        ensure_success(&response)
+    }
+
+    fn request_raw(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&str>,
+    ) -> Result<RestResponse, RestError> {
+        match method {
+            "GET" => self.client.get(route),
+            "POST" => self.client.post_json(route, body.unwrap_or("")),
+            "PATCH" => self.client.patch_json(route, body.unwrap_or("")),
+            "PUT" => self.client.put_json(route, body.unwrap_or("")),
+            "DELETE" => self.client.delete(route),
+            _ => Err(RestError::InvalidRoute),
+        }
+    }
 }
+
 
 
 

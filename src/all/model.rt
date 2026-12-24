@@ -279,6 +279,295 @@ impl Message {
     pub fn kind(&self) -> Option<u16> { self.kind }
 }
 
+/// Invite object (developers/resources/invite.mdx#invite-object-invite-structure).
+#[derive(Drop)]
+pub struct Invite {
+    kind: u16,
+    code: String,
+    approximate_presence_count: Option<u32>,
+    approximate_member_count: Option<u32>,
+    expires_at: Option<String>,
+}
+
+impl Invite {
+    pub fn from_json(value: &JsonValue) -> Result<Invite, ModelError> {
+        Ok(Invite {
+            kind: optional_u16(value, "type")?.unwrap_or(0),
+            code: require_string(value, "code")?,
+            approximate_presence_count: optional_u32(value, "approximate_presence_count")?,
+            approximate_member_count: optional_u32(value, "approximate_member_count")?,
+            expires_at: optional_string(value, "expires_at")?,
+        })
+    }
+    pub fn kind(&self) -> u16 { self.kind }
+    pub fn code(&self) -> &str { self.code.as_str() }
+    pub fn approximate_presence_count(&self) -> Option<u32> { self.approximate_presence_count }
+    pub fn approximate_member_count(&self) -> Option<u32> { self.approximate_member_count }
+    pub fn expires_at(&self) -> Option<&str> { option_str(&self.expires_at) }
+}
+
+/// Emoji object (developers/resources/emoji.mdx#emoji-object-emoji-structure).
+#[derive(Drop)]
+pub struct Emoji {
+    id: Option<Snowflake>,
+    name: Option<String>,
+    animated: bool,
+    available: bool,
+    managed: bool,
+    require_colons: bool,
+    roles: Vec<Snowflake>,
+}
+
+impl Emoji {
+    pub fn from_json(value: &JsonValue) -> Result<Emoji, ModelError> {
+        let mut roles: Vec<Snowflake> = Vec::new();
+        match value.get("roles") {
+            Some(JsonValue::Array(items)) => {
+                let mut index = 0;
+                while index < items.len() {
+                    match &items[index] {
+                        JsonValue::String(text) => roles.push(parse_snowflake(text.as_str(), "roles")?),
+                        _ => return Err(ModelError::WrongType(String::from("roles"))),
+                    }
+                    index += 1;
+                }
+            }
+            Some(_) => return Err(ModelError::WrongType(String::from("roles"))),
+            None => {}
+        }
+        Ok(Emoji {
+            id: optional_snowflake(value, "id")?,
+            name: optional_string(value, "name")?,
+            animated: optional_bool_or(value, "animated", false)?,
+            available: optional_bool_or(value, "available", true)?,
+            managed: optional_bool_or(value, "managed", false)?,
+            require_colons: optional_bool_or(value, "require_colons", true)?,
+            roles,
+        })
+    }
+    pub fn id(&self) -> Option<Snowflake> { self.id }
+    pub fn name(&self) -> Option<&str> { option_str(&self.name) }
+    pub fn animated(&self) -> bool { self.animated }
+    pub fn available(&self) -> bool { self.available }
+    pub fn managed(&self) -> bool { self.managed }
+    pub fn require_colons(&self) -> bool { self.require_colons }
+    pub fn roles(&self) -> &[Snowflake] { self.roles.as_slice() }
+}
+
+/// Sticker object (developers/resources/sticker.mdx#sticker-object-sticker-structure).
+#[derive(Drop)]
+pub struct Sticker {
+    id: Snowflake,
+    pack_id: Option<Snowflake>,
+    name: String,
+    description: Option<String>,
+    tags: Option<String>,
+    kind: u16,
+    format_type: u16,
+    available: bool,
+    guild_id: Option<Snowflake>,
+    sort_value: Option<u32>,
+}
+
+impl Sticker {
+    pub fn from_json(value: &JsonValue) -> Result<Sticker, ModelError> {
+        Ok(Sticker {
+            id: require_snowflake(value, "id")?,
+            pack_id: optional_snowflake(value, "pack_id")?,
+            name: require_string(value, "name")?,
+            description: optional_string(value, "description")?,
+            tags: optional_string(value, "tags")?,
+            kind: require_u16(value, "type")?,
+            format_type: require_u16(value, "format_type")?,
+            available: optional_bool_or(value, "available", true)?,
+            guild_id: optional_snowflake(value, "guild_id")?,
+            sort_value: optional_u32(value, "sort_value")?,
+        })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn pack_id(&self) -> Option<Snowflake> { self.pack_id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn description(&self) -> Option<&str> { option_str(&self.description) }
+    pub fn tags(&self) -> Option<&str> { option_str(&self.tags) }
+    pub fn kind(&self) -> u16 { self.kind }
+    pub fn format_type(&self) -> u16 { self.format_type }
+    pub fn available(&self) -> bool { self.available }
+    pub fn guild_id(&self) -> Option<Snowflake> { self.guild_id }
+    pub fn sort_value(&self) -> Option<u32> { self.sort_value }
+}
+
+/// Attachment object (developers/resources/message.mdx#attachment-object).
+#[derive(Drop)]
+pub struct Attachment {
+    id: Snowflake,
+    filename: String,
+    size: u32,
+    url: String,
+}
+
+impl Attachment {
+    pub fn from_json(value: &JsonValue) -> Result<Attachment, ModelError> {
+        Ok(Attachment {
+            id: require_snowflake(value, "id")?,
+            filename: require_string(value, "filename")?,
+            size: require_u32(value, "size")?,
+            url: require_string(value, "url")?,
+        })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn filename(&self) -> &str { self.filename.as_str() }
+    pub fn size(&self) -> u32 { self.size }
+    pub fn url(&self) -> &str { self.url.as_str() }
+}
+
+/// Audit Log Entry object (developers/resources/audit-log.mdx#audit-log-entry-object).
+#[derive(Drop)]
+pub struct AuditLogEntry {
+    id: Snowflake,
+    action_type: u16,
+    user_id: Option<Snowflake>,
+    target_id: Option<String>,
+    reason: Option<String>,
+}
+
+impl AuditLogEntry {
+    pub fn from_json(value: &JsonValue) -> Result<AuditLogEntry, ModelError> {
+        Ok(AuditLogEntry {
+            id: require_snowflake(value, "id")?,
+            action_type: require_u16(value, "action_type")?,
+            user_id: optional_snowflake(value, "user_id")?,
+            target_id: optional_string(value, "target_id")?,
+            reason: optional_string(value, "reason")?,
+        })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn action_type(&self) -> u16 { self.action_type }
+    pub fn user_id(&self) -> Option<Snowflake> { self.user_id }
+    pub fn target_id(&self) -> Option<&str> { option_str(&self.target_id) }
+    pub fn reason(&self) -> Option<&str> { option_str(&self.reason) }
+}
+
+/// Application Command object (developers/interactions/application-commands.mdx).
+#[derive(Drop)]
+pub struct ApplicationCommand {
+    id: Snowflake,
+    application_id: Snowflake,
+    guild_id: Option<Snowflake>,
+    name: String,
+    description: String,
+    kind: u16,
+    version: Option<Snowflake>,
+}
+
+impl ApplicationCommand {
+    pub fn from_json(value: &JsonValue) -> Result<ApplicationCommand, ModelError> {
+        Ok(ApplicationCommand {
+            id: require_snowflake(value, "id")?,
+            application_id: require_snowflake(value, "application_id")?,
+            guild_id: optional_snowflake(value, "guild_id")?,
+            name: require_string(value, "name")?,
+            description: optional_string(value, "description")?.unwrap_or_else(|| String::from("")),
+            kind: optional_u16(value, "type")?.unwrap_or(1),
+            version: optional_snowflake(value, "version")?,
+        })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn application_id(&self) -> Snowflake { self.application_id }
+    pub fn guild_id(&self) -> Option<Snowflake> { self.guild_id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn description(&self) -> &str { self.description.as_str() }
+    pub fn kind(&self) -> u16 { self.kind }
+    pub fn version(&self) -> Option<Snowflake> { self.version }
+}
+
+/// Interaction object (developers/interactions/receiving-and-responding.mdx).
+#[derive(Drop)]
+pub struct Interaction {
+    id: Snowflake,
+    application_id: Snowflake,
+    kind: u16,
+    guild_id: Option<Snowflake>,
+    channel_id: Option<Snowflake>,
+    token: String,
+    version: u16,
+    data_json: Option<String>,
+}
+
+impl Interaction {
+    pub fn from_json(value: &JsonValue) -> Result<Interaction, ModelError> {
+        let data_json = match value.get("data") {
+            Some(data) => {
+                let mut text = String::new();
+                data.to_json(&mut text);
+                Some(text)
+            }
+            None | Some(JsonValue::Null) => None,
+        };
+        Ok(Interaction {
+            id: require_snowflake(value, "id")?,
+            application_id: require_snowflake(value, "application_id")?,
+            kind: require_u16(value, "type")?,
+            guild_id: optional_snowflake(value, "guild_id")?,
+            channel_id: optional_snowflake(value, "channel_id")?,
+            token: require_string(value, "token")?,
+            version: optional_u16(value, "version")?.unwrap_or(1),
+            data_json,
+        })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn application_id(&self) -> Snowflake { self.application_id }
+    pub fn kind(&self) -> u16 { self.kind }
+    pub fn guild_id(&self) -> Option<Snowflake> { self.guild_id }
+    pub fn channel_id(&self) -> Option<Snowflake> { self.channel_id }
+    pub fn token(&self) -> &str { self.token.as_str() }
+    pub fn version(&self) -> u16 { self.version }
+    pub fn data_json(&self) -> Option<&str> { option_str(&self.data_json) }
+}
+
+/// Guild Ban object (developers/resources/guild.mdx#ban-object).
+#[derive(Drop)]
+pub struct GuildBan {
+    reason: Option<String>,
+    user: User,
+}
+
+impl GuildBan {
+    pub fn from_json(value: &JsonValue) -> Result<GuildBan, ModelError> {
+        let user = match value.get("user") {
+            Some(object) => User::from_json(object)?,
+            None => return Err(ModelError::MissingField(String::from("user"))),
+        };
+        Ok(GuildBan { reason: optional_string(value, "reason")?, user })
+    }
+    pub fn reason(&self) -> Option<&str> { option_str(&self.reason) }
+    pub fn user(&self) -> &User { &self.user }
+}
+
+/// Thread Member object (developers/resources/channel.mdx#thread-member-object).
+#[derive(Drop)]
+pub struct ThreadMember {
+    id: Option<Snowflake>,
+    user_id: Option<Snowflake>,
+    join_timestamp: Option<String>,
+    flags: u32,
+}
+
+impl ThreadMember {
+    pub fn from_json(value: &JsonValue) -> Result<ThreadMember, ModelError> {
+        Ok(ThreadMember {
+            id: optional_snowflake(value, "id")?,
+            user_id: optional_snowflake(value, "user_id")?,
+            join_timestamp: optional_string(value, "join_timestamp")?,
+            flags: optional_u32(value, "flags")?.unwrap_or(0),
+        })
+    }
+    pub fn id(&self) -> Option<Snowflake> { self.id }
+    pub fn user_id(&self) -> Option<Snowflake> { self.user_id }
+    pub fn join_timestamp(&self) -> Option<&str> { option_str(&self.join_timestamp) }
+    pub fn flags(&self) -> u32 { self.flags }
+}
+
+
 fn option_str(value: &Option<String>) -> Option<&str> {
     match value {
         Some(text) => Some(text.as_str()),

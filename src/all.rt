@@ -20,6 +20,7 @@ pub mod message_create;
 pub mod model;
 pub mod modal;
 pub mod rest_api;
+pub mod rest_resources;
 pub mod intents;
 mod text;
 pub mod message_type;
@@ -54,7 +55,11 @@ pub use entity_select::{
     EntitySelectType, SelectDefaultValue, MAX_ENTITY_SELECT_CUSTOM_ID_LENGTH,
     MAX_ENTITY_SELECT_PLACEHOLDER_LENGTH, MAX_ENTITY_SELECT_VALUES,
 };
-pub use model::{Channel, DiscordApiError, Guild, GuildMember, Message, ModelError, Role, User, VoiceRegion, VoiceState, Webhook};
+pub use model::{
+    ApplicationCommand, Attachment, AuditLogEntry, Channel, DiscordApiError, Emoji, Guild,
+    GuildBan, GuildMember, Interaction, Invite, Message, ModelError, Role, Sticker, ThreadMember,
+    User, VoiceRegion, VoiceState, Webhook,
+};
 pub use rest_api::{ApiFailure, DiscordRest};
 pub use message_create::{
     MessageCreate, MessageCreateBuildError, MessageCreateBuilder,
