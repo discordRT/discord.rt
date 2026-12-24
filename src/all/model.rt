@@ -727,10 +727,7 @@ fn require_snowflake_array(value: &JsonValue, name: &str) -> Result<Vec<Snowflak
     let mut index = 0;
     while index < items.len() {
         match &items[index] {
-            JsonValue::String(text) => match Snowflake::parse(text.as_str()) {
-                Ok(id) => out.push(id),
-                Err(_) => return Err(ModelError::WrongType(String::from(name))),
-            },
+            JsonValue::String(text) => out.push(parse_snowflake(text.as_str(), name)?),
             _ => return Err(ModelError::WrongType(String::from(name))),
         }
         index += 1;
