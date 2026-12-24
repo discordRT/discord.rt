@@ -396,6 +396,11 @@ void *discord_rest_perform(
 
     bool is_get = method != NULL && method_len == 3 && memcmp(method, "GET", 3) == 0;
     bool is_post = method != NULL && method_len == 4 && memcmp(method, "POST", 4) == 0;
+    bool is_patch = method != NULL && method_len == 5 && memcmp(method, "PATCH", 5) == 0;
+    bool is_put = method != NULL && method_len == 3 && memcmp(method, "PUT", 3) == 0;
+    bool is_delete = method != NULL && method_len == 6 && memcmp(method, "DELETE", 6) == 0;
+    bool has_body = is_post || is_patch || is_put;
+    bool known_method = is_get || has_body || is_delete;
     bool valid_url = valid_url_bytes(url, url_len);
     bool https = valid_url && has_prefix(url, url_len, "https://");
     bool loopback_http = false;
@@ -406,7 +411,7 @@ void *discord_rest_perform(
             has_prefix(url, url_len, "http://[::1]:");
     }
 
-    if ((!is_get && !is_post) ||
+    if (!known_method ||
         !valid_url ||
         (!https && !loopback_http) ||
         !valid_url_bytes(token, token_len) ||
@@ -416,7 +421,7 @@ void *discord_rest_perform(
         max_header_bytes == 0 ||
         max_header_count == 0 ||
         (body_len > 0 && body == NULL) ||
-        (!is_post && body_len > 0)) {
+        (!has_body && body_len > 0)) {
         error = DISCORD_REST_ERR_INVALID_ARGUMENT;
         goto cleanup;
     }
@@ -433,7 +438,7 @@ void *discord_rest_perform(
         error = DISCORD_REST_ERR_OUT_OF_MEMORY;
         goto cleanup;
     }
-    if (is_post) {
+    if (has_body) {
         if (!append_header(&headers, "Content-Type: application/json") ||
             !append_header(&headers, "Expect:")) {
             error = DISCORD_REST_ERR_OUT_OF_MEMORY;
@@ -477,6 +482,14 @@ void *discord_rest_perform(
         DISCORD_REST_SETOPT(CURLOPT_POST, 1L);
         DISCORD_REST_SETOPT(CURLOPT_POSTFIELDS, post_body);
         DISCORD_REST_SETOPT(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
+    } else if (has_body || is_delete) {
+        const char *custom = is_patch ? "PATCH" : (is_put ? "PUT" : "DELETE");
+        DISCORD_REST_SETOPT(CURLOPT_CUSTOMREQUEST, custom);
+        if (has_body) {
+            const char *request_body = body_len > 0 ? (const char *)body : "";
+            DISCORD_REST_SETOPT(CURLOPT_POSTFIELDS, request_body);
+            DISCORD_REST_SETOPT(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
+        }
     } else {
         DISCORD_REST_SETOPT(CURLOPT_HTTPGET, 1L);
     }
