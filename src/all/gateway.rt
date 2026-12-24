@@ -111,6 +111,15 @@ impl GatewayDispatch {
     pub fn name(&self) -> &str { self.name.as_str() }
     pub fn sequence(&self) -> u32 { self.sequence }
     pub fn data_json(&self) -> &str { self.data_json.as_str() }
+
+    /// Creates an owned copy of this dispatch event.
+    pub fn clone_event(&self) -> GatewayDispatch {
+        GatewayDispatch {
+            name: String::from(self.name.as_str()),
+            sequence: self.sequence,
+            data_json: String::from(self.data_json.as_str()),
+        }
+    }
 }
 
 /// What the connection loop should do after processing a payload.

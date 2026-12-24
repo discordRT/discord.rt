@@ -156,11 +156,7 @@ impl GatewaySession {
                 }
                 SessionOutcome::None => {}
                 SessionOutcome::Dispatch(ref event) => {
-                    results.push(SessionOutcome::Dispatch(GatewayDispatch {
-                        name: String::from(event.name()),
-                        sequence: event.sequence(),
-                        data_json: String::from(event.data_json()),
-                    }))
+                    results.push(SessionOutcome::Dispatch(event.clone_event()))
                 }
                 SessionOutcome::Reconnect(resumable) => results.push(SessionOutcome::Reconnect(resumable)),
                 SessionOutcome::FatalClose(code) => results.push(SessionOutcome::FatalClose(code)),
