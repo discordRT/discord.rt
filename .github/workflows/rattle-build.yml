@@ -23,7 +23,7 @@ jobs:
           bazel --version
 
       - name: Checkout Rattle
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: anthropics/rattle
           path: rattle
@@ -40,7 +40,7 @@ jobs:
           echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/rattle/build/rattle" | sha256sum -c -
 
       - name: Checkout discord.rt
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: discord.rt
           fetch-depth: 1
