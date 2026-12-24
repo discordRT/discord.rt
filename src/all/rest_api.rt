@@ -6,10 +6,11 @@
 
 use crate::{
     json::{parse, JsonError, JsonValue},
-    model::{Channel, DiscordApiError, Message, ModelError, User},
+    model::{Channel, DiscordApiError, Guild, Message, ModelError, User, VoiceRegion, VoiceState},
     rest::{RestClient, RestError, RestResponse},
     MessageCreate, Routes, Snowflake,
 };
+use std::vec::Vec;
 use std::string::String;
 
 /// Why a typed Discord REST call failed.
@@ -176,6 +177,90 @@ impl DiscordRest {
         };
         decode_response(&response)
     }
+
+    /// GET /guilds/{guild.id} — fetches a guild.
+    pub fn get_guild(&self, guild_id: Snowflake) -> Result<Guild, ApiFailure> {
+        let route = Routes::guild(guild_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Guild::from_json(&value) {
+            Ok(guild) => Ok(guild),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// GET /guilds/{guild.id}/channels — lists guild channels.
+    pub fn list_guild_channels(&self, guild_id: Snowflake) -> Result<Vec<Channel>, ApiFailure> {
+        let route = Routes::guild_channels(guild_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        decode_channel_array(&value)
+    }
+
+    /// GET /voice/regions — lists available voice regions.
+    pub fn list_voice_regions(&self) -> Result<Vec<VoiceRegion>, ApiFailure> {
+        let route = Routes::voice_regions();
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        decode_voice_region_array(&value)
+    }
+
+    /// GET /guilds/{guild.id}/voice-states/@me — fetches the current user's voice state.
+    pub fn get_current_user_voice_state(&self, guild_id: Snowflake) -> Result<VoiceState, ApiFailure> {
+        let route = Routes::current_guild_voice_state(guild_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match VoiceState::from_json(&value) {
+            Ok(state) => Ok(state),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// GET /guilds/{guild.id}/voice-states/{user.id} — fetches a user's voice state.
+    pub fn get_user_voice_state(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<VoiceState, ApiFailure> {
+        let route = Routes::guild_voice_state(guild_id, Some(user_id));
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match VoiceState::from_json(&value) {
+            Ok(state) => Ok(state),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// PATCH /guilds/{guild.id}/voice-states/@me — updates the current user's voice state.
+    pub fn modify_current_user_voice_state(&self, guild_id: Snowflake, body: &str) -> Result<(), ApiFailure> {
+        let route = Routes::current_guild_voice_state(guild_id);
+        let response = match self.client.patch_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        ensure_success(&response)
+    }
+
+    /// PATCH /guilds/{guild.id}/voice-states/{user.id} — updates another user's voice state.
+    pub fn modify_user_voice_state(&self, guild_id: Snowflake, user_id: Snowflake, body: &str) -> Result<(), ApiFailure> {
+        let route = Routes::guild_voice_state(guild_id, Some(user_id));
+        let response = match self.client.patch_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        ensure_success(&response)
+    }
 }
 
 fn decode_response(response: &RestResponse) -> Result<JsonValue, ApiFailure> {
@@ -204,6 +289,40 @@ fn ensure_success(response: &RestResponse) -> Result<(), ApiFailure> {
         Ok(error) => Err(ApiFailure::Discord(error)),
         Err(error) => Err(ApiFailure::InvalidModel(error)),
     }
+}
+
+fn decode_channel_array(value: &JsonValue) -> Result<Vec<Channel>, ApiFailure> {
+    let items = match value {
+        JsonValue::Array(items) => items,
+        _ => return Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("channels")))),
+    };
+    let mut out: Vec<Channel> = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        match Channel::from_json(&items[index]) {
+            Ok(channel) => out.push(channel),
+            Err(error) => return Err(ApiFailure::InvalidModel(error)),
+        }
+        index += 1;
+    }
+    Ok(out)
+}
+
+fn decode_voice_region_array(value: &JsonValue) -> Result<Vec<VoiceRegion>, ApiFailure> {
+    let items = match value {
+        JsonValue::Array(items) => items,
+        _ => return Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("voice_regions")))),
+    };
+    let mut out: Vec<VoiceRegion> = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        match VoiceRegion::from_json(&items[index]) {
+            Ok(region) => out.push(region),
+            Err(error) => return Err(ApiFailure::InvalidModel(error)),
+        }
+        index += 1;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -405,5 +524,38 @@ mod tests {
             _ => panic!("expected Discord error"),
         }
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn fetches_voice_regions_and_guild() {
+        let body = r#"[{"id":"us-west","name":"US West","optimal":true,"deprecated":false,"custom":false}]"#;
+        let (port, handle) = spawn_server(http_response("200 OK", body));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        let regions = api.list_voice_regions().unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].id(), "us-west");
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("GET /voice/regions HTTP/1.1\r\n"));
+
+        let guild_body = r#"{"id":"197038439483310086","name":"Discord Testers","icon":null,"owner_id":"73193882359173120"}"#;
+        let (port, handle) = spawn_server(http_response("200 OK", guild_body));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        let guild = api.get_guild(Snowflake::new(197038439483310086)).unwrap();
+        assert_eq!(guild.name(), "Discord Testers");
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("GET /guilds/197038439483310086 HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn modifies_current_user_voice_state() {
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        api.modify_current_user_voice_state(Snowflake::new(1), r#"{"channel_id":"2","suppress":false}"#).unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("PATCH /guilds/1/voice-states/@me HTTP/1.1\r\n"));
+        assert!(request.contains("\"suppress\":false"));
     }
 }

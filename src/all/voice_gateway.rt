@@ -1,0 +1,557 @@
+//! Discord Voice Gateway protocol (v8, JSON encoding) from
+//! developers/topics/voice-connections and developers/topics/opcodes-and-status-codes.
+//!
+//! Pure protocol state machine: no sockets and no live Discord calls. Handles
+//! Hello, Identify/Resume, Heartbeat / Heartbeat ACK, Ready, Session Description,
+//! Speaking, Resumed and close-code resumability. Payload sizes are bounded.
+
+use crate::json::{parse, string, JsonError, JsonValue};
+use std::string::String;
+
+/// Maximum size of an outbound Voice Gateway payload in bytes.
+pub const MAX_VOICE_PAYLOAD_BYTES: usize = 4096;
+
+pub const OP_IDENTIFY: u8 = 0;
+pub const OP_SELECT_PROTOCOL: u8 = 1;
+pub const OP_READY: u8 = 2;
+pub const OP_HEARTBEAT: u8 = 3;
+pub const OP_SESSION_DESCRIPTION: u8 = 4;
+pub const OP_SPEAKING: u8 = 5;
+pub const OP_HEARTBEAT_ACK: u8 = 6;
+pub const OP_RESUME: u8 = 7;
+pub const OP_HELLO: u8 = 8;
+pub const OP_RESUMED: u8 = 9;
+pub const OP_CLIENTS_CONNECT: u8 = 11;
+pub const OP_CLIENT_DISCONNECT: u8 = 13;
+pub const OP_DAVE_PREPARE_TRANSITION: u8 = 21;
+pub const OP_DAVE_EXECUTE_TRANSITION: u8 = 22;
+pub const OP_DAVE_TRANSITION_READY: u8 = 23;
+pub const OP_DAVE_PREPARE_EPOCH: u8 = 24;
+pub const OP_DAVE_MLS_EXTERNAL_SENDER: u8 = 25;
+pub const OP_DAVE_MLS_KEY_PACKAGE: u8 = 26;
+pub const OP_DAVE_MLS_PROPOSALS: u8 = 27;
+pub const OP_DAVE_MLS_COMMIT_WELCOME: u8 = 28;
+pub const OP_DAVE_MLS_ANNOUNCE_COMMIT_TRANSITION: u8 = 29;
+pub const OP_DAVE_MLS_WELCOME: u8 = 30;
+pub const OP_DAVE_MLS_INVALID_COMMIT_WELCOME: u8 = 31;
+
+/// Why a Voice Gateway payload could not be processed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceGatewayError {
+    /// Payload was not valid RFC 8259 JSON.
+    InvalidJson(JsonError),
+    /// Payload was missing a required field or had the wrong type.
+    InvalidPayload,
+    /// An outbound payload would exceed MAX_VOICE_PAYLOAD_BYTES.
+    PayloadTooLarge,
+    /// Hello had no positive heartbeat_interval.
+    InvalidHeartbeatInterval,
+    /// Heartbeat was sent without a prior Hello.
+    NoHeartbeatInterval,
+}
+
+/// One Voice Gateway payload: op, optional data JSON text, optional sequence.
+#[derive(Drop, PartialEq, Eq)]
+pub struct VoiceGatewayPayload {
+    op: u8,
+    data_json: Option<String>,
+    sequence: Option<u32>,
+}
+
+impl VoiceGatewayPayload {
+    /// Parses a JSON Voice Gateway payload and validates op/seq types.
+    pub fn parse(text: &str) -> Result<VoiceGatewayPayload, VoiceGatewayError> {
+        let value = match parse(text) {
+            Ok(value) => value,
+            Err(error) => return Err(VoiceGatewayError::InvalidJson(error)),
+        };
+        let raw_op = match value.get("op") {
+            Some(JsonValue::Number(number)) => match parse_u32(number.as_str()) {
+                Some(op) => op,
+                None => return Err(VoiceGatewayError::InvalidPayload),
+            },
+            _ => return Err(VoiceGatewayError::InvalidPayload),
+        };
+        if raw_op > u8::MAX as u32 {
+            return Err(VoiceGatewayError::InvalidPayload);
+        }
+        let sequence = match value.get("seq") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Number(number)) => match parse_u32(number.as_str()) {
+                Some(sequence) => Some(sequence),
+                None => return Err(VoiceGatewayError::InvalidPayload),
+            },
+            _ => return Err(VoiceGatewayError::InvalidPayload),
+        };
+        let data_json = match value.get("d") {
+            None => None,
+            Some(data) => {
+                let mut text = String::new();
+                data.to_json(&mut text);
+                Some(text)
+            }
+        };
+        Ok(VoiceGatewayPayload {
+            op: raw_op as u8,
+            data_json,
+            sequence,
+        })
+    }
+
+    pub fn op(&self) -> u8 { self.op }
+    pub fn data_json(&self) -> Option<&str> { option_str(&self.data_json) }
+    pub fn sequence(&self) -> Option<u32> { self.sequence }
+}
+
+/// Ready event data (Opcode 2).
+#[derive(Drop, PartialEq, Eq)]
+pub struct VoiceReady {
+    ssrc: u32,
+    ip: String,
+    port: u16,
+    modes_json: String,
+}
+
+impl VoiceReady {
+    pub fn ssrc(&self) -> u32 { self.ssrc }
+    pub fn ip(&self) -> &str { self.ip.as_str() }
+    pub fn port(&self) -> u16 { self.port }
+    pub fn modes_json(&self) -> &str { self.modes_json.as_str() }
+}
+
+/// Session Description event data (Opcode 4).
+#[derive(Drop, PartialEq, Eq)]
+pub struct VoiceSessionDescription {
+    mode: String,
+    secret_key_json: String,
+    dave_protocol_version: Option<u16>,
+}
+
+impl VoiceSessionDescription {
+    pub fn mode(&self) -> &str { self.mode.as_str() }
+    pub fn secret_key_json(&self) -> &str { self.secret_key_json.as_str() }
+    pub fn dave_protocol_version(&self) -> Option<u16> { self.dave_protocol_version }
+}
+
+/// What the voice connection loop should do after processing a payload.
+#[derive(Drop)]
+pub enum VoiceGatewayAction {
+    None,
+    /// Send the returned JSON payload over the socket.
+    Send(String),
+    /// Voice Ready received; UDP/Select Protocol can proceed.
+    Ready(VoiceReady),
+    /// Session description received; transport encryption is ready.
+    SessionDescription(VoiceSessionDescription),
+    /// Resume was acknowledged by the server.
+    Resumed,
+    /// Close and reconnect; true means a Resume is possible.
+    Reconnect(bool),
+    /// Fatal close code; do not reconnect.
+    FatalClose(u16),
+}
+
+/// Client-side Voice Gateway session state.
+#[derive(Drop)]
+pub struct VoiceGatewayState {
+    server_id: String,
+    user_id: String,
+    session_id: String,
+    token: String,
+    heartbeat_interval_ms: Option<u64>,
+    last_heartbeat_ms: Option<u64>,
+    last_ack_ms: Option<u64>,
+    last_seq_ack: Option<u32>,
+    identified: bool,
+}
+
+impl VoiceGatewayState {
+    /// Creates a fresh voice session state.
+    pub fn new(server_id: &str, user_id: &str, session_id: &str, token: &str) -> VoiceGatewayState {
+        VoiceGatewayState {
+            server_id: String::from(server_id),
+            user_id: String::from(user_id),
+            session_id: String::from(session_id),
+            token: String::from(token),
+            heartbeat_interval_ms: None,
+            last_heartbeat_ms: None,
+            last_ack_ms: None,
+            last_seq_ack: None,
+            identified: false,
+        }
+    }
+
+    pub fn heartbeat_interval_ms(&self) -> Option<u64> { self.heartbeat_interval_ms }
+    pub fn last_seq_ack(&self) -> Option<u32> { self.last_seq_ack }
+    pub fn is_identified(&self) -> bool { self.identified }
+
+    /// Produces a Heartbeat payload when the official interval has elapsed.
+    pub fn heartbeat_due(&self, now_ms: u64) -> Result<VoiceGatewayAction, VoiceGatewayError> {
+        let interval = match self.heartbeat_interval_ms {
+            Some(interval) => interval,
+            None => return Err(VoiceGatewayError::NoHeartbeatInterval),
+        };
+        let last = match self.last_heartbeat_ms {
+            Some(last) => last,
+            None => return Ok(VoiceGatewayAction::None),
+        };
+        if now_ms < last + interval {
+            return Ok(VoiceGatewayAction::None);
+        }
+        if self.last_ack_ms.is_none() || self.last_ack_ms.unwrap() < last {
+            return Ok(VoiceGatewayAction::Reconnect(true));
+        }
+        Ok(VoiceGatewayAction::Send(heartbeat_json(now_ms, self.last_seq_ack)))
+    }
+
+    /// Processes one inbound Voice Gateway payload and returns the next action.
+    pub fn handle(
+        &mut self,
+        payload: &VoiceGatewayPayload,
+        now_ms: u64,
+    ) -> Result<VoiceGatewayAction, VoiceGatewayError> {
+        if let Some(seq) = payload.sequence {
+            self.last_seq_ack = Some(seq);
+        }
+        match payload.op {
+            OP_HELLO => {
+                let interval = match payload.data_json {
+                    Some(ref text) => match parse(text.as_str()) {
+                        Ok(data) => match data.get("heartbeat_interval") {
+                            Some(JsonValue::Number(number)) => match parse_u64(number.as_str()) {
+                                Some(value) if value > 0 => value,
+                                _ => return Err(VoiceGatewayError::InvalidHeartbeatInterval),
+                            },
+                            _ => return Err(VoiceGatewayError::InvalidHeartbeatInterval),
+                        },
+                        Err(error) => return Err(VoiceGatewayError::InvalidJson(error)),
+                    },
+                    None => return Err(VoiceGatewayError::InvalidHeartbeatInterval),
+                };
+                self.heartbeat_interval_ms = Some(interval);
+                self.last_heartbeat_ms = Some(now_ms);
+                self.last_ack_ms = Some(now_ms);
+                if self.identified {
+                    return Ok(VoiceGatewayAction::Send(resume_json(
+                        self.server_id.as_str(),
+                        self.session_id.as_str(),
+                        self.token.as_str(),
+                        self.last_seq_ack,
+                    )?));
+                }
+                Ok(VoiceGatewayAction::Send(identify_json(
+                    self.server_id.as_str(),
+                    self.user_id.as_str(),
+                    self.session_id.as_str(),
+                    self.token.as_str(),
+                )?))
+            }
+            OP_HEARTBEAT_ACK => {
+                self.last_ack_ms = Some(now_ms);
+                Ok(VoiceGatewayAction::None)
+            }
+            OP_HEARTBEAT => Ok(VoiceGatewayAction::Send(heartbeat_json(now_ms, self.last_seq_ack))),
+            OP_READY => {
+                let text = match payload.data_json { Some(ref t) => t.as_str(), None => return Err(VoiceGatewayError::InvalidPayload) };
+                let data = match parse(text) { Ok(v) => v, Err(e) => return Err(VoiceGatewayError::InvalidJson(e)) };
+                let ssrc = require_u32(&data, "ssrc")?;
+                let ip = require_string(&data, "ip")?;
+                let port = require_u16(&data, "port")?;
+                let modes_json = match data.get("modes") {
+                    Some(modes) => { let mut s = String::new(); modes.to_json(&mut s); s }
+                    None => return Err(VoiceGatewayError::InvalidPayload),
+                };
+                self.identified = true;
+                Ok(VoiceGatewayAction::Ready(VoiceReady { ssrc, ip, port, modes_json }))
+            }
+            OP_SESSION_DESCRIPTION => {
+                let text = match payload.data_json { Some(ref t) => t.as_str(), None => return Err(VoiceGatewayError::InvalidPayload) };
+                let data = match parse(text) { Ok(v) => v, Err(e) => return Err(VoiceGatewayError::InvalidJson(e)) };
+                let mode = require_string(&data, "mode")?;
+                let secret_key_json = match data.get("secret_key") {
+                    Some(v) => { let mut s = String::new(); v.to_json(&mut s); s }
+                    None => return Err(VoiceGatewayError::InvalidPayload),
+                };
+                let dave_protocol_version = optional_u16(&data, "dave_protocol_version")?;
+                Ok(VoiceGatewayAction::SessionDescription(VoiceSessionDescription { mode, secret_key_json, dave_protocol_version }))
+            }
+            OP_RESUMED => {
+                self.identified = true;
+                Ok(VoiceGatewayAction::Resumed)
+            }
+            _ => Ok(VoiceGatewayAction::None),
+        }
+    }
+}
+
+/// Whether a Voice Gateway WebSocket close code permits resuming (official table).
+pub fn is_resumable_close(code: u16) -> bool {
+    match code {
+        4001 | 4002 | 4003 | 4005 | 4006 | 4009 | 4011 | 4012 | 4014 | 4015 | 4016 | 4020 | 4021 | 4022 => false,
+        1000 => false,
+        _ => true,
+    }
+}
+
+/// Builds an Opcode 0 Identify payload.
+pub fn identify_json(server_id: &str, user_id: &str, session_id: &str, token: &str) -> Result<String, VoiceGatewayError> {
+    let mut body = String::new();
+    body.push_str("{"op":0,"d":{");
+    body.push_str(""server_id":");
+    string(&mut body, server_id);
+    body.push_str(","user_id":");
+    string(&mut body, user_id);
+    body.push_str(","session_id":");
+    string(&mut body, session_id);
+    body.push_str(","token":");
+    string(&mut body, token);
+    body.push_str(","max_dave_protocol_version":1}}");
+    check_payload_size(&body)?;
+    Ok(body)
+}
+
+/// Builds an Opcode 7 Resume payload.
+pub fn resume_json(server_id: &str, session_id: &str, token: &str, seq_ack: Option<u32>) -> Result<String, VoiceGatewayError> {
+    let mut body = String::new();
+    body.push_str("{"op":7,"d":{");
+    body.push_str(""server_id":");
+    string(&mut body, server_id);
+    body.push_str(","session_id":");
+    string(&mut body, session_id);
+    body.push_str(","token":");
+    string(&mut body, token);
+    body.push_str(","seq_ack":");
+    match seq_ack {
+        Some(value) => body.push_str(value.to_string().as_str()),
+        None => body.push_str("null"),
+    }
+    body.push_str("}}");
+    check_payload_size(&body)?;
+    Ok(body)
+}
+
+/// Builds an Opcode 3 Heartbeat payload (v8 includes t and seq_ack).
+pub fn heartbeat_json(nonce: u64, seq_ack: Option<u32>) -> String {
+    let mut body = String::new();
+    body.push_str("{"op":3,"d":{");
+    body.push_str(""t":");
+    body.push_str(nonce.to_string().as_str());
+    body.push_str(","seq_ack":");
+    match seq_ack {
+        Some(value) => body.push_str(value.to_string().as_str()),
+        None => body.push_str("null"),
+    }
+    body.push_str("}}");
+    body
+}
+
+/// Builds an Opcode 1 Select Protocol payload.
+pub fn select_protocol_json(address: &str, port: u16, mode: &str) -> Result<String, VoiceGatewayError> {
+    let mut body = String::new();
+    body.push_str("{"op":1,"d":{");
+    body.push_str(""protocol":"udp","data":{");
+    body.push_str(""address":");
+    string(&mut body, address);
+    body.push_str(","port":");
+    body.push_str(port.to_string().as_str());
+    body.push_str(","mode":");
+    string(&mut body, mode);
+    body.push_str("}}}");
+    check_payload_size(&body)?;
+    Ok(body)
+}
+
+/// Builds an Opcode 5 Speaking payload.
+pub fn speaking_json(speaking: u32, delay: u32, ssrc: u32) -> Result<String, VoiceGatewayError> {
+    let mut body = String::new();
+    body.push_str("{"op":5,"d":{");
+    body.push_str(""speaking":");
+    body.push_str(speaking.to_string().as_str());
+    body.push_str(","delay":");
+    body.push_str(delay.to_string().as_str());
+    body.push_str(","ssrc":");
+    body.push_str(ssrc.to_string().as_str());
+    body.push_str("}}");
+    check_payload_size(&body)?;
+    Ok(body)
+}
+
+fn check_payload_size(body: &str) -> Result<(), VoiceGatewayError> {
+    if body.as_bytes().len() > MAX_VOICE_PAYLOAD_BYTES {
+        return Err(VoiceGatewayError::PayloadTooLarge);
+    }
+    Ok(())
+}
+
+fn option_str(value: &Option<String>) -> Option<&str> {
+    match value { Some(text) => Some(text.as_str()), None => None }
+}
+
+fn parse_u32(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 { return None; }
+    let mut value: u32 = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' { return None; }
+        let digit = (byte - b'0') as u32;
+        if value > (u32::MAX - digit) / 10 { return None; }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    Some(value)
+}
+
+fn parse_u64(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 { return None; }
+    let mut value: u64 = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' { return None; }
+        let digit = (byte - b'0') as u64;
+        if value > (u64::MAX - digit) / 10 { return None; }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    Some(value)
+}
+
+fn require_string(value: &JsonValue, name: &str) -> Result<String, VoiceGatewayError> {
+    match value.get(name) {
+        Some(JsonValue::String(text)) => Ok(String::from(text.as_str())),
+        _ => Err(VoiceGatewayError::InvalidPayload),
+    }
+}
+
+fn require_u32(value: &JsonValue, name: &str) -> Result<u32, VoiceGatewayError> {
+    match value.get(name) {
+        Some(JsonValue::Number(text)) => match parse_u32(text.as_str()) {
+            Some(n) => Ok(n),
+            None => Err(VoiceGatewayError::InvalidPayload),
+        },
+        _ => Err(VoiceGatewayError::InvalidPayload),
+    }
+}
+
+fn require_u16(value: &JsonValue, name: &str) -> Result<u16, VoiceGatewayError> {
+    let n = require_u32(value, name)?;
+    if n > u16::MAX as u32 { return Err(VoiceGatewayError::InvalidPayload); }
+    Ok(n as u16)
+}
+
+fn optional_u16(value: &JsonValue, name: &str) -> Result<Option<u16>, VoiceGatewayError> {
+    match value.get(name) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Number(text)) => match parse_u32(text.as_str()) {
+            Some(n) => {
+                if n > u16::MAX as u32 { return Err(VoiceGatewayError::InvalidPayload); }
+                Ok(Some(n as u16))
+            }
+            None => Err(VoiceGatewayError::InvalidPayload),
+        },
+        _ => Err(VoiceGatewayError::InvalidPayload),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        heartbeat_json, identify_json, is_resumable_close, resume_json, select_protocol_json,
+        speaking_json, VoiceGatewayAction, VoiceGatewayPayload, VoiceGatewayState,
+        OP_HEARTBEAT, OP_HELLO, OP_IDENTIFY, OP_READY, OP_RESUMED, OP_SESSION_DESCRIPTION,
+    };
+
+    #[test]
+    fn parses_hello_and_ready_payloads() {
+        let hello = VoiceGatewayPayload::parse(r#"{"op":8,"d":{"heartbeat_interval":41250,"v":8}}"#).unwrap();
+        assert_eq!(hello.op(), OP_HELLO);
+        assert!(hello.data_json().unwrap().contains("heartbeat_interval"));
+
+        let ready = VoiceGatewayPayload::parse(
+            r#"{"op":2,"d":{"ssrc":1,"ip":"127.0.0.1","port":1234,"modes":["aead_aes256_gcm_rtpsize"]}}"#,
+        ).unwrap();
+        assert_eq!(ready.op(), OP_READY);
+    }
+
+    #[test]
+    fn hello_then_identify_then_ready() {
+        let mut state = VoiceGatewayState::new("41771983423143937", "104694319306248192", "my_session_id", "my_token");
+        let hello = VoiceGatewayPayload::parse(r#"{"op":8,"d":{"heartbeat_interval":41250,"v":8}}"#).unwrap();
+        match state.handle(&hello, 1000).unwrap() {
+            VoiceGatewayAction::Send(payload) => {
+                assert!(payload.contains(""op":0"));
+                assert!(payload.contains(""server_id":"41771983423143937""));
+                assert!(payload.contains(""max_dave_protocol_version":1"));
+            }
+            _ => panic!("expected identify"),
+        }
+
+        let ready = VoiceGatewayPayload::parse(
+            r#"{"op":2,"d":{"ssrc":1,"ip":"127.0.0.1","port":1234,"modes":["aead_aes256_gcm_rtpsize"]}}"#,
+        ).unwrap();
+        match state.handle(&ready, 1001).unwrap() {
+            VoiceGatewayAction::Ready(info) => {
+                assert_eq!(info.ssrc(), 1);
+                assert_eq!(info.ip(), "127.0.0.1");
+                assert_eq!(info.port(), 1234);
+                assert!(info.modes_json().contains("aead_aes256_gcm_rtpsize"));
+            }
+            _ => panic!("expected ready"),
+        }
+        assert!(state.is_identified());
+    }
+
+    #[test]
+    fn session_description_and_resumed() {
+        let mut state = VoiceGatewayState::new("1", "2", "sess", "tok");
+        let hello = VoiceGatewayPayload::parse(r#"{"op":8,"d":{"heartbeat_interval":1000}}"#).unwrap();
+        let _ = state.handle(&hello, 0).unwrap();
+        let resumed = VoiceGatewayPayload::parse(r#"{"op":9,"d":null}"#).unwrap();
+        match state.handle(&resumed, 1).unwrap() {
+            VoiceGatewayAction::Resumed => {}
+            _ => panic!("expected resumed"),
+        }
+        let desc = VoiceGatewayPayload::parse(
+            r#"{"op":4,"d":{"mode":"aead_aes256_gcm_rtpsize","secret_key":[1,2,3],"dave_protocol_version":1}}"#,
+        ).unwrap();
+        match state.handle(&desc, 2).unwrap() {
+            VoiceGatewayAction::SessionDescription(d) => {
+                assert_eq!(d.mode(), "aead_aes256_gcm_rtpsize");
+                assert!(d.secret_key_json().contains("1"));
+                assert_eq!(d.dave_protocol_version(), Some(1));
+            }
+            _ => panic!("expected session description"),
+        }
+    }
+
+    #[test]
+    fn heartbeat_ack_and_resume_close_codes() {
+        let mut state = VoiceGatewayState::new("1", "2", "sess", "tok");
+        let hello = VoiceGatewayPayload::parse(r#"{"op":8,"d":{"heartbeat_interval":10}}"#).unwrap();
+        let _ = state.handle(&hello, 0).unwrap();
+        let ack = VoiceGatewayPayload::parse(r#"{"op":6,"d":{"t":5}}"#).unwrap();
+        match state.handle(&ack, 5).unwrap() { VoiceGatewayAction::None => {} _ => panic!("expected none") }
+        assert_eq!(heartbeat_json(1501184119561, Some(10)), "{"op":3,"d":{"t":1501184119561,"seq_ack":10}}");
+        assert!(is_resumable_close(4000));
+        assert!(!is_resumable_close(4004));
+        assert!(!is_resumable_close(4014));
+        assert!(!is_resumable_close(4022));
+    }
+
+    #[test]
+    fn builds_official_payloads() {
+        let identify = identify_json("41771983423143937", "104694319306248192", "my_session_id", "my_token").unwrap();
+        assert!(identify.contains(""op":0"));
+        assert!(identify.contains(""max_dave_protocol_version":1"));
+        let resume = resume_json("1", "sess", "tok", Some(10)).unwrap();
+        assert!(resume.contains(""op":7"));
+        assert!(resume.contains(""seq_ack":10"));
+        let select = select_protocol_json("127.0.0.1", 1337, "aead_aes256_gcm_rtpsize").unwrap();
+        assert!(select.contains(""protocol":"udp""));
+        let speaking = speaking_json(5, 0, 1).unwrap();
+        assert!(speaking.contains(""speaking":5"));
+    }
+}

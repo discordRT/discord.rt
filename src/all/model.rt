@@ -419,6 +419,120 @@ fn optional_bool_or(value: &JsonValue, name: &str, default: bool) -> Result<bool
     }
 }
 
+/// Voice Region object (developers/resources/voice.mdx#voice-region-object-voice-region-structure).
+#[derive(Drop)]
+pub struct VoiceRegion {
+    id: String,
+    name: String,
+    optimal: bool,
+    deprecated: bool,
+    custom: bool,
+}
+
+impl VoiceRegion {
+    /// Decodes a Voice Region object from a JsonValue.
+    pub fn from_json(value: &JsonValue) -> Result<VoiceRegion, ModelError> {
+        Ok(VoiceRegion {
+            id: require_string(value, "id")?,
+            name: require_string(value, "name")?,
+            optimal: optional_bool_or(value, "optimal", false)?,
+            deprecated: optional_bool_or(value, "deprecated", false)?,
+            custom: optional_bool_or(value, "custom", false)?,
+        })
+    }
+
+    pub fn id(&self) -> &str { self.id.as_str() }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn optimal(&self) -> bool { self.optimal }
+    pub fn deprecated(&self) -> bool { self.deprecated }
+    pub fn custom(&self) -> bool { self.custom }
+}
+
+/// Voice State object (developers/resources/voice.mdx#voice-state-object-voice-state-structure).
+#[derive(Drop)]
+pub struct VoiceState {
+    guild_id: Option<Snowflake>,
+    channel_id: Option<Snowflake>,
+    user_id: Snowflake,
+    session_id: String,
+    deaf: bool,
+    mute: bool,
+    self_deaf: bool,
+    self_mute: bool,
+    self_stream: bool,
+    self_video: bool,
+    suppress: bool,
+    request_to_speak_timestamp: Option<String>,
+}
+
+impl VoiceState {
+    /// Decodes a Voice State object from a JsonValue.
+    pub fn from_json(value: &JsonValue) -> Result<VoiceState, ModelError> {
+        Ok(VoiceState {
+            guild_id: optional_snowflake(value, "guild_id")?,
+            channel_id: optional_snowflake(value, "channel_id")?,
+            user_id: require_snowflake(value, "user_id")?,
+            session_id: require_string(value, "session_id")?,
+            deaf: optional_bool_or(value, "deaf", false)?,
+            mute: optional_bool_or(value, "mute", false)?,
+            self_deaf: optional_bool_or(value, "self_deaf", false)?,
+            self_mute: optional_bool_or(value, "self_mute", false)?,
+            self_stream: optional_bool_or(value, "self_stream", false)?,
+            self_video: optional_bool_or(value, "self_video", false)?,
+            suppress: optional_bool_or(value, "suppress", false)?,
+            request_to_speak_timestamp: optional_string(value, "request_to_speak_timestamp")?,
+        })
+    }
+
+    pub fn guild_id(&self) -> Option<Snowflake> { self.guild_id }
+    pub fn channel_id(&self) -> Option<Snowflake> { self.channel_id }
+    pub fn user_id(&self) -> Snowflake { self.user_id }
+    pub fn session_id(&self) -> &str { self.session_id.as_str() }
+    pub fn deaf(&self) -> bool { self.deaf }
+    pub fn mute(&self) -> bool { self.mute }
+    pub fn self_deaf(&self) -> bool { self.self_deaf }
+    pub fn self_mute(&self) -> bool { self.self_mute }
+    pub fn self_stream(&self) -> bool { self.self_stream }
+    pub fn self_video(&self) -> bool { self.self_video }
+    pub fn suppress(&self) -> bool { self.suppress }
+    pub fn request_to_speak_timestamp(&self) -> Option<&str> { option_str(&self.request_to_speak_timestamp) }
+}
+
+/// Guild object (developers/resources/guild.mdx#guild-object-guild-structure), minimal decoded fields.
+#[derive(Drop)]
+pub struct Guild {
+    id: Snowflake,
+    name: String,
+    icon: Option<String>,
+    owner: bool,
+    owner_id: Option<Snowflake>,
+    permissions: Option<String>,
+    unavailable: bool,
+}
+
+impl Guild {
+    /// Decodes a Guild object from a JsonValue.
+    pub fn from_json(value: &JsonValue) -> Result<Guild, ModelError> {
+        Ok(Guild {
+            id: require_snowflake(value, "id")?,
+            name: optional_string(value, "name")?.unwrap_or_else(|| String::from("")),
+            icon: optional_string(value, "icon")?,
+            owner: optional_bool_or(value, "owner", false)?,
+            owner_id: optional_snowflake(value, "owner_id")?,
+            permissions: optional_string(value, "permissions")?,
+            unavailable: optional_bool_or(value, "unavailable", false)?,
+        })
+    }
+
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn icon(&self) -> Option<&str> { option_str(&self.icon) }
+    pub fn owner(&self) -> bool { self.owner }
+    pub fn owner_id(&self) -> Option<Snowflake> { self.owner_id }
+    pub fn permissions(&self) -> Option<&str> { option_str(&self.permissions) }
+    pub fn unavailable(&self) -> bool { self.unavailable }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
@@ -524,5 +638,44 @@ mod tests {
         assert_eq!(error.code(), 50035);
         assert_eq!(error.message(), "Invalid Form Body");
         assert!(error.errors_json().unwrap().contains("BASE_TYPE_REQUIRED"));
+    }
+
+    #[test]
+    fn decodes_voice_state_and_region() {
+        let state = parse(r#"{
+          "channel_id": "157733188964188161",
+          "user_id": "80351110224678912",
+          "session_id": "90326bd25d71d39b9ef95b299e3872ff",
+          "deaf": false,
+          "mute": false,
+          "self_deaf": false,
+          "self_mute": true,
+          "suppress": false,
+          "request_to_speak_timestamp": "2021-03-31T18:45:31.297561+00:00"
+        }"#).unwrap();
+        let state = super::VoiceState::from_json(&state).unwrap();
+        assert_eq!(state.user_id(), Snowflake::new(80351110224678912));
+        assert_eq!(state.channel_id(), Some(Snowflake::new(157733188964188161)));
+        assert_eq!(state.session_id(), "90326bd25d71d39b9ef95b299e3872ff");
+        assert!(state.self_mute());
+        assert!(!state.self_deaf());
+        assert_eq!(state.request_to_speak_timestamp(), Some("2021-03-31T18:45:31.297561+00:00"));
+
+        let region = parse(r#"{"id":"us-west","name":"US West","optimal":true,"deprecated":false,"custom":false}"#).unwrap();
+        let region = super::VoiceRegion::from_json(&region).unwrap();
+        assert_eq!(region.id(), "us-west");
+        assert_eq!(region.name(), "US West");
+        assert!(region.optimal());
+        assert!(!region.deprecated());
+    }
+
+    #[test]
+    fn decodes_guild_minimal() {
+        let guild = parse(r#"{"id":"197038439483310086","name":"Discord Testers","icon":"f64c482b807da4f539cff778d174971c","owner_id":"73193882359173120","unavailable":false}"#).unwrap();
+        let guild = super::Guild::from_json(&guild).unwrap();
+        assert_eq!(guild.id(), Snowflake::new(197038439483310086));
+        assert_eq!(guild.name(), "Discord Testers");
+        assert_eq!(guild.owner_id(), Some(Snowflake::new(73193882359173120)));
+        assert!(!guild.unavailable());
     }
 }
