@@ -59,7 +59,7 @@ pub use entity_select::{
 };
 pub use model::{
     ApplicationCommand, Attachment, AuditLogEntry, Channel, DiscordApiError, Emoji, Guild,
-    GuildBan, GuildMember, Interaction, Invite, Message, ModelError, Role, Sticker, ThreadMember,
+    GuildBan, GuildMember, GuildScheduledEvent, Interaction, Invite, Message, ModelError, Role, SoundboardSound, StageInstance, Sticker, ThreadMember,
     User, VoiceRegion, VoiceState, Webhook,
 };
 pub use rest_api::{ApiFailure, DiscordRest};

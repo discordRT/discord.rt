@@ -693,6 +693,30 @@ fn optional_u16(value: &JsonValue, name: &str) -> Result<Option<u16>, ModelError
     }
 }
 
+fn require_u8(value: &JsonValue, name: &str) -> Result<u8, ModelError> {
+    let parsed = require_u32(value, name)?;
+    if parsed > u8::MAX as u32 {
+        return Err(ModelError::WrongType(String::from(name)));
+    }
+    Ok(parsed as u8)
+}
+
+fn require_bool(value: &JsonValue, name: &str) -> Result<bool, ModelError> {
+    match value.get(name) {
+        Some(JsonValue::Bool(value)) => Ok(*value),
+        Some(_) => Err(ModelError::WrongType(String::from(name))),
+        None => Err(ModelError::MissingField(String::from(name))),
+    }
+}
+
+fn require_number_text(value: &JsonValue, name: &str) -> Result<String, ModelError> {
+    match value.get(name) {
+        Some(JsonValue::Number(number)) => Ok(String::from(number.as_str())),
+        Some(_) => Err(ModelError::WrongType(String::from(name))),
+        None => Err(ModelError::MissingField(String::from(name))),
+    }
+}
+
 fn optional_bool(value: &JsonValue, name: &str) -> Result<Option<bool>, ModelError> {
     match value.get(name) {
         None | Some(JsonValue::Null) => Ok(None),
@@ -971,6 +995,120 @@ impl Guild {
     pub fn unavailable(&self) -> bool { self.unavailable }
 }
 
+
+/// A Discord Stage Instance (official stage instance object).
+#[derive(Drop, PartialEq, Eq)]
+pub struct StageInstance {
+    id: Snowflake,
+    guild_id: Snowflake,
+    channel_id: Snowflake,
+    topic: String,
+    privacy_level: u8,
+    guild_scheduled_event_id: Option<Snowflake>,
+}
+
+impl StageInstance {
+    /// Decodes a Stage Instance object.
+    pub fn from_json(value: &JsonValue) -> Result<StageInstance, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let guild_id = require_snowflake(value, "guild_id")?;
+        let channel_id = require_snowflake(value, "channel_id")?;
+        let topic = require_string(value, "topic")?;
+        let privacy_level = require_u8(value, "privacy_level")?;
+        let guild_scheduled_event_id = optional_snowflake(value, "guild_scheduled_event_id")?;
+        Ok(StageInstance { id, guild_id, channel_id, topic, privacy_level, guild_scheduled_event_id })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn guild_id(&self) -> Snowflake { self.guild_id }
+    pub fn channel_id(&self) -> Snowflake { self.channel_id }
+    pub fn topic(&self) -> &str { self.topic.as_str() }
+    pub fn privacy_level(&self) -> u8 { self.privacy_level }
+    pub fn guild_scheduled_event_id(&self) -> Option<Snowflake> { self.guild_scheduled_event_id }
+}
+
+/// A Discord Guild Scheduled Event (official guild scheduled event object, core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildScheduledEvent {
+    id: Snowflake,
+    guild_id: Snowflake,
+    channel_id: Option<Snowflake>,
+    creator_id: Option<Snowflake>,
+    name: String,
+    description: Option<String>,
+    scheduled_start_time: String,
+    scheduled_end_time: Option<String>,
+    privacy_level: u8,
+    status: u8,
+    entity_type: u8,
+    entity_id: Option<Snowflake>,
+}
+
+impl GuildScheduledEvent {
+    /// Decodes a Guild Scheduled Event object.
+    pub fn from_json(value: &JsonValue) -> Result<GuildScheduledEvent, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let guild_id = require_snowflake(value, "guild_id")?;
+        let channel_id = optional_snowflake(value, "channel_id")?;
+        let creator_id = optional_snowflake(value, "creator_id")?;
+        let name = require_string(value, "name")?;
+        let description = optional_string(value, "description")?;
+        let scheduled_start_time = require_string(value, "scheduled_start_time")?;
+        let scheduled_end_time = optional_string(value, "scheduled_end_time")?;
+        let privacy_level = require_u8(value, "privacy_level")?;
+        let status = require_u8(value, "status")?;
+        let entity_type = require_u8(value, "entity_type")?;
+        let entity_id = optional_snowflake(value, "entity_id")?;
+        Ok(GuildScheduledEvent {
+            id, guild_id, channel_id, creator_id, name, description,
+            scheduled_start_time, scheduled_end_time, privacy_level, status, entity_type, entity_id,
+        })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn guild_id(&self) -> Snowflake { self.guild_id }
+    pub fn channel_id(&self) -> Option<Snowflake> { self.channel_id }
+    pub fn creator_id(&self) -> Option<Snowflake> { self.creator_id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn description(&self) -> Option<&str> { option_str(&self.description) }
+    pub fn scheduled_start_time(&self) -> &str { self.scheduled_start_time.as_str() }
+    pub fn scheduled_end_time(&self) -> Option<&str> { option_str(&self.scheduled_end_time) }
+    pub fn privacy_level(&self) -> u8 { self.privacy_level }
+    pub fn status(&self) -> u8 { self.status }
+    pub fn entity_type(&self) -> u8 { self.entity_type }
+    pub fn entity_id(&self) -> Option<Snowflake> { self.entity_id }
+}
+
+/// A Discord Soundboard Sound (official soundboard sound object).
+#[derive(Drop, PartialEq, Eq)]
+pub struct SoundboardSound {
+    name: String,
+    sound_id: Snowflake,
+    volume: String,
+    emoji_id: Option<Snowflake>,
+    emoji_name: Option<String>,
+    guild_id: Option<Snowflake>,
+    available: bool,
+}
+
+impl SoundboardSound {
+    /// Decodes a Soundboard Sound object.
+    pub fn from_json(value: &JsonValue) -> Result<SoundboardSound, ModelError> {
+        let name = require_string(value, "name")?;
+        let sound_id = require_snowflake(value, "sound_id")?;
+        let volume = require_number_text(value, "volume")?;
+        let emoji_id = optional_snowflake(value, "emoji_id")?;
+        let emoji_name = optional_string(value, "emoji_name")?;
+        let guild_id = optional_snowflake(value, "guild_id")?;
+        let available = require_bool(value, "available")?;
+        Ok(SoundboardSound { name, sound_id, volume, emoji_id, emoji_name, guild_id, available })
+    }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn sound_id(&self) -> Snowflake { self.sound_id }
+    pub fn volume(&self) -> &str { self.volume.as_str() }
+    pub fn emoji_id(&self) -> Option<Snowflake> { self.emoji_id }
+    pub fn emoji_name(&self) -> Option<&str> { option_str(&self.emoji_name) }
+    pub fn guild_id(&self) -> Option<Snowflake> { self.guild_id }
+    pub fn available(&self) -> bool { self.available }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
@@ -1174,5 +1312,26 @@ mod tests {
         assert_eq!(guild.name(), "Discord Testers");
         assert_eq!(guild.owner_id(), Some(Snowflake::new(73193882359173120)));
         assert!(!guild.unavailable());
+    }
+
+    #[test]
+    fn decodes_stage_instance_scheduled_event_and_soundboard_sound() {
+        let stage = parse(r#"{"id":"1","guild_id":"2","channel_id":"3","topic":"Live","privacy_level":2,"guild_scheduled_event_id":null}"#).unwrap();
+        let stage = super::StageInstance::from_json(&stage).unwrap();
+        assert_eq!(stage.topic(), "Live");
+        assert_eq!(stage.privacy_level(), 2);
+        assert_eq!(stage.guild_scheduled_event_id(), None);
+
+        let event = parse(r#"{"id":"10","guild_id":"2","channel_id":"3","creator_id":"4","name":"Launch","description":"desc","scheduled_start_time":"2026-01-01T00:00:00Z","scheduled_end_time":null,"privacy_level":2,"status":1,"entity_type":2,"entity_id":null}"#).unwrap();
+        let event = super::GuildScheduledEvent::from_json(&event).unwrap();
+        assert_eq!(event.name(), "Launch");
+        assert_eq!(event.status(), 1);
+        assert_eq!(event.entity_type(), 2);
+
+        let sound = parse(r#"{"name":"boom","sound_id":"99","volume":1.0,"emoji_id":null,"emoji_name":"💥","guild_id":"2","available":true}"#).unwrap();
+        let sound = super::SoundboardSound::from_json(&sound).unwrap();
+        assert_eq!(sound.name(), "boom");
+        assert_eq!(sound.available(), true);
+        assert_eq!(sound.emoji_name(), Some("💥"));
     }
 }

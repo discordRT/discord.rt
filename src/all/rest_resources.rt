@@ -4,8 +4,8 @@
 
 use crate::{
     model::{
-        AuditLogEntry, Channel, Emoji, GuildBan, Interaction, Invite, Message, ModelError,
-        Sticker, ThreadMember, User,
+        AuditLogEntry, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError,
+        SoundboardSound, StageInstance, Sticker, ThreadMember, User,
     },
     ApiFailure, DiscordRest, JsonValue, Routes, Snowflake,
 };
@@ -551,24 +551,37 @@ impl DiscordRest {
     }
 
     /// GET /guilds/{guild.id}/scheduled-events — lists scheduled events.
-    pub fn list_guild_scheduled_events(&self, guild_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
-        self.request_json("GET", Routes::guild_scheduled_events(guild_id).as_str(), None)
-            .and_then(|v| match v { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("guild_scheduled_events")))) })
+    pub fn list_guild_scheduled_events(&self, guild_id: Snowflake) -> Result<Vec<GuildScheduledEvent>, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_scheduled_events(guild_id).as_str(), None)?;
+        let items = array_items(&value, "guild_scheduled_events")?;
+        let mut out: Vec<GuildScheduledEvent> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match GuildScheduledEvent::from_json(&items[index]) {
+                Ok(event) => out.push(event),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
     }
 
     /// POST /guilds/{guild.id}/scheduled-events — creates a scheduled event.
-    pub fn create_guild_scheduled_event(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("POST", Routes::guild_scheduled_events(guild_id).as_str(), Some(body))
+    pub fn create_guild_scheduled_event(&self, guild_id: Snowflake, body: &str) -> Result<GuildScheduledEvent, ApiFailure> {
+        let value = self.request_json("POST", Routes::guild_scheduled_events(guild_id).as_str(), Some(body))?;
+        match GuildScheduledEvent::from_json(&value) { Ok(event) => Ok(event), Err(error) => Err(ApiFailure::InvalidModel(error)) }
     }
 
     /// GET /guilds/{guild.id}/scheduled-events/{event.id} — fetches a scheduled event.
-    pub fn get_guild_scheduled_event(&self, guild_id: Snowflake, event_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_scheduled_event(guild_id, event_id).as_str(), None)
+    pub fn get_guild_scheduled_event(&self, guild_id: Snowflake, event_id: Snowflake) -> Result<GuildScheduledEvent, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_scheduled_event(guild_id, event_id).as_str(), None)?;
+        match GuildScheduledEvent::from_json(&value) { Ok(event) => Ok(event), Err(error) => Err(ApiFailure::InvalidModel(error)) }
     }
 
     /// PATCH /guilds/{guild.id}/scheduled-events/{event.id} — modifies a scheduled event.
-    pub fn modify_guild_scheduled_event(&self, guild_id: Snowflake, event_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PATCH", Routes::guild_scheduled_event(guild_id, event_id).as_str(), Some(body))
+    pub fn modify_guild_scheduled_event(&self, guild_id: Snowflake, event_id: Snowflake, body: &str) -> Result<GuildScheduledEvent, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::guild_scheduled_event(guild_id, event_id).as_str(), Some(body))?;
+        match GuildScheduledEvent::from_json(&value) { Ok(event) => Ok(event), Err(error) => Err(ApiFailure::InvalidModel(error)) }
     }
 
     /// DELETE /guilds/{guild.id}/scheduled-events/{event.id} — deletes a scheduled event.
@@ -577,19 +590,31 @@ impl DiscordRest {
     }
 
     /// GET /stage-instances — lists stage instances.
-    pub fn list_stage_instances(&self) -> Result<Vec<JsonValue>, ApiFailure> {
-        self.request_json("GET", Routes::stage_instances().as_str(), None)
-            .and_then(|v| match v { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("stage_instances")))) })
+    pub fn list_stage_instances(&self) -> Result<Vec<StageInstance>, ApiFailure> {
+        let value = self.request_json("GET", Routes::stage_instances().as_str(), None)?;
+        let items = array_items(&value, "stage_instances")?;
+        let mut out: Vec<StageInstance> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match StageInstance::from_json(&items[index]) {
+                Ok(item) => out.push(item),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
     }
 
     /// POST /stage-instances — creates a stage instance.
-    pub fn create_stage_instance(&self, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("POST", Routes::stage_instances().as_str(), Some(body))
+    pub fn create_stage_instance(&self, body: &str) -> Result<StageInstance, ApiFailure> {
+        let value = self.request_json("POST", Routes::stage_instances().as_str(), Some(body))?;
+        match StageInstance::from_json(&value) { Ok(item) => Ok(item), Err(error) => Err(ApiFailure::InvalidModel(error)) }
     }
 
     /// PATCH /stage-instances/{channel.id} — modifies a stage instance.
-    pub fn modify_stage_instance(&self, channel_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PATCH", Routes::stage_instance(channel_id).as_str(), Some(body))
+    pub fn modify_stage_instance(&self, channel_id: Snowflake, body: &str) -> Result<StageInstance, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::stage_instance(channel_id).as_str(), Some(body))?;
+        match StageInstance::from_json(&value) { Ok(item) => Ok(item), Err(error) => Err(ApiFailure::InvalidModel(error)) }
     }
 
     /// DELETE /stage-instances/{channel.id} — deletes a stage instance.

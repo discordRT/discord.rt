@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Channel, Emoji, Guild, GuildMember, Message, ModelError, User, VoiceRegion, Webhook,
+        Channel, Emoji, Guild, GuildMember, Message, ModelError, SoundboardSound, User, VoiceRegion, Webhook,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -457,9 +457,9 @@ impl DiscordRest {
     // ---- Soundboard / stickers / scheduled event users / member verification ----
 
     /// GET /soundboard-default-sounds — lists default soundboard sounds.
-    pub fn list_default_soundboard_sounds(&self) -> Result<Vec<JsonValue>, ApiFailure> {
+    pub fn list_default_soundboard_sounds(&self) -> Result<Vec<SoundboardSound>, ApiFailure> {
         let value = self.request_json("GET", Routes::soundboard_default_sounds().as_str(), None)?;
-        match value { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("soundboard_default_sounds")))) }
+        decode_array(&value, "soundboard_default_sounds", |v| SoundboardSound::from_json(v))
     }
 
     /// GET /guilds/{guild.id}/soundboard-sounds — lists guild soundboard sounds.
@@ -468,18 +468,21 @@ impl DiscordRest {
     }
 
     /// GET /guilds/{guild.id}/soundboard-sounds/{sound.id} — gets a guild soundboard sound.
-    pub fn get_guild_soundboard_sound(&self, guild_id: Snowflake, sound_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_soundboard_sound(guild_id, sound_id).as_str(), None)
+    pub fn get_guild_soundboard_sound(&self, guild_id: Snowflake, sound_id: Snowflake) -> Result<SoundboardSound, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_soundboard_sound(guild_id, sound_id).as_str(), None)?;
+        match SoundboardSound::from_json(&value) { Ok(sound) => Ok(sound), Err(error) => Err(ApiFailure::InvalidModel(error)) }
     }
 
     /// POST /guilds/{guild.id}/soundboard-sounds — creates a guild soundboard sound.
-    pub fn create_guild_soundboard_sound(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("POST", Routes::guild_soundboard_sounds(guild_id).as_str(), Some(body))
+    pub fn create_guild_soundboard_sound(&self, guild_id: Snowflake, body: &str) -> Result<SoundboardSound, ApiFailure> {
+        let value = self.request_json("POST", Routes::guild_soundboard_sounds(guild_id).as_str(), Some(body))?;
+        match SoundboardSound::from_json(&value) { Ok(sound) => Ok(sound), Err(error) => Err(ApiFailure::InvalidModel(error)) }
     }
 
     /// PATCH /guilds/{guild.id}/soundboard-sounds/{sound.id} — modifies a guild soundboard sound.
-    pub fn modify_guild_soundboard_sound(&self, guild_id: Snowflake, sound_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PATCH", Routes::guild_soundboard_sound(guild_id, sound_id).as_str(), Some(body))
+    pub fn modify_guild_soundboard_sound(&self, guild_id: Snowflake, sound_id: Snowflake, body: &str) -> Result<SoundboardSound, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::guild_soundboard_sound(guild_id, sound_id).as_str(), Some(body))?;
+        match SoundboardSound::from_json(&value) { Ok(sound) => Ok(sound), Err(error) => Err(ApiFailure::InvalidModel(error)) }
     }
 
     /// DELETE /guilds/{guild.id}/soundboard-sounds/{sound.id} — deletes a guild soundboard sound.
