@@ -498,6 +498,47 @@ impl VoiceState {
     pub fn request_to_speak_timestamp(&self) -> Option<&str> { option_str(&self.request_to_speak_timestamp) }
 }
 
+/// Webhook object (developers/resources/webhook.mdx#webhook-object-webhook-structure).
+#[derive(Drop)]
+pub struct Webhook {
+    id: Snowflake,
+    kind: u16,
+    guild_id: Option<Snowflake>,
+    channel_id: Option<Snowflake>,
+    name: Option<String>,
+    avatar: Option<String>,
+    token: Option<String>,
+    application_id: Option<Snowflake>,
+    url: Option<String>,
+}
+
+impl Webhook {
+    /// Decodes a Webhook object from a JsonValue.
+    pub fn from_json(value: &JsonValue) -> Result<Webhook, ModelError> {
+        Ok(Webhook {
+            id: require_snowflake(value, "id")?,
+            kind: require_u16(value, "type")?,
+            guild_id: optional_snowflake(value, "guild_id")?,
+            channel_id: optional_snowflake(value, "channel_id")?,
+            name: optional_string(value, "name")?,
+            avatar: optional_string(value, "avatar")?,
+            token: optional_string(value, "token")?,
+            application_id: optional_snowflake(value, "application_id")?,
+            url: optional_string(value, "url")?,
+        })
+    }
+
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn kind(&self) -> u16 { self.kind }
+    pub fn guild_id(&self) -> Option<Snowflake> { self.guild_id }
+    pub fn channel_id(&self) -> Option<Snowflake> { self.channel_id }
+    pub fn name(&self) -> Option<&str> { option_str(&self.name) }
+    pub fn avatar(&self) -> Option<&str> { option_str(&self.avatar) }
+    pub fn token(&self) -> Option<&str> { option_str(&self.token) }
+    pub fn application_id(&self) -> Option<Snowflake> { self.application_id }
+    pub fn url(&self) -> Option<&str> { option_str(&self.url) }
+}
+
 /// Guild object (developers/resources/guild.mdx#guild-object-guild-structure), minimal decoded fields.
 #[derive(Drop)]
 pub struct Guild {
@@ -667,6 +708,28 @@ mod tests {
         assert_eq!(region.name(), "US West");
         assert!(region.optimal());
         assert!(!region.deprecated());
+    }
+
+    #[test]
+    fn decodes_webhook_object() {
+        let value = parse(r#"{
+          "id": "122772100947533824",
+          "type": 1,
+          "guild_id": "197038439483310086",
+          "channel_id": "41771983423143937",
+          "name": "test webhook",
+          "avatar": null,
+          "token": "abcdef",
+          "application_id": null
+        }"#).unwrap();
+        let webhook = super::Webhook::from_json(&value).unwrap();
+        assert_eq!(webhook.id(), Snowflake::new(122772100947533824));
+        assert_eq!(webhook.kind(), 1);
+        assert_eq!(webhook.guild_id(), Some(Snowflake::new(197038439483310086)));
+        assert_eq!(webhook.channel_id(), Some(Snowflake::new(41771983423143937)));
+        assert_eq!(webhook.name(), Some("test webhook"));
+        assert_eq!(webhook.token(), Some("abcdef"));
+        assert_eq!(webhook.avatar(), None);
     }
 
     #[test]

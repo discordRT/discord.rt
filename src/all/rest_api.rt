@@ -6,7 +6,7 @@
 
 use crate::{
     json::{parse, JsonError, JsonValue},
-    model::{Channel, DiscordApiError, Guild, Message, ModelError, User, VoiceRegion, VoiceState},
+    model::{Channel, DiscordApiError, Guild, Message, ModelError, User, VoiceRegion, VoiceState, Webhook},
     rest::{RestClient, RestError, RestResponse},
     MessageCreate, Routes, Snowflake,
 };
@@ -261,7 +261,160 @@ impl DiscordRest {
         };
         ensure_success(&response)
     }
+
+    /// POST /channels/{channel.id}/webhooks — creates a webhook.
+    pub fn create_webhook(&self, channel_id: Snowflake, body: &str) -> Result<Webhook, ApiFailure> {
+        let route = Routes::channel_webhooks(channel_id);
+        let response = match self.client.post_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Webhook::from_json(&value) {
+            Ok(webhook) => Ok(webhook),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// GET /channels/{channel.id}/webhooks — lists channel webhooks.
+    pub fn list_channel_webhooks(&self, channel_id: Snowflake) -> Result<Vec<Webhook>, ApiFailure> {
+        let route = Routes::channel_webhooks(channel_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        decode_webhook_array(&value)
+    }
+
+    /// GET /guilds/{guild.id}/webhooks — lists guild webhooks.
+    pub fn list_guild_webhooks(&self, guild_id: Snowflake) -> Result<Vec<Webhook>, ApiFailure> {
+        let route = Routes::guild_webhooks(guild_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        decode_webhook_array(&value)
+    }
+
+    /// GET /webhooks/{webhook.id} — fetches a webhook.
+    pub fn get_webhook(&self, webhook_id: Snowflake) -> Result<Webhook, ApiFailure> {
+        let route = Routes::webhook(webhook_id, None);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Webhook::from_json(&value) {
+            Ok(webhook) => Ok(webhook),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// GET /webhooks/{webhook.id}/{webhook.token} — fetches a webhook using its token.
+    pub fn get_webhook_with_token(&self, webhook_id: Snowflake, token: &str) -> Result<Webhook, ApiFailure> {
+        let route = Routes::webhook(webhook_id, Some(token));
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Webhook::from_json(&value) {
+            Ok(webhook) => Ok(webhook),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// PATCH /webhooks/{webhook.id} — modifies a webhook.
+    pub fn modify_webhook(&self, webhook_id: Snowflake, body: &str) -> Result<Webhook, ApiFailure> {
+        let route = Routes::webhook(webhook_id, None);
+        let response = match self.client.patch_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Webhook::from_json(&value) {
+            Ok(webhook) => Ok(webhook),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// DELETE /webhooks/{webhook.id} — deletes a webhook.
+    pub fn delete_webhook(&self, webhook_id: Snowflake) -> Result<(), ApiFailure> {
+        let route = Routes::webhook(webhook_id, None);
+        let response = match self.client.delete(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        ensure_success(&response)
+    }
+
+    /// POST /webhooks/{webhook.id}/{webhook.token} — executes a webhook.
+    pub fn execute_webhook(&self, webhook_id: Snowflake, token: &str, body: &str) -> Result<(), ApiFailure> {
+        let route = Routes::webhook(webhook_id, Some(token));
+        let response = match self.client.post_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        ensure_success(&response)
+    }
+
+    /// GET /webhooks/{webhook.id}/{webhook.token}/messages/{message.id} — fetches a webhook message.
+    pub fn get_webhook_message(
+        &self,
+        webhook_id: Snowflake,
+        token: &str,
+        message_id: Option<Snowflake>,
+    ) -> Result<Message, ApiFailure> {
+        let route = Routes::webhook_message(webhook_id, token, message_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Message::from_json(&value) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// PATCH /webhooks/{webhook.id}/{webhook.token}/messages/{message.id} — edits a webhook message.
+    pub fn edit_webhook_message(
+        &self,
+        webhook_id: Snowflake,
+        token: &str,
+        message_id: Option<Snowflake>,
+        body: &str,
+    ) -> Result<Message, ApiFailure> {
+        let route = Routes::webhook_message(webhook_id, token, message_id);
+        let response = match self.client.patch_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Message::from_json(&value) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// DELETE /webhooks/{webhook.id}/{webhook.token}/messages/{message.id} — deletes a webhook message.
+    pub fn delete_webhook_message(
+        &self,
+        webhook_id: Snowflake,
+        token: &str,
+        message_id: Option<Snowflake>,
+    ) -> Result<(), ApiFailure> {
+        let route = Routes::webhook_message(webhook_id, token, message_id);
+        let response = match self.client.delete(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        ensure_success(&response)
+    }
 }
+
 
 fn decode_response(response: &RestResponse) -> Result<JsonValue, ApiFailure> {
     let parsed = match parse(response.body()) {
@@ -301,6 +454,23 @@ fn decode_channel_array(value: &JsonValue) -> Result<Vec<Channel>, ApiFailure> {
     while index < items.len() {
         match Channel::from_json(&items[index]) {
             Ok(channel) => out.push(channel),
+            Err(error) => return Err(ApiFailure::InvalidModel(error)),
+        }
+        index += 1;
+    }
+    Ok(out)
+}
+
+fn decode_webhook_array(value: &JsonValue) -> Result<Vec<Webhook>, ApiFailure> {
+    let items = match value {
+        JsonValue::Array(items) => items,
+        _ => return Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("webhooks")))),
+    };
+    let mut out: Vec<Webhook> = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        match Webhook::from_json(&items[index]) {
+            Ok(webhook) => out.push(webhook),
             Err(error) => return Err(ApiFailure::InvalidModel(error)),
         }
         index += 1;
@@ -557,5 +727,50 @@ mod tests {
         let request = handle.join().unwrap();
         assert!(request.starts_with("PATCH /guilds/1/voice-states/@me HTTP/1.1\r\n"));
         assert!(request.contains("\"suppress\":false"));
+    }
+
+    #[test]
+    fn creates_and_executes_webhooks_with_official_routes() {
+        let webhook = r#"{"id":"122772100947533824","type":1,"channel_id":"41771983423143937","name":"logger","token":"abc"}"#;
+        let (port, handle) = spawn_server(http_response("200 OK", webhook));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        let created = api.create_webhook(Snowflake::new(41771983423143937), r#"{"name":"logger"}"#).unwrap();
+        assert_eq!(created.name(), Some("logger"));
+        assert_eq!(created.token(), Some("abc"));
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("POST /channels/41771983423143937/webhooks HTTP/1.1\r\n"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        api.execute_webhook(Snowflake::new(122772100947533824), "abc", r#"{"content":"hi"}"#).unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("POST /webhooks/122772100947533824/abc HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn fetches_and_deletes_webhook_messages() {
+        let message = r#"{
+          "id": "99",
+          "channel_id": "41771983423143937",
+          "author": {"id": "80351110224678912", "username": "Nelly", "discriminator": "1337"},
+          "content": "from webhook",
+          "timestamp": "2026-12-24T16:00:00.000000+00:00"
+        }"#;
+        let (port, handle) = spawn_server(http_response("200 OK", message));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        let got = api.get_webhook_message(Snowflake::new(1), "abc", None).unwrap();
+        assert_eq!(got.content(), "from webhook");
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("GET /webhooks/1/abc/messages/@original HTTP/1.1\r\n"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        api.delete_webhook_message(Snowflake::new(1), "abc", Some(Snowflake::new(99))).unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("DELETE /webhooks/1/abc/messages/99 HTTP/1.1\r\n"));
     }
 }
