@@ -1386,6 +1386,176 @@ impl Poll {
     pub fn allow_multiselect(&self) -> bool { self.allow_multiselect }
     pub fn layout_type(&self) -> u8 { self.layout_type }
 }
+
+/// A Welcome Screen channel (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct WelcomeScreenChannel {
+    channel_id: Snowflake,
+    description: String,
+    emoji_id: Option<Snowflake>,
+    emoji_name: Option<String>,
+}
+
+impl WelcomeScreenChannel {
+    pub fn from_json(value: &JsonValue) -> Result<WelcomeScreenChannel, ModelError> {
+        let channel_id = require_snowflake(value, "channel_id")?;
+        let description = require_string(value, "description")?;
+        let emoji_id = optional_snowflake(value, "emoji_id")?;
+        let emoji_name = optional_string(value, "emoji_name")?;
+        Ok(WelcomeScreenChannel { channel_id, description, emoji_id, emoji_name })
+    }
+    pub fn channel_id(&self) -> Snowflake { self.channel_id }
+    pub fn description(&self) -> &str { self.description.as_str() }
+    pub fn emoji_id(&self) -> Option<Snowflake> { self.emoji_id }
+    pub fn emoji_name(&self) -> Option<&str> { option_str(&self.emoji_name) }
+}
+
+/// A Guild Welcome Screen (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct WelcomeScreen {
+    description: Option<String>,
+    welcome_channels: Vec<WelcomeScreenChannel>,
+}
+
+impl WelcomeScreen {
+    pub fn from_json(value: &JsonValue) -> Result<WelcomeScreen, ModelError> {
+        let description = optional_string(value, "description")?;
+        let welcome_channels = require_object_array(value, "welcome_channels", |v| WelcomeScreenChannel::from_json(v))?;
+        Ok(WelcomeScreen { description, welcome_channels })
+    }
+    pub fn description(&self) -> Option<&str> { option_str(&self.description) }
+    pub fn welcome_channels(&self) -> &[WelcomeScreenChannel] { self.welcome_channels.as_slice() }
+}
+
+/// Guild Widget Settings (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildWidgetSettings {
+    enabled: bool,
+    channel_id: Option<Snowflake>,
+}
+
+impl GuildWidgetSettings {
+    pub fn from_json(value: &JsonValue) -> Result<GuildWidgetSettings, ModelError> {
+        let enabled = require_bool(value, "enabled")?;
+        let channel_id = optional_snowflake(value, "channel_id")?;
+        Ok(GuildWidgetSettings { enabled, channel_id })
+    }
+    pub fn enabled(&self) -> bool { self.enabled }
+    pub fn channel_id(&self) -> Option<Snowflake> { self.channel_id }
+}
+
+/// A Guild Onboarding prompt option (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct OnboardingPromptOption {
+    id: Snowflake,
+    channel_ids: Vec<Snowflake>,
+    role_ids: Vec<Snowflake>,
+    title: String,
+    description: Option<String>,
+}
+
+impl OnboardingPromptOption {
+    pub fn from_json(value: &JsonValue) -> Result<OnboardingPromptOption, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let channel_ids = require_snowflake_array(value, "channel_ids")?;
+        let role_ids = require_snowflake_array(value, "role_ids")?;
+        let title = require_string(value, "title")?;
+        let description = optional_string(value, "description")?;
+        Ok(OnboardingPromptOption { id, channel_ids, role_ids, title, description })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn channel_ids(&self) -> &[Snowflake] { self.channel_ids.as_slice() }
+    pub fn role_ids(&self) -> &[Snowflake] { self.role_ids.as_slice() }
+    pub fn title(&self) -> &str { self.title.as_str() }
+    pub fn description(&self) -> Option<&str> { option_str(&self.description) }
+}
+
+/// A Guild Onboarding prompt (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct OnboardingPrompt {
+    id: Snowflake,
+    type_: u8,
+    options: Vec<OnboardingPromptOption>,
+    title: String,
+    single_select: bool,
+    required: bool,
+    in_onboarding: bool,
+}
+
+impl OnboardingPrompt {
+    pub fn from_json(value: &JsonValue) -> Result<OnboardingPrompt, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let type_ = require_u8(value, "type")?;
+        let options = require_object_array(value, "options", |v| OnboardingPromptOption::from_json(v))?;
+        let title = require_string(value, "title")?;
+        let single_select = require_bool(value, "single_select")?;
+        let required = require_bool(value, "required")?;
+        let in_onboarding = require_bool(value, "in_onboarding")?;
+        Ok(OnboardingPrompt { id, type_, options, title, single_select, required, in_onboarding })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn prompt_type(&self) -> u8 { self.type_ }
+    pub fn options(&self) -> &[OnboardingPromptOption] { self.options.as_slice() }
+    pub fn title(&self) -> &str { self.title.as_str() }
+    pub fn single_select(&self) -> bool { self.single_select }
+    pub fn required(&self) -> bool { self.required }
+    pub fn in_onboarding(&self) -> bool { self.in_onboarding }
+}
+
+/// Guild Onboarding (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildOnboarding {
+    guild_id: Snowflake,
+    prompts: Vec<OnboardingPrompt>,
+    default_channel_ids: Vec<Snowflake>,
+    enabled: bool,
+}
+
+impl GuildOnboarding {
+    pub fn from_json(value: &JsonValue) -> Result<GuildOnboarding, ModelError> {
+        let guild_id = require_snowflake(value, "guild_id")?;
+        let prompts = require_object_array(value, "prompts", |v| OnboardingPrompt::from_json(v))?;
+        let default_channel_ids = require_snowflake_array(value, "default_channel_ids")?;
+        let enabled = require_bool(value, "enabled")?;
+        Ok(GuildOnboarding { guild_id, prompts, default_channel_ids, enabled })
+    }
+    pub fn guild_id(&self) -> Snowflake { self.guild_id }
+    pub fn prompts(&self) -> &[OnboardingPrompt] { self.prompts.as_slice() }
+    pub fn default_channel_ids(&self) -> &[Snowflake] { self.default_channel_ids.as_slice() }
+    pub fn enabled(&self) -> bool { self.enabled }
+}
+
+/// A Guild Template (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildTemplate {
+    code: String,
+    name: String,
+    description: Option<String>,
+    usage_count: u32,
+    creator_id: Snowflake,
+    source_guild_id: Snowflake,
+    is_dirty: Option<bool>,
+}
+
+impl GuildTemplate {
+    pub fn from_json(value: &JsonValue) -> Result<GuildTemplate, ModelError> {
+        let code = require_string(value, "code")?;
+        let name = require_string(value, "name")?;
+        let description = optional_string(value, "description")?;
+        let usage_count = require_u32(value, "usage_count")?;
+        let creator_id = require_snowflake(value, "creator_id")?;
+        let source_guild_id = require_snowflake(value, "source_guild_id")?;
+        let is_dirty = optional_bool(value, "is_dirty")?;
+        Ok(GuildTemplate { code, name, description, usage_count, creator_id, source_guild_id, is_dirty })
+    }
+    pub fn code(&self) -> &str { self.code.as_str() }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn description(&self) -> Option<&str> { option_str(&self.description) }
+    pub fn usage_count(&self) -> u32 { self.usage_count }
+    pub fn creator_id(&self) -> Snowflake { self.creator_id }
+    pub fn source_guild_id(&self) -> Snowflake { self.source_guild_id }
+    pub fn is_dirty(&self) -> Option<bool> { self.is_dirty }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
@@ -1657,5 +1827,25 @@ mod tests {
         assert_eq!(poll.question_text(), Some("Best?"));
         assert_eq!(poll.answers().len(), 2);
         assert_eq!(poll.allow_multiselect(), false);
+    }
+
+    #[test]
+    fn decodes_welcome_widget_onboarding_template() {
+        let welcome = parse(r#"{"description":"hi","welcome_channels":[{"channel_id":"1","description":"read","emoji_id":null,"emoji_name":"👋"}]}"#).unwrap();
+        let welcome = super::WelcomeScreen::from_json(&welcome).unwrap();
+        assert_eq!(welcome.welcome_channels().len(), 1);
+
+        let widget = parse(r#"{"enabled":true,"channel_id":"2"}"#).unwrap();
+        let widget = super::GuildWidgetSettings::from_json(&widget).unwrap();
+        assert!(widget.enabled());
+
+        let onboarding = parse(r#"{"guild_id":"1","prompts":[{"id":"10","type":0,"options":[{"id":"11","channel_ids":["1"],"role_ids":["2"],"title":"opt","description":null}],"title":"pick","single_select":true,"required":true,"in_onboarding":true}],"default_channel_ids":["1"],"enabled":true}"#).unwrap();
+        let onboarding = super::GuildOnboarding::from_json(&onboarding).unwrap();
+        assert_eq!(onboarding.prompts().len(), 1);
+
+        let template = parse(r#"{"code":"abc","name":"Tpl","description":null,"usage_count":3,"creator_id":"4","source_guild_id":"5","is_dirty":false}"#).unwrap();
+        let template = super::GuildTemplate::from_json(&template).unwrap();
+        assert_eq!(template.code(), "abc");
+        assert_eq!(template.usage_count(), 3);
     }
 }

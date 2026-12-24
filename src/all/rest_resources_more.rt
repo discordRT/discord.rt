@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Application, AutoModerationRule, Channel, Emoji, Entitlement, Guild, GuildMember, Message, ModelError, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook,
+        Application, AutoModerationRule, Channel, Emoji, Entitlement, Guild, GuildMember, GuildOnboarding, GuildTemplate, GuildWidgetSettings, Message, ModelError, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -248,13 +248,15 @@ impl DiscordRest {
     }
 
     /// GET /guilds/{guild.id}/widget — gets guild widget settings.
-    pub fn get_guild_widget_settings(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_widget_settings(guild_id).as_str(), None)
+    pub fn get_guild_widget_settings(&self, guild_id: Snowflake) -> Result<GuildWidgetSettings, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_widget_settings(guild_id).as_str(), None)?;
+        match GuildWidgetSettings::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// PATCH /guilds/{guild.id}/widget — modifies guild widget settings.
-    pub fn modify_guild_widget_settings(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PATCH", Routes::guild_widget_settings(guild_id).as_str(), Some(body))
+    pub fn modify_guild_widget_settings(&self, guild_id: Snowflake, body: &str) -> Result<GuildWidgetSettings, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::guild_widget_settings(guild_id).as_str(), Some(body))?;
+        match GuildWidgetSettings::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /guilds/{guild.id}/widget.json — gets guild widget JSON.
@@ -268,23 +270,27 @@ impl DiscordRest {
     }
 
     /// GET /guilds/{guild.id}/welcome-screen — gets guild welcome screen.
-    pub fn get_guild_welcome_screen(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_welcome_screen(guild_id).as_str(), None)
+    pub fn get_guild_welcome_screen(&self, guild_id: Snowflake) -> Result<WelcomeScreen, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_welcome_screen(guild_id).as_str(), None)?;
+        match WelcomeScreen::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// PATCH /guilds/{guild.id}/welcome-screen — modifies guild welcome screen.
-    pub fn modify_guild_welcome_screen(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PATCH", Routes::guild_welcome_screen(guild_id).as_str(), Some(body))
+    pub fn modify_guild_welcome_screen(&self, guild_id: Snowflake, body: &str) -> Result<WelcomeScreen, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::guild_welcome_screen(guild_id).as_str(), Some(body))?;
+        match WelcomeScreen::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /guilds/{guild.id}/onboarding — gets guild onboarding.
-    pub fn get_guild_onboarding(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_onboarding(guild_id).as_str(), None)
+    pub fn get_guild_onboarding(&self, guild_id: Snowflake) -> Result<GuildOnboarding, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_onboarding(guild_id).as_str(), None)?;
+        match GuildOnboarding::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// PUT /guilds/{guild.id}/onboarding — modifies guild onboarding.
-    pub fn modify_guild_onboarding(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PUT", Routes::guild_onboarding(guild_id).as_str(), Some(body))
+    pub fn modify_guild_onboarding(&self, guild_id: Snowflake, body: &str) -> Result<GuildOnboarding, ApiFailure> {
+        let value = self.request_json("PUT", Routes::guild_onboarding(guild_id).as_str(), Some(body))?;
+        match GuildOnboarding::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// POST /guilds/{guild.id}/incident-actions — modifies guild incident actions.
@@ -301,8 +307,9 @@ impl DiscordRest {
     // ---- Templates ----
 
     /// GET /guilds/templates/{template.code} — gets a guild template.
-    pub fn get_guild_template(&self, code: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::template(code).as_str(), None)
+    pub fn get_guild_template(&self, code: &str) -> Result<GuildTemplate, ApiFailure> {
+        let value = self.request_json("GET", Routes::template(code).as_str(), None)?;
+        match GuildTemplate::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// POST /guilds/templates/{template.code} — creates a guild from a template.
@@ -312,29 +319,33 @@ impl DiscordRest {
     }
 
     /// GET /guilds/{guild.id}/templates — lists guild templates.
-    pub fn list_guild_templates(&self, guild_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
+    pub fn list_guild_templates(&self, guild_id: Snowflake) -> Result<Vec<GuildTemplate>, ApiFailure> {
         let value = self.request_json("GET", Routes::guild_templates(guild_id).as_str(), None)?;
-        match value { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("templates")))) }
+        decode_array(&value, "templates", |v| GuildTemplate::from_json(v))
     }
 
     /// POST /guilds/{guild.id}/templates — creates a guild template.
-    pub fn create_guild_template(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("POST", Routes::guild_templates(guild_id).as_str(), Some(body))
+    pub fn create_guild_template(&self, guild_id: Snowflake, body: &str) -> Result<GuildTemplate, ApiFailure> {
+        let value = self.request_json("POST", Routes::guild_templates(guild_id).as_str(), Some(body))?;
+        match GuildTemplate::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// PUT /guilds/{guild.id}/templates/{template.code} — syncs a guild template.
-    pub fn sync_guild_template(&self, guild_id: Snowflake, code: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PUT", Routes::guild_template(guild_id, code).as_str(), None)
+    pub fn sync_guild_template(&self, guild_id: Snowflake, code: &str) -> Result<GuildTemplate, ApiFailure> {
+        let value = self.request_json("PUT", Routes::guild_template(guild_id, code).as_str(), None)?;
+        match GuildTemplate::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// PATCH /guilds/{guild.id}/templates/{template.code} — modifies a guild template.
-    pub fn modify_guild_template(&self, guild_id: Snowflake, code: &str, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PATCH", Routes::guild_template(guild_id, code).as_str(), Some(body))
+    pub fn modify_guild_template(&self, guild_id: Snowflake, code: &str, body: &str) -> Result<GuildTemplate, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::guild_template(guild_id, code).as_str(), Some(body))?;
+        match GuildTemplate::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// DELETE /guilds/{guild.id}/templates/{template.code} — deletes a guild template.
-    pub fn delete_guild_template(&self, guild_id: Snowflake, code: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("DELETE", Routes::guild_template(guild_id, code).as_str(), None)
+    pub fn delete_guild_template(&self, guild_id: Snowflake, code: &str) -> Result<GuildTemplate, ApiFailure> {
+        let value = self.request_json("DELETE", Routes::guild_template(guild_id, code).as_str(), None)?;
+        match GuildTemplate::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     // ---- Invites (target users) ----
