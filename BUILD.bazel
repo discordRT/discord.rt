@@ -12,9 +12,23 @@ cc_library(
     linkopts = ["-lcurl"],
 )
 
+cc_library(
+    name = "gateway_ws",
+    srcs = ["ffi/gateway_ws.c"],
+    copts = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+    ],
+    linkopts = ["-lcurl"],
+)
+
 rattle_library(
     name = "discord",
-    cc_deps = [":rest_curl"],
+    cc_deps = [
+        ":gateway_ws",
+        ":rest_curl",
+    ],
     deps = ["@rattle//library/std"],
     proved = False,
 )
@@ -23,6 +37,9 @@ rattle_test(
     name = "discord_test",
     size = "small",
     crate = ":discord",
-    cc_deps = [":rest_curl"],
+    cc_deps = [
+        ":gateway_ws",
+        ":rest_curl",
+    ],
     proved = False,
 )

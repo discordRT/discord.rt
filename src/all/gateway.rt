@@ -1,0 +1,511 @@
+//! Discord Gateway protocol (v10, JSON encoding) from developers/events/*.
+//!
+//! Pure protocol state machine: no sockets and no live Discord calls. Handles
+//! Hello, Identify, Heartbeat / Heartbeat ACK, Dispatch sequence tracking,
+//! READY resume metadata, Reconnect, Invalid Session, and close-code
+//! resumability. Payload and serialization limits follow developers/events/gateway.
+
+use crate::{json::{parse, JsonError, JsonValue}, Intents};
+use std::string::String;
+
+/// Maximum size of an outbound Gateway payload in bytes.
+pub const MAX_GATEWAY_PAYLOAD_BYTES: usize = 4096;
+
+pub const OP_DISPATCH: u8 = 0;
+pub const OP_HEARTBEAT: u8 = 1;
+pub const OP_IDENTIFY: u8 = 2;
+pub const OP_PRESENCE_UPDATE: u8 = 3;
+pub const OP_VOICE_STATE_UPDATE: u8 = 4;
+pub const OP_RESUME: u8 = 6;
+pub const OP_RECONNECT: u8 = 7;
+pub const OP_REQUEST_GUILD_MEMBERS: u8 = 8;
+pub const OP_INVALID_SESSION: u8 = 9;
+pub const OP_HELLO: u8 = 10;
+pub const OP_HEARTBEAT_ACK: u8 = 11;
+
+/// Why a Gateway payload could not be processed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewayError {
+    /// Payload was not valid RFC 8259 JSON.
+    InvalidJson(JsonError),
+    /// Payload was missing a required field or had the wrong type.
+    InvalidPayload,
+    /// An outbound payload would exceed MAX_GATEWAY_PAYLOAD_BYTES.
+    PayloadTooLarge,
+    /// Hello had no positive heartbeat_interval.
+    InvalidHeartbeatInterval,
+    /// Heartbeat was sent without a prior Hello.
+    NoHeartbeatInterval,
+}
+
+/// One Gateway payload: op, optional data JSON text, sequence and event name.
+#[derive(Drop, PartialEq, Eq)]
+pub struct GatewayPayload {
+    op: u8,
+    data_json: Option<String>,
+    sequence: Option<u32>,
+    event: Option<String>,
+}
+
+impl GatewayPayload {
+    /// Parses a JSON Gateway payload and validates op, s and t types.
+    pub fn parse(text: &str) -> Result<GatewayPayload, GatewayError> {
+        let value = match parse(text) {
+            Ok(value) => value,
+            Err(error) => return Err(GatewayError::InvalidJson(error)),
+        };
+        let raw_op = match value.get("op") {
+            Some(JsonValue::Number(number)) => match parse_u32(number.as_str()) {
+                Some(op) => op,
+                None => return Err(GatewayError::InvalidPayload),
+            },
+            _ => return Err(GatewayError::InvalidPayload),
+        };
+        if raw_op > u8::MAX as u32 {
+            return Err(GatewayError::InvalidPayload);
+        }
+        let sequence = match value.get("s") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Number(number)) => match parse_u32(number.as_str()) {
+                Some(sequence) => Some(sequence),
+                None => return Err(GatewayError::InvalidPayload),
+            },
+            _ => return Err(GatewayError::InvalidPayload),
+        };
+        let event = match value.get("t") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(name)) => Some(String::from(name.as_str())),
+            _ => return Err(GatewayError::InvalidPayload),
+        };
+        let data_json = match value.get("d") {
+            None => None,
+            Some(data) => {
+                let mut text = String::new();
+                data.to_json(&mut text);
+                Some(text)
+            }
+        };
+        Ok(GatewayPayload {
+            op: raw_op as u8,
+            data_json,
+            sequence,
+            event,
+        })
+    }
+
+    pub fn op(&self) -> u8 { self.op }
+    pub fn data_json(&self) -> Option<&str> { option_str(&self.data_json) }
+    pub fn sequence(&self) -> Option<u32> { self.sequence }
+    pub fn event(&self) -> Option<&str> { option_str(&self.event) }
+}
+
+/// A dispatch event with its official name, sequence and raw data JSON.
+#[derive(Drop)]
+pub struct GatewayDispatch {
+    name: String,
+    sequence: u32,
+    data_json: String,
+}
+
+impl GatewayDispatch {
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn sequence(&self) -> u32 { self.sequence }
+    pub fn data_json(&self) -> &str { self.data_json.as_str() }
+}
+
+/// What the connection loop should do after processing a payload.
+#[derive(Drop)]
+pub enum GatewayAction {
+    None,
+    /// Send the returned JSON payload over the socket.
+    Send(String),
+    /// Yield an op 0 dispatch event to the caller.
+    Dispatch(GatewayDispatch),
+    /// Close and reconnect; true means a Resume is possible.
+    Reconnect(bool),
+    /// Fatal close code; do not reconnect.
+    FatalClose(u16),
+}
+
+/// Client-side Gateway session state.
+#[derive(Drop)]
+pub struct GatewayState {
+    token: String,
+    intents: Intents,
+    heartbeat_interval_ms: Option<u64>,
+    last_heartbeat_ms: Option<u64>,
+    last_ack_ms: Option<u64>,
+    sequence: Option<u32>,
+    session_id: Option<String>,
+    resume_url: Option<String>,
+    identified: bool,
+}
+
+impl GatewayState {
+    /// Creates a fresh session state for the given bot token and intents.
+    pub fn new(token: &str, intents: Intents) -> GatewayState {
+        GatewayState {
+            token: String::from(token),
+            intents,
+            heartbeat_interval_ms: None,
+            last_heartbeat_ms: None,
+            last_ack_ms: None,
+            sequence: None,
+            session_id: None,
+            resume_url: None,
+            identified: false,
+        }
+    }
+
+    pub fn sequence(&self) -> Option<u32> { self.sequence }
+    pub fn session_id(&self) -> Option<&str> { option_str(&self.session_id) }
+    pub fn resume_url(&self) -> Option<&str> { option_str(&self.resume_url) }
+    pub fn heartbeat_interval_ms(&self) -> Option<u64> { self.heartbeat_interval_ms }
+    pub fn is_identified(&self) -> bool { self.identified }
+    pub fn intents(&self) -> Intents { self.intents }
+
+    /// Produces a Heartbeat payload when the official interval has elapsed.
+    /// A connection without a recent HEARTBEAT_ACK is treated as zombie.
+    pub fn heartbeat_due(&self, now_ms: u64) -> Result<GatewayAction, GatewayError> {
+        let interval = match self.heartbeat_interval_ms {
+            Some(interval) => interval,
+            None => return Err(GatewayError::NoHeartbeatInterval),
+        };
+        let last = match self.last_heartbeat_ms {
+            Some(last) => last,
+            None => return Ok(GatewayAction::None),
+        };
+        if now_ms < last + interval {
+            return Ok(GatewayAction::None);
+        }
+        if self.last_ack_ms.is_none() || self.last_ack_ms.unwrap() < last {
+            return Ok(GatewayAction::Reconnect(true));
+        }
+        Ok(GatewayAction::Send(heartbeat_json(self.sequence)))
+    }
+
+    /// Processes one inbound Gateway payload and returns the next action.
+    pub fn handle(
+        &mut self,
+        payload: &GatewayPayload,
+        now_ms: u64,
+    ) -> Result<GatewayAction, GatewayError> {
+        match payload.op {
+            OP_HELLO => {
+                let interval = match payload.data_json {
+                    Some(ref text) => match parse(text.as_str()) {
+                        Ok(data) => match data.get("heartbeat_interval") {
+                            Some(JsonValue::Number(number)) => match parse_u64(number.as_str()) {
+                                Some(value) if value > 0 => value,
+                                _ => return Err(GatewayError::InvalidHeartbeatInterval),
+                            },
+                            _ => return Err(GatewayError::InvalidHeartbeatInterval),
+                        },
+                        Err(error) => return Err(GatewayError::InvalidJson(error)),
+                    },
+                    None => return Err(GatewayError::InvalidHeartbeatInterval),
+                };
+                self.heartbeat_interval_ms = Some(interval);
+                self.last_heartbeat_ms = Some(now_ms);
+                self.last_ack_ms = Some(now_ms);
+                if self.identified && self.session_id.is_some() && self.sequence.is_some() {
+                    return Ok(GatewayAction::Send(resume_json(
+                        self.token.as_str(),
+                        self.session_id(),
+                        self.sequence(),
+                    )?));
+                }
+                Ok(GatewayAction::Send(identify_json(
+                    self.token.as_str(),
+                    self.intents,
+                )?))
+            }
+            OP_HEARTBEAT_ACK => {
+                self.last_ack_ms = Some(now_ms);
+                Ok(GatewayAction::None)
+            }
+            OP_HEARTBEAT => {
+                Ok(GatewayAction::Send(heartbeat_json(self.sequence)))
+            }
+            OP_DISPATCH => {
+                if let Some(sequence) = payload.sequence {
+                    self.sequence = Some(sequence);
+                }
+                if let Some(event) = payload.event {
+                    if event == "READY" {
+                        if let Some(ref text) = payload.data_json {
+                            if let Ok(data) = parse(text.as_str()) {
+                                if let Some(JsonValue::String(id)) = data.get("session_id") {
+                                    self.session_id = Some(String::from(id.as_str()));
+                                }
+                                if let Some(JsonValue::String(url)) = data.get("resume_gateway_url") {
+                                    self.resume_url = Some(String::from(url.as_str()));
+                                }
+                            }
+                        }
+                        self.identified = true;
+                    } else if event == "RESUMED" {
+                        self.identified = true;
+                    }
+                    let sequence = self.sequence.unwrap_or(0);
+                    let data_json = match payload.data_json {
+                        Some(ref text) => String::from(text.as_str()),
+                        None => String::from("{}"),
+                    };
+                    return Ok(GatewayAction::Dispatch(GatewayDispatch {
+                        name: String::from(event),
+                        sequence,
+                        data_json,
+                    }));
+                }
+                Ok(GatewayAction::None)
+            }
+            OP_RECONNECT => Ok(GatewayAction::Reconnect(true)),
+            OP_INVALID_SESSION => {
+                let resumable = match payload.data_json {
+                    Some(ref text) => match parse(text.as_str()) {
+                        Ok(JsonValue::Bool(flag)) => flag,
+                        _ => false,
+                    },
+                    None => false,
+                };
+                if !resumable {
+                    self.session_id = None;
+                    self.resume_url = None;
+                    self.sequence = None;
+                    self.identified = false;
+                }
+                Ok(GatewayAction::Reconnect(resumable))
+            }
+            _ => Ok(GatewayAction::None),
+        }
+    }
+}
+
+/// Whether a Gateway WebSocket close code permits resuming (official table).
+pub fn is_resumable_close(code: u16) -> bool {
+    match code {
+        4004 | 4010 | 4011 | 4012 | 4013 | 4014 => false,
+        1000 => false,
+        _ => true,
+    }
+}
+
+/// Builds an OP 2 Identify payload with the official properties object.
+pub fn identify_json(token: &str, intents: Intents) -> Result<String, GatewayError> {
+    let mut body = String::new();
+    body.push_str("{\"op\":2,\"d\":{\"token\":");
+    crate::json::string(&mut body, token);
+    body.push_str(",\"intents\":");
+    body.push_str(intents.bits().to_string().as_str());
+    body.push_str(",\"properties\":{\"os\":\"linux\",\"browser\":\"discord.rt\",\"device\":\"discord.rt\"}}}");
+    check_payload_size(&body)?;
+    Ok(body)
+}
+
+/// Builds an OP 6 Resume payload.
+pub fn resume_json(token: &str, session_id: &str, sequence: u32) -> Result<String, GatewayError> {
+    let mut body = String::new();
+    body.push_str("{\"op\":6,\"d\":{\"token\":");
+    crate::json::string(&mut body, token);
+    body.push_str(",\"session_id\":");
+    crate::json::string(&mut body, session_id);
+    body.push_str(",\"seq\":");
+    body.push_str(sequence.to_string().as_str());
+    body.push_str("}}");
+    check_payload_size(&body)?;
+    Ok(body)
+}
+
+/// Builds an OP 1 Heartbeat payload carrying the last sequence or null.
+pub fn heartbeat_json(sequence: Option<u32>) -> String {
+    let mut body = String::new();
+    match sequence {
+        Some(value) => {
+            body.push_str("{\"op\":1,\"d\":");
+            body.push_str(value.to_string().as_str());
+            body.push('}');
+        }
+        None => body.push_str("{\"op\":1,\"d\":null}"),
+    }
+    body
+}
+
+fn check_payload_size(body: &str) -> Result<(), GatewayError> {
+    if body.as_bytes().len() > MAX_GATEWAY_PAYLOAD_BYTES {
+        return Err(GatewayError::PayloadTooLarge);
+    }
+    Ok(())
+}
+
+fn option_str(value: &Option<String>) -> Option<&str> {
+    match value {
+        Some(text) => Some(text.as_str()),
+        None => None,
+    }
+}
+
+fn parse_u32(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return None;
+    }
+    let mut value: u32 = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as u32;
+        if value > (u32::MAX - digit) / 10 {
+            return None;
+        }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    Some(value)
+}
+
+fn parse_u64(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as u64;
+        if value > (u64::MAX - digit) / 10 {
+            return None;
+        }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        heartbeat_json, identify_json, is_resumable_close, resume_json, GatewayAction,
+        GatewayError, GatewayPayload, GatewayState, OP_DISPATCH, OP_HEARTBEAT_ACK, OP_HELLO,
+        OP_INVALID_SESSION, OP_RECONNECT,
+    };
+    use crate::Intents;
+
+    #[test]
+    fn parses_gateway_payloads() {
+        let payload = GatewayPayload::parse(
+            r#"{"op":0,"t":"MESSAGE_CREATE","s":42,"d":{"id":"123"}}"#,
+        )
+        .unwrap();
+        assert_eq!(payload.op(), OP_DISPATCH);
+        assert_eq!(payload.sequence(), Some(42));
+        assert_eq!(payload.event(), Some("MESSAGE_CREATE"));
+        assert_eq!(payload.data_json(), Some("{\"id\":\"123\"}"));
+        assert_eq!(
+            GatewayPayload::parse(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#)
+                .unwrap()
+                .op(),
+            OP_HELLO
+        );
+        assert_eq!(
+            GatewayPayload::parse("{}").err(),
+            Some(GatewayError::InvalidPayload)
+        );
+    }
+
+    #[test]
+    fn hello_drives_identify_and_heartbeat_ack() {
+        let mut state = GatewayState::new("bot-token", Intents::default());
+        let hello = GatewayPayload::parse(r#"{"op":10,"d":{"heartbeat_interval":1000}}"#).unwrap();
+        match state.handle(&hello, 0).unwrap() {
+            GatewayAction::Send(text) => {
+                assert!(text.starts_with("{\"op\":2,\"d\":{\"token\":\"bot-token\""));
+                assert!(text.contains("\"browser\":\"discord.rt\""));
+            }
+            _ => panic!("expected identify"),
+        }
+        assert_eq!(state.heartbeat_interval_ms(), Some(1000));
+        match state.heartbeat_due(999).unwrap() {
+            GatewayAction::None => {}
+            _ => panic!("not due yet"),
+        }
+        match state.heartbeat_due(1000).unwrap() {
+            GatewayAction::Send(text) => assert_eq!(text, "{\"op\":1,\"d\":null}"),
+            _ => panic!("expected heartbeat"),
+        }
+        let ack = GatewayPayload::parse(r#"{"op":11,"d":null}"#).unwrap();
+        assert_eq!(ack.op(), OP_HEARTBEAT_ACK);
+        match state.handle(&ack, 1010).unwrap() {
+            GatewayAction::None => {}
+            _ => panic!("expected no action"),
+        }
+    }
+
+    #[test]
+    fn dispatch_tracks_sequence_and_ready_resume_metadata() {
+        let mut state = GatewayState::new("bot-token", Intents::default());
+        let ready = GatewayPayload::parse(
+            r#"{"op":0,"t":"READY","s":7,"d":{"session_id":"sess-1","resume_gateway_url":"wss://resume.example"}}"#,
+        )
+        .unwrap();
+        match state.handle(&ready, 0).unwrap() {
+            GatewayAction::Dispatch(event) => {
+                assert_eq!(event.name(), "READY");
+                assert_eq!(event.sequence(), 7);
+            }
+            _ => panic!("expected dispatch"),
+        }
+        assert_eq!(state.sequence(), Some(7));
+        assert_eq!(state.session_id(), Some("sess-1"));
+        assert_eq!(state.resume_url(), Some("wss://resume.example"));
+        assert!(state.is_identified());
+
+        let hello = GatewayPayload::parse(r#"{"op":10,"d":{"heartbeat_interval":1000}}"#).unwrap();
+        match state.handle(&hello, 100).unwrap() {
+            GatewayAction::Send(text) => {
+                assert!(text.starts_with("{\"op\":6,\"d\":{\"token\":\"bot-token\""));
+                assert!(text.contains("\"session_id\":\"sess-1\",\"seq\":7"));
+            }
+            _ => panic!("expected resume"),
+        }
+    }
+
+    #[test]
+    fn reconnect_invalid_session_and_close_codes() {
+        let mut state = GatewayState::new("bot-token", Intents::default());
+        let reconnect = GatewayPayload::parse(r#"{"op":7,"d":null}"#).unwrap();
+        assert_eq!(reconnect.op(), OP_RECONNECT);
+        match state.handle(&reconnect, 0).unwrap() {
+            GatewayAction::Reconnect(resumable) => assert!(resumable),
+            _ => panic!("expected reconnect"),
+        }
+        let invalid = GatewayPayload::parse(r#"{"op":9,"d":false}"#).unwrap();
+        assert_eq!(invalid.op(), OP_INVALID_SESSION);
+        match state.handle(&invalid, 0).unwrap() {
+            GatewayAction::Reconnect(resumable) => assert!(!resumable),
+            _ => panic!("expected non-resumable reconnect"),
+        }
+        assert!(is_resumable_close(4000));
+        assert!(is_resumable_close(4009));
+        assert!(!is_resumable_close(4004));
+        assert!(!is_resumable_close(4014));
+        assert!(!is_resumable_close(1000));
+    }
+
+    #[test]
+    fn builds_official_payloads() {
+        assert_eq!(heartbeat_json(Some(42)), "{\"op\":1,\"d\":42}");
+        assert_eq!(heartbeat_json(None), "{\"op\":1,\"d\":null}");
+        let resume = resume_json("tok", "sess", 42).unwrap();
+        assert!(resume.contains("\"seq\":42"));
+        let identify = identify_json("tok", Intents::default()).unwrap();
+        assert!(identify.as_bytes().len() <= 4096);
+    }
+}

@@ -11,6 +11,8 @@ pub mod channel_type;
 pub mod color;
 pub mod component_type;
 pub mod embed;
+pub mod gateway;
+pub mod gateway_ws;
 pub mod entity_select;
 pub mod json;
 pub mod message_create;
@@ -61,6 +63,8 @@ pub use modal::{
     Modal, ModalBuildError, ModalBuilder, MAX_MODAL_CUSTOM_ID_LENGTH,
     MAX_MODAL_TEXT_INPUTS, MAX_MODAL_TITLE_LENGTH,
 };
+pub use gateway::{GatewayAction, GatewayDispatch, GatewayError, GatewayPayload, GatewayState, is_resumable_close, MAX_GATEWAY_PAYLOAD_BYTES};
+pub use gateway_ws::{GatewaySocket, GatewaySocketError, MAX_GATEWAY_MESSAGE_BYTES};
 pub use intents::Intents;
 pub use json::{JsonError, JsonValue, MAX_JSON_DEPTH};
 pub use message_type::MessageType;
