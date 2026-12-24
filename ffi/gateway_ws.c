@@ -86,11 +86,12 @@ void *discord_ws_open(
         if (out_error != NULL) *out_error = GATEWAY_WS_ERR_INVALID_ARGUMENT;
         return NULL;
     }
-    int secure = has_prefix(url, url_len, "wss://");
+    int secure = has_prefix(url, url_len, "wss://") && url_len > strlen("wss://");
     int loopback = allow_loopback_ws != 0 &&
         (has_prefix(url, url_len, "ws://127.0.0.1:") ||
          has_prefix(url, url_len, "ws://localhost:") ||
-         has_prefix(url, url_len, "ws://[::1]:"));
+         has_prefix(url, url_len, "ws://[::1]:")) &&
+        url_len > strlen("ws://[::1]:");
     if (!secure && !loopback) {
         if (out_error != NULL) *out_error = GATEWAY_WS_ERR_INVALID_ARGUMENT;
         return NULL;

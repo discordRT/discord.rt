@@ -78,10 +78,11 @@ impl GatewaySocket {
         allow_loopback: bool,
     ) -> Result<GatewaySocket, GatewaySocketError> {
         let bytes = url.as_bytes();
-        let secure = starts_with_bytes(bytes, "wss://");
-        let loopback = starts_with_bytes(bytes, "ws://127.0.0.1:")
+        let secure = starts_with_bytes(bytes, "wss://") && bytes.len() > "wss://".len();
+        let loopback = (starts_with_bytes(bytes, "ws://127.0.0.1:")
             || starts_with_bytes(bytes, "ws://localhost:")
-            || starts_with_bytes(bytes, "ws://[::1]:");
+            || starts_with_bytes(bytes, "ws://[::1]:"))
+            && bytes.len() > "ws://[::1]:".len();
         if !secure && !(allow_loopback && loopback) {
             return Err(GatewaySocketError::InvalidUrl);
         }
