@@ -236,8 +236,8 @@ impl GatewayState {
                 if let Some(sequence) = payload.sequence {
                     self.sequence = Some(sequence);
                 }
-                if let Some(event) = payload.event {
-                    if event == "READY" {
+                if let Some(ref event) = payload.event {
+                    if event.as_str() == "READY" {
                         if let Some(ref text) = payload.data_json {
                             if let Ok(data) = parse(text.as_str()) {
                                 if let Some(JsonValue::String(id)) = data.get("session_id") {
@@ -249,7 +249,7 @@ impl GatewayState {
                             }
                         }
                         self.identified = true;
-                    } else if event == "RESUMED" {
+                    } else if event.as_str() == "RESUMED" {
                         self.identified = true;
                     }
                     let sequence = self.sequence.unwrap_or(0);
@@ -258,7 +258,7 @@ impl GatewayState {
                         None => String::from("{}"),
                     };
                     return Ok(GatewayAction::Dispatch(GatewayDispatch {
-                        name: String::from(event),
+                        name: String::from(event.as_str()),
                         sequence,
                         data_json,
                     }));
