@@ -112,6 +112,9 @@ impl GatewayDispatch {
     pub fn sequence(&self) -> u32 { self.sequence }
     pub fn data_json(&self) -> &str { self.data_json.as_str() }
 
+    /// Returns true when this dispatch event name matches.
+    pub fn is_event(&self, name: &str) -> bool { self.name.as_str() == name }
+
     /// Creates an owned copy of this dispatch event.
     pub fn clone_event(&self) -> GatewayDispatch {
         GatewayDispatch {

@@ -1,7 +1,7 @@
 //! Typed Gateway dispatch event payload helpers.
 //! Decodes official Gateway dispatch `d` payloads into typed models.
 
-use crate::{gateway::{GatewayDispatch, GatewayError}, json::parse, model::{Channel, Guild, GuildMember, Interaction, Message, ModelError, VoiceState}, JsonValue};
+use crate::{gateway::{GatewayDispatch, GatewayError, ReadyEvent}, json::parse, model::{Channel, Guild, GuildMember, Interaction, Message, ModelError, VoiceState}, JsonValue};
 
 /// Decodes a MESSAGE_CREATE dispatch into a Message.
 pub fn message_create(dispatch: &GatewayDispatch) -> Result<Message, ModelError> {
@@ -161,4 +161,10 @@ impl InviteDeleteEvent {
     pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
     pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(s) => Some(s.as_str()), None => None } }
     pub fn code(&self) -> &str { self.code.as_str() }
+}
+
+
+/// Decodes a READY dispatch into a typed ReadyEvent.
+pub fn ready_event(dispatch: &GatewayDispatch) -> Result<ReadyEvent, GatewayError> {
+    ReadyEvent::from_data_json(dispatch.data_json())
 }
