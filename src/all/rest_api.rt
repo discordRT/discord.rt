@@ -6,7 +6,7 @@
 
 use crate::{
     json::{parse, JsonError, JsonValue},
-    model::{Channel, DiscordApiError, Guild, Message, ModelError, User, VoiceRegion, VoiceState, Webhook},
+    model::{Channel, DiscordApiError, Guild, GuildMember, Message, ModelError, Role, User, VoiceRegion, VoiceState, Webhook},
     rest::{RestClient, RestError, RestResponse},
     MessageCreate, Routes, Snowflake,
 };
@@ -413,7 +413,112 @@ impl DiscordRest {
         };
         ensure_success(&response)
     }
+
+    /// GET /guilds/{guild.id}/members — lists guild members.
+    pub fn list_guild_members(&self, guild_id: Snowflake) -> Result<Vec<GuildMember>, ApiFailure> {
+        let route = Routes::guild_members(guild_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        decode_guild_member_array(&value)
+    }
+
+    /// GET /guilds/{guild.id}/members/{user.id} — fetches a guild member.
+    pub fn get_guild_member(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<GuildMember, ApiFailure> {
+        let route = Routes::guild_member(guild_id, Some(user_id));
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match GuildMember::from_json(&value) {
+            Ok(member) => Ok(member),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// PUT /guilds/{guild.id}/members/{user.id}/roles/{role.id} — adds a role to a member.
+    pub fn add_guild_member_role(
+        &self,
+        guild_id: Snowflake,
+        user_id: Snowflake,
+        role_id: Snowflake,
+    ) -> Result<(), ApiFailure> {
+        let route = Routes::guild_member_role(guild_id, user_id, role_id);
+        let response = match self.client.put_json(route.as_str(), "") {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        ensure_success(&response)
+    }
+
+    /// DELETE /guilds/{guild.id}/members/{user.id}/roles/{role.id} — removes a role from a member.
+    pub fn remove_guild_member_role(
+        &self,
+        guild_id: Snowflake,
+        user_id: Snowflake,
+        role_id: Snowflake,
+    ) -> Result<(), ApiFailure> {
+        let route = Routes::guild_member_role(guild_id, user_id, role_id);
+        let response = match self.client.delete(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        ensure_success(&response)
+    }
+
+    /// GET /guilds/{guild.id}/roles — lists guild roles.
+    pub fn list_guild_roles(&self, guild_id: Snowflake) -> Result<Vec<Role>, ApiFailure> {
+        let route = Routes::guild_roles(guild_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        decode_role_array(&value)
+    }
+
+    /// POST /guilds/{guild.id}/roles — creates a guild role.
+    pub fn create_guild_role(&self, guild_id: Snowflake, body: &str) -> Result<Role, ApiFailure> {
+        let route = Routes::guild_roles(guild_id);
+        let response = match self.client.post_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Role::from_json(&value) {
+            Ok(role) => Ok(role),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// PATCH /guilds/{guild.id}/roles/{role.id} — modifies a guild role.
+    pub fn modify_guild_role(&self, guild_id: Snowflake, role_id: Snowflake, body: &str) -> Result<Role, ApiFailure> {
+        let route = Routes::guild_role(guild_id, role_id);
+        let response = match self.client.patch_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Role::from_json(&value) {
+            Ok(role) => Ok(role),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// DELETE /guilds/{guild.id}/roles/{role.id} — deletes a guild role.
+    pub fn delete_guild_role(&self, guild_id: Snowflake, role_id: Snowflake) -> Result<(), ApiFailure> {
+        let route = Routes::guild_role(guild_id, role_id);
+        let response = match self.client.delete(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        ensure_success(&response)
+    }
 }
+
 
 
 fn decode_response(response: &RestResponse) -> Result<JsonValue, ApiFailure> {
@@ -454,6 +559,40 @@ fn decode_channel_array(value: &JsonValue) -> Result<Vec<Channel>, ApiFailure> {
     while index < items.len() {
         match Channel::from_json(&items[index]) {
             Ok(channel) => out.push(channel),
+            Err(error) => return Err(ApiFailure::InvalidModel(error)),
+        }
+        index += 1;
+    }
+    Ok(out)
+}
+
+fn decode_guild_member_array(value: &JsonValue) -> Result<Vec<GuildMember>, ApiFailure> {
+    let items = match value {
+        JsonValue::Array(items) => items,
+        _ => return Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("members")))),
+    };
+    let mut out: Vec<GuildMember> = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        match GuildMember::from_json(&items[index]) {
+            Ok(member) => out.push(member),
+            Err(error) => return Err(ApiFailure::InvalidModel(error)),
+        }
+        index += 1;
+    }
+    Ok(out)
+}
+
+fn decode_role_array(value: &JsonValue) -> Result<Vec<Role>, ApiFailure> {
+    let items = match value {
+        JsonValue::Array(items) => items,
+        _ => return Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("roles")))),
+    };
+    let mut out: Vec<Role> = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        match Role::from_json(&items[index]) {
+            Ok(role) => out.push(role),
             Err(error) => return Err(ApiFailure::InvalidModel(error)),
         }
         index += 1;
@@ -772,5 +911,32 @@ mod tests {
         api.delete_webhook_message(Snowflake::new(1), "abc", Some(Snowflake::new(99))).unwrap();
         let request = handle.join().unwrap();
         assert!(request.starts_with("DELETE /webhooks/1/abc/messages/99 HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn fetches_and_modifies_guild_members_and_roles() {
+        let members = r#"[{"user":{"id":"80351110224678912","username":"Nelly","discriminator":"1337"},"roles":["1"],"deaf":false,"mute":false,"flags":0}]"#;
+        let (port, handle) = spawn_server(http_response("200 OK", members));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        let list = api.list_guild_members(Snowflake::new(42)).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].user().unwrap().username(), "Nelly");
+        assert!(handle.join().unwrap().starts_with("GET /guilds/42/members HTTP/1.1\r\n"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        api.add_guild_member_role(Snowflake::new(42), Snowflake::new(99), Snowflake::new(7)).unwrap();
+        assert!(handle.join().unwrap().starts_with("PUT /guilds/42/members/99/roles/7 HTTP/1.1\r\n"));
+
+        let roles = r#"[{"id":"7","name":"Moderator","hoist":false,"position":3,"permissions":"8","managed":false,"mentionable":false,"flags":0}]"#;
+        let (port, handle) = spawn_server(http_response("200 OK", roles));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        let got = api.list_guild_roles(Snowflake::new(42)).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name(), "Moderator");
+        assert!(handle.join().unwrap().starts_with("GET /guilds/42/roles HTTP/1.1\r\n"));
     }
 }

@@ -498,6 +498,114 @@ impl VoiceState {
     pub fn request_to_speak_timestamp(&self) -> Option<&str> { option_str(&self.request_to_speak_timestamp) }
 }
 
+/// Guild Member object (developers/resources/guild.mdx#guild-member-object-guild-member-structure).
+#[derive(Drop)]
+pub struct GuildMember {
+    user: Option<User>,
+    nick: Option<String>,
+    avatar: Option<String>,
+    roles: Vec<Snowflake>,
+    joined_at: Option<String>,
+    deaf: bool,
+    mute: bool,
+    flags: u32,
+    pending: bool,
+    permissions: Option<String>,
+}
+
+impl GuildMember {
+    /// Decodes a Guild Member object from a JsonValue.
+    pub fn from_json(value: &JsonValue) -> Result<GuildMember, ModelError> {
+        let user = match value.get("user") {
+            None | Some(JsonValue::Null) => None,
+            Some(object) => Some(User::from_json(object)?),
+        };
+        let mut roles: Vec<Snowflake> = Vec::new();
+        match value.get("roles") {
+            Some(JsonValue::Array(items)) => {
+                let mut index = 0;
+                while index < items.len() {
+                    match &items[index] {
+                        JsonValue::String(text) => roles.push(parse_snowflake(text.as_str(), "roles")?),
+                        _ => return Err(ModelError::WrongType(String::from("roles"))),
+                    }
+                    index += 1;
+                }
+            }
+            Some(_) => return Err(ModelError::WrongType(String::from("roles"))),
+            None => {}
+        }
+        Ok(GuildMember {
+            user,
+            nick: optional_string(value, "nick")?,
+            avatar: optional_string(value, "avatar")?,
+            roles,
+            joined_at: optional_string(value, "joined_at")?,
+            deaf: optional_bool_or(value, "deaf", false)?,
+            mute: optional_bool_or(value, "mute", false)?,
+            flags: optional_u32(value, "flags")?.unwrap_or(0),
+            pending: optional_bool_or(value, "pending", false)?,
+            permissions: optional_string(value, "permissions")?,
+        })
+    }
+
+    pub fn user(&self) -> Option<&User> { match self.user { Some(ref u) => Some(u), None => None } }
+    pub fn nick(&self) -> Option<&str> { option_str(&self.nick) }
+    pub fn avatar(&self) -> Option<&str> { option_str(&self.avatar) }
+    pub fn roles(&self) -> &[Snowflake] { self.roles.as_slice() }
+    pub fn joined_at(&self) -> Option<&str> { option_str(&self.joined_at) }
+    pub fn deaf(&self) -> bool { self.deaf }
+    pub fn mute(&self) -> bool { self.mute }
+    pub fn flags(&self) -> u32 { self.flags }
+    pub fn pending(&self) -> bool { self.pending }
+    pub fn permissions(&self) -> Option<&str> { option_str(&self.permissions) }
+}
+
+/// Role object (developers/topics/permissions.mdx#role-object-role-structure).
+#[derive(Drop)]
+pub struct Role {
+    id: Snowflake,
+    name: String,
+    hoist: bool,
+    icon: Option<String>,
+    unicode_emoji: Option<String>,
+    position: u32,
+    permissions: String,
+    managed: bool,
+    mentionable: bool,
+    flags: u32,
+}
+
+impl Role {
+    /// Decodes a Role object from a JsonValue.
+    pub fn from_json(value: &JsonValue) -> Result<Role, ModelError> {
+        Ok(Role {
+            id: require_snowflake(value, "id")?,
+            name: require_string(value, "name")?,
+            hoist: optional_bool_or(value, "hoist", false)?,
+            icon: optional_string(value, "icon")?,
+            unicode_emoji: optional_string(value, "unicode_emoji")?,
+            position: optional_u32(value, "position")?.unwrap_or(0),
+            permissions: require_string(value, "permissions")?,
+            managed: optional_bool_or(value, "managed", false)?,
+            mentionable: optional_bool_or(value, "mentionable", false)?,
+            flags: optional_u32(value, "flags")?.unwrap_or(0),
+        })
+    }
+
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn hoist(&self) -> bool { self.hoist }
+    pub fn icon(&self) -> Option<&str> { option_str(&self.icon) }
+    pub fn unicode_emoji(&self) -> Option<&str> { option_str(&self.unicode_emoji) }
+    pub fn position(&self) -> u32 { self.position }
+    pub fn permissions(&self) -> &str { self.permissions.as_str() }
+    pub fn managed(&self) -> bool { self.managed }
+    pub fn mentionable(&self) -> bool { self.mentionable }
+    pub fn flags(&self) -> u32 { self.flags }
+}
+
+
 /// Webhook object (developers/resources/webhook.mdx#webhook-object-webhook-structure).
 #[derive(Drop)]
 pub struct Webhook {
@@ -708,6 +816,43 @@ mod tests {
         assert_eq!(region.name(), "US West");
         assert!(region.optimal());
         assert!(!region.deprecated());
+    }
+
+    #[test]
+    fn decodes_guild_member_and_role() {
+        let member = parse(r#"{
+          "user": {"id": "80351110224678912", "username": "Nelly", "discriminator": "1337"},
+          "nick": "Nelly",
+          "roles": ["41771983423143937", "41771983423143938"],
+          "joined_at": "2021-03-31T18:45:31.297561+00:00",
+          "deaf": false,
+          "mute": false,
+          "flags": 0,
+          "pending": false
+        }"#).unwrap();
+        let member = super::GuildMember::from_json(&member).unwrap();
+        assert_eq!(member.user().unwrap().username(), "Nelly");
+        assert_eq!(member.nick(), Some("Nelly"));
+        assert_eq!(member.roles().len(), 2);
+        assert_eq!(member.roles()[1], Snowflake::new(41771983423143938));
+        assert!(!member.pending());
+
+        let role = parse(r#"{
+          "id": "41771983423143937",
+          "name": "Moderator",
+          "hoist": true,
+          "position": 5,
+          "permissions": "8",
+          "managed": false,
+          "mentionable": true,
+          "flags": 0
+        }"#).unwrap();
+        let role = super::Role::from_json(&role).unwrap();
+        assert_eq!(role.name(), "Moderator");
+        assert_eq!(role.position(), 5);
+        assert_eq!(role.permissions(), "8");
+        assert!(role.hoist());
+        assert!(role.mentionable());
     }
 
     #[test]
