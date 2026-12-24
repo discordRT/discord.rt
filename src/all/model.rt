@@ -1786,6 +1786,23 @@ impl FollowedChannel {
     pub fn channel_id(&self) -> Snowflake { self.channel_id }
     pub fn webhook_id(&self) -> Snowflake { self.webhook_id }
 }
+
+/// Thread list response (threads + members).
+#[derive(Drop)]
+pub struct ThreadList {
+    threads: Vec<Channel>,
+    members: Vec<ThreadMember>,
+}
+
+impl ThreadList {
+    pub fn from_json(value: &JsonValue) -> Result<ThreadList, ModelError> {
+        let threads = require_object_array(value, "threads", |v| Channel::from_json(v))?;
+        let members = require_object_array(value, "members", |v| ThreadMember::from_json(v))?;
+        Ok(ThreadList { threads, members })
+    }
+    pub fn threads(&self) -> &[Channel] { self.threads.as_slice() }
+    pub fn members(&self) -> &[ThreadMember] { self.members.as_slice() }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
