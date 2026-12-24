@@ -296,16 +296,16 @@ pub fn is_resumable_close(code: u16) -> bool {
 /// Builds an Opcode 0 Identify payload.
 pub fn identify_json(server_id: &str, user_id: &str, session_id: &str, token: &str) -> Result<String, VoiceGatewayError> {
     let mut body = String::new();
-    body.push_str("{"op":0,"d":{");
-    body.push_str(""server_id":");
+    body.push_str("{\"op\":0,\"d\":{");
+    body.push_str("\"server_id\":");
     string(&mut body, server_id);
-    body.push_str(","user_id":");
+    body.push_str(",\"user_id\":");
     string(&mut body, user_id);
-    body.push_str(","session_id":");
+    body.push_str(",\"session_id\":");
     string(&mut body, session_id);
-    body.push_str(","token":");
+    body.push_str(",\"token\":");
     string(&mut body, token);
-    body.push_str(","max_dave_protocol_version":1}}");
+    body.push_str(",\"max_dave_protocol_version\":1}}");
     check_payload_size(&body)?;
     Ok(body)
 }
@@ -313,14 +313,14 @@ pub fn identify_json(server_id: &str, user_id: &str, session_id: &str, token: &s
 /// Builds an Opcode 7 Resume payload.
 pub fn resume_json(server_id: &str, session_id: &str, token: &str, seq_ack: Option<u32>) -> Result<String, VoiceGatewayError> {
     let mut body = String::new();
-    body.push_str("{"op":7,"d":{");
-    body.push_str(""server_id":");
+    body.push_str("{\"op\":7,\"d\":{");
+    body.push_str("\"server_id\":");
     string(&mut body, server_id);
-    body.push_str(","session_id":");
+    body.push_str(",\"session_id\":");
     string(&mut body, session_id);
-    body.push_str(","token":");
+    body.push_str(",\"token\":");
     string(&mut body, token);
-    body.push_str(","seq_ack":");
+    body.push_str(",\"seq_ack\":");
     match seq_ack {
         Some(value) => body.push_str(value.to_string().as_str()),
         None => body.push_str("null"),
@@ -333,10 +333,10 @@ pub fn resume_json(server_id: &str, session_id: &str, token: &str, seq_ack: Opti
 /// Builds an Opcode 3 Heartbeat payload (v8 includes t and seq_ack).
 pub fn heartbeat_json(nonce: u64, seq_ack: Option<u32>) -> String {
     let mut body = String::new();
-    body.push_str("{"op":3,"d":{");
-    body.push_str(""t":");
+    body.push_str("{\"op\":3,\"d\":{");
+    body.push_str("\"t\":");
     body.push_str(nonce.to_string().as_str());
-    body.push_str(","seq_ack":");
+    body.push_str(",\"seq_ack\":");
     match seq_ack {
         Some(value) => body.push_str(value.to_string().as_str()),
         None => body.push_str("null"),
@@ -348,13 +348,13 @@ pub fn heartbeat_json(nonce: u64, seq_ack: Option<u32>) -> String {
 /// Builds an Opcode 1 Select Protocol payload.
 pub fn select_protocol_json(address: &str, port: u16, mode: &str) -> Result<String, VoiceGatewayError> {
     let mut body = String::new();
-    body.push_str("{"op":1,"d":{");
-    body.push_str(""protocol":"udp","data":{");
-    body.push_str(""address":");
+    body.push_str("{\"op\":1,\"d\":{");
+    body.push_str("\"protocol\":\"udp\",\"data\":{");
+    body.push_str("\"address\":");
     string(&mut body, address);
-    body.push_str(","port":");
+    body.push_str(",\"port\":");
     body.push_str(port.to_string().as_str());
-    body.push_str(","mode":");
+    body.push_str(",\"mode\":");
     string(&mut body, mode);
     body.push_str("}}}");
     check_payload_size(&body)?;
@@ -364,12 +364,12 @@ pub fn select_protocol_json(address: &str, port: u16, mode: &str) -> Result<Stri
 /// Builds an Opcode 5 Speaking payload.
 pub fn speaking_json(speaking: u32, delay: u32, ssrc: u32) -> Result<String, VoiceGatewayError> {
     let mut body = String::new();
-    body.push_str("{"op":5,"d":{");
-    body.push_str(""speaking":");
+    body.push_str("{\"op\":5,\"d\":{");
+    body.push_str("\"speaking\":");
     body.push_str(speaking.to_string().as_str());
-    body.push_str(","delay":");
+    body.push_str(",\"delay\":");
     body.push_str(delay.to_string().as_str());
-    body.push_str(","ssrc":");
+    body.push_str(",\"ssrc\":");
     body.push_str(ssrc.to_string().as_str());
     body.push_str("}}");
     check_payload_size(&body)?;
