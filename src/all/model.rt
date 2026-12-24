@@ -1640,6 +1640,52 @@ impl AuditLog {
     pub fn application_commands(&self) -> &[ApplicationCommand] { self.application_commands.as_slice() }
     pub fn auto_moderation_rules(&self) -> &[AutoModerationRule] { self.auto_moderation_rules.as_slice() }
 }
+
+/// Application Role Connection Metadata (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct ApplicationRoleConnectionMetadata {
+    type_: u8,
+    key: String,
+    name: String,
+    description: String,
+}
+
+impl ApplicationRoleConnectionMetadata {
+    pub fn from_json(value: &JsonValue) -> Result<ApplicationRoleConnectionMetadata, ModelError> {
+        let type_ = require_u8(value, "type")?;
+        let key = require_string(value, "key")?;
+        let name = require_string(value, "name")?;
+        let description = require_string(value, "description")?;
+        Ok(ApplicationRoleConnectionMetadata { type_, key, name, description })
+    }
+    pub fn metadata_type(&self) -> u8 { self.type_ }
+    pub fn key(&self) -> &str { self.key.as_str() }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn description(&self) -> &str { self.description.as_str() }
+}
+
+/// Application Role Connection (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct ApplicationRoleConnection {
+    platform_name: Option<String>,
+    platform_username: Option<String>,
+    metadata_json: String,
+}
+
+impl ApplicationRoleConnection {
+    pub fn from_json(value: &JsonValue) -> Result<ApplicationRoleConnection, ModelError> {
+        let platform_name = optional_string(value, "platform_name")?;
+        let platform_username = optional_string(value, "platform_username")?;
+        let metadata_json = match value.get("metadata") {
+            Some(v) => { let mut s = String::new(); v.to_json(&mut s); s }
+            None => String::from("{}"),
+        };
+        Ok(ApplicationRoleConnection { platform_name, platform_username, metadata_json })
+    }
+    pub fn platform_name(&self) -> Option<&str> { option_str(&self.platform_name) }
+    pub fn platform_username(&self) -> Option<&str> { option_str(&self.platform_username) }
+    pub fn metadata_json(&self) -> &str { self.metadata_json.as_str() }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
@@ -1944,5 +1990,15 @@ mod tests {
         let audit = super::AuditLog::from_json(&audit).unwrap();
         assert_eq!(audit.audit_log_entries().len(), 0);
         assert_eq!(audit.users().len(), 0);
+    }
+
+    #[test]
+    fn decodes_role_connection() {
+        let md = parse(r#"{"type":2,"key":"level","name":"Level","description":"User level"}"#).unwrap();
+        let md = super::ApplicationRoleConnectionMetadata::from_json(&md).unwrap();
+        assert_eq!(md.key(), "level");
+        let rc = parse(r#"{"platform_name":"MyGame","platform_username":"player1","metadata":{"level":"5"}}"#).unwrap();
+        let rc = super::ApplicationRoleConnection::from_json(&rc).unwrap();
+        assert_eq!(rc.platform_name(), Some("MyGame"));
     }
 }
