@@ -1,4 +1,4 @@
-//! Discord API v10 routes, aligned with discord-api-types 0.38.50.
+//! Discord REST API v10 route catalog.
 //! Route paths are built as owned strings and encode dynamic URL segments.
 
 use std::string::String;

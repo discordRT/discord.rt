@@ -1,6 +1,6 @@
 # Contributing to discord.rt
 
-Thanks for helping. Bug reports, documentation and code are all welcome.
+Thanks for helping. Bug reports, documentation, and code are all welcome.
 
 ## Before you start
 
@@ -10,7 +10,7 @@ Thanks for helping. Bug reports, documentation and code are all welcome.
 
 ## Setup
 
-You need x86_64 Linux, Bazel 9.3.1 and Rattle. Follow [Getting started](README.md#getting-started).
+You need x86_64 Linux, Bazel 9.3.1, libcurl >= 7.85, and a local Rattle checkout. See [Getting Started](docs/GETTING_STARTED.md).
 
 ```sh
 bazel build //...
@@ -23,6 +23,6 @@ bazel test //:discord_test
 2. Keep each pull request to one change.
 3. Add tests for new behavior.
 4. Run the build and tests, and say in the pull request what you ran.
-5. Update the README if the public API changes.
+5. Update docs if the public API changes.
 
 Never commit bot tokens or other secrets. Contributions are licensed under the [MIT License](LICENSE).

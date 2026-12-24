@@ -1,4 +1,4 @@
-//! A Discord library for Rattle, modeled after discord.js.
+//! Direct Discord API implementation for Rattle.
 //!
 //! Everything that the library exports comes from [`all`], which is in the
 //! Rust dialect for now.

@@ -9,7 +9,7 @@ pub struct Color(u32);
 impl Color {
     /// The color that Discord shows when none is set.
     pub const DEFAULT: Color = Color(0x000000);
-    /// discord.js's `#Random`: a color picked at random.
+    /// A random color sentinel value.
     pub const RANDOM: Color = Color(0xFFFFFF);
     pub const WHITE: Color = Color(0xFFFFFF);
     pub const BLACK: Color = Color(0x000000);

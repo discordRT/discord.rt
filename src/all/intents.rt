@@ -63,7 +63,7 @@ impl Intents {
     /// Every intent.
     pub const ALL: Intents = Intents::NON_PRIVILEGED.union(Intents::PRIVILEGED);
 
-    /// What a client asks for when it is given none, as in discord.js.
+    /// The default non-privileged intent set for a new client.
     pub const DEFAULT: Intents = Intents::NON_PRIVILEGED;
 
     /// No intents: the gateway sends almost nothing.

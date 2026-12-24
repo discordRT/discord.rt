@@ -1,4 +1,4 @@
-//! Ordered, keyed collection utilities ported from @discordjs/collection.
+//! Ordered, keyed collection utilities.
 
 use std::cmp::Ordering;
 use std::collections::hash_map::RandomState;
