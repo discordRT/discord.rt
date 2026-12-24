@@ -43,20 +43,7 @@ impl DiscordRest {
     pub fn get_gateway(&self) -> Result<JsonValue, ApiFailure> {
         self.request_json("GET", Routes::gateway().as_str(), None)
     }
-
-    /// GET /gateway/bot — returns Gateway bot session start payload.
-    pub fn get_gateway_bot(&self) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::gateway_bot().as_str(), None)
-    }
-
     // ---- Voice regions ----
-
-    /// GET /voice/regions — lists available voice regions.
-    pub fn list_voice_regions(&self) -> Result<Vec<VoiceRegion>, ApiFailure> {
-        let value = self.request_json("GET", Routes::voice_regions().as_str(), None)?;
-        decode_array(&value, "voice_regions", |v| VoiceRegion::from_json(v))
-    }
-
     /// GET /guilds/{guild.id}/regions — lists guild voice regions.
     pub fn list_guild_voice_regions(&self, guild_id: Snowflake) -> Result<Vec<VoiceRegion>, ApiFailure> {
         let value = self.request_json("GET", Routes::guild_voice_regions(guild_id).as_str(), None)?;
@@ -64,25 +51,6 @@ impl DiscordRest {
     }
 
     // ---- Users / current user ----
-
-    /// GET /users/@me — returns the current user.
-    pub fn get_current_user(&self) -> Result<User, ApiFailure> {
-        let value = self.request_json("GET", Routes::current_user().as_str(), None)?;
-        match User::from_json(&value) {
-            Ok(user) => Ok(user),
-            Err(error) => Err(ApiFailure::InvalidModel(error)),
-        }
-    }
-
-    /// GET /users/{user.id} — returns a user.
-    pub fn get_user(&self, user_id: Snowflake) -> Result<User, ApiFailure> {
-        let value = self.request_json("GET", Routes::user(Some(user_id)).as_str(), None)?;
-        match User::from_json(&value) {
-            Ok(user) => Ok(user),
-            Err(error) => Err(ApiFailure::InvalidModel(error)),
-        }
-    }
-
     /// PATCH /users/@me — modifies the current user.
     pub fn modify_current_user(&self, body: &str) -> Result<User, ApiFailure> {
         let value = self.request_json("PATCH", Routes::current_user().as_str(), Some(body))?;
@@ -138,64 +106,15 @@ impl DiscordRest {
     }
 
     // ---- Webhooks ----
-
-    /// POST /channels/{channel.id}/webhooks — creates a webhook.
-    pub fn create_webhook(&self, channel_id: Snowflake, body: &str) -> Result<Webhook, ApiFailure> {
-        let value = self.request_json("POST", Routes::channel_webhooks(channel_id).as_str(), Some(body))?;
-        match Webhook::from_json(&value) { Ok(w) => Ok(w), Err(e) => Err(ApiFailure::InvalidModel(e)) }
-    }
-
-    /// GET /channels/{channel.id}/webhooks — lists channel webhooks.
-    pub fn list_channel_webhooks(&self, channel_id: Snowflake) -> Result<Vec<Webhook>, ApiFailure> {
-        let value = self.request_json("GET", Routes::channel_webhooks(channel_id).as_str(), None)?;
-        decode_array(&value, "webhooks", |v| Webhook::from_json(v))
-    }
-
-    /// GET /guilds/{guild.id}/webhooks — lists guild webhooks.
-    pub fn list_guild_webhooks(&self, guild_id: Snowflake) -> Result<Vec<Webhook>, ApiFailure> {
-        let value = self.request_json("GET", Routes::guild_webhooks(guild_id).as_str(), None)?;
-        decode_array(&value, "webhooks", |v| Webhook::from_json(v))
-    }
-
-    /// GET /webhooks/{webhook.id} — fetches a webhook.
-    pub fn get_webhook(&self, webhook_id: Snowflake) -> Result<Webhook, ApiFailure> {
-        let value = self.request_json("GET", Routes::webhook(webhook_id, None).as_str(), None)?;
-        match Webhook::from_json(&value) { Ok(w) => Ok(w), Err(e) => Err(ApiFailure::InvalidModel(e)) }
-    }
-
-    /// GET /webhooks/{webhook.id}/{webhook.token} — fetches a webhook with token.
-    pub fn get_webhook_with_token(&self, webhook_id: Snowflake, token: &str) -> Result<Webhook, ApiFailure> {
-        let value = self.request_json("GET", Routes::webhook(webhook_id, Some(token)).as_str(), None)?;
-        match Webhook::from_json(&value) { Ok(w) => Ok(w), Err(e) => Err(ApiFailure::InvalidModel(e)) }
-    }
-
-    /// PATCH /webhooks/{webhook.id} — modifies a webhook.
-    pub fn modify_webhook(&self, webhook_id: Snowflake, body: &str) -> Result<Webhook, ApiFailure> {
-        let value = self.request_json("PATCH", Routes::webhook(webhook_id, None).as_str(), Some(body))?;
-        match Webhook::from_json(&value) { Ok(w) => Ok(w), Err(e) => Err(ApiFailure::InvalidModel(e)) }
-    }
-
     /// PATCH /webhooks/{webhook.id}/{webhook.token} — modifies a webhook with token.
     pub fn modify_webhook_with_token(&self, webhook_id: Snowflake, token: &str, body: &str) -> Result<Webhook, ApiFailure> {
         let value = self.request_json("PATCH", Routes::webhook(webhook_id, Some(token)).as_str(), Some(body))?;
         match Webhook::from_json(&value) { Ok(w) => Ok(w), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
-
-    /// DELETE /webhooks/{webhook.id} — deletes a webhook.
-    pub fn delete_webhook(&self, webhook_id: Snowflake) -> Result<(), ApiFailure> {
-        self.request_empty("DELETE", Routes::webhook(webhook_id, None).as_str(), None)
-    }
-
     /// DELETE /webhooks/{webhook.id}/{webhook.token} — deletes a webhook with token.
     pub fn delete_webhook_with_token(&self, webhook_id: Snowflake, token: &str) -> Result<(), ApiFailure> {
         self.request_empty("DELETE", Routes::webhook(webhook_id, Some(token)).as_str(), None)
     }
-
-    /// POST /webhooks/{webhook.id}/{webhook.token} — executes a webhook.
-    pub fn execute_webhook(&self, webhook_id: Snowflake, token: &str, body: &str) -> Result<(), ApiFailure> {
-        self.request_empty("POST", Routes::webhook(webhook_id, Some(token)).as_str(), Some(body))
-    }
-
     /// POST /webhooks/{webhook.id}/{webhook.token}/slack — executes a Slack-compatible webhook.
     pub fn execute_webhook_slack(&self, webhook_id: Snowflake, token: &str, body: &str) -> Result<(), ApiFailure> {
         self.request_empty("POST", Routes::webhook_platform(webhook_id, token, WebhookPlatform::Slack).as_str(), Some(body))
@@ -205,24 +124,6 @@ impl DiscordRest {
     pub fn execute_webhook_github(&self, webhook_id: Snowflake, token: &str, body: &str) -> Result<(), ApiFailure> {
         self.request_empty("POST", Routes::webhook_platform(webhook_id, token, WebhookPlatform::GitHub).as_str(), Some(body))
     }
-
-    /// GET /webhooks/{webhook.id}/{webhook.token}/messages/{message.id} — fetches a webhook message.
-    pub fn get_webhook_message(&self, webhook_id: Snowflake, token: &str, message_id: Snowflake) -> Result<Message, ApiFailure> {
-        let value = self.request_json("GET", Routes::webhook_message(webhook_id, token, Some(message_id)).as_str(), None)?;
-        match Message::from_json(&value) { Ok(m) => Ok(m), Err(e) => Err(ApiFailure::InvalidModel(e)) }
-    }
-
-    /// PATCH /webhooks/{webhook.id}/{webhook.token}/messages/{message.id} — edits a webhook message.
-    pub fn edit_webhook_message(&self, webhook_id: Snowflake, token: &str, message_id: Snowflake, body: &str) -> Result<Message, ApiFailure> {
-        let value = self.request_json("PATCH", Routes::webhook_message(webhook_id, token, Some(message_id)).as_str(), Some(body))?;
-        match Message::from_json(&value) { Ok(m) => Ok(m), Err(e) => Err(ApiFailure::InvalidModel(e)) }
-    }
-
-    /// DELETE /webhooks/{webhook.id}/{webhook.token}/messages/{message.id} — deletes a webhook message.
-    pub fn delete_webhook_message(&self, webhook_id: Snowflake, token: &str, message_id: Snowflake) -> Result<(), ApiFailure> {
-        self.request_empty("DELETE", Routes::webhook_message(webhook_id, token, Some(message_id)).as_str(), None)
-    }
-
     // ---- Channels (permissions/followers/recipients/voice status/threads/polls) ----
 
     /// PUT /channels/{channel.id}/permissions/{overwrite.id} — edits channel permissions.
