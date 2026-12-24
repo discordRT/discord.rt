@@ -322,3 +322,58 @@ impl ChannelPinsUpdateEvent {
     pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
     pub fn last_pin_timestamp(&self) -> Option<&str> { match &self.last_pin_timestamp { Some(s) => Some(s.as_str()), None => None } }
 }
+
+
+/// GUILD_ROLE_CREATE/UPDATE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildRoleEvent {
+    guild_id: String,
+    role_id: String,
+}
+
+impl GuildRoleEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildRoleEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        let role_id = match value.get("role").and_then(|r| r.get("id")) { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("role.id"))) };
+        Ok(GuildRoleEvent { guild_id, role_id })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn role_id(&self) -> &str { self.role_id.as_str() }
+}
+
+/// GUILD_ROLE_DELETE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildRoleDeleteEvent {
+    guild_id: String,
+    role_id: String,
+}
+
+impl GuildRoleDeleteEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildRoleDeleteEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        let role_id = match value.get("role_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("role_id"))) };
+        Ok(GuildRoleDeleteEvent { guild_id, role_id })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn role_id(&self) -> &str { self.role_id.as_str() }
+}
+
+/// GUILD_MEMBER_REMOVE event (core fields).
+#[derive(Drop)]
+pub struct GuildMemberRemoveEvent {
+    guild_id: String,
+    user: User,
+}
+
+impl GuildMemberRemoveEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildMemberRemoveEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        let user = match value.get("user") { Some(v) => User::from_json(v)?, _ => return Err(ModelError::MissingField(String::from("user"))) };
+        Ok(GuildMemberRemoveEvent { guild_id, user })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn user(&self) -> &User { &self.user }
+}
