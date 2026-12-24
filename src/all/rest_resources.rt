@@ -4,7 +4,7 @@
 
 use crate::{
     model::{
-        AuditLogEntry, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError,
+        AuditLog, AuditLogEntry, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError,
         SoundboardSound, StageInstance, Sticker, ThreadMember, User,
     },
     ApiFailure, DiscordRest, JsonValue, Routes, Snowflake,
@@ -213,9 +213,10 @@ impl DiscordRest {
 
     // ---- Audit log ----
 
-    /// GET /guilds/{guild.id}/audit-logs — returns the raw audit log object.
-    pub fn get_audit_log(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_audit_log(guild_id).as_str(), None)
+    /// GET /guilds/{guild.id}/audit-logs — returns the typed audit log object.
+    pub fn get_audit_log(&self, guild_id: Snowflake) -> Result<AuditLog, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_audit_log(guild_id).as_str(), None)?;
+        match AuditLog::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /guilds/{guild.id}/audit-logs — decodes audit_log_entries only.

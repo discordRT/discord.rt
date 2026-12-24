@@ -1556,6 +1556,90 @@ impl GuildTemplate {
     pub fn source_guild_id(&self) -> Snowflake { self.source_guild_id }
     pub fn is_dirty(&self) -> Option<bool> { self.is_dirty }
 }
+
+/// Integration account (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct IntegrationAccount {
+    id: String,
+    name: String,
+}
+
+impl IntegrationAccount {
+    pub fn from_json(value: &JsonValue) -> Result<IntegrationAccount, ModelError> {
+        let id = require_string(value, "id")?;
+        let name = require_string(value, "name")?;
+        Ok(IntegrationAccount { id, name })
+    }
+    pub fn id(&self) -> &str { self.id.as_str() }
+    pub fn name(&self) -> &str { self.name.as_str() }
+}
+
+/// A Guild Integration (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct Integration {
+    id: Snowflake,
+    name: String,
+    type_: String,
+    enabled: Option<bool>,
+    account: Option<IntegrationAccount>,
+    application_id: Option<Snowflake>,
+}
+
+impl Integration {
+    pub fn from_json(value: &JsonValue) -> Result<Integration, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let name = require_string(value, "name")?;
+        let type_ = require_string(value, "type")?;
+        let enabled = optional_bool(value, "enabled")?;
+        let account = match value.get("account") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => Some(IntegrationAccount::from_json(v)?),
+        };
+        let application_id = optional_snowflake(value, "application_id")?;
+        Ok(Integration { id, name, type_, enabled, account, application_id })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn integration_type(&self) -> &str { self.type_.as_str() }
+    pub fn enabled(&self) -> Option<bool> { self.enabled }
+    pub fn account(&self) -> Option<&IntegrationAccount> { self.account.as_ref() }
+    pub fn application_id(&self) -> Option<Snowflake> { self.application_id }
+}
+
+/// A full Audit Log object (core typed arrays).
+#[derive(Drop)]
+pub struct AuditLog {
+    audit_log_entries: Vec<AuditLogEntry>,
+    users: Vec<User>,
+    integrations: Vec<Integration>,
+    webhooks: Vec<Webhook>,
+    guild_scheduled_events: Vec<GuildScheduledEvent>,
+    threads: Vec<Channel>,
+    application_commands: Vec<ApplicationCommand>,
+    auto_moderation_rules: Vec<AutoModerationRule>,
+}
+
+impl AuditLog {
+    pub fn from_json(value: &JsonValue) -> Result<AuditLog, ModelError> {
+        let audit_log_entries = require_object_array(value, "audit_log_entries", |v| AuditLogEntry::from_json(v))?;
+        let users = require_object_array(value, "users", |v| User::from_json(v))?;
+        let integrations = require_object_array(value, "integrations", |v| Integration::from_json(v))?;
+        let webhooks = require_object_array(value, "webhooks", |v| Webhook::from_json(v))?;
+        let guild_scheduled_events = require_object_array(value, "guild_scheduled_events", |v| GuildScheduledEvent::from_json(v))?;
+        let threads = require_object_array(value, "threads", |v| Channel::from_json(v))?;
+        let application_commands = require_object_array(value, "application_commands", |v| ApplicationCommand::from_json(v))?;
+        let auto_moderation_rules = require_object_array(value, "auto_moderation_rules", |v| AutoModerationRule::from_json(v))?;
+        Ok(AuditLog { audit_log_entries, users, integrations, webhooks, guild_scheduled_events, threads, application_commands, auto_moderation_rules })
+    }
+    pub fn audit_log_entries(&self) -> &[AuditLogEntry] { self.audit_log_entries.as_slice() }
+    pub fn users(&self) -> &[User] { self.users.as_slice() }
+    pub fn integrations(&self) -> &[Integration] { self.integrations.as_slice() }
+    pub fn webhooks(&self) -> &[Webhook] { self.webhooks.as_slice() }
+    pub fn guild_scheduled_events(&self) -> &[GuildScheduledEvent] { self.guild_scheduled_events.as_slice() }
+    pub fn threads(&self) -> &[Channel] { self.threads.as_slice() }
+    pub fn application_commands(&self) -> &[ApplicationCommand] { self.application_commands.as_slice() }
+    pub fn auto_moderation_rules(&self) -> &[AutoModerationRule] { self.auto_moderation_rules.as_slice() }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
@@ -1847,5 +1931,18 @@ mod tests {
         let template = super::GuildTemplate::from_json(&template).unwrap();
         assert_eq!(template.code(), "abc");
         assert_eq!(template.usage_count(), 3);
+    }
+
+    #[test]
+    fn decodes_integration_and_audit_log() {
+        let integration = parse(r#"{"id":"1","name":"GitHub","type":"github","enabled":true,"account":{"id":"a","name":"repo"}}"#).unwrap();
+        let integration = super::Integration::from_json(&integration).unwrap();
+        assert_eq!(integration.integration_type(), "github");
+        assert_eq!(integration.account().unwrap().name(), "repo");
+
+        let audit = parse(r#"{"audit_log_entries":[],"users":[],"integrations":[],"webhooks":[],"guild_scheduled_events":[],"threads":[],"application_commands":[],"auto_moderation_rules":[]}"#).unwrap();
+        let audit = super::AuditLog::from_json(&audit).unwrap();
+        assert_eq!(audit.audit_log_entries().len(), 0);
+        assert_eq!(audit.users().len(), 0);
     }
 }

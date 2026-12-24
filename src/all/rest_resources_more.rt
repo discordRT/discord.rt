@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Application, AutoModerationRule, Channel, Emoji, Entitlement, Guild, GuildMember, GuildOnboarding, GuildTemplate, GuildWidgetSettings, Message, ModelError, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook, WelcomeScreen,
+        Application, AutoModerationRule, Channel, Emoji, Entitlement, Guild, GuildMember, GuildOnboarding, GuildTemplate, GuildWidgetSettings, Integration, Message, ModelError, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -237,9 +237,9 @@ impl DiscordRest {
     }
 
     /// GET /guilds/{guild.id}/integrations — lists guild integrations.
-    pub fn list_guild_integrations(&self, guild_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
+    pub fn list_guild_integrations(&self, guild_id: Snowflake) -> Result<Vec<Integration>, ApiFailure> {
         let value = self.request_json("GET", Routes::guild_integrations(guild_id).as_str(), None)?;
-        match value { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("integrations")))) }
+        decode_array(&value, "integrations", |v| Integration::from_json(v))
     }
 
     /// DELETE /guilds/{guild.id}/integrations/{integration.id} — deletes a guild integration.
