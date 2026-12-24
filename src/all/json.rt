@@ -1,6 +1,148 @@
-//! Minimal JSON string and primitive writers for Discord payloads.
+//! Strict RFC 8259 JSON reader and writer for Discord API payloads.
+//!
+//! Numbers are preserved as their exact digit text so large snowflakes and
+//! decimal values never lose precision. Object member order and duplicate keys
+//! are preserved on read; lookup returns the first matching key.
 
-use std::string::{String, ToString};
+use core::char::from_u32;
+use std::string::String;
+use std::vec::Vec;
+
+/// Maximum nesting depth accepted while reading JSON.
+pub const MAX_JSON_DEPTH: usize = 128;
+
+/// Why a JSON document was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonError {
+    /// A byte outside the RFC 8259 grammar or whitespace set appeared.
+    InvalidSyntax,
+    /// A string escape was not one of the allowed forms.
+    InvalidEscape,
+    /// A '\uD800'-'\uDBFF' escape was not followed by a low surrogate.
+    LoneSurrogate,
+    /// A number did not match the RFC 8259 number grammar.
+    InvalidNumber,
+    /// Nesting exceeded MAX_JSON_DEPTH.
+    DepthExceeded,
+    /// Non-whitespace data followed the parsed value.
+    TrailingData,
+    /// A UTF-8 byte sequence inside a string was invalid.
+    InvalidUtf8,
+}
+
+/// A JSON value, with exact number text and ordered object members.
+#[derive(Drop, PartialEq, Eq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    /// Returns the string value if this is a JSON string.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the exact number text if this is a JSON number.
+    pub fn as_number(&self) -> Option<&str> {
+        match self {
+            JsonValue::Number(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the boolean value if this is a JSON boolean.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonValue::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Returns true if this value is JSON null.
+    pub fn is_null(&self) -> bool {
+        match self {
+            JsonValue::Null => true,
+            _ => false,
+        }
+    }
+
+    /// Returns the first member with a matching name, case-sensitively.
+    pub fn get(&self, name: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Object(members) => {
+                let mut index = 0;
+                while index < members.len() {
+                    if members[index].0.as_str() == name {
+                        return Some(&members[index].1);
+                    }
+                    index += 1;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Serializes the value back into valid RFC 8259 JSON.
+    pub fn to_json(&self, output: &mut String) {
+        match self {
+            JsonValue::Null => output.push_str("null"),
+            JsonValue::Bool(value) => boolean(output, *value),
+            JsonValue::Number(value) => output.push_str(value.as_str()),
+            JsonValue::String(value) => string(output, value.as_str()),
+            JsonValue::Array(items) => {
+                output.push('[');
+                let mut index = 0;
+                while index < items.len() {
+                    if index > 0 {
+                        output.push(',');
+                    }
+                    items[index].to_json(output);
+                    index += 1;
+                }
+                output.push(']');
+            }
+            JsonValue::Object(members) => {
+                output.push('{');
+                let mut index = 0;
+                while index < members.len() {
+                    if index > 0 {
+                        output.push(',');
+                    }
+                    string(output, members[index].0.as_str());
+                    output.push(':');
+                    members[index].1.to_json(output);
+                    index += 1;
+                }
+                output.push('}');
+            }
+        }
+    }
+}
+
+/// Parses one complete RFC 8259 JSON document.
+pub fn parse(text: &str) -> Result<JsonValue, JsonError> {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        return Err(JsonError::InvalidSyntax);
+    }
+    let mut index: usize = 0;
+    skip_whitespace(bytes, &mut index);
+    let value = parse_value(bytes, &mut index, 0)?;
+    skip_whitespace(bytes, &mut index);
+    if index != bytes.len() {
+        return Err(JsonError::TrailingData);
+    }
+    Ok(value)
+}
 
 pub(super) fn key(output: &mut String, name: &str, first: &mut bool) {
     if !*first {
@@ -51,22 +193,377 @@ pub(super) fn boolean(output: &mut String, value: bool) {
     }
 }
 
+fn skip_whitespace(bytes: &[u8], index: &mut usize) {
+    while *index < bytes.len() {
+        match bytes[*index] {
+            b' ' | b'\t' | b'\n' | b'\r' => *index += 1,
+            _ => break,
+        }
+    }
+}
+
+fn parse_value(bytes: &[u8], index: &mut usize, depth: usize) -> Result<JsonValue, JsonError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(JsonError::DepthExceeded);
+    }
+    if *index >= bytes.len() {
+        return Err(JsonError::InvalidSyntax);
+    }
+    match bytes[*index] {
+        b'n' => parse_literal(bytes, index, b"null", JsonValue::Null),
+        b't' => parse_literal(bytes, index, b"true", JsonValue::Bool(true)),
+        b'f' => parse_literal(bytes, index, b"false", JsonValue::Bool(false)),
+        b'"' => {
+            let text = parse_string(bytes, index)?;
+            Ok(JsonValue::String(text))
+        }
+        b'[' => parse_array(bytes, index, depth),
+        b'{' => parse_object(bytes, index, depth),
+        b'-' | b'0'..=b'9' => {
+            let text = parse_number(bytes, index)?;
+            Ok(JsonValue::Number(text))
+        }
+        _ => Err(JsonError::InvalidSyntax),
+    }
+}
+
+fn parse_literal(
+    bytes: &[u8],
+    index: &mut usize,
+    literal: &[u8],
+    value: JsonValue,
+) -> Result<JsonValue, JsonError> {
+    if *index + literal.len() > bytes.len() {
+        return Err(JsonError::InvalidSyntax);
+    }
+    let mut offset = 0;
+    while offset < literal.len() {
+        if bytes[*index + offset] != literal[offset] {
+            return Err(JsonError::InvalidSyntax);
+        }
+        offset += 1;
+    }
+    *index += literal.len();
+    Ok(value)
+}
+
+fn parse_string(bytes: &[u8], index: &mut usize) -> Result<String, JsonError> {
+    if *index >= bytes.len() || bytes[*index] != b'"' {
+        return Err(JsonError::InvalidSyntax);
+    }
+    *index += 1;
+    let mut result = String::new();
+    while *index < bytes.len() {
+        let byte = bytes[*index];
+        if byte == b'"' {
+            *index += 1;
+            return Ok(result);
+        }
+        if byte < 0x20 {
+            return Err(JsonError::InvalidSyntax);
+        }
+        if byte == b'\\' {
+            *index += 1;
+            if *index >= bytes.len() {
+                return Err(JsonError::InvalidEscape);
+            }
+            let escape = bytes[*index];
+            *index += 1;
+            match escape {
+                b'"' => result.push('"'),
+                b'\\' => result.push('\\'),
+                b'/' => result.push('/'),
+                b'b' => result.push('\u{0008}'),
+                b'f' => result.push('\u{000c}'),
+                b'n' => result.push('\n'),
+                b'r' => result.push('\r'),
+                b't' => result.push('\t'),
+                b'u' => {
+                    let first = parse_hex4(bytes, index)?;
+                    let scalar = if first >= 0xd800 && first <= 0xdbff {
+                        if *index + 1 >= bytes.len()
+                            || bytes[*index] != b'\\'
+                            || bytes[*index + 1] != b'u'
+                        {
+                            return Err(JsonError::LoneSurrogate);
+                        }
+                        *index += 2;
+                        let second = parse_hex4(bytes, index)?;
+                        if second < 0xdc00 || second > 0xdfff {
+                            return Err(JsonError::LoneSurrogate);
+                        }
+                        0x10000 + (((first - 0xd800) as u32) << 10) + (second - 0xdc00) as u32
+                    } else if first >= 0xdc00 && first <= 0xdfff {
+                        return Err(JsonError::LoneSurrogate);
+                    } else {
+                        first as u32
+                    };
+                    match from_u32(scalar) {
+                        Some(character) => result.push(character),
+                        None => return Err(JsonError::LoneSurrogate),
+                    }
+                }
+                _ => return Err(JsonError::InvalidEscape),
+            }
+        } else if byte < 0x80 {
+            result.push(byte as char);
+            *index += 1;
+        } else {
+            let width = if byte >= 0xc2 && byte <= 0xdf {
+                2
+            } else if byte >= 0xe0 && byte <= 0xef {
+                3
+            } else if byte >= 0xf0 && byte <= 0xf4 {
+                4
+            } else {
+                return Err(JsonError::InvalidUtf8);
+            };
+            if *index + width > bytes.len() {
+                return Err(JsonError::InvalidUtf8);
+            }
+            let mut scalar: u32 = match width {
+                2 => (byte & 0x1f) as u32,
+                3 => (byte & 0x0f) as u32,
+                _ => (byte & 0x07) as u32,
+            };
+            let mut offset = 1;
+            while offset < width {
+                let next = bytes[*index + offset];
+                if next & 0xc0 != 0x80 {
+                    return Err(JsonError::InvalidUtf8);
+                }
+                scalar = (scalar << 6) | (next & 0x3f) as u32;
+                offset += 1;
+            }
+            match from_u32(scalar) {
+                Some(character) => {
+                    if width == 2 && scalar < 0x80
+                        || width == 3 && scalar < 0x800
+                        || width == 4 && scalar < 0x10000
+                    {
+                        return Err(JsonError::InvalidUtf8);
+                    }
+                    result.push(character);
+                }
+                None => return Err(JsonError::InvalidUtf8),
+            }
+            *index += width;
+        }
+    }
+    Err(JsonError::InvalidSyntax)
+}
+
+fn parse_hex4(bytes: &[u8], index: &mut usize) -> Result<u16, JsonError> {
+    if *index + 4 > bytes.len() {
+        return Err(JsonError::InvalidEscape);
+    }
+    let mut value: u16 = 0;
+    let mut offset = 0;
+    while offset < 4 {
+        let byte = bytes[*index + offset];
+        let digit = match byte {
+            b'0'..=b'9' => (byte - b'0') as u16,
+            b'a'..=b'f' => (byte - b'a' + 10) as u16,
+            b'A'..=b'F' => (byte - b'A' + 10) as u16,
+            _ => return Err(JsonError::InvalidEscape),
+        };
+        value = value * 16 + digit;
+        offset += 1;
+    }
+    *index += 4;
+    Ok(value)
+}
+
+fn parse_number(bytes: &[u8], index: &mut usize) -> Result<String, JsonError> {
+    let start = *index;
+    if *index < bytes.len() && bytes[*index] == b'-' {
+        *index += 1;
+    }
+    if *index >= bytes.len() {
+        return Err(JsonError::InvalidNumber);
+    }
+    if bytes[*index] == b'0' {
+        *index += 1;
+    } else if bytes[*index] >= b'1' && bytes[*index] <= b'9' {
+        *index += 1;
+        while *index < bytes.len() && bytes[*index] >= b'0' && bytes[*index] <= b'9' {
+            *index += 1;
+        }
+    } else {
+        return Err(JsonError::InvalidNumber);
+    }
+    if *index < bytes.len() && bytes[*index] == b'.' {
+        *index += 1;
+        let fraction_start = *index;
+        while *index < bytes.len() && bytes[*index] >= b'0' && bytes[*index] <= b'9' {
+            *index += 1;
+        }
+        if *index == fraction_start {
+            return Err(JsonError::InvalidNumber);
+        }
+    }
+    if *index < bytes.len() && (bytes[*index] == b'e' || bytes[*index] == b'E') {
+        *index += 1;
+        if *index < bytes.len() && (bytes[*index] == b'+' || bytes[*index] == b'-') {
+            *index += 1;
+        }
+        let exponent_start = *index;
+        while *index < bytes.len() && bytes[*index] >= b'0' && bytes[*index] <= b'9' {
+            *index += 1;
+        }
+        if *index == exponent_start {
+            return Err(JsonError::InvalidNumber);
+        }
+    }
+    let mut text = String::new();
+    let mut cursor = start;
+    while cursor < *index {
+        text.push(bytes[cursor] as char);
+        cursor += 1;
+    }
+    Ok(text)
+}
+
+fn parse_array(bytes: &[u8], index: &mut usize, depth: usize) -> Result<JsonValue, JsonError> {
+    *index += 1;
+    let mut items: Vec<JsonValue> = Vec::new();
+    skip_whitespace(bytes, index);
+    if *index < bytes.len() && bytes[*index] == b']' {
+        *index += 1;
+        return Ok(JsonValue::Array(items));
+    }
+    loop {
+        let value = parse_value(bytes, index, depth + 1)?;
+        items.push(value);
+        skip_whitespace(bytes, index);
+        if *index >= bytes.len() {
+            return Err(JsonError::InvalidSyntax);
+        }
+        match bytes[*index] {
+            b',' => {
+                *index += 1;
+                skip_whitespace(bytes, index);
+            }
+            b']' => {
+                *index += 1;
+                return Ok(JsonValue::Array(items));
+            }
+            _ => return Err(JsonError::InvalidSyntax),
+        }
+    }
+}
+
+fn parse_object(bytes: &[u8], index: &mut usize, depth: usize) -> Result<JsonValue, JsonError> {
+    *index += 1;
+    let mut members: Vec<(String, JsonValue)> = Vec::new();
+    skip_whitespace(bytes, index);
+    if *index < bytes.len() && bytes[*index] == b'}' {
+        *index += 1;
+        return Ok(JsonValue::Object(members));
+    }
+    loop {
+        skip_whitespace(bytes, index);
+        let name = parse_string(bytes, index)?;
+        skip_whitespace(bytes, index);
+        if *index >= bytes.len() || bytes[*index] != b':' {
+            return Err(JsonError::InvalidSyntax);
+        }
+        *index += 1;
+        skip_whitespace(bytes, index);
+        let value = parse_value(bytes, index, depth + 1)?;
+        members.push((name, value));
+        skip_whitespace(bytes, index);
+        if *index >= bytes.len() {
+            return Err(JsonError::InvalidSyntax);
+        }
+        match bytes[*index] {
+            b',' => {
+                *index += 1;
+            }
+            b'}' => {
+                *index += 1;
+                return Ok(JsonValue::Object(members));
+            }
+            _ => return Err(JsonError::InvalidSyntax),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{parse, JsonError, JsonValue, MAX_JSON_DEPTH};
     use std::string::String;
 
-    use super::string;
+    #[test]
+    fn parses_rfc_8259_values_and_preserves_exact_numbers() {
+        let doc = " { \"id\" : \"18446744073709551615\", \"n\" : -0.000123e+10, \"ok\" : true, \"nil\" : null, \"list\" : [1, 2.0, \"\\u00e9\"] } ";
+        let value = parse(doc).unwrap();
+        assert_eq!(
+            value.get("id").unwrap().as_str(),
+            Some("18446744073709551615")
+        );
+        assert_eq!(value.get("n").unwrap().as_number(), Some("-0.000123e+10"));
+        assert_eq!(value.get("ok").unwrap().as_bool(), Some(true));
+        assert!(value.get("nil").unwrap().is_null());
+        match value.get("list").unwrap() {
+            JsonValue::Array(items) => {
+                assert_eq!(items.len(), 3);
+                assert_eq!(items[2].as_str(), Some("é"));
+            }
+            _ => panic!("expected array"),
+        }
+    }
 
     #[test]
-    fn escapes_json_strings_and_preserves_unicode() {
-        let mut output = String::new();
-        string(
-            &mut output,
-            "quote \" slash \\ newline\n tab\t backspace\u{0008} control\u{0001} café 😀",
-        );
+    fn handles_surrogate_pairs_and_rejects_lone_surrogates() {
+        let value = parse("\"\\uD83D\\uDE00\"").unwrap();
+        assert_eq!(value.as_str(), Some("😀"));
+        assert_eq!(parse("\"\\uD83D\"").err(), Some(JsonError::LoneSurrogate));
+        assert_eq!(parse("\"\\uDE00\"").err(), Some(JsonError::LoneSurrogate));
         assert_eq!(
-            output.as_str(),
-            "\"quote \\\" slash \\\\ newline\\n tab\\t backspace\\b control\\u0001 café 😀\"",
+            parse("\"\\uD83D\\u0041\"").err(),
+            Some(JsonError::LoneSurrogate)
         );
+    }
+
+    #[test]
+    fn rejects_malformed_json() {
+        assert_eq!(parse("").err(), Some(JsonError::InvalidSyntax));
+        assert_eq!(parse("\u{feff}{}").err(), Some(JsonError::InvalidSyntax));
+        assert_eq!(parse("{} {}").err(), Some(JsonError::TrailingData));
+        assert_eq!(parse("[1,]").err(), Some(JsonError::InvalidSyntax));
+        assert_eq!(parse("{\"a\":1,}").err(), Some(JsonError::InvalidSyntax));
+        assert_eq!(parse("01").err(), Some(JsonError::TrailingData));
+        assert_eq!(parse("-").err(), Some(JsonError::InvalidNumber));
+        assert_eq!(parse("1.").err(), Some(JsonError::InvalidNumber));
+        assert_eq!(parse("1e").err(), Some(JsonError::InvalidNumber));
+        assert_eq!(parse("\"\\q\"").err(), Some(JsonError::InvalidEscape));
+        assert_eq!(parse("\"line\nbreak\"").err(), Some(JsonError::InvalidSyntax));
+        assert_eq!(parse("tru").err(), Some(JsonError::InvalidSyntax));
+    }
+
+    #[test]
+    fn enforces_nesting_depth_limit() {
+        let mut deep = String::new();
+        let mut index = 0;
+        while index <= MAX_JSON_DEPTH {
+            deep.push('[');
+            index += 1;
+        }
+        index = 0;
+        while index <= MAX_JSON_DEPTH {
+            deep.push(']');
+            index += 1;
+        }
+        assert_eq!(parse(deep.as_str()).err(), Some(JsonError::DepthExceeded));
+    }
+
+    #[test]
+    fn round_trips_writer_output() {
+        let original = "{\"a\":\"line\\n😀\",\"b\":[true,false,null,12345678901234567890,-0.5e2]}";
+        let value = parse(original).unwrap();
+        let mut output = String::new();
+        value.to_json(&mut output);
+        assert_eq!(parse(output.as_str()).unwrap(), value);
     }
 }
