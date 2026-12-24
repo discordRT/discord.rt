@@ -1,0 +1,63 @@
+name: Build and test discord.rt with Rattle
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  rattle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libcurl4-openssl-dev curl ca-certificates
+
+      - name: Install Bazelisk
+        run: |
+          curl -fsSL -o /usr/local/bin/bazel https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64
+          chmod +x /usr/local/bin/bazel
+          bazel --version
+
+      - name: Checkout Rattle
+        uses: actions/checkout@v4
+        with:
+          repository: anthropics/rattle
+          path: rattle
+          fetch-depth: 1
+
+      - name: Checkout discord.rt
+        uses: actions/checkout@v4
+        with:
+          path: discord.rt
+          fetch-depth: 1
+
+      - name: Bazel build
+        working-directory: discord.rt
+        run: bazel build //...
+
+      - name: Bazel test
+        working-directory: discord.rt
+        run: bazel test //:discord_test --test_output=errors
+
+      - name: Save build artifacts
+        if: always()
+        run: |
+          mkdir -p artifacts
+          if [ -L discord.rt/bazel-bin ]; then
+            tar -czf artifacts/bazel-bin.tar.gz -C discord.rt/bazel-bin .
+          fi
+          if [ -f discord.rt/bazel-testlogs/discord_test/test.log ]; then
+            cp discord.rt/bazel-testlogs/discord_test/test.log artifacts/discord_test.log
+          fi
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: discord-rt-build
+          path: artifacts
+          if-no-files-found: warn
