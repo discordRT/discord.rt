@@ -397,13 +397,15 @@ impl DiscordRest {
     // ---- Application / entitlements / SKUs / subscriptions ----
 
     /// GET /applications/@me — gets current application.
-    pub fn get_current_application(&self) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::current_application().as_str(), None)
+    pub fn get_current_application(&self) -> Result<Application, ApiFailure> {
+        let value = self.request_json("GET", Routes::current_application().as_str(), None)?;
+        match Application::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// PATCH /applications/@me — edits current application.
-    pub fn edit_current_application(&self, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PATCH", Routes::current_application().as_str(), Some(body))
+    pub fn edit_current_application(&self, body: &str) -> Result<Application, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::current_application().as_str(), Some(body))?;
+        match Application::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /applications/{application.id}/activity-instances/{instance_id} — gets an activity instance.

@@ -1302,6 +1302,41 @@ impl AutoModerationRule {
     pub fn exempt_roles(&self) -> &[Snowflake] { self.exempt_roles.as_slice() }
     pub fn exempt_channels(&self) -> &[Snowflake] { self.exempt_channels.as_slice() }
 }
+
+/// A Discord Application object (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct Application {
+    id: Snowflake,
+    name: String,
+    icon: Option<String>,
+    description: String,
+    bot_public: Option<bool>,
+    bot_require_code_grant: Option<bool>,
+    verify_key: Option<String>,
+    flags: Option<u32>,
+}
+
+impl Application {
+    pub fn from_json(value: &JsonValue) -> Result<Application, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let name = require_string(value, "name")?;
+        let icon = optional_string(value, "icon")?;
+        let description = require_string(value, "description")?;
+        let bot_public = optional_bool(value, "bot_public")?;
+        let bot_require_code_grant = optional_bool(value, "bot_require_code_grant")?;
+        let verify_key = optional_string(value, "verify_key")?;
+        let flags = optional_u32(value, "flags")?;
+        Ok(Application { id, name, icon, description, bot_public, bot_require_code_grant, verify_key, flags })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn icon(&self) -> Option<&str> { option_str(&self.icon) }
+    pub fn description(&self) -> &str { self.description.as_str() }
+    pub fn bot_public(&self) -> Option<bool> { self.bot_public }
+    pub fn bot_require_code_grant(&self) -> Option<bool> { self.bot_require_code_grant }
+    pub fn verify_key(&self) -> Option<&str> { option_str(&self.verify_key) }
+    pub fn flags(&self) -> Option<u32> { self.flags }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
@@ -1555,5 +1590,14 @@ mod tests {
         assert!(rule.enabled());
         assert_eq!(rule.actions().len(), 1);
         assert_eq!(rule.exempt_channels().len(), 1);
+    }
+
+    #[test]
+    fn decodes_application() {
+        let app = parse(r#"{"id":"1","name":"My App","icon":null,"description":"desc","bot_public":true,"bot_require_code_grant":false,"verify_key":"abc","flags":64}"#).unwrap();
+        let app = super::Application::from_json(&app).unwrap();
+        assert_eq!(app.name(), "My App");
+        assert_eq!(app.bot_public(), Some(true));
+        assert_eq!(app.flags(), Some(64));
     }
 }
