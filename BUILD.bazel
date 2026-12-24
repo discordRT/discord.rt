@@ -23,11 +23,22 @@ cc_library(
     linkopts = ["-lcurl"],
 )
 
+cc_library(
+    name = "voice_udp",
+    srcs = ["ffi/voice_udp.c"],
+    copts = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+    ],
+)
+
 rattle_library(
     name = "discord",
     cc_deps = [
         ":gateway_ws",
         ":rest_curl",
+        ":voice_udp",
     ],
     deps = ["@rattle//library/std"],
     proved = False,
@@ -40,6 +51,7 @@ rattle_test(
     cc_deps = [
         ":gateway_ws",
         ":rest_curl",
+        ":voice_udp",
     ],
     proved = False,
 )

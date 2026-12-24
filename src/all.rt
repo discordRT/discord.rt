@@ -33,6 +33,7 @@ pub mod string_select;
 pub mod text_input;
 pub mod text_input_style;
 pub mod voice_gateway;
+pub mod voice_udp;
 
 pub use action_row::{ActionRow, ActionRowBuildError, ActionRowBuilder, MAX_BUTTONS_PER_ROW};
 pub use bitfield::Bitfield;
@@ -75,9 +76,13 @@ pub use gateway::{GatewayAction, GatewayDispatch, GatewayError, GatewayPayload, 
 pub use gateway_session::{close_code_action, connect_url, drive_payload, GatewaySession, SessionError, SessionOutcome, DEFAULT_GATEWAY_TIMEOUT_MS, GATEWAY_URL};
 pub use gateway_ws::{GatewaySocket, GatewaySocketError, MAX_GATEWAY_MESSAGE_BYTES};
 pub use voice_gateway::{
-    is_resumable_close as is_voice_resumable_close, VoiceGatewayAction, VoiceGatewayError,
+    is_resumable_close as is_voice_resumable_close, VoiceDaveMessage, VoiceGatewayAction, VoiceGatewayError,
     VoiceGatewayPayload, VoiceGatewayState, VoiceReady, VoiceSessionDescription,
     MAX_VOICE_PAYLOAD_BYTES,
+};
+pub use voice_udp::{
+    ip_discovery_request, parse_ip_discovery_response, IpDiscoveryResult, VoiceUdpError,
+    VoiceUdpSocket, IP_DISCOVERY_PACKET_BYTES, MAX_VOICE_DATAGRAM_BYTES,
 };
 pub use intents::Intents;
 pub use json::{JsonError, JsonValue, MAX_JSON_DEPTH};

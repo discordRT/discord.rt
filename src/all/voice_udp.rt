@@ -1,0 +1,251 @@
+//! Safe wrapper around the POSIX UDP transport used by Discord Voice.
+//!
+//! Provides datagram send/receive and IP discovery packet helpers per the
+//! official Voice connection docs (developers/topics/voice-connections).
+
+use std::string::String;
+use std::vec::Vec;
+
+const UDP_ERR_OK: i32 = 0;
+const UDP_ERR_INVALID_ARGUMENT: i32 = -1;
+const UDP_ERR_OUT_OF_MEMORY: i32 = -2;
+const UDP_ERR_CONNECT: i32 = -3;
+const UDP_ERR_TIMEOUT: i32 = -4;
+const UDP_ERR_SEND: i32 = -5;
+const UDP_ERR_RECV: i32 = -6;
+const UDP_ERR_TOO_LARGE: i32 = -7;
+const UDP_ERR_CLOSED: i32 = -8;
+
+/// Maximum UDP datagram buffer accepted by this wrapper.
+pub const MAX_VOICE_DATAGRAM_BYTES: usize = 4096;
+/// Size of an IP discovery request/response packet.
+pub const IP_DISCOVERY_PACKET_BYTES: usize = 74;
+
+unsafe extern "C" {
+    fn discord_voice_udp_open(
+        host: &[u8],
+        port: u16,
+        timeout_ms: u32,
+        out_fd: *mut i32,
+    ) -> i32;
+    fn discord_voice_udp_send(fd: i32, data: &[u8]) -> i32;
+    fn discord_voice_udp_recv(
+        fd: i32,
+        buffer: &mut [u8],
+        out_len: *mut usize,
+        timeout_ms: u32,
+    ) -> i32;
+    fn discord_voice_udp_close(fd: i32);
+}
+
+/// Why a voice UDP operation failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceUdpError {
+    InvalidArgument,
+    OutOfMemory,
+    ConnectFailed,
+    Timeout,
+    SendFailed,
+    RecvFailed,
+    TooLarge,
+    Closed,
+}
+
+fn map_udp_error(code: i32) -> VoiceUdpError {
+    match code {
+        UDP_ERR_INVALID_ARGUMENT => VoiceUdpError::InvalidArgument,
+        UDP_ERR_OUT_OF_MEMORY => VoiceUdpError::OutOfMemory,
+        UDP_ERR_CONNECT => VoiceUdpError::ConnectFailed,
+        UDP_ERR_TIMEOUT => VoiceUdpError::Timeout,
+        UDP_ERR_SEND => VoiceUdpError::SendFailed,
+        UDP_ERR_TOO_LARGE => VoiceUdpError::TooLarge,
+        UDP_ERR_CLOSED => VoiceUdpError::Closed,
+        _ => VoiceUdpError::RecvFailed,
+    }
+}
+
+/// An open UDP socket connected to a voice server endpoint.
+pub struct VoiceUdpSocket {
+    fd: i32,
+    buffer: Vec<u8>,
+}
+
+impl VoiceUdpSocket {
+    /// Opens a UDP socket connected to host:port.
+    pub fn open(host: &str, port: u16, timeout_ms: u32) -> Result<VoiceUdpSocket, VoiceUdpError> {
+        let mut fd: i32 = -1;
+        let code = unsafe { discord_voice_udp_open(host.as_bytes(), port, timeout_ms, &mut fd as *mut i32) };
+        if code != UDP_ERR_OK {
+            return Err(map_udp_error(code));
+        }
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut index = 0;
+        while index < MAX_VOICE_DATAGRAM_BYTES {
+            buffer.push(0);
+            index += 1;
+        }
+        Ok(VoiceUdpSocket { fd, buffer })
+    }
+
+    /// Sends one UDP datagram.
+    pub fn send(&self, data: &[u8]) -> Result<(), VoiceUdpError> {
+        let code = unsafe { discord_voice_udp_send(self.fd, data) };
+        if code != UDP_ERR_OK {
+            return Err(map_udp_error(code));
+        }
+        Ok(())
+    }
+
+    /// Receives one UDP datagram.
+    pub fn recv(&mut self, timeout_ms: u32) -> Result<Vec<u8>, VoiceUdpError> {
+        let mut out_len: usize = 0;
+        let code = unsafe {
+            discord_voice_udp_recv(
+                self.fd,
+                self.buffer.as_mut_slice(),
+                &mut out_len as *mut usize,
+                timeout_ms,
+            )
+        };
+        if code != UDP_ERR_OK {
+            return Err(map_udp_error(code));
+        }
+        if out_len > self.buffer.len() {
+            return Err(VoiceUdpError::TooLarge);
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let mut index = 0;
+        while index < out_len {
+            out.push(self.buffer[index]);
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    /// Closes the socket.
+    pub fn close(&mut self) {
+        if self.fd >= 0 {
+            unsafe { discord_voice_udp_close(self.fd) };
+            self.fd = -1;
+        }
+    }
+}
+
+impl Drop for VoiceUdpSocket {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Result of IP discovery (official voice UDP discovery response).
+#[derive(Drop, PartialEq, Eq)]
+pub struct IpDiscoveryResult {
+    address: String,
+    port: u16,
+}
+
+impl IpDiscoveryResult {
+    pub fn address(&self) -> &str { self.address.as_str() }
+    pub fn port(&self) -> u16 { self.port }
+}
+
+/// Builds the 74-byte IP discovery request packet for an SSRC.
+pub fn ip_discovery_request(ssrc: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    // type 0x1
+    out.push(0);
+    out.push(1);
+    // length 70
+    out.push(0);
+    out.push(70);
+    // ssrc big-endian
+    out.push(((ssrc >> 24) & 0xff) as u8);
+    out.push(((ssrc >> 16) & 0xff) as u8);
+    out.push(((ssrc >> 8) & 0xff) as u8);
+    out.push((ssrc & 0xff) as u8);
+    // address + port: 66 zero bytes (64 address + 2 port)
+    let mut index = 0;
+    while index < 66 {
+        out.push(0);
+        index += 1;
+    }
+    out
+}
+
+/// Parses an IP discovery response packet.
+pub fn parse_ip_discovery_response(packet: &[u8]) -> Result<IpDiscoveryResult, VoiceUdpError> {
+    if packet.len() < IP_DISCOVERY_PACKET_BYTES {
+        return Err(VoiceUdpError::InvalidArgument);
+    }
+    // type should be 0x2
+    if packet[0] != 0 || packet[1] != 2 {
+        return Err(VoiceUdpError::InvalidArgument);
+    }
+    // address starts at offset 8, 64 bytes, null-terminated ASCII
+    let mut address_bytes: Vec<u8> = Vec::new();
+    let mut index = 8;
+    while index < 72 {
+        let byte = packet[index];
+        if byte == 0 {
+            break;
+        }
+        address_bytes.push(byte);
+        index += 1;
+    }
+    // address is ASCII/null-terminated per official voice IP discovery
+    let mut address = String::new();
+    let mut j = 0;
+    while j < address_bytes.len() {
+        let b = address_bytes[j];
+        if b == 0 { break; }
+        if b < 0x20 || b >= 0x7f { return Err(VoiceUdpError::InvalidArgument); }
+        address.push(b as char);
+        j += 1;
+    }
+    let port = ((packet[72] as u16) << 8) | (packet[73] as u16);
+    if port == 0 {
+        return Err(VoiceUdpError::InvalidArgument);
+    }
+    Ok(IpDiscoveryResult { address, port })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ip_discovery_request, parse_ip_discovery_response, IP_DISCOVERY_PACKET_BYTES};
+
+    #[test]
+    fn builds_ip_discovery_request() {
+        let packet = ip_discovery_request(0x12345678);
+        assert_eq!(packet.len(), IP_DISCOVERY_PACKET_BYTES);
+        assert_eq!(packet[0], 0);
+        assert_eq!(packet[1], 1);
+        assert_eq!(packet[2], 0);
+        assert_eq!(packet[3], 70);
+        assert_eq!(packet[4], 0x12);
+        assert_eq!(packet[5], 0x34);
+        assert_eq!(packet[6], 0x56);
+        assert_eq!(packet[7], 0x78);
+    }
+
+    #[test]
+    fn parses_ip_discovery_response() {
+        let mut packet: Vec<u8> = Vec::new();
+        // type 2, length 70
+        packet.push(0); packet.push(2); packet.push(0); packet.push(70);
+        // ssrc
+        packet.push(0); packet.push(0); packet.push(0); packet.push(1);
+        // address 64 bytes
+        let addr = b"127.0.0.1";
+        let mut i = 0;
+        while i < 64 {
+            if i < addr.len() { packet.push(addr[i]); } else { packet.push(0); }
+            i += 1;
+        }
+        // port big-endian 12345
+        packet.push((12345u16 >> 8) as u8);
+        packet.push((12345u16 & 0xff) as u8);
+        let result = parse_ip_discovery_response(packet.as_slice()).unwrap();
+        assert_eq!(result.address(), "127.0.0.1");
+        assert_eq!(result.port(), 12345);
+    }
+}
