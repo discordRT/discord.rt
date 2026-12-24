@@ -1,7 +1,7 @@
 //! Typed Gateway dispatch event payload helpers.
 //! Decodes official Gateway dispatch `d` payloads into typed models.
 
-use crate::{gateway::{GatewayDispatch, GatewayError}, json::parse, model::{Interaction, Message, ModelError}, JsonValue};
+use crate::{gateway::{GatewayDispatch, GatewayError}, json::parse, model::{Channel, Guild, Interaction, Message, ModelError}, JsonValue};
 
 /// Decodes a MESSAGE_CREATE dispatch into a Message.
 pub fn message_create(dispatch: &GatewayDispatch) -> Result<Message, ModelError> {
@@ -68,4 +68,17 @@ mod tests {
             _ => panic!("expected dispatch"),
         }
     }
+}
+
+
+/// Decodes a GUILD_CREATE dispatch into a Guild.
+pub fn guild_create(dispatch: &GatewayDispatch) -> Result<Guild, ModelError> {
+    let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+    Guild::from_json(&value)
+}
+
+/// Decodes a CHANNEL_CREATE/UPDATE/DELETE dispatch into a Channel.
+pub fn channel_event(dispatch: &GatewayDispatch) -> Result<Channel, ModelError> {
+    let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+    Channel::from_json(&value)
 }
