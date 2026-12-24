@@ -35,6 +35,7 @@ jobs:
           curl -fsSL -o /tmp/rattle-compiler.tar.gz https://github.com/ry8h/discord.rt/releases/download/rattle-compiler-0.1.0/rattle-compiler.tar.gz
           echo "0d1ad47ebce24fcaeec300d4c5682cafdac55e09aa35e29ea3e259f042005df5  /tmp/rattle-compiler.tar.gz" | sha256sum -c -
           tar -xzf /tmp/rattle-compiler.tar.gz -C rattle/build
+          mv rattle/build/rattle-bin rattle/build/rattle
           chmod +x rattle/build/rattle
           echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/build/rattle" | sha256sum -c -
 
