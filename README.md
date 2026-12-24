@@ -23,14 +23,6 @@
 **discord.rt** is a native **Rattle** library built directly on the official Discord API (`REST v10`, `Gateway v10`, `Voice v8`).
 Pre-1.0, active development.
 
-## Modules
-
-- **REST v10** — `libcurl` HTTP client, rate limits, retries, route catalog, and typed endpoints.
-- **Gateway v10** — protocol state machine, payload builders, session driver, and WebSocket transport.
-- **Voice v8** — Voice Gateway protocol and REST voice endpoints *(UDP/media and DAVE pending)*.
-- **Builders** — validated embeds, messages, components, and modals with JSON serialization.
-- **Core** — snowflakes, bitfields, intents, permissions, colors, and collections.
-
 ## Links
 
 - [Discord Server](https://discord.gg/dnyfmZaqFa)
