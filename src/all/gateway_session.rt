@@ -1,0 +1,247 @@
+//! Blocking Discord Gateway v10 session driver built on the protocol state
+//! machine (gateway.rt) and WebSocket transport (gateway_ws.rt).
+//!
+//! No live Discord calls are made here. The pure driver (drive_payload,
+//! connect_url, close_code_action) is directly testable; GatewaySession ties
+//! the driver to one GatewaySocket.
+
+use crate::{
+    gateway::{
+        heartbeat_json, is_resumable_close, GatewayAction, GatewayDispatch, GatewayError,
+        GatewayPayload, GatewayState,
+    },
+    gateway_ws::{GatewaySocket, GatewaySocketError},
+    Intents,
+};
+use std::string::String;
+use std::vec::Vec;
+
+/// Official Gateway endpoint for API v10 with JSON encoding.
+pub const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
+
+/// Default finite socket operation timeout in milliseconds.
+pub const DEFAULT_GATEWAY_TIMEOUT_MS: u32 = 30_000;
+
+/// What a session step produced for the caller.
+#[derive(Drop)]
+pub enum SessionOutcome {
+    /// Nothing to do on this step.
+    None,
+    /// An outbound JSON payload was sent over the socket.
+    Sent(String),
+    /// An op 0 dispatch event for the application.
+    Dispatch(GatewayDispatch),
+    /// The session should reconnect; true means Resume is possible.
+    Reconnect(bool),
+    /// A fatal close code was received; do not reconnect.
+    FatalClose(u16),
+}
+
+/// Why a Gateway session step failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionError {
+    Protocol(GatewayError),
+    Socket(GatewaySocketError),
+    SendFailed,
+}
+
+/// Builds the WebSocket URL from a resume_gateway_url or the official default.
+/// Ensures v=10 and encoding=json query parameters are present.
+pub fn connect_url(resume_url: Option<&str>) -> String {
+    let base = match resume_url {
+        Some(url) if url.starts_with("wss://") && url.len() > "wss://".len() => url,
+        _ => return String::from(GATEWAY_URL),
+    };
+    let mut out = String::from(base);
+    if !base.contains("v=") {
+        if base.contains('?') {
+            out.push_str("&v=10");
+        } else {
+            out.push_str("?v=10");
+        }
+    }
+    if !base.contains("encoding=") {
+        out.push_str("&encoding=json");
+    }
+    out
+}
+
+/// Maps a WebSocket close code to a session action (official resumability table).
+pub fn close_code_action(code: u16) -> SessionOutcome {
+    if is_resumable_close(code) {
+        SessionOutcome::Reconnect(true)
+    } else {
+        SessionOutcome::FatalClose(code)
+    }
+}
+
+/// Processes one inbound Gateway text payload and any due heartbeat.
+pub fn drive_payload(
+    state: &mut GatewayState,
+    text: &str,
+    now_ms: u64,
+) -> Result<Vec<SessionOutcome>, SessionError> {
+    let payload = match GatewayPayload::parse(text) {
+        Ok(payload) => payload,
+        Err(error) => return Err(SessionError::Protocol(error)),
+    };
+    let action = match state.handle(&payload, now_ms) {
+        Ok(action) => action,
+        Err(error) => return Err(SessionError::Protocol(error)),
+    };
+    let mut outcomes: Vec<SessionOutcome> = Vec::new();
+    push_action(&mut outcomes, action);
+    match state.heartbeat_due(now_ms) {
+        Ok(heartbeat) => push_action(&mut outcomes, heartbeat),
+        Err(GatewayError::NoHeartbeatInterval) => {}
+        Err(error) => return Err(SessionError::Protocol(error)),
+    }
+    Ok(outcomes)
+}
+
+fn push_action(outcomes: &mut Vec<SessionOutcome>, action: GatewayAction) {
+    match action {
+        GatewayAction::None => {}
+        GatewayAction::Send(text) => outcomes.push(SessionOutcome::Sent(text)),
+        GatewayAction::Dispatch(event) => outcomes.push(SessionOutcome::Dispatch(event)),
+        GatewayAction::Reconnect(resumable) => outcomes.push(SessionOutcome::Reconnect(resumable)),
+        GatewayAction::FatalClose(code) => outcomes.push(SessionOutcome::FatalClose(code)),
+    }
+}
+
+/// One blocking Gateway session for a single WebSocket connection.
+pub struct GatewaySession {
+    state: GatewayState,
+    timeout_ms: u32,
+}
+
+impl GatewaySession {
+    /// Creates a session state for the given token and intents.
+    pub fn new(token: &str, intents: Intents, timeout_ms: u32) -> GatewaySession {
+        GatewaySession {
+            state: GatewayState::new(token, intents),
+            timeout_ms,
+        }
+    }
+
+    pub fn state(&self) -> &GatewayState { &self.state }
+    pub fn state_mut(&mut self) -> &mut GatewayState { &mut self.state }
+
+    /// Opens the WSS connection to the official Gateway URL or a resume URL.
+    pub fn connect(&self, resume_url: Option<&str>) -> Result<GatewaySocket, GatewaySocketError> {
+        GatewaySocket::open(connect_url(resume_url).as_str(), self.timeout_ms, false)
+    }
+
+    /// Receives one Gateway message and sends any required reply (Identify,
+    /// Resume, Heartbeat) over the socket. Caller handles Dispatch/Reconnect.
+    pub fn step(
+        &mut self,
+        socket: &mut GatewaySocket,
+        now_ms: u64,
+    ) -> Result<Vec<SessionOutcome>, SessionError> {
+        let text = match socket.recv_message(self.timeout_ms) {
+            Ok(text) => text,
+            Err(error) => return Err(SessionError::Socket(error)),
+        };
+        let outcomes = drive_payload(&mut self.state, text.as_str(), now_ms)?;
+        let mut results: Vec<SessionOutcome> = Vec::new();
+        let mut index = 0;
+        while index < outcomes.len() {
+            match outcomes[index] {
+                SessionOutcome::Sent(ref payload) => {
+                    match socket.send_text(payload.as_str(), self.timeout_ms) {
+                        Ok(()) => results.push(SessionOutcome::Sent(String::from(payload.as_str()))),
+                        Err(_) => return Err(SessionError::SendFailed),
+                    }
+                }
+                SessionOutcome::None => {}
+                SessionOutcome::Dispatch(ref event) => {
+                    results.push(SessionOutcome::Dispatch(GatewayDispatch {
+                        name: String::from(event.name()),
+                        sequence: event.sequence(),
+                        data_json: String::from(event.data_json()),
+                    }))
+                }
+                SessionOutcome::Reconnect(resumable) => results.push(SessionOutcome::Reconnect(resumable)),
+                SessionOutcome::FatalClose(code) => results.push(SessionOutcome::FatalClose(code)),
+            }
+            index += 1;
+        }
+        Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        close_code_action, connect_url, drive_payload, GatewaySession, GATEWAY_URL,
+        SessionError, SessionOutcome,
+    };
+    use crate::Intents;
+
+    #[test]
+    fn builds_official_and_resume_urls() {
+        assert_eq!(connect_url(None), GATEWAY_URL);
+        assert_eq!(
+            connect_url(Some("wss://us-east-123.discord.media/?v=10")),
+            "wss://us-east-123.discord.media/?v=10&encoding=json"
+        );
+        assert_eq!(connect_url(Some("wss://gateway.discord.gg")), "wss://gateway.discord.gg?v=10&encoding=json");
+        assert_eq!(connect_url(Some("http://insecure.example")), GATEWAY_URL);
+    }
+
+    #[test]
+    fn drives_hello_identify_and_dispatch() {
+        let mut session = GatewaySession::new("bot-token", Intents::default(), 1000);
+        let hello = r#"{"op":10,"d":{"heartbeat_interval":41250}}"#;
+        let outcomes = drive_payload(session.state_mut(), hello, 1000).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        match outcomes[0] {
+            SessionOutcome::Sent(ref payload) => {
+                assert!(payload.contains("\"op\":2"));
+                assert!(payload.contains("\"token\":\"bot-token\""));
+            }
+            _ => panic!("expected identify"),
+        }
+
+        let ready = r#"{"t":"READY","s":1,"op":0,"d":{"session_id":"abc","resume_gateway_url":"wss://resume.example/?v=10"}}"#;
+        let outcomes = drive_payload(session.state_mut(), ready, 2000).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        match outcomes[0] {
+            SessionOutcome::Dispatch(ref event) => {
+                assert_eq!(event.name(), "READY");
+                assert_eq!(event.sequence(), 1);
+                assert!(event.data_json().contains("resume_gateway_url"));
+            }
+            _ => panic!("expected dispatch"),
+        }
+        assert_eq!(session.state().session_id(), Some("abc"));
+        assert_eq!(session.state().sequence(), Some(1));
+    }
+
+    #[test]
+    fn drives_heartbeat_ack_and_reconnect_actions() {
+        let mut session = GatewaySession::new("bot-token", Intents::default(), 1000);
+        let hello = r#"{"op":10,"d":{"heartbeat_interval":10}}"#;
+        let _ = drive_payload(session.state_mut(), hello, 0).unwrap();
+        let ack = r#"{"op":11,"d":null}"#;
+        let outcomes = drive_payload(session.state_mut(), ack, 5).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        match outcomes[0] { SessionOutcome::None => {} _ => panic!("expected none") }
+
+        let reconnect = r#"{"op":7,"d":null}"#;
+        let outcomes = drive_payload(session.state_mut(), reconnect, 6).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        match outcomes[0] { SessionOutcome::Reconnect(true) => {} _ => panic!("expected reconnect") }
+
+        match close_code_action(4004) { SessionOutcome::FatalClose(4004) => {} _ => panic!("expected fatal close") }
+        match close_code_action(4000) { SessionOutcome::Reconnect(true) => {} _ => panic!("expected resumable close") }
+    }
+
+    #[test]
+    fn rejects_invalid_payloads() {
+        let mut session = GatewaySession::new("bot-token", Intents::default(), 1000);
+        let result = drive_payload(session.state_mut(), r#"{"op":"ten"}"#, 0);
+        assert!(matches!(result.err(), Some(SessionError::Protocol(_))));
+    }
+}
