@@ -1738,6 +1738,37 @@ impl GuildWidget {
     pub fn instant_invite(&self) -> Option<&str> { option_str(&self.instant_invite) }
     pub fn presence_count(&self) -> Option<u32> { self.presence_count }
 }
+
+/// Guild Vanity URL (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildVanityUrl {
+    code: Option<String>,
+    uses: Option<u32>,
+}
+
+impl GuildVanityUrl {
+    pub fn from_json(value: &JsonValue) -> Result<GuildVanityUrl, ModelError> {
+        let code = optional_string(value, "code")?;
+        let uses = optional_u32(value, "uses")?;
+        Ok(GuildVanityUrl { code, uses })
+    }
+    pub fn code(&self) -> Option<&str> { option_str(&self.code) }
+    pub fn uses(&self) -> Option<u32> { self.uses }
+}
+
+/// Prune count response.
+#[derive(Drop, PartialEq, Eq)]
+pub struct PruneCount {
+    pruned: Option<u32>,
+}
+
+impl PruneCount {
+    pub fn from_json(value: &JsonValue) -> Result<PruneCount, ModelError> {
+        let pruned = optional_u32(value, "pruned")?;
+        Ok(PruneCount { pruned })
+    }
+    pub fn pruned(&self) -> Option<u32> { self.pruned }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};

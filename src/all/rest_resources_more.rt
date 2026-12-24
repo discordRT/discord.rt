@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Application, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Emoji, Entitlement, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildTemplate, GuildWidget, GuildWidgetSettings, Integration, Message, ModelError, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook, WelcomeScreen,
+        Application, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Emoji, Entitlement, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, ModelError, PruneCount, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -269,8 +269,9 @@ impl DiscordRest {
     }
 
     /// GET /guilds/{guild.id}/vanity-url — gets guild vanity URL.
-    pub fn get_guild_vanity_url(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_vanity_url(guild_id).as_str(), None)
+    pub fn get_guild_vanity_url(&self, guild_id: Snowflake) -> Result<GuildVanityUrl, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_vanity_url(guild_id).as_str(), None)?;
+        match GuildVanityUrl::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /guilds/{guild.id}/welcome-screen — gets guild welcome screen.
