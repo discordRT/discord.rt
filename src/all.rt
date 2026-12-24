@@ -21,6 +21,7 @@ pub mod model;
 pub mod modal;
 pub mod rest_api;
 pub mod rest_resources;
+pub mod rest_resources_more;
 pub mod intents;
 mod text;
 pub mod message_type;

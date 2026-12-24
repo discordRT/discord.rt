@@ -24,7 +24,7 @@ Pre-1.0 and under active development; the public API may change.
 
 ## Modules
 
-- **REST v10** (`src/all/rest.rt`, `src/all/rest_api.rt`, `src/all/routes.rt`, `ffi/rest_curl.c`) — blocking libcurl HTTP client with rate limits, retries, a v10 route catalog, and typed endpoints/resources (users, channels, messages, guilds, members, roles, webhooks, voice states).
+- **REST v10** (`src/all/rest.rt`, `src/all/rest_api.rt`, `src/all/rest_resources.rt`, `src/all/rest_resources_more.rt`, `src/all/routes.rt`, `ffi/rest_curl.c`) — blocking libcurl HTTP client with rate limits, retries, a v10 route catalog, generic request dispatch, and typed endpoints/resources (users, channels, messages, guilds, members, roles, webhooks, voice, gateway, invites, emojis, stickers, audit log, commands/interactions, templates, scheduled events, auto-mod, stage instances, OAuth2, applications/entitlements/SKUs, soundboard).
 - **Gateway v10** (`src/all/gateway.rt`, `src/all/gateway_ws.rt`, `src/all/gateway_session.rt`, `ffi/gateway_ws.c`) — protocol, state machine, payload builders, session driver, and libcurl WebSocket transport.
 - **Voice v8** (`src/all/voice_gateway.rt`, `src/all/model.rt`, REST voice endpoints) — Voice Gateway v8 protocol state/payloads (identify/resume/heartbeat/select protocol/speaking/session description/close codes) and voice REST models/endpoints. UDP/media transport and DAVE E2EE are pending.
 - **Payloads & Builders** (`embed.rt`, `message_create.rt`, `action_row.rt`, `button.rt`, `string_select.rt`, `entity_select.rt`, `modal.rt`, `text_input.rt`, etc.) — validated builders and JSON serialization.
