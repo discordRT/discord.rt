@@ -222,8 +222,10 @@ mod tests {
         let _ = drive_payload(session.state_mut(), hello, 0).unwrap();
         let ack = r#"{"op":11,"d":null}"#;
         let outcomes = drive_payload(session.state_mut(), ack, 5).unwrap();
-        assert_eq!(outcomes.len(), 1);
-        match outcomes[0] { SessionOutcome::None => {} _ => panic!("expected none") }
+        assert_eq!(outcomes.len(), 0);
+        let heartbeat = drive_payload(session.state_mut(), ack, 11).unwrap();
+        assert_eq!(heartbeat.len(), 1);
+        match heartbeat[0] { SessionOutcome::Sent(ref payload) => assert!(payload.contains("\"op\":1")), _ => panic!("expected heartbeat") }
 
         let reconnect = r#"{"op":7,"d":null}"#;
         let outcomes = drive_payload(session.state_mut(), reconnect, 6).unwrap();
