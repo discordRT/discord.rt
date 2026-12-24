@@ -1,7 +1,7 @@
 //! Typed Gateway dispatch event payload helpers.
 //! Decodes official Gateway dispatch `d` payloads into typed models.
 
-use crate::{gateway::{GatewayDispatch, GatewayError, ReadyEvent}, json::parse, model::{Channel, Guild, GuildMember, Interaction, Message, ModelError, VoiceState}, JsonValue};
+use crate::{gateway::{GatewayDispatch, GatewayError, ReadyEvent}, json::parse, model::{Channel, Guild, GuildMember, Interaction, Message, ModelError, User, VoiceState}, JsonValue};
 
 /// Decodes a MESSAGE_CREATE dispatch into a Message.
 pub fn message_create(dispatch: &GatewayDispatch) -> Result<Message, ModelError> {
@@ -167,4 +167,100 @@ impl InviteDeleteEvent {
 /// Decodes a READY dispatch into a typed ReadyEvent.
 pub fn ready_event(dispatch: &GatewayDispatch) -> Result<ReadyEvent, GatewayError> {
     ReadyEvent::from_data_json(dispatch.data_json())
+}
+
+
+/// TYPING_START event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct TypingStartEvent {
+    channel_id: String,
+    guild_id: Option<String>,
+    user_id: String,
+    timestamp: u64,
+}
+
+impl TypingStartEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<TypingStartEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let channel_id = match value.get("channel_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("channel_id"))) };
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        let user_id = match value.get("user_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("user_id"))) };
+        let timestamp = match value.get("timestamp") { Some(JsonValue::Number(n)) => n.as_str().parse::<u64>().unwrap_or(0), _ => 0 };
+        Ok(TypingStartEvent { channel_id, guild_id, user_id, timestamp })
+    }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(s) => Some(s.as_str()), None => None } }
+    pub fn user_id(&self) -> &str { self.user_id.as_str() }
+    pub fn timestamp(&self) -> u64 { self.timestamp }
+}
+
+/// MESSAGE_DELETE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct MessageDeleteEvent {
+    id: String,
+    channel_id: String,
+    guild_id: Option<String>,
+}
+
+impl MessageDeleteEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<MessageDeleteEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let id = match value.get("id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("id"))) };
+        let channel_id = match value.get("channel_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("channel_id"))) };
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        Ok(MessageDeleteEvent { id, channel_id, guild_id })
+    }
+    pub fn id(&self) -> &str { self.id.as_str() }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(s) => Some(s.as_str()), None => None } }
+}
+
+/// MESSAGE_DELETE_BULK event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct MessageDeleteBulkEvent {
+    ids: Vec<String>,
+    channel_id: String,
+    guild_id: Option<String>,
+}
+
+impl MessageDeleteBulkEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<MessageDeleteBulkEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let channel_id = match value.get("channel_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("channel_id"))) };
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(JsonValue::Array(items)) = value.get("ids") {
+            for item in items.as_slice() {
+                if let JsonValue::String(s) = item { ids.push(String::from(s.as_str())); }
+            }
+        }
+        Ok(MessageDeleteBulkEvent { ids, channel_id, guild_id })
+    }
+    pub fn ids(&self) -> &[String] { self.ids.as_slice() }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(s) => Some(s.as_str()), None => None } }
+}
+
+/// GUILD_BAN_ADD/REMOVE event (core fields).
+#[derive(Drop)]
+pub struct GuildBanEvent {
+    guild_id: String,
+    user: User,
+}
+
+impl GuildBanEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildBanEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        let user = match value.get("user") { Some(v) => User::from_json(v)?, _ => return Err(ModelError::MissingField(String::from("user"))) };
+        Ok(GuildBanEvent { guild_id, user })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn user(&self) -> &User { &self.user }
+}
+
+/// THREAD_CREATE/UPDATE/DELETE dispatch decodes to a Channel (thread).
+pub fn thread_event(dispatch: &GatewayDispatch) -> Result<Channel, ModelError> {
+    let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+    Channel::from_json(&value)
 }
