@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Channel, Emoji, Guild, GuildMember, Message, ModelError, SoundboardSound, User, VoiceRegion, Webhook,
+        Channel, Emoji, Entitlement, Guild, GuildMember, Message, ModelError, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -412,19 +412,21 @@ impl DiscordRest {
     }
 
     /// GET /applications/{application.id}/entitlements — lists entitlements.
-    pub fn list_entitlements(&self, application_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
+    pub fn list_entitlements(&self, application_id: Snowflake) -> Result<Vec<Entitlement>, ApiFailure> {
         let value = self.request_json("GET", Routes::entitlements(application_id).as_str(), None)?;
-        match value { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("entitlements")))) }
+        decode_array(&value, "entitlements", |v| Entitlement::from_json(v))
     }
 
     /// POST /applications/{application.id}/entitlements — creates a test entitlement.
-    pub fn create_test_entitlement(&self, application_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("POST", Routes::entitlements(application_id).as_str(), Some(body))
+    pub fn create_test_entitlement(&self, application_id: Snowflake, body: &str) -> Result<Entitlement, ApiFailure> {
+        let value = self.request_json("POST", Routes::entitlements(application_id).as_str(), Some(body))?;
+        match Entitlement::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /applications/{application.id}/entitlements/{entitlement.id} — gets an entitlement.
-    pub fn get_entitlement(&self, application_id: Snowflake, entitlement_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::entitlement(application_id, entitlement_id).as_str(), None)
+    pub fn get_entitlement(&self, application_id: Snowflake, entitlement_id: Snowflake) -> Result<Entitlement, ApiFailure> {
+        let value = self.request_json("GET", Routes::entitlement(application_id, entitlement_id).as_str(), None)?;
+        match Entitlement::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// DELETE /applications/{application.id}/entitlements/{entitlement.id} — deletes a test entitlement.
@@ -438,20 +440,21 @@ impl DiscordRest {
     }
 
     /// GET /applications/{application.id}/skus — lists SKUs.
-    pub fn list_skus(&self, application_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
+    pub fn list_skus(&self, application_id: Snowflake) -> Result<Vec<Sku>, ApiFailure> {
         let value = self.request_json("GET", Routes::skus(application_id).as_str(), None)?;
-        match value { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("skus")))) }
+        decode_array(&value, "skus", |v| Sku::from_json(v))
     }
 
     /// GET /skus/{sku.id}/subscriptions — lists SKU subscriptions.
-    pub fn list_sku_subscriptions(&self, sku_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
+    pub fn list_sku_subscriptions(&self, sku_id: Snowflake) -> Result<Vec<Subscription>, ApiFailure> {
         let value = self.request_json("GET", Routes::sku_subscriptions(sku_id).as_str(), None)?;
-        match value { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("subscriptions")))) }
+        decode_array(&value, "subscriptions", |v| Subscription::from_json(v))
     }
 
     /// GET /skus/{sku.id}/subscriptions/{subscription.id} — gets a SKU subscription.
-    pub fn get_sku_subscription(&self, sku_id: Snowflake, subscription_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::sku_subscription(sku_id, subscription_id).as_str(), None)
+    pub fn get_sku_subscription(&self, sku_id: Snowflake, subscription_id: Snowflake) -> Result<Subscription, ApiFailure> {
+        let value = self.request_json("GET", Routes::sku_subscription(sku_id, subscription_id).as_str(), None)?;
+        match Subscription::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     // ---- Soundboard / stickers / scheduled event users / member verification ----

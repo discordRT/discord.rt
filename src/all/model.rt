@@ -717,6 +717,27 @@ fn require_number_text(value: &JsonValue, name: &str) -> Result<String, ModelErr
     }
 }
 
+fn require_snowflake_array(value: &JsonValue, name: &str) -> Result<Vec<Snowflake>, ModelError> {
+    let items = match value.get(name) {
+        Some(JsonValue::Array(items)) => items.as_slice(),
+        Some(_) => return Err(ModelError::WrongType(String::from(name))),
+        None => return Err(ModelError::MissingField(String::from(name))),
+    };
+    let mut out: Vec<Snowflake> = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        match &items[index] {
+            JsonValue::String(text) => match Snowflake::parse(text.as_str()) {
+                Ok(id) => out.push(id),
+                Err(_) => return Err(ModelError::WrongType(String::from(name))),
+            },
+            _ => return Err(ModelError::WrongType(String::from(name))),
+        }
+        index += 1;
+    }
+    Ok(out)
+}
+
 fn optional_bool(value: &JsonValue, name: &str) -> Result<Option<bool>, ModelError> {
     match value.get(name) {
         None | Some(JsonValue::Null) => Ok(None),
@@ -1109,6 +1130,96 @@ impl SoundboardSound {
     pub fn guild_id(&self) -> Option<Snowflake> { self.guild_id }
     pub fn available(&self) -> bool { self.available }
 }
+
+/// A Discord Entitlement (official entitlement object, core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct Entitlement {
+    id: Snowflake,
+    sku_id: Snowflake,
+    application_id: Snowflake,
+    user_id: Option<Snowflake>,
+    type_: u8,
+    deleted: bool,
+}
+
+impl Entitlement {
+    pub fn from_json(value: &JsonValue) -> Result<Entitlement, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let sku_id = require_snowflake(value, "sku_id")?;
+        let application_id = require_snowflake(value, "application_id")?;
+        let user_id = optional_snowflake(value, "user_id")?;
+        let type_ = require_u8(value, "type")?;
+        let deleted = require_bool(value, "deleted")?;
+        Ok(Entitlement { id, sku_id, application_id, user_id, type_, deleted })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn sku_id(&self) -> Snowflake { self.sku_id }
+    pub fn application_id(&self) -> Snowflake { self.application_id }
+    pub fn user_id(&self) -> Option<Snowflake> { self.user_id }
+    pub fn entitlement_type(&self) -> u8 { self.type_ }
+    pub fn deleted(&self) -> bool { self.deleted }
+}
+
+/// A Discord SKU (official SKU object, core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct Sku {
+    id: Snowflake,
+    type_: u8,
+    application_id: Snowflake,
+    name: String,
+    slug: String,
+    flags: u32,
+}
+
+impl Sku {
+    pub fn from_json(value: &JsonValue) -> Result<Sku, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let type_ = require_u8(value, "type")?;
+        let application_id = require_snowflake(value, "application_id")?;
+        let name = require_string(value, "name")?;
+        let slug = require_string(value, "slug")?;
+        let flags = require_u32(value, "flags")?;
+        Ok(Sku { id, type_, application_id, name, slug, flags })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn sku_type(&self) -> u8 { self.type_ }
+    pub fn application_id(&self) -> Snowflake { self.application_id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn slug(&self) -> &str { self.slug.as_str() }
+    pub fn flags(&self) -> u32 { self.flags }
+}
+
+/// A Discord Subscription (official subscription object, core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct Subscription {
+    id: Snowflake,
+    user_id: Snowflake,
+    sku_ids: Vec<Snowflake>,
+    entitlement_ids: Vec<Snowflake>,
+    current_period_start: String,
+    current_period_end: String,
+    status: u8,
+}
+
+impl Subscription {
+    pub fn from_json(value: &JsonValue) -> Result<Subscription, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let user_id = require_snowflake(value, "user_id")?;
+        let sku_ids = require_snowflake_array(value, "sku_ids")?;
+        let entitlement_ids = require_snowflake_array(value, "entitlement_ids")?;
+        let current_period_start = require_string(value, "current_period_start")?;
+        let current_period_end = require_string(value, "current_period_end")?;
+        let status = require_u8(value, "status")?;
+        Ok(Subscription { id, user_id, sku_ids, entitlement_ids, current_period_start, current_period_end, status })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn user_id(&self) -> Snowflake { self.user_id }
+    pub fn sku_ids(&self) -> &[Snowflake] { self.sku_ids.as_slice() }
+    pub fn entitlement_ids(&self) -> &[Snowflake] { self.entitlement_ids.as_slice() }
+    pub fn current_period_start(&self) -> &str { self.current_period_start.as_str() }
+    pub fn current_period_end(&self) -> &str { self.current_period_end.as_str() }
+    pub fn status(&self) -> u8 { self.status }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
@@ -1333,5 +1444,23 @@ mod tests {
         assert_eq!(sound.name(), "boom");
         assert_eq!(sound.available(), true);
         assert_eq!(sound.emoji_name(), Some("💥"));
+    }
+
+    #[test]
+    fn decodes_entitlement_sku_and_subscription() {
+        let entitlement = parse(r#"{"id":"1","sku_id":"2","application_id":"3","user_id":"4","type":8,"deleted":false}"#).unwrap();
+        let entitlement = super::Entitlement::from_json(&entitlement).unwrap();
+        assert_eq!(entitlement.entitlement_type(), 8);
+        assert!(!entitlement.deleted());
+
+        let sku = parse(r#"{"id":"10","type":5,"application_id":"3","name":"Premium","slug":"premium","flags":128}"#).unwrap();
+        let sku = super::Sku::from_json(&sku).unwrap();
+        assert_eq!(sku.name(), "Premium");
+        assert_eq!(sku.flags(), 128);
+
+        let sub = parse(r#"{"id":"20","user_id":"4","sku_ids":["10"],"entitlement_ids":["1"],"current_period_start":"2026-01-01T00:00:00Z","current_period_end":"2026-02-01T00:00:00Z","status":0}"#).unwrap();
+        let sub = super::Subscription::from_json(&sub).unwrap();
+        assert_eq!(sub.status(), 0);
+        assert_eq!(sub.sku_ids().len(), 1);
     }
 }
