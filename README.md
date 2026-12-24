@@ -30,10 +30,20 @@ Pre-1.0 and under active development; the public API may change.
 - **Payloads & Builders** (`embed.rt`, `message_create.rt`, `action_row.rt`, `button.rt`, `string_select.rt`, `entity_select.rt`, `modal.rt`, `text_input.rt`, etc.) — validated builders and JSON serialization.
 - **Core Types** (`snowflake.rt`, `bitfield.rt`, `intents.rt`, `permissions.rt`, `color.rt`, `collection.rt`, `channel_type.rt`, `message_type.rt`, `component_type.rt`, `json.rt`, etc.).
 
+## Getting Started
+
+Requirements: x86_64 Linux, Bazel 9.3.1, libcurl >= 7.85, and a local Rattle checkout at `../rattle/rattle` (see `MODULE.bazel`).
+
+```sh
+git clone https://github.com/ry8h/discord.rt
+cd discord.rt
+git clone https://github.com/anthropics/rattle ../rattle
+bazel build //...
+bazel test //:discord_test
+```
+
 ## Links
 
-- [Getting Started](docs/GETTING_STARTED.md)
-- [Roadmap](docs/ROADMAP.md)
 - [Discord API Docs](https://docs.discord.com/developers)
 - [GitHub](https://github.com/ry8h/discord.rt)
 - [Releases](https://github.com/ry8h/discord.rt/releases)

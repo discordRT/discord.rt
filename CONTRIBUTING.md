@@ -10,7 +10,7 @@ Thanks for helping. Bug reports, documentation, and code are all welcome.
 
 ## Setup
 
-You need x86_64 Linux, Bazel 9.3.1, libcurl >= 7.85, and a local Rattle checkout. See [Getting Started](docs/GETTING_STARTED.md).
+You need x86_64 Linux, Bazel 9.3.1, libcurl >= 7.85, and a local Rattle checkout available at `../rattle/rattle` (see `MODULE.bazel`).
 
 ```sh
 bazel build //...
