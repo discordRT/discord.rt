@@ -735,6 +735,24 @@ fn require_snowflake_array(value: &JsonValue, name: &str) -> Result<Vec<Snowflak
     Ok(out)
 }
 
+fn require_object_array<T, F>(value: &JsonValue, name: &str, f: F) -> Result<Vec<T>, ModelError>
+where
+    F: Fn(&JsonValue) -> Result<T, ModelError>,
+{
+    let items = match value.get(name) {
+        Some(JsonValue::Array(items)) => items.as_slice(),
+        Some(_) => return Err(ModelError::WrongType(String::from(name))),
+        None => return Err(ModelError::MissingField(String::from(name))),
+    };
+    let mut out: Vec<T> = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        out.push(f(&items[index])?);
+        index += 1;
+    }
+    Ok(out)
+}
+
 fn optional_bool(value: &JsonValue, name: &str) -> Result<Option<bool>, ModelError> {
     match value.get(name) {
         None | Some(JsonValue::Null) => Ok(None),
@@ -1217,6 +1235,73 @@ impl Subscription {
     pub fn current_period_end(&self) -> &str { self.current_period_end.as_str() }
     pub fn status(&self) -> u8 { self.status }
 }
+
+/// A Discord Auto Moderation action (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct AutoModerationAction {
+    type_: u8,
+    metadata_json: Option<String>,
+}
+
+impl AutoModerationAction {
+    pub fn from_json(value: &JsonValue) -> Result<AutoModerationAction, ModelError> {
+        let type_ = require_u8(value, "type")?;
+        let metadata_json = match value.get("metadata") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => { let mut s = String::new(); v.to_json(&mut s); Some(s) }
+        };
+        Ok(AutoModerationAction { type_, metadata_json })
+    }
+    pub fn action_type(&self) -> u8 { self.type_ }
+    pub fn metadata_json(&self) -> Option<&str> { option_str(&self.metadata_json) }
+}
+
+/// A Discord Auto Moderation rule (official auto moderation rule object, core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct AutoModerationRule {
+    id: Snowflake,
+    guild_id: Snowflake,
+    name: String,
+    creator_id: Snowflake,
+    event_type: u8,
+    trigger_type: u8,
+    trigger_metadata_json: String,
+    actions: Vec<AutoModerationAction>,
+    enabled: bool,
+    exempt_roles: Vec<Snowflake>,
+    exempt_channels: Vec<Snowflake>,
+}
+
+impl AutoModerationRule {
+    pub fn from_json(value: &JsonValue) -> Result<AutoModerationRule, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let guild_id = require_snowflake(value, "guild_id")?;
+        let name = require_string(value, "name")?;
+        let creator_id = require_snowflake(value, "creator_id")?;
+        let event_type = require_u8(value, "event_type")?;
+        let trigger_type = require_u8(value, "trigger_type")?;
+        let trigger_metadata_json = match value.get("trigger_metadata") {
+            Some(v) => { let mut s = String::new(); v.to_json(&mut s); s }
+            None => String::from("{}"),
+        };
+        let actions = require_object_array(value, "actions", |v| AutoModerationAction::from_json(v))?;
+        let enabled = require_bool(value, "enabled")?;
+        let exempt_roles = require_snowflake_array(value, "exempt_roles")?;
+        let exempt_channels = require_snowflake_array(value, "exempt_channels")?;
+        Ok(AutoModerationRule { id, guild_id, name, creator_id, event_type, trigger_type, trigger_metadata_json, actions, enabled, exempt_roles, exempt_channels })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn guild_id(&self) -> Snowflake { self.guild_id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn creator_id(&self) -> Snowflake { self.creator_id }
+    pub fn event_type(&self) -> u8 { self.event_type }
+    pub fn trigger_type(&self) -> u8 { self.trigger_type }
+    pub fn trigger_metadata_json(&self) -> &str { self.trigger_metadata_json.as_str() }
+    pub fn actions(&self) -> &[AutoModerationAction] { self.actions.as_slice() }
+    pub fn enabled(&self) -> bool { self.enabled }
+    pub fn exempt_roles(&self) -> &[Snowflake] { self.exempt_roles.as_slice() }
+    pub fn exempt_channels(&self) -> &[Snowflake] { self.exempt_channels.as_slice() }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
@@ -1459,5 +1544,16 @@ mod tests {
         let sub = super::Subscription::from_json(&sub).unwrap();
         assert_eq!(sub.status(), 0);
         assert_eq!(sub.sku_ids().len(), 1);
+    }
+
+    #[test]
+    fn decodes_auto_moderation_rule() {
+        let rule = parse(r#"{"id":"1","guild_id":"2","name":"no-bad-words","creator_id":"3","event_type":1,"trigger_type":1,"trigger_metadata":{"keyword_filter":["bad"]},"actions":[{"type":1,"metadata":{}}],"enabled":true,"exempt_roles":[],"exempt_channels":["9"]}"#).unwrap();
+        let rule = super::AutoModerationRule::from_json(&rule).unwrap();
+        assert_eq!(rule.name(), "no-bad-words");
+        assert_eq!(rule.trigger_type(), 1);
+        assert!(rule.enabled());
+        assert_eq!(rule.actions().len(), 1);
+        assert_eq!(rule.exempt_channels().len(), 1);
     }
 }

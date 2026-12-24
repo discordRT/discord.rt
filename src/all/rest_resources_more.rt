@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Channel, Emoji, Entitlement, Guild, GuildMember, Message, ModelError, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook,
+        AutoModerationRule, Channel, Emoji, Entitlement, Guild, GuildMember, Message, ModelError, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };

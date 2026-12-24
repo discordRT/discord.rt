@@ -58,7 +58,7 @@ pub use entity_select::{
     MAX_ENTITY_SELECT_PLACEHOLDER_LENGTH, MAX_ENTITY_SELECT_VALUES,
 };
 pub use model::{
-    ApplicationCommand, Attachment, AuditLogEntry, Channel, DiscordApiError, Emoji, Entitlement, Guild,
+    ApplicationCommand, Attachment, AutoModerationAction, AutoModerationRule, AuditLogEntry, Channel, DiscordApiError, Emoji, Entitlement, Guild,
     GuildBan, GuildMember, GuildScheduledEvent, Interaction, Invite, Message, ModelError, Role, Sku, SoundboardSound, StageInstance, Sticker, Subscription, ThreadMember,
     User, VoiceRegion, VoiceState, Webhook,
 };
