@@ -234,6 +234,18 @@ impl DiscordRest {
         self.request_json("POST", Routes::guild_mfa(guild_id).as_str(), Some(body))
     }
 
+
+    /// GET /guilds/{guild.id}/roles/{role.id} — gets a guild role.
+    pub fn get_guild_role(&self, guild_id: Snowflake, role_id: Snowflake) -> Result<Role, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_role(guild_id, role_id).as_str(), None)?;
+        match Role::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
+
+    /// PATCH /guilds/{guild.id}/roles — modifies guild role positions.
+    pub fn modify_guild_role_positions(&self, guild_id: Snowflake, body: &str) -> Result<Vec<Role>, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::guild_roles(guild_id).as_str(), Some(body))?;
+        decode_array(&value, "roles", |v| Role::from_json(v))
+    }
     /// GET /guilds/{guild.id}/roles/member-counts — gets role member counts.
     pub fn get_guild_role_member_counts(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
         self.request_json("GET", Routes::guild_role_member_counts(guild_id).as_str(), None)
