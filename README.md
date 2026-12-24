@@ -44,6 +44,7 @@ bazel test //:discord_test
 
 ## Links
 
+- [Discord Server](https://discord.gg/dnyfmZaqFa)
 - [Discord API Docs](https://docs.discord.com/developers)
 - [GitHub](https://github.com/discordRT/discord.rt)
 - [Releases](https://github.com/discordRT/discord.rt/releases)
