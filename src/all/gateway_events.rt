@@ -264,3 +264,61 @@ pub fn thread_event(dispatch: &GatewayDispatch) -> Result<Channel, ModelError> {
     let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
     Channel::from_json(&value)
 }
+
+
+/// MESSAGE_REACTION_ADD/REMOVE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct MessageReactionEvent {
+    user_id: String,
+    channel_id: String,
+    message_id: String,
+    guild_id: Option<String>,
+    emoji_name: Option<String>,
+    emoji_id: Option<String>,
+}
+
+impl MessageReactionEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<MessageReactionEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let user_id = match value.get("user_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("user_id"))) };
+        let channel_id = match value.get("channel_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("channel_id"))) };
+        let message_id = match value.get("message_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("message_id"))) };
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        let (emoji_name, emoji_id) = match value.get("emoji") {
+            Some(JsonValue::Object(_)) => {
+                let name = match value.get("emoji").and_then(|e| e.get("name")) { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+                let id = match value.get("emoji").and_then(|e| e.get("id")) { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+                (name, id)
+            }
+            _ => (None, None),
+        };
+        Ok(MessageReactionEvent { user_id, channel_id, message_id, guild_id, emoji_name, emoji_id })
+    }
+    pub fn user_id(&self) -> &str { self.user_id.as_str() }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+    pub fn message_id(&self) -> &str { self.message_id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(s) => Some(s.as_str()), None => None } }
+    pub fn emoji_name(&self) -> Option<&str> { match &self.emoji_name { Some(s) => Some(s.as_str()), None => None } }
+    pub fn emoji_id(&self) -> Option<&str> { match &self.emoji_id { Some(s) => Some(s.as_str()), None => None } }
+}
+
+/// CHANNEL_PINS_UPDATE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct ChannelPinsUpdateEvent {
+    guild_id: Option<String>,
+    channel_id: String,
+    last_pin_timestamp: Option<String>,
+}
+
+impl ChannelPinsUpdateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<ChannelPinsUpdateEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let channel_id = match value.get("channel_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("channel_id"))) };
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        let last_pin_timestamp = match value.get("last_pin_timestamp") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        Ok(ChannelPinsUpdateEvent { guild_id, channel_id, last_pin_timestamp })
+    }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(s) => Some(s.as_str()), None => None } }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+    pub fn last_pin_timestamp(&self) -> Option<&str> { match &self.last_pin_timestamp { Some(s) => Some(s.as_str()), None => None } }
+}
