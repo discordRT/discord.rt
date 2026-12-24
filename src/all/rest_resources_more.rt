@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Application, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Emoji, Entitlement, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, ModelError, PruneCount, Role, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook, WelcomeScreen,
+        Application, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Emoji, Entitlement, FollowedChannel, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, ModelError, PruneCount, Role, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -139,8 +139,9 @@ impl DiscordRest {
     }
 
     /// POST /channels/{channel.id}/followers — follows an announcement channel.
-    pub fn follow_announcement_channel(&self, channel_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("POST", Routes::channel_followers(channel_id).as_str(), Some(body))
+    pub fn follow_announcement_channel(&self, channel_id: Snowflake, body: &str) -> Result<FollowedChannel, ApiFailure> {
+        let value = self.request_json("POST", Routes::channel_followers(channel_id).as_str(), Some(body))?;
+        match FollowedChannel::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// PUT /channels/{channel.id}/recipients/{user.id} — adds a group DM recipient.

@@ -1769,6 +1769,23 @@ impl PruneCount {
     }
     pub fn pruned(&self) -> Option<u32> { self.pruned }
 }
+
+/// Followed Channel (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct FollowedChannel {
+    channel_id: Snowflake,
+    webhook_id: Snowflake,
+}
+
+impl FollowedChannel {
+    pub fn from_json(value: &JsonValue) -> Result<FollowedChannel, ModelError> {
+        let channel_id = require_snowflake(value, "channel_id")?;
+        let webhook_id = require_snowflake(value, "webhook_id")?;
+        Ok(FollowedChannel { channel_id, webhook_id })
+    }
+    pub fn channel_id(&self) -> Snowflake { self.channel_id }
+    pub fn webhook_id(&self) -> Snowflake { self.webhook_id }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
