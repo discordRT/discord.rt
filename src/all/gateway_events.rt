@@ -119,3 +119,46 @@ impl VoiceServerUpdate {
     pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
     pub fn endpoint(&self) -> Option<&str> { match &self.endpoint { Some(s) => Some(s.as_str()), None => None } }
 }
+
+
+/// INVITE_CREATE gateway event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct InviteCreateEvent {
+    channel_id: String,
+    code: String,
+    guild_id: Option<String>,
+}
+
+impl InviteCreateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<InviteCreateEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let channel_id = match value.get("channel_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("channel_id"))) };
+        let code = match value.get("code") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("code"))) };
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        Ok(InviteCreateEvent { channel_id, code, guild_id })
+    }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+    pub fn code(&self) -> &str { self.code.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(s) => Some(s.as_str()), None => None } }
+}
+
+/// INVITE_DELETE gateway event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct InviteDeleteEvent {
+    channel_id: String,
+    guild_id: Option<String>,
+    code: String,
+}
+
+impl InviteDeleteEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<InviteDeleteEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let channel_id = match value.get("channel_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("channel_id"))) };
+        let code = match value.get("code") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("code"))) };
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        Ok(InviteDeleteEvent { channel_id, guild_id, code })
+    }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(s) => Some(s.as_str()), None => None } }
+    pub fn code(&self) -> &str { self.code.as_str() }
+}
