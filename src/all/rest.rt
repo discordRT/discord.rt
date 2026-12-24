@@ -299,7 +299,7 @@ impl RestClient {
         })
     }
 
-    fn for_test(
+    pub(crate) fn for_test(
         base_url: &str,
         token: &str,
         timeout_ms: u32,
