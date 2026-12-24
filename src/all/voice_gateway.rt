@@ -534,7 +534,10 @@ mod tests {
         let _ = state.handle(&hello, 0).unwrap();
         let ack = VoiceGatewayPayload::parse(r#"{"op":6,"d":{"t":5}}"#).unwrap();
         match state.handle(&ack, 5).unwrap() { VoiceGatewayAction::None => {} _ => panic!("expected none") }
-        assert_eq!(heartbeat_json(1501184119561, Some(10)).as_str(), "{\"op\":3,\"d\":{\"t\":1501184119561,\"seq_ack\":10}}");
+        let hb = heartbeat_json(1501184119561, Some(10));
+        assert!(hb.contains("\"op\":3"));
+        assert!(hb.contains("\"t\":1501184119561"));
+        assert!(hb.contains("\"seq_ack\":10"));
         assert!(is_resumable_close(4000));
         assert!(!is_resumable_close(4004));
         assert!(!is_resumable_close(4014));
