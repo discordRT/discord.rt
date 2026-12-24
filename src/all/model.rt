@@ -1337,6 +1337,55 @@ impl Application {
     pub fn verify_key(&self) -> Option<&str> { option_str(&self.verify_key) }
     pub fn flags(&self) -> Option<u32> { self.flags }
 }
+
+/// A Poll answer (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct PollAnswer {
+    answer_id: u32,
+    poll_media_text: Option<String>,
+}
+
+impl PollAnswer {
+    pub fn from_json(value: &JsonValue) -> Result<PollAnswer, ModelError> {
+        let answer_id = require_u32(value, "answer_id")?;
+        let poll_media_text = match value.get("poll_media").and_then(|m| m.get("text")) {
+            Some(JsonValue::String(s)) => Some(String::from(s.as_str())),
+            _ => None,
+        };
+        Ok(PollAnswer { answer_id, poll_media_text })
+    }
+    pub fn answer_id(&self) -> u32 { self.answer_id }
+    pub fn poll_media_text(&self) -> Option<&str> { option_str(&self.poll_media_text) }
+}
+
+/// A Discord Poll object (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct Poll {
+    question_text: Option<String>,
+    answers: Vec<PollAnswer>,
+    expiry: Option<String>,
+    allow_multiselect: bool,
+    layout_type: u8,
+}
+
+impl Poll {
+    pub fn from_json(value: &JsonValue) -> Result<Poll, ModelError> {
+        let question_text = match value.get("question").and_then(|q| q.get("text")) {
+            Some(JsonValue::String(s)) => Some(String::from(s.as_str())),
+            _ => None,
+        };
+        let answers = require_object_array(value, "answers", |v| PollAnswer::from_json(v))?;
+        let expiry = optional_string(value, "expiry")?;
+        let allow_multiselect = require_bool(value, "allow_multiselect")?;
+        let layout_type = require_u8(value, "layout_type")?;
+        Ok(Poll { question_text, answers, expiry, allow_multiselect, layout_type })
+    }
+    pub fn question_text(&self) -> Option<&str> { option_str(&self.question_text) }
+    pub fn answers(&self) -> &[PollAnswer] { self.answers.as_slice() }
+    pub fn expiry(&self) -> Option<&str> { option_str(&self.expiry) }
+    pub fn allow_multiselect(&self) -> bool { self.allow_multiselect }
+    pub fn layout_type(&self) -> u8 { self.layout_type }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
@@ -1599,5 +1648,14 @@ mod tests {
         assert_eq!(app.name(), "My App");
         assert_eq!(app.bot_public(), Some(true));
         assert_eq!(app.flags(), Some(64));
+    }
+
+    #[test]
+    fn decodes_poll() {
+        let poll = parse(r#"{"question":{"text":"Best?"},"answers":[{"answer_id":1,"poll_media":{"text":"A"}},{"answer_id":2,"poll_media":{"text":"B"}}],"expiry":null,"allow_multiselect":false,"layout_type":1}"#).unwrap();
+        let poll = super::Poll::from_json(&poll).unwrap();
+        assert_eq!(poll.question_text(), Some("Best?"));
+        assert_eq!(poll.answers().len(), 2);
+        assert_eq!(poll.allow_multiselect(), false);
     }
 }
