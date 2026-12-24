@@ -50,7 +50,7 @@ impl DiscordRest {
     }
 
     #[cfg(test)]
-    fn for_test(base_url: &str) -> Result<DiscordRest, RestError> {
+    pub fn for_test(base_url: &str) -> Result<DiscordRest, RestError> {
         match RestClient::for_test(base_url, "test-token", 5_000, 1024 * 1024) {
             Ok(client) => Ok(DiscordRest { client }),
             Err(error) => Err(error),
