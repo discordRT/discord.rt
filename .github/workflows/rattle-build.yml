@@ -29,6 +29,13 @@ jobs:
           path: rattle
           fetch-depth: 1
 
+      - name: Download prebuilt Rattle compiler
+        run: |
+          mkdir -p rattle/build
+          curl -fsSL -o rattle/build/rattle https://github.com/ry8h/discord.rt/releases/download/rattle-compiler-0.1.0/rattle
+          chmod +x rattle/build/rattle
+          echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/build/rattle" | sha256sum -c -
+
       - name: Checkout discord.rt
         uses: actions/checkout@v4
         with:
