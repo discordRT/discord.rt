@@ -1686,6 +1686,35 @@ impl ApplicationRoleConnection {
     pub fn platform_username(&self) -> Option<&str> { option_str(&self.platform_username) }
     pub fn metadata_json(&self) -> &str { self.metadata_json.as_str() }
 }
+
+/// Guild Preview (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildPreview {
+    id: Snowflake,
+    name: String,
+    icon: Option<String>,
+    description: Option<String>,
+    approximate_member_count: Option<u32>,
+    approximate_presence_count: Option<u32>,
+}
+
+impl GuildPreview {
+    pub fn from_json(value: &JsonValue) -> Result<GuildPreview, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let name = require_string(value, "name")?;
+        let icon = optional_string(value, "icon")?;
+        let description = optional_string(value, "description")?;
+        let approximate_member_count = optional_u32(value, "approximate_member_count")?;
+        let approximate_presence_count = optional_u32(value, "approximate_presence_count")?;
+        Ok(GuildPreview { id, name, icon, description, approximate_member_count, approximate_presence_count })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn icon(&self) -> Option<&str> { option_str(&self.icon) }
+    pub fn description(&self) -> Option<&str> { option_str(&self.description) }
+    pub fn approximate_member_count(&self) -> Option<u32> { self.approximate_member_count }
+    pub fn approximate_presence_count(&self) -> Option<u32> { self.approximate_presence_count }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};

@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Application, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Emoji, Entitlement, Guild, GuildMember, GuildOnboarding, GuildTemplate, GuildWidgetSettings, Integration, Message, ModelError, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook, WelcomeScreen,
+        Application, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Emoji, Entitlement, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildTemplate, GuildWidgetSettings, Integration, Message, ModelError, Sku, SoundboardSound, Subscription, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -213,8 +213,9 @@ impl DiscordRest {
     }
 
     /// GET /guilds/{guild.id}/preview — gets a guild preview.
-    pub fn get_guild_preview(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_preview(guild_id).as_str(), None)
+    pub fn get_guild_preview(&self, guild_id: Snowflake) -> Result<GuildPreview, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_preview(guild_id).as_str(), None)?;
+        match GuildPreview::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /guilds/{guild.id}/members/search — searches guild members.
