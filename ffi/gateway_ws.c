@@ -3,6 +3,8 @@
 //! TLS verification is always active for wss://; insecure ws:// is only allowed
 //! for explicit loopback test URLs when allow_loopback_ws != 0.
 
+#define _POSIX_C_SOURCE 200809L
+
 #include <curl/curl.h>
 #include <poll.h>
 #include <stdint.h>
