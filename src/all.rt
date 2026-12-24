@@ -33,6 +33,7 @@ pub mod snowflake;
 pub mod string_select;
 pub mod text_input;
 pub mod text_input_style;
+pub mod voice_connection;
 pub mod voice_gateway;
 pub mod voice_rtp;
 pub mod voice_udp;

@@ -1,0 +1,77 @@
+//! Voice connection helpers (pure state glue, no background threads).
+//! Ties VoiceReady -> IP discovery -> Select Protocol -> Session Description.
+
+use crate::{
+    voice_gateway::{select_protocol_json, speaking_json, VoiceGatewayError, VoiceReady, VoiceSessionDescription},
+    voice_udp::{ip_discovery_request, parse_ip_discovery_response, IpDiscoveryResult, VoiceUdpError, VoiceUdpSocket},
+};
+use std::string::String;
+
+/// Official voice encryption mode preference order.
+pub const PREFERRED_VOICE_MODES: &[&str] = &[
+    "aead_aes256_gcm_rtpsize",
+    "aead_xchacha20_poly1305_rtpsize",
+];
+
+/// Selects a supported encryption mode from the Ready modes JSON text.
+pub fn select_mode(ready: &VoiceReady) -> Option<String> {
+    let modes = ready.modes_json();
+    let mut i = 0;
+    while i < PREFERRED_VOICE_MODES.len() {
+        let mode = PREFERRED_VOICE_MODES[i];
+        if modes.contains(mode) {
+            return Some(String::from(mode));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Builds the Select Protocol payload for a discovered external address.
+pub fn select_protocol_for(ready: &VoiceReady, discovered: &IpDiscoveryResult) -> Result<String, VoiceGatewayError> {
+    let mode = match select_mode(ready) {
+        Some(mode) => mode,
+        None => return Err(VoiceGatewayError::InvalidPayload),
+    };
+    select_protocol_json(discovered.address(), discovered.port(), mode.as_str())
+}
+
+/// Performs IP discovery over an already-open UDP socket.
+pub fn discover_ip(socket: &mut VoiceUdpSocket, ssrc: u32, timeout_ms: u32) -> Result<IpDiscoveryResult, VoiceUdpError> {
+    let request = ip_discovery_request(ssrc);
+    socket.send(request.as_slice())?;
+    let response = socket.recv(timeout_ms)?;
+    parse_ip_discovery_response(response.as_slice())
+}
+
+/// Builds a Speaking payload.
+pub fn speaking(speaking_flags: u32, delay: u32, ssrc: u32) -> Result<String, VoiceGatewayError> {
+    speaking_json(speaking_flags, delay, ssrc)
+}
+
+/// Parsed session description convenience.
+pub fn session_description_mode(desc: &VoiceSessionDescription) -> &str {
+    desc.mode()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::select_mode;
+    use crate::voice_gateway::{VoiceGatewayPayload, VoiceGatewayState, VoiceGatewayAction};
+
+    #[test]
+    fn selects_preferred_mode() {
+        let mut state = VoiceGatewayState::new("1","2","s","t");
+        let hello = VoiceGatewayPayload::parse(r#"{"op":8,"d":{"heartbeat_interval":1000}}"#).unwrap();
+        let _ = state.handle(&hello, 0).unwrap();
+        let ready = VoiceGatewayPayload::parse(r#"{"op":2,"d":{"ssrc":1,"ip":"127.0.0.1","port":1234,"modes":["aead_xchacha20_poly1305_rtpsize","aead_aes256_gcm_rtpsize"]}}"#).unwrap();
+        match state.handle(&ready, 1).unwrap() {
+            VoiceGatewayAction::Ready(r) => {
+                let mode = select_mode(&r).unwrap();
+                assert_eq!(mode.as_str(), "aead_aes256_gcm_rtpsize");
+            }
+            _ => panic!("expected ready"),
+        }
+    }
+}
