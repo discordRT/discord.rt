@@ -482,9 +482,9 @@ mod tests {
         let hello = VoiceGatewayPayload::parse(r#"{"op":8,"d":{"heartbeat_interval":41250,"v":8}}"#).unwrap();
         match state.handle(&hello, 1000).unwrap() {
             VoiceGatewayAction::Send(payload) => {
-                assert!(payload.contains(""op":0"));
-                assert!(payload.contains(""server_id":"41771983423143937""));
-                assert!(payload.contains(""max_dave_protocol_version":1"));
+                assert!(payload.contains("\"op\":0"));
+                assert!(payload.contains("\"server_id\":\"41771983423143937\""));
+                assert!(payload.contains("\"max_dave_protocol_version\":1"));
             }
             _ => panic!("expected identify"),
         }
@@ -534,7 +534,7 @@ mod tests {
         let _ = state.handle(&hello, 0).unwrap();
         let ack = VoiceGatewayPayload::parse(r#"{"op":6,"d":{"t":5}}"#).unwrap();
         match state.handle(&ack, 5).unwrap() { VoiceGatewayAction::None => {} _ => panic!("expected none") }
-        assert_eq!(heartbeat_json(1501184119561, Some(10)), "{"op":3,"d":{"t":1501184119561,"seq_ack":10}}");
+        assert_eq!(heartbeat_json(1501184119561, Some(10)).as_str(), "{\"op\":3,\"d\":{\"t\":1501184119561,\"seq_ack\":10}}");
         assert!(is_resumable_close(4000));
         assert!(!is_resumable_close(4004));
         assert!(!is_resumable_close(4014));
@@ -544,14 +544,14 @@ mod tests {
     #[test]
     fn builds_official_payloads() {
         let identify = identify_json("41771983423143937", "104694319306248192", "my_session_id", "my_token").unwrap();
-        assert!(identify.contains(""op":0"));
-        assert!(identify.contains(""max_dave_protocol_version":1"));
+        assert!(identify.contains("\"op\":0"));
+        assert!(identify.contains("\"max_dave_protocol_version\":1"));
         let resume = resume_json("1", "sess", "tok", Some(10)).unwrap();
-        assert!(resume.contains(""op":7"));
-        assert!(resume.contains(""seq_ack":10"));
+        assert!(resume.contains("\"op\":7"));
+        assert!(resume.contains("\"seq_ack\":10"));
         let select = select_protocol_json("127.0.0.1", 1337, "aead_aes256_gcm_rtpsize").unwrap();
-        assert!(select.contains(""protocol":"udp""));
+        assert!(select.contains("\"protocol\":\"udp\""));
         let speaking = speaking_json(5, 0, 1).unwrap();
-        assert!(speaking.contains(""speaking":5"));
+        assert!(speaking.contains("\"speaking\":5"));
     }
 }
