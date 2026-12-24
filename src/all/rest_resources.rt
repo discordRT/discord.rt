@@ -606,6 +606,12 @@ impl DiscordRest {
         Ok(out)
     }
 
+    /// GET /stage-instances/{channel.id} — gets a stage instance.
+    pub fn get_stage_instance(&self, channel_id: Snowflake) -> Result<StageInstance, ApiFailure> {
+        let value = self.request_json("GET", Routes::stage_instance(channel_id).as_str(), None)?;
+        match StageInstance::from_json(&value) { Ok(item) => Ok(item), Err(error) => Err(ApiFailure::InvalidModel(error)) }
+    }
+
     /// POST /stage-instances — creates a stage instance.
     pub fn create_stage_instance(&self, body: &str) -> Result<StageInstance, ApiFailure> {
         let value = self.request_json("POST", Routes::stage_instances().as_str(), Some(body))?;
