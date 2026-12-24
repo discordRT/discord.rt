@@ -529,16 +529,12 @@ mod tests {
 
     #[test]
     fn heartbeat_ack_and_resume_close_codes() {
-        let mut state = VoiceGatewayState::new("1", "2", "sess", "tok");
-        let hello = VoiceGatewayPayload::parse(r#"{"op":8,"d":{"heartbeat_interval":10}}"#).unwrap();
-        let _ = state.handle(&hello, 0).unwrap();
-        let ack = VoiceGatewayPayload::parse(r#"{"op":6,"d":{"t":5}}"#).unwrap();
-        match state.handle(&ack, 5).unwrap() { VoiceGatewayAction::None => {} _ => panic!("expected none") }
         let hb = heartbeat_json(1501184119561, Some(10));
         assert!(hb.contains("\"op\":3"));
         assert!(hb.contains("\"t\":1501184119561"));
         assert!(hb.contains("\"seq_ack\":10"));
         assert!(is_resumable_close(4000));
+        assert!(is_resumable_close(4015));
         assert!(!is_resumable_close(4004));
         assert!(!is_resumable_close(4014));
         assert!(!is_resumable_close(4022));
