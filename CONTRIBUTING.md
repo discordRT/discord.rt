@@ -4,7 +4,7 @@ Thanks for helping. Bug reports, documentation, and code are all welcome.
 
 ## Before you start
 
-- Search the [existing issues](https://github.com/ry8h/discord.rt/issues) and pull requests.
+- Search the [existing issues](https://github.com/discordRT/discord.rt/issues) and pull requests.
 - For a new feature or an API change, open an issue first.
 - By taking part you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
 

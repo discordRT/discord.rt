@@ -7,12 +7,12 @@
   <br />
   <br />
   <p>
-    <a href="https://github.com/ry8h/discord.rt/actions/workflows/rattle-build.yml"><img src="https://img.shields.io/github/actions/workflow/status/ry8h/discord.rt/rattle-build.yml?branch=main&label=build" alt="Build status"></a>
-    <a href="https://github.com/ry8h/discord.rt/releases"><img src="https://img.shields.io/github/v/release/ry8h/discord.rt?include_prereleases&sort=semver&label=release" alt="Latest release"></a>
-    <a href="https://github.com/ry8h/discord.rt/releases"><img src="https://img.shields.io/github/downloads/ry8h/discord.rt/total?label=downloads" alt="Downloads"></a>
-    <a href="https://github.com/ry8h/discord.rt/commits/main"><img src="https://img.shields.io/github/last-commit/ry8h/discord.rt" alt="Last commit"></a>
-    <a href="https://github.com/ry8h/discord.rt/graphs/contributors"><img src="https://img.shields.io/github/contributors/ry8h/discord.rt" alt="Contributors"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/ry8h/discord.rt" alt="License"></a>
+    <a href="https://github.com/discordRT/discord.rt/actions/workflows/rattle-build.yml"><img src="https://img.shields.io/github/actions/workflow/status/discordRT/discord.rt/rattle-build.yml?branch=main&label=build" alt="Build status"></a>
+    <a href="https://github.com/discordRT/discord.rt/releases"><img src="https://img.shields.io/github/v/release/discordRT/discord.rt?include_prereleases&sort=semver&label=release" alt="Latest release"></a>
+    <a href="https://github.com/discordRT/discord.rt/releases"><img src="https://img.shields.io/github/downloads/discordRT/discord.rt/total?label=downloads" alt="Downloads"></a>
+    <a href="https://github.com/discordRT/discord.rt/commits/main"><img src="https://img.shields.io/github/last-commit/discordRT/discord.rt" alt="Last commit"></a>
+    <a href="https://github.com/discordRT/discord.rt/graphs/contributors"><img src="https://img.shields.io/github/contributors/discordRT/discord.rt" alt="Contributors"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/discordRT/discord.rt" alt="License"></a>
     <a href="https://github.com/sponsors/ry8h"><img src="https://img.shields.io/badge/sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white" alt="GitHub Sponsors"></a>
   </p>
 </div>
@@ -35,7 +35,7 @@ Pre-1.0 and under active development; the public API may change.
 Requirements: x86_64 Linux, Bazel 9.3.1, libcurl >= 7.85, and a local Rattle checkout at `../rattle/rattle` (see `MODULE.bazel`).
 
 ```sh
-git clone https://github.com/ry8h/discord.rt
+git clone https://github.com/discordRT/discord.rt
 cd discord.rt
 git clone https://github.com/anthropics/rattle ../rattle
 bazel build //...
@@ -45,15 +45,15 @@ bazel test //:discord_test
 ## Links
 
 - [Discord API Docs](https://docs.discord.com/developers)
-- [GitHub](https://github.com/ry8h/discord.rt)
-- [Releases](https://github.com/ry8h/discord.rt/releases)
+- [GitHub](https://github.com/discordRT/discord.rt)
+- [Releases](https://github.com/discordRT/discord.rt/releases)
 
 ## Contributing
 
 Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request.
-For larger changes or API changes, please [open an issue](https://github.com/ry8h/discord.rt/issues) first.
+For larger changes or API changes, please [open an issue](https://github.com/discordRT/discord.rt/issues) first.
 
 ## Help
 
-Use [GitHub Issues](https://github.com/ry8h/discord.rt/issues) for bugs and feature requests. For security reports, see [SECURITY.md](SECURITY.md).
+Use [GitHub Issues](https://github.com/discordRT/discord.rt/issues) for bugs and feature requests. For security reports, see [SECURITY.md](SECURITY.md).
 Never include a real bot token in issues, logs, or pull requests.
