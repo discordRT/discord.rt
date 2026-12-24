@@ -137,6 +137,20 @@ pub enum GatewayAction {
 }
 
 
+
+// Common Gateway dispatch event names (official).
+pub const EVENT_READY: &str = "READY";
+pub const EVENT_RESUMED: &str = "RESUMED";
+pub const EVENT_MESSAGE_CREATE: &str = "MESSAGE_CREATE";
+pub const EVENT_MESSAGE_UPDATE: &str = "MESSAGE_UPDATE";
+pub const EVENT_MESSAGE_DELETE: &str = "MESSAGE_DELETE";
+pub const EVENT_INTERACTION_CREATE: &str = "INTERACTION_CREATE";
+pub const EVENT_GUILD_CREATE: &str = "GUILD_CREATE";
+pub const EVENT_GUILD_UPDATE: &str = "GUILD_UPDATE";
+pub const EVENT_GUILD_DELETE: &str = "GUILD_DELETE";
+pub const EVENT_CHANNEL_CREATE: &str = "CHANNEL_CREATE";
+pub const EVENT_CHANNEL_UPDATE: &str = "CHANNEL_UPDATE";
+pub const EVENT_CHANNEL_DELETE: &str = "CHANNEL_DELETE";
 /// Parsed READY dispatch data (official Gateway READY event fields used by session setup).
 #[derive(Drop, PartialEq, Eq)]
 pub struct ReadyEvent {

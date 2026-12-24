@@ -72,7 +72,7 @@ pub use modal::{
     Modal, ModalBuildError, ModalBuilder, MAX_MODAL_CUSTOM_ID_LENGTH,
     MAX_MODAL_TEXT_INPUTS, MAX_MODAL_TITLE_LENGTH,
 };
-pub use gateway::{GatewayAction, GatewayDispatch, GatewayError, GatewayPayload, GatewayState, ReadyEvent, is_resumable_close, MAX_GATEWAY_PAYLOAD_BYTES};
+pub use gateway::{GatewayAction, GatewayDispatch, GatewayError, GatewayPayload, GatewayState, ReadyEvent, is_resumable_close, EVENT_CHANNEL_CREATE, EVENT_CHANNEL_DELETE, EVENT_CHANNEL_UPDATE, EVENT_GUILD_CREATE, EVENT_GUILD_DELETE, EVENT_GUILD_UPDATE, EVENT_INTERACTION_CREATE, EVENT_MESSAGE_CREATE, EVENT_MESSAGE_DELETE, EVENT_MESSAGE_UPDATE, EVENT_READY, EVENT_RESUMED, MAX_GATEWAY_PAYLOAD_BYTES};
 pub use gateway_session::{close_code_action, connect_url, drive_payload, GatewaySession, SessionError, SessionOutcome, DEFAULT_GATEWAY_TIMEOUT_MS, GATEWAY_URL};
 pub use gateway_ws::{GatewaySocket, GatewaySocketError, MAX_GATEWAY_MESSAGE_BYTES};
 pub use voice_gateway::{
