@@ -526,7 +526,7 @@ impl DiscordRest {
     /// POST /guilds/{guild.id}/bulk-ban — bulk bans users.
     pub fn bulk_ban_users(&self, guild_id: Snowflake, body: &str) -> Result<BulkBanResponse, ApiFailure> {
         let value = self.request_json("POST", Routes::guild_bulk_ban(guild_id).as_str(), Some(body))?;
-        BulkBanResponse::from_json(&value).map_err(|e| ApiFailure::Decode(format!("{:?}", e)))
+        BulkBanResponse::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
     /// GET /guilds/{guild.id}/threads/active — lists active threads.
