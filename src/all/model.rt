@@ -1851,6 +1851,37 @@ impl GuildMessageSearchResult {
     pub fn messages(&self) -> &[Vec<Message>] { self.messages.as_slice() }
 }
 
+/// Entry from GET /guilds/{guild.id}/roles/member-counts.
+#[derive(Drop, PartialEq, Eq)]
+pub struct RoleMemberCount {
+    role_id: Snowflake,
+    count: u32,
+}
+
+impl RoleMemberCount {
+    pub fn role_id(&self) -> Snowflake { self.role_id }
+    pub fn count(&self) -> u32 { self.count }
+}
+
+pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount>, ModelError> {
+    let members = match value.as_object() {
+        Some(m) => m,
+        None => return Err(ModelError::WrongType(String::from("role_member_counts"))),
+    };
+    let mut out: Vec<RoleMemberCount> = Vec::new();
+    let mut i: usize = 0;
+    while i < members.len() {
+        let role_id = parse_snowflake(members[i].0.as_str(), "role_id")?;
+        let count = match &members[i].1 {
+            JsonValue::Number(text) => parse_u32_text(text.as_str(), "count")?,
+            _ => return Err(ModelError::WrongType(String::from("count"))),
+        };
+        out.push(RoleMemberCount { role_id, count });
+        i += 1;
+    }
+    Ok(out)
+}
+
 /// Response from POST /guilds/{guild.id}/bulk-ban.
 #[derive(Drop)]
 pub struct BulkBanResponse {
@@ -2587,5 +2618,16 @@ mod tests {
         assert_eq!(r.messages().len(), 1);
         assert_eq!(r.messages()[0].len(), 1);
         assert_eq!(r.messages()[0][0].content(), "hola");
+    }
+
+    #[test]
+    fn parses_role_member_counts() {
+        let v = parse(r#"{"123":2,"456":10}"#).unwrap();
+        let r = super::parse_role_member_counts(&v).unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].role_id().get(), 123);
+        assert_eq!(r[0].count(), 2);
+        assert_eq!(r[1].role_id().get(), 456);
+        assert_eq!(r[1].count(), 10);
     }
 }

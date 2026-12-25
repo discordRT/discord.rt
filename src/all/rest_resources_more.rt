@@ -260,8 +260,9 @@ impl DiscordRest {
         decode_array(&value, "roles", |v| Role::from_json(v))
     }
     /// GET /guilds/{guild.id}/roles/member-counts — gets role member counts.
-    pub fn get_guild_role_member_counts(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_role_member_counts(guild_id).as_str(), None)
+    pub fn get_guild_role_member_counts(&self, guild_id: Snowflake) -> Result<Vec<RoleMemberCount>, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_role_member_counts(guild_id).as_str(), None)?;
+        crate::model::parse_role_member_counts(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
     /// GET /guilds/{guild.id}/integrations — lists guild integrations.

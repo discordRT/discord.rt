@@ -74,6 +74,22 @@ impl JsonValue {
         }
     }
 
+    /// Returns the array items if this is a JSON array.
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(value) => Some(value.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the object members if this is a JSON object.
+    pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
+        match self {
+            JsonValue::Object(value) => Some(value.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Returns the first member with a matching name, case-sensitively.
     pub fn get(&self, name: &str) -> Option<&JsonValue> {
         match self {
@@ -616,5 +632,16 @@ mod tests {
         let mut output = String::new();
         value.to_json(&mut output);
         assert_eq!(parse(output.as_str()).unwrap(), value);
+    }
+
+    #[test]
+    fn exposes_array_and_object_members() {
+        let value = parse("{\"a\":1,\"b\":[2,3]}").unwrap();
+        let obj = value.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj[0].0.as_str(), "a");
+        let arr = value.get("b").unwrap().as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0].as_number().unwrap(), "2");
     }
 }
