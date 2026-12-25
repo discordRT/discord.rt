@@ -1830,6 +1830,32 @@ impl GuildScheduledEventUser {
     pub fn user(&self) -> Option<&User> { self.user.as_ref() }
     pub fn member(&self) -> Option<&GuildMember> { self.member.as_ref() }
 }
+
+/// Partial guild object returned by GET /users/@me/guilds (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct CurrentUserGuild {
+    id: Snowflake,
+    name: String,
+    icon: Option<String>,
+    owner: Option<bool>,
+    permissions: Option<String>,
+}
+
+impl CurrentUserGuild {
+    pub fn from_json(value: &JsonValue) -> Result<CurrentUserGuild, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let name = require_string(value, "name")?;
+        let icon = optional_string(value, "icon")?;
+        let owner = optional_bool(value, "owner")?;
+        let permissions = optional_string(value, "permissions")?;
+        Ok(CurrentUserGuild { id, name, icon, owner, permissions })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn icon(&self) -> Option<&str> { option_str(&self.icon) }
+    pub fn owner(&self) -> Option<bool> { self.owner }
+    pub fn permissions(&self) -> Option<&str> { option_str(&self.permissions) }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};

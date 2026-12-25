@@ -61,7 +61,7 @@ pub use entity_select::{
     MAX_ENTITY_SELECT_PLACEHOLDER_LENGTH, MAX_ENTITY_SELECT_VALUES,
 };
 pub use model::{
-    Application, ApplicationCommand, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, Attachment, AuditLog, AuditLogEntry, AutoModerationAction, AutoModerationRule, Channel, DiscordApiError, Emoji, Entitlement, FollowedChannel, Guild,
+    Application, ApplicationCommand, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, Attachment, AuditLog, AuditLogEntry, AutoModerationAction, AutoModerationRule, Channel, CurrentUserGuild, DiscordApiError, Emoji, Entitlement, FollowedChannel, Guild,
     GuildBan, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEvent, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, IntegrationAccount, Interaction, Invite, Message, ModelError, Poll, PollAnswer, PruneCount, Role, Sku, SoundboardSound, StageInstance, Sticker, Subscription, ThreadList, ThreadMember,
     User, VoiceRegion, VoiceState, Webhook, OnboardingPrompt, OnboardingPromptOption, WelcomeScreen, WelcomeScreenChannel,
 };

@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Application, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Emoji, Entitlement, FollowedChannel, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, ModelError, PruneCount, Role, Sku, SoundboardSound, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
+        Application, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, ModelError, PruneCount, Role, Sku, SoundboardSound, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -61,9 +61,9 @@ impl DiscordRest {
     }
 
     /// GET /users/@me/guilds — lists current user guilds (partial guild objects).
-    pub fn list_current_user_guilds(&self) -> Result<Vec<JsonValue>, ApiFailure> {
+    pub fn list_current_user_guilds(&self) -> Result<Vec<CurrentUserGuild>, ApiFailure> {
         let value = self.request_json("GET", Routes::user_guilds().as_str(), None)?;
-        match value { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("guilds")))) }
+        decode_array(&value, "guilds", |v| CurrentUserGuild::from_json(v))
     }
 
     /// GET /users/@me/guilds/{guild.id}/member — returns current user's guild member.
