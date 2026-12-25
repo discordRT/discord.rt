@@ -116,6 +116,20 @@ impl DiscordRest {
         }
     }
 
+    /// GET /channels/{channel.id}/messages/{message.id} — fetches a single message.
+    pub fn get_channel_message(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<Message, ApiFailure> {
+        let route = Routes::channel_message(channel_id, message_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Message::from_json(&value) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
     /// GET /channels/{channel.id}/messages — lists messages in a channel.
     pub fn list_channel_messages(&self, channel_id: Snowflake) -> Result<Vec<Message>, ApiFailure> {
         let route = Routes::channel_messages(channel_id);
