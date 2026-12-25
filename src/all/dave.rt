@@ -170,6 +170,15 @@ mod tests {
         let exec = super::apply_opcode(&mut s, super::DAVE_OP_DAVE_EXECUTE_TRANSITION, Some(7));
         assert_eq!(exec, DaveAction::ExecuteTransition(7));
     }
+
+    #[test]
+    fn apply_opcode_handles_invalid_commit_welcome() {
+        let mut s = DaveSession::new();
+        let _ = s.on_prepare_transition(3, 1);
+        let action = super::apply_opcode(&mut s, super::DAVE_OP_MLS_INVALID_COMMIT_WELCOME, Some(3));
+        assert_eq!(action, DaveAction::InvalidCommitWelcome { transition_id: 3 });
+        assert_eq!(s.pending_transition_id(), None);
+    }
 }
 
 
