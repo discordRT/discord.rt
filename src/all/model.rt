@@ -1811,6 +1811,23 @@ impl ThreadList {
     pub fn members(&self) -> &[ThreadMember] { self.members.as_slice() }
 }
 
+/// Response from POST /guilds/{guild.id}/bulk-ban.
+#[derive(Drop)]
+pub struct BulkBanResponse {
+    banned_users: Vec<Snowflake>,
+    failed_users: Vec<Snowflake>,
+}
+
+impl BulkBanResponse {
+    pub fn from_json(value: &JsonValue) -> Result<BulkBanResponse, ModelError> {
+        let banned_users = require_snowflake_array(value, "banned_users")?;
+        let failed_users = require_snowflake_array(value, "failed_users")?;
+        Ok(BulkBanResponse { banned_users, failed_users })
+    }
+    pub fn banned_users(&self) -> &[Snowflake] { self.banned_users.as_slice() }
+    pub fn failed_users(&self) -> &[Snowflake] { self.failed_users.as_slice() }
+}
+
 /// Guild Scheduled Event User (core fields).
 #[derive(Drop)]
 pub struct GuildScheduledEventUser {
@@ -2452,5 +2469,15 @@ mod tests {
         let rc = parse(r#"{"platform_name":"MyGame","platform_username":"player1","metadata":{"level":"5"}}"#).unwrap();
         let rc = super::ApplicationRoleConnection::from_json(&rc).unwrap();
         assert_eq!(rc.platform_name(), Some("MyGame"));
+    }
+
+    #[test]
+    fn decodes_bulk_ban_response() {
+        let v = parse(r#"{"banned_users":["1","2"],"failed_users":["3"]}"#).unwrap();
+        let r = super::BulkBanResponse::from_json(&v).unwrap();
+        assert_eq!(r.banned_users().len(), 2);
+        assert_eq!(r.failed_users().len(), 1);
+        assert_eq!(r.banned_users()[0].as_str(), "1");
+        assert_eq!(r.failed_users()[0].as_str(), "3");
     }
 }

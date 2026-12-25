@@ -4,7 +4,7 @@
 
 use crate::{
     model::{
-        ApplicationCommand, AuditLog, AuditLogEntry, AutoModerationRule, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError, PruneCount,
+        ApplicationCommand, AuditLog, AuditLogEntry, AutoModerationRule, BulkBanResponse, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError, PruneCount,
         SoundboardSound, StageInstance, Sticker, StickerPack, ThreadList, ThreadMember, User,
     },
     ApiFailure, DiscordRest, JsonValue, Routes, Snowflake,
@@ -524,8 +524,9 @@ impl DiscordRest {
     }
 
     /// POST /guilds/{guild.id}/bulk-ban — bulk bans users.
-    pub fn bulk_ban_users(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("POST", Routes::guild_bulk_ban(guild_id).as_str(), Some(body))
+    pub fn bulk_ban_users(&self, guild_id: Snowflake, body: &str) -> Result<BulkBanResponse, ApiFailure> {
+        let value = self.request_json("POST", Routes::guild_bulk_ban(guild_id).as_str(), Some(body))?;
+        BulkBanResponse::from_json(&value).map_err(|e| ApiFailure::Decode(format!("{:?}", e)))
     }
 
     /// GET /guilds/{guild.id}/threads/active — lists active threads.
