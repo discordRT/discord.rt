@@ -1856,6 +1856,29 @@ impl CurrentUserGuild {
     pub fn owner(&self) -> Option<bool> { self.owner }
     pub fn permissions(&self) -> Option<&str> { option_str(&self.permissions) }
 }
+
+/// User Connection (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct Connection {
+    id: String,
+    name: String,
+    type_: String,
+    verified: Option<bool>,
+}
+
+impl Connection {
+    pub fn from_json(value: &JsonValue) -> Result<Connection, ModelError> {
+        let id = require_string(value, "id")?;
+        let name = require_string(value, "name")?;
+        let type_ = require_string(value, "type")?;
+        let verified = optional_bool(value, "verified")?;
+        Ok(Connection { id, name, type_, verified })
+    }
+    pub fn id(&self) -> &str { self.id.as_str() }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn connection_type(&self) -> &str { self.type_.as_str() }
+    pub fn verified(&self) -> Option<bool> { self.verified }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};

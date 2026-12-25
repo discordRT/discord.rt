@@ -90,9 +90,9 @@ impl DiscordRest {
     }
 
     /// GET /users/@me/connections — lists current user connections.
-    pub fn list_current_user_connections(&self) -> Result<Vec<JsonValue>, ApiFailure> {
+    pub fn list_current_user_connections(&self) -> Result<Vec<Connection>, ApiFailure> {
         let value = self.request_json("GET", Routes::user_connections().as_str(), None)?;
-        match value { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("connections")))) }
+        decode_array(&value, "connections", |v| Connection::from_json(v))
     }
 
     /// GET /users/@me/applications/{application.id}/role-connection — gets application role connection.
