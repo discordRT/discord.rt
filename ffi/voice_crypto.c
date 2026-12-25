@@ -1,5 +1,6 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <sodium.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -105,5 +106,67 @@ int32_t discord_voice_aes256_gcm_decrypt(
     EVP_CIPHER_CTX_free(ctx);
     if (!ok) return VC_ERR_DECRYPT;
     *out_len = (size_t)total;
+    return VC_OK;
+}
+
+
+static void ensure_sodium_init(void) {
+    static int initialized = 0;
+    if (!initialized) {
+        if (sodium_init() >= 0) {
+            initialized = 1;
+        }
+    }
+}
+
+int32_t discord_voice_xchacha20_poly1305_encrypt(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *plaintext, size_t plaintext_len,
+    uint8_t *out, size_t out_cap, size_t *out_len
+) {
+    ensure_sodium_init();
+    if (key == NULL || key_len != crypto_aead_xchacha20poly1305_ietf_KEYBYTES) return VC_ERR_INVALID_ARGUMENT;
+    if (nonce == NULL || nonce_len != crypto_aead_xchacha20poly1305_ietf_NPUBBYTES) return VC_ERR_INVALID_ARGUMENT;
+    if (!valid_slice(aad, aad_len) || !valid_slice(plaintext, plaintext_len) || out == NULL || out_len == NULL) return VC_ERR_INVALID_ARGUMENT;
+    if (out_cap < plaintext_len + crypto_aead_xchacha20poly1305_ietf_ABYTES) return VC_ERR_BUFFER_TOO_SMALL;
+    unsigned long long clen = 0;
+    int rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
+        out, &clen,
+        plaintext, (unsigned long long)plaintext_len,
+        aad, (unsigned long long)aad_len,
+        NULL,
+        nonce,
+        key
+    );
+    if (rc != 0) return VC_ERR_ENCRYPT;
+    *out_len = (size_t)clen;
+    return VC_OK;
+}
+
+int32_t discord_voice_xchacha20_poly1305_decrypt(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *ciphertext, size_t ciphertext_len,
+    uint8_t *out, size_t out_cap, size_t *out_len
+) {
+    ensure_sodium_init();
+    if (key == NULL || key_len != crypto_aead_xchacha20poly1305_ietf_KEYBYTES) return VC_ERR_INVALID_ARGUMENT;
+    if (nonce == NULL || nonce_len != crypto_aead_xchacha20poly1305_ietf_NPUBBYTES) return VC_ERR_INVALID_ARGUMENT;
+    if (!valid_slice(aad, aad_len) || !valid_slice(ciphertext, ciphertext_len) || out == NULL || out_len == NULL) return VC_ERR_INVALID_ARGUMENT;
+    if (out_cap < ciphertext_len) return VC_ERR_BUFFER_TOO_SMALL;
+    unsigned long long mlen = 0;
+    int rc = crypto_aead_xchacha20poly1305_ietf_decrypt(
+        out, &mlen,
+        NULL,
+        ciphertext, (unsigned long long)ciphertext_len,
+        aad, (unsigned long long)aad_len,
+        nonce,
+        key
+    );
+    if (rc != 0) return VC_ERR_DECRYPT;
+    *out_len = (size_t)mlen;
     return VC_OK;
 }

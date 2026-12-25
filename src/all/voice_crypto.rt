@@ -19,6 +19,12 @@ pub const AES256_KEY_BYTES: usize = 32;
 pub const AES_GCM_NONCE_BYTES: usize = 12;
 /// AES-GCM tag size.
 pub const AES_GCM_TAG_BYTES: usize = 16;
+/// XChaCha20-Poly1305 nonce size.
+pub const XCHACHA20_NONCE_BYTES: usize = 24;
+/// XChaCha20-Poly1305 tag size.
+pub const XCHACHA20_TAG_BYTES: usize = 16;
+/** Nonce bytes appended to an aead_xchacha20_poly1305_rtpsize packet. */
+pub const XCHACHA20_RTPSIZE_NONCE_BYTES: usize = 4;
 
 #[derive(Drop, Debug, PartialEq, Eq)]
 pub enum VoiceCryptoError {
@@ -55,6 +61,20 @@ unsafe extern "C" {
         ciphertext: *const u8, ciphertext_len: usize,
         out: *mut u8, out_cap: usize, out_len: *mut usize,
     ) -> i32;
+    fn discord_voice_xchacha20_poly1305_encrypt(
+        key: *const u8, key_len: usize,
+        nonce: *const u8, nonce_len: usize,
+        aad: *const u8, aad_len: usize,
+        plaintext: *const u8, plaintext_len: usize,
+        out: *mut u8, out_cap: usize, out_len: *mut usize,
+    ) -> i32;
+    fn discord_voice_xchacha20_poly1305_decrypt(
+        key: *const u8, key_len: usize,
+        nonce: *const u8, nonce_len: usize,
+        aad: *const u8, aad_len: usize,
+        ciphertext: *const u8, ciphertext_len: usize,
+        out: *mut u8, out_cap: usize, out_len: *mut usize,
+    ) -> i32;
 }
 
 /// Fills a buffer with cryptographically secure random bytes.
@@ -69,6 +89,16 @@ pub fn random_bytes(len: usize) -> Result<Vec<u8>, VoiceCryptoError> {
 
 fn make_nonce_12(nonce4: &[u8]) -> [u8; 12] {
     let mut nonce = [0u8; 12];
+    let mut i: usize = 0;
+    while i < nonce4.len() && i < 4 {
+        nonce[i] = nonce4[i];
+        i += 1;
+    }
+    nonce
+}
+
+fn make_nonce_24(nonce4: &[u8]) -> [u8; 24] {
+    let mut nonce = [0u8; 24];
     let mut i: usize = 0;
     while i < nonce4.len() && i < 4 {
         nonce[i] = nonce4[i];
@@ -162,4 +192,79 @@ mod tests {
         let bytes = random_bytes(16).unwrap();
         assert_eq!(bytes.len(), 16);
     }
+
+    #[test]
+    fn round_trips_xchacha20_poly1305_rtpsize() {
+        let key = [9u8; 32];
+        let nonce4 = [10u8, 11u8, 12u8, 13u8];
+        let header = [0x80u8, 0x78u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x03u8, 0xC0u8, 0x00u8, 0x00u8, 0x30u8, 0x39u8];
+        let plaintext = b"hello xchacha";
+        let packet = super::encrypt_aead_xchacha20_poly1305_rtpsize(&key, &nonce4, &header, plaintext).unwrap();
+        let out = super::decrypt_aead_xchacha20_poly1305_rtpsize(&key, header.len(), packet.as_slice()).unwrap();
+        assert_eq!(out.as_slice(), plaintext);
+    }
+}
+
+
+/// Encrypts an RTP voice packet using aead_xchacha20_poly1305_rtpsize.
+/// Packet layout: [header (AAD, unencrypted)] [ciphertext+tag] [4-byte nonce].
+pub fn encrypt_aead_xchacha20_poly1305_rtpsize(key: &[u8], nonce4: &[u8], header: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    if key.len() != AES256_KEY_BYTES { return Err(VoiceCryptoError::InvalidArgument); }
+    if nonce4.len() != XCHACHA20_RTPSIZE_NONCE_BYTES { return Err(VoiceCryptoError::InvalidArgument); }
+    let nonce = make_nonce_24(nonce4);
+    let mut cipher: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    let cap = plaintext.len() + XCHACHA20_TAG_BYTES;
+    while i < cap { cipher.push(0u8); i += 1; }
+    let mut out_len: usize = 0;
+    let code = unsafe {
+        discord_voice_xchacha20_poly1305_encrypt(
+            key.as_ptr(), key.len(),
+            nonce.as_ptr(), nonce.len(),
+            header.as_ptr(), header.len(),
+            plaintext.as_ptr(), plaintext.len(),
+            cipher.as_mut_ptr(), cipher.len(), &mut out_len as *mut usize,
+        )
+    };
+    if code != VC_OK { return Err(map_err(code)); }
+    cipher.truncate(out_len);
+
+    let mut packet: Vec<u8> = Vec::new();
+    let mut h: usize = 0;
+    while h < header.len() { packet.push(header[h]); h += 1; }
+    let mut c: usize = 0;
+    while c < cipher.len() { packet.push(cipher[c]); c += 1; }
+    let mut n: usize = 0;
+    while n < nonce4.len() { packet.push(nonce4[n]); n += 1; }
+    Ok(packet)
+}
+
+/// Decrypts an aead_xchacha20_poly1305_rtpsize packet.
+pub fn decrypt_aead_xchacha20_poly1305_rtpsize(key: &[u8], header_len: usize, packet: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    if key.len() != AES256_KEY_BYTES { return Err(VoiceCryptoError::InvalidArgument); }
+    if packet.len() < header_len + XCHACHA20_RTPSIZE_NONCE_BYTES + XCHACHA20_TAG_BYTES {
+        return Err(VoiceCryptoError::InvalidArgument);
+    }
+    let nonce_start = packet.len() - XCHACHA20_RTPSIZE_NONCE_BYTES;
+    let nonce4 = &packet[nonce_start..packet.len()];
+    let nonce = make_nonce_24(nonce4);
+    let header = &packet[0..header_len];
+    let ciphertext = &packet[header_len..nonce_start];
+
+    let mut plain: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < ciphertext.len() { plain.push(0u8); i += 1; }
+    let mut out_len: usize = 0;
+    let code = unsafe {
+        discord_voice_xchacha20_poly1305_decrypt(
+            key.as_ptr(), key.len(),
+            nonce.as_ptr(), nonce.len(),
+            header.as_ptr(), header.len(),
+            ciphertext.as_ptr(), ciphertext.len(),
+            plain.as_mut_ptr(), plain.len(), &mut out_len as *mut usize,
+        )
+    };
+    if code != VC_OK { return Err(map_err(code)); }
+    plain.truncate(out_len);
+    Ok(plain)
 }

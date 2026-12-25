@@ -41,7 +41,7 @@ cc_library(
         "-Wall",
         "-Wextra",
     ],
-    linkopts = ["-lcrypto"],
+    linkopts = ["-lcrypto", "-lsodium"],
 )
 
 rattle_library(

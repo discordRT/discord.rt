@@ -14,7 +14,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential libcurl4-openssl-dev curl ca-certificates
+          sudo apt-get install -y --no-install-recommends build-essential libcurl4-openssl-dev libsodium-dev curl ca-certificates
 
       - name: Install Bazelisk
         run: |
