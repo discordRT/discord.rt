@@ -1,0 +1,136 @@
+//! DAVE protocol session state (voice E2EE signaling).
+//! Tracks transition IDs and pending commit/welcome transitions per the
+//! Discord voice DAVE protocol surface (opcodes 21-31). MLS crypto is
+//! provided by an external MLS implementation; this module handles protocol state.
+
+use std::string::String;
+use std::vec::Vec;
+
+/// DAVE protocol opcodes (voice gateway).
+pub const DAVE_OP_MLS_EXTERNAL_SENDER: u16 = 21;
+pub const DAVE_OP_MLS_KEY_PACKAGE: u16 = 22;
+pub const DAVE_OP_MLS_PROPOSALS: u16 = 23;
+pub const DAVE_OP_MLS_COMMIT_WELCOME: u16 = 24;
+pub const DAVE_OP_MLS_ANNOUNCE_COMMIT_TRANSITION: u16 = 25;
+pub const DAVE_OP_MLS_WELCOME: u16 = 26;
+pub const DAVE_OP_MLS_INVALID_COMMIT_WELCOME: u16 = 27;
+pub const DAVE_OP_DAVE_MLS_EXTERNAL_SENDER_PACKAGE: u16 = 28;
+pub const DAVE_OP_DAVE_MLS_PROPOSALS: u16 = 29;
+pub const DAVE_OP_DAVE_MLS_PREPARE_TRANSITION: u16 = 30;
+pub const DAVE_OP_DAVE_EXECUTE_TRANSITION: u16 = 31;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaveState {
+    Inactive,
+    PendingTransition,
+    Active,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaveTransition {
+    pub transition_id: u16,
+    pub protocol_version: u16,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DaveAction {
+    None,
+    SendKeyPackage,
+    SendCommitWelcome,
+    ExecuteTransition(u16),
+    InvalidCommitWelcome { transition_id: u16 },
+}
+
+#[derive(Drop)]
+pub struct DaveSession {
+    state: DaveState,
+    protocol_version: u16,
+    last_transition_id: u16,
+    pending_transition_id: Option<u16>,
+    external_sender_package: Option<Vec<u8>>,
+}
+
+impl DaveSession {
+    pub fn new() -> DaveSession {
+        DaveSession {
+            state: DaveState::Inactive,
+            protocol_version: 0,
+            last_transition_id: 0,
+            pending_transition_id: None,
+            external_sender_package: None,
+        }
+    }
+
+    pub fn state(&self) -> DaveState { self.state }
+    pub fn protocol_version(&self) -> u16 { self.protocol_version }
+    pub fn last_transition_id(&self) -> u16 { self.last_transition_id }
+    pub fn pending_transition_id(&self) -> Option<u16> { self.pending_transition_id }
+    pub fn external_sender_package(&self) -> Option<&[u8]> {
+        match &self.external_sender_package {
+            Some(v) => Some(v.as_slice()),
+            None => None,
+        }
+    }
+
+    pub fn on_external_sender_package(&mut self, package: Vec<u8>) -> DaveAction {
+        self.external_sender_package = Some(package);
+        DaveAction::SendKeyPackage
+    }
+
+    pub fn on_prepare_transition(&mut self, transition_id: u16, protocol_version: u16) -> DaveAction {
+        self.pending_transition_id = Some(transition_id);
+        self.protocol_version = protocol_version;
+        self.state = DaveState::PendingTransition;
+        DaveAction::None
+    }
+
+    pub fn on_execute_transition(&mut self, transition_id: u16) -> DaveAction {
+        if self.pending_transition_id == Some(transition_id) {
+            self.last_transition_id = transition_id;
+            self.pending_transition_id = None;
+            self.state = if self.protocol_version == 0 { DaveState::Inactive } else { DaveState::Active };
+            return DaveAction::ExecuteTransition(transition_id);
+        }
+        DaveAction::None
+    }
+
+    pub fn on_announce_commit_transition(&mut self, transition_id: u16) -> DaveAction {
+        self.pending_transition_id = Some(transition_id);
+        self.state = DaveState::PendingTransition;
+        DaveAction::None
+    }
+
+    pub fn on_invalid_commit_welcome(&mut self, transition_id: u16) -> DaveAction {
+        self.pending_transition_id = None;
+        DaveAction::InvalidCommitWelcome { transition_id }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = DaveState::Inactive;
+        self.protocol_version = 0;
+        self.last_transition_id = 0;
+        self.pending_transition_id = None;
+        self.external_sender_package = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DaveAction, DaveSession, DaveState};
+
+    #[test]
+    fn tracks_transition_lifecycle() {
+        let mut s = DaveSession::new();
+        assert_eq!(s.state(), DaveState::Inactive);
+        let mut pkg: std::vec::Vec<u8> = std::vec::Vec::new();
+        pkg.push(1u8); pkg.push(2u8); pkg.push(3u8);
+        let action = s.on_external_sender_package(pkg);
+        assert_eq!(action, DaveAction::SendKeyPackage);
+        s.on_prepare_transition(5, 1);
+        assert_eq!(s.state(), DaveState::PendingTransition);
+        let exec = s.on_execute_transition(5);
+        assert_eq!(exec, DaveAction::ExecuteTransition(5));
+        assert_eq!(s.state(), DaveState::Active);
+        assert_eq!(s.last_transition_id(), 5);
+    }
+}
