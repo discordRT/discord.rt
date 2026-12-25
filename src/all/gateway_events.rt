@@ -547,3 +547,34 @@ impl GuildIntegrationsUpdateEvent {
     }
     pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
 }
+
+
+/// GUILD_EMOJIS_UPDATE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildEmojisUpdateEvent {
+    guild_id: String,
+}
+
+impl GuildEmojisUpdateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildEmojisUpdateEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        Ok(GuildEmojisUpdateEvent { guild_id })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+}
+
+/// GUILD_STICKERS_UPDATE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildStickersUpdateEvent {
+    guild_id: String,
+}
+
+impl GuildStickersUpdateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildStickersUpdateEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        Ok(GuildStickersUpdateEvent { guild_id })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+}
