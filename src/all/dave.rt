@@ -105,6 +105,12 @@ impl DaveSession {
         DaveAction::InvalidCommitWelcome { transition_id }
     }
 
+    pub fn on_commit_welcome(&mut self, transition_id: u16) -> DaveAction {
+        self.pending_transition_id = Some(transition_id);
+        self.state = DaveState::PendingTransition;
+        DaveAction::None
+    }
+
     pub fn reset(&mut self) {
         self.state = DaveState::Inactive;
         self.protocol_version = 0;
