@@ -464,3 +464,25 @@ impl AutoModerationActionExecutionEvent {
     pub fn message_id(&self) -> Option<&str> { match &self.message_id { Some(s) => Some(s.as_str()), None => None } }
     pub fn content(&self) -> &str { self.content.as_str() }
 }
+
+
+/// GUILD_SCHEDULED_EVENT_USER_ADD/REMOVE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildScheduledEventUserEvent {
+    guild_scheduled_event_id: String,
+    user_id: String,
+    guild_id: String,
+}
+
+impl GuildScheduledEventUserEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildScheduledEventUserEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let guild_scheduled_event_id = match value.get("guild_scheduled_event_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_scheduled_event_id"))) };
+        let user_id = match value.get("user_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("user_id"))) };
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        Ok(GuildScheduledEventUserEvent { guild_scheduled_event_id, user_id, guild_id })
+    }
+    pub fn guild_scheduled_event_id(&self) -> &str { self.guild_scheduled_event_id.as_str() }
+    pub fn user_id(&self) -> &str { self.user_id.as_str() }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+}

@@ -1978,6 +1978,72 @@ impl MessagePinList {
     pub fn items(&self) -> &[MessagePin] { self.items.as_slice() }
     pub fn has_more(&self) -> bool { self.has_more }
 }
+
+/// Guild Application Command Permissions (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct ApplicationCommandPermissions {
+    id: Snowflake,
+    application_id: Snowflake,
+    guild_id: Snowflake,
+    permissions_json: String,
+}
+
+impl ApplicationCommandPermissions {
+    pub fn from_json(value: &JsonValue) -> Result<ApplicationCommandPermissions, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let application_id = require_snowflake(value, "application_id")?;
+        let guild_id = require_snowflake(value, "guild_id")?;
+        let permissions_json = match value.get("permissions") {
+            Some(v) => { let mut s = String::new(); v.to_json(&mut s); s }
+            None => String::from("[]"),
+        };
+        Ok(ApplicationCommandPermissions { id, application_id, guild_id, permissions_json })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn application_id(&self) -> Snowflake { self.application_id }
+    pub fn guild_id(&self) -> Snowflake { self.guild_id }
+    pub fn permissions_json(&self) -> &str { self.permissions_json.as_str() }
+}
+
+/// Invite Target Users Job Status (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct InviteTargetUsersJobStatus {
+    status: u8,
+    total_users: Option<u32>,
+    processed_users: Option<u32>,
+    error_message: Option<String>,
+}
+
+impl InviteTargetUsersJobStatus {
+    pub fn from_json(value: &JsonValue) -> Result<InviteTargetUsersJobStatus, ModelError> {
+        let status = require_u8(value, "status")?;
+        let total_users = optional_u32(value, "total_users")?;
+        let processed_users = optional_u32(value, "processed_users")?;
+        let error_message = optional_string(value, "error_message")?;
+        Ok(InviteTargetUsersJobStatus { status, total_users, processed_users, error_message })
+    }
+    pub fn status(&self) -> u8 { self.status }
+    pub fn total_users(&self) -> Option<u32> { self.total_users }
+    pub fn processed_users(&self) -> Option<u32> { self.processed_users }
+    pub fn error_message(&self) -> Option<&str> { option_str(&self.error_message) }
+}
+
+/// Guild Incidents Data (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct IncidentsData {
+    invites_disabled_until: Option<String>,
+    dms_disabled_until: Option<String>,
+}
+
+impl IncidentsData {
+    pub fn from_json(value: &JsonValue) -> Result<IncidentsData, ModelError> {
+        let invites_disabled_until = optional_string(value, "invites_disabled_until")?;
+        let dms_disabled_until = optional_string(value, "dms_disabled_until")?;
+        Ok(IncidentsData { invites_disabled_until, dms_disabled_until })
+    }
+    pub fn invites_disabled_until(&self) -> Option<&str> { option_str(&self.invites_disabled_until) }
+    pub fn dms_disabled_until(&self) -> Option<&str> { option_str(&self.dms_disabled_until) }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};

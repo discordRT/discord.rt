@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Application, ApplicationCommand, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, GatewayUrl, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, MessagePinList, MfaLevel, ModelError, PruneCount, Role, Sku, SoundboardSound, SoundboardSoundList, StickerPack, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
+        Application, ApplicationCommand, ApplicationCommandPermissions, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, GatewayUrl, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, IncidentsData, Integration, InviteTargetUsersJobStatus, Message, MessagePinList, MfaLevel, ModelError, PruneCount, Role, Sku, SoundboardSound, SoundboardSoundList, StickerPack, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -323,8 +323,9 @@ impl DiscordRest {
     }
 
     /// POST /guilds/{guild.id}/incident-actions — modifies guild incident actions.
-    pub fn modify_guild_incident_actions(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("POST", Routes::guild_incident_actions(guild_id).as_str(), Some(body))
+    pub fn modify_guild_incident_actions(&self, guild_id: Snowflake, body: &str) -> Result<IncidentsData, ApiFailure> {
+        let value = self.request_json("POST", Routes::guild_incident_actions(guild_id).as_str(), Some(body))?;
+        match IncidentsData::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /guilds/{guild.id}/members/@me — gets current guild member.
@@ -385,8 +386,9 @@ impl DiscordRest {
     }
 
     /// GET /invites/{code}/target-users/job-status — gets invite target users job status.
-    pub fn get_invite_target_users_job_status(&self, code: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::invite_target_users_job_status(code).as_str(), None)
+    pub fn get_invite_target_users_job_status(&self, code: &str) -> Result<InviteTargetUsersJobStatus, ApiFailure> {
+        let value = self.request_json("GET", Routes::invite_target_users_job_status(code).as_str(), None)?;
+        match InviteTargetUsersJobStatus::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     // ---- Application commands / permissions / role connection metadata ----
@@ -409,19 +411,21 @@ impl DiscordRest {
     }
 
     /// GET /applications/{application.id}/guilds/{guild.id}/commands/permissions — lists guild command permissions.
-    pub fn list_guild_application_command_permissions(&self, application_id: Snowflake, guild_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
+    pub fn list_guild_application_command_permissions(&self, application_id: Snowflake, guild_id: Snowflake) -> Result<Vec<ApplicationCommandPermissions>, ApiFailure> {
         let value = self.request_json("GET", Routes::guild_application_commands_permissions(application_id, guild_id).as_str(), None)?;
-        match value { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("command_permissions")))) }
+        decode_array(&value, "command_permissions", |v| ApplicationCommandPermissions::from_json(v))
     }
 
     /// GET /applications/{application.id}/guilds/{guild.id}/commands/{command.id}/permissions — gets command permissions.
-    pub fn get_application_command_permissions(&self, application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::application_command_permissions(application_id, guild_id, command_id).as_str(), None)
+    pub fn get_application_command_permissions(&self, application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake) -> Result<ApplicationCommandPermissions, ApiFailure> {
+        let value = self.request_json("GET", Routes::application_command_permissions(application_id, guild_id, command_id).as_str(), None)?;
+        match ApplicationCommandPermissions::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// PUT /applications/{application.id}/guilds/{guild.id}/commands/{command.id}/permissions — edits command permissions.
-    pub fn edit_application_command_permissions(&self, application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PUT", Routes::application_command_permissions(application_id, guild_id, command_id).as_str(), Some(body))
+    pub fn edit_application_command_permissions(&self, application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake, body: &str) -> Result<ApplicationCommandPermissions, ApiFailure> {
+        let value = self.request_json("PUT", Routes::application_command_permissions(application_id, guild_id, command_id).as_str(), Some(body))?;
+        match ApplicationCommandPermissions::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /applications/{application.id}/role-connections/metadata — gets application role connection metadata.
