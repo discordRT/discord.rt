@@ -1,7 +1,7 @@
 //! Typed Gateway dispatch event payload helpers.
 //! Decodes official Gateway dispatch `d` payloads into typed models.
 
-use crate::{gateway::{GatewayDispatch, GatewayError, ReadyEvent}, json::parse, model::{Channel, Guild, GuildMember, Interaction, Message, ModelError, StageInstance, User, VoiceState}, JsonValue};
+use crate::{gateway::{GatewayDispatch, GatewayError, ReadyEvent}, json::parse, model::{Channel, Guild, GuildMember, GuildScheduledEvent, Interaction, Message, ModelError, StageInstance, User, VoiceState}, JsonValue};
 
 /// Decodes a MESSAGE_CREATE dispatch into a Message.
 pub fn message_create(dispatch: &GatewayDispatch) -> Result<Message, ModelError> {
@@ -383,4 +383,11 @@ impl GuildMemberRemoveEvent {
 pub fn stage_instance_event(dispatch: &GatewayDispatch) -> Result<StageInstance, ModelError> {
     let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
     StageInstance::from_json(&value)
+}
+
+
+/// GUILD_SCHEDULED_EVENT_CREATE/UPDATE/DELETE dispatch decodes to a GuildScheduledEvent.
+pub fn guild_scheduled_event_event(dispatch: &GatewayDispatch) -> Result<GuildScheduledEvent, ModelError> {
+    let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+    GuildScheduledEvent::from_json(&value)
 }
