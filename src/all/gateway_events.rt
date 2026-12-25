@@ -578,3 +578,31 @@ impl GuildStickersUpdateEvent {
     }
     pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
 }
+
+
+/// MESSAGE_POLL_VOTE_ADD/REMOVE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct MessagePollVoteEvent {
+    user_id: String,
+    channel_id: String,
+    message_id: String,
+    guild_id: Option<String>,
+    answer_id: u32,
+}
+
+impl MessagePollVoteEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<MessagePollVoteEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let user_id = match value.get("user_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("user_id"))) };
+        let channel_id = match value.get("channel_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("channel_id"))) };
+        let message_id = match value.get("message_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("message_id"))) };
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        let answer_id = match value.get("answer_id") { Some(JsonValue::Number(n)) => n.as_str().parse::<u32>().unwrap_or(0), _ => 0 };
+        Ok(MessagePollVoteEvent { user_id, channel_id, message_id, guild_id, answer_id })
+    }
+    pub fn user_id(&self) -> &str { self.user_id.as_str() }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+    pub fn message_id(&self) -> &str { self.message_id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(s) => Some(s.as_str()), None => None } }
+    pub fn answer_id(&self) -> u32 { self.answer_id }
+}
