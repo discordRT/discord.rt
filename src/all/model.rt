@@ -277,6 +277,7 @@ impl Message {
     pub fn pinned(&self) -> bool { self.pinned }
     pub fn guild_id(&self) -> Option<Snowflake> { self.guild_id }
     pub fn kind(&self) -> Option<u16> { self.kind }
+    pub fn poll(&self) -> Option<&Poll> { self.poll.as_ref() }
 }
 
 /// Invite object (developers/resources/invite.mdx#invite-object-invite-structure).
