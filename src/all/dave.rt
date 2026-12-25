@@ -133,4 +133,41 @@ mod tests {
         assert_eq!(s.state(), DaveState::Active);
         assert_eq!(s.last_transition_id(), 5);
     }
+
+    #[test]
+    fn round_trips_transition_frame() {
+        let payload = [9u8, 8u8, 7u8];
+        let frame = super::build_transition_frame(42, &payload);
+        let (id, out) = super::parse_transition_frame(frame.as_slice()).unwrap();
+        assert_eq!(id, 42);
+        assert_eq!(out.as_slice(), &payload);
+    }
+}
+
+
+/// Parses a DAVE binary frame with a 2-byte transition_id prefix.
+/// Returns (transition_id, payload_bytes).
+pub fn parse_transition_frame(data: &[u8]) -> Option<(u16, Vec<u8>)> {
+    if data.len() < 2 { return None; }
+    let transition_id = ((data[0] as u16) << 8) | (data[1] as u16);
+    let mut payload: Vec<u8> = Vec::new();
+    let mut i: usize = 2;
+    while i < data.len() {
+        payload.push(data[i]);
+        i += 1;
+    }
+    Some((transition_id, payload))
+}
+
+/// Builds a DAVE binary frame with a 2-byte transition_id prefix.
+pub fn build_transition_frame(transition_id: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(((transition_id >> 8) & 0xff) as u8);
+    out.push((transition_id & 0xff) as u8);
+    let mut i: usize = 0;
+    while i < payload.len() {
+        out.push(payload[i]);
+        i += 1;
+    }
+    out
 }
