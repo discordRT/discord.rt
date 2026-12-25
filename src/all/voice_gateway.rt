@@ -602,4 +602,20 @@ mod tests {
             _ => panic!("expected dave message"),
         }
     }
+
+    #[test]
+    fn apply_to_updates_dave_session() {
+        let mut state = VoiceGatewayState::new("1", "2", "sess", "tok");
+        let hello = VoiceGatewayPayload::parse(r#"{"op":8,"d":{"heartbeat_interval":1000}}"#).unwrap();
+        let _ = state.handle(&hello, 0).unwrap();
+        let prepare = VoiceGatewayPayload::parse(r#"{"op":21,"d":{"transition_id":7,"protocol_version":1}}"#).unwrap();
+        match state.handle(&prepare, 1).unwrap() {
+            VoiceGatewayAction::Dave(msg) => {
+                let mut dave = crate::dave::DaveSession::new();
+                let action = msg.apply_to(&mut dave);
+                assert_eq!(action, crate::dave::DaveAction::SendKeyPackage);
+            }
+            _ => panic!("expected dave message"),
+        }
+    }
 }
