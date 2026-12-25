@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Application, ApplicationCommand, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, GatewayUrl, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, MfaLevel, ModelError, PruneCount, Role, Sku, SoundboardSound, SoundboardSoundList, StickerPack, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
+        Application, ApplicationCommand, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, GatewayUrl, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, MessagePinList, MfaLevel, ModelError, PruneCount, Role, Sku, SoundboardSound, SoundboardSoundList, StickerPack, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -161,8 +161,9 @@ impl DiscordRest {
     }
 
     /// GET /channels/{channel.id}/messages/pins — lists pinned messages (pins endpoint).
-    pub fn list_channel_message_pins(&self, channel_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::channel_messages_pins(channel_id).as_str(), None)
+    pub fn list_channel_message_pins(&self, channel_id: Snowflake) -> Result<MessagePinList, ApiFailure> {
+        let value = self.request_json("GET", Routes::channel_messages_pins(channel_id).as_str(), None)?;
+        match MessagePinList::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// PUT /channels/{channel.id}/messages/pins/{message.id} — pins a message (pins endpoint).

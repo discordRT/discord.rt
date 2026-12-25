@@ -1941,6 +1941,43 @@ impl StickerPack {
     pub fn name(&self) -> &str { self.name.as_str() }
     pub fn description(&self) -> &str { self.description.as_str() }
 }
+
+/// Message Pin object (core fields).
+#[derive(Drop)]
+pub struct MessagePin {
+    pinned_at: String,
+    message: Message,
+}
+
+impl MessagePin {
+    pub fn from_json(value: &JsonValue) -> Result<MessagePin, ModelError> {
+        let pinned_at = require_string(value, "pinned_at")?;
+        let message = match value.get("message") {
+            Some(v) => Message::from_json(v)?,
+            None => return Err(ModelError::MissingField(String::from("message"))),
+        };
+        Ok(MessagePin { pinned_at, message })
+    }
+    pub fn pinned_at(&self) -> &str { self.pinned_at.as_str() }
+    pub fn message(&self) -> &Message { &self.message }
+}
+
+/// Channel message pins list response.
+#[derive(Drop)]
+pub struct MessagePinList {
+    items: Vec<MessagePin>,
+    has_more: bool,
+}
+
+impl MessagePinList {
+    pub fn from_json(value: &JsonValue) -> Result<MessagePinList, ModelError> {
+        let items = require_object_array(value, "items", |v| MessagePin::from_json(v))?;
+        let has_more = optional_bool(value, "has_more")?.unwrap_or(false);
+        Ok(MessagePinList { items, has_more })
+    }
+    pub fn items(&self) -> &[MessagePin] { self.items.as_slice() }
+    pub fn has_more(&self) -> bool { self.has_more }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};

@@ -1,7 +1,7 @@
 //! Typed Gateway dispatch event payload helpers.
 //! Decodes official Gateway dispatch `d` payloads into typed models.
 
-use crate::{gateway::{GatewayDispatch, GatewayError, ReadyEvent}, json::parse, model::{Channel, Guild, GuildMember, GuildScheduledEvent, Interaction, Message, ModelError, StageInstance, User, VoiceState}, JsonValue};
+use crate::{gateway::{GatewayDispatch, GatewayError, ReadyEvent}, json::parse, model::{AuditLogEntry, Channel, Guild, GuildMember, GuildScheduledEvent, Interaction, Message, ModelError, StageInstance, User, VoiceState}, JsonValue};
 
 /// Decodes a MESSAGE_CREATE dispatch into a Message.
 pub fn message_create(dispatch: &GatewayDispatch) -> Result<Message, ModelError> {
@@ -390,4 +390,77 @@ pub fn stage_instance_event(dispatch: &GatewayDispatch) -> Result<StageInstance,
 pub fn guild_scheduled_event_event(dispatch: &GatewayDispatch) -> Result<GuildScheduledEvent, ModelError> {
     let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
     GuildScheduledEvent::from_json(&value)
+}
+
+
+/// WEBHOOKS_UPDATE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct WebhooksUpdateEvent {
+    guild_id: String,
+    channel_id: String,
+}
+
+impl WebhooksUpdateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<WebhooksUpdateEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        let channel_id = match value.get("channel_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("channel_id"))) };
+        Ok(WebhooksUpdateEvent { guild_id, channel_id })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+}
+
+/// GUILD_AUDIT_LOG_ENTRY_CREATE event.
+#[derive(Drop)]
+pub struct GuildAuditLogEntryCreateEvent {
+    guild_id: String,
+    entry: AuditLogEntry,
+}
+
+impl GuildAuditLogEntryCreateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildAuditLogEntryCreateEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        let entry = AuditLogEntry::from_json(&value)?;
+        Ok(GuildAuditLogEntryCreateEvent { guild_id, entry })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn entry(&self) -> &AuditLogEntry { &self.entry }
+}
+
+/// AUTO_MODERATION_ACTION_EXECUTION event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct AutoModerationActionExecutionEvent {
+    guild_id: String,
+    rule_id: String,
+    rule_trigger_type: u8,
+    user_id: String,
+    channel_id: Option<String>,
+    message_id: Option<String>,
+    content: String,
+}
+
+impl AutoModerationActionExecutionEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<AutoModerationActionExecutionEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        let rule_id = match value.get("rule_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("rule_id"))) };
+        let rule_trigger_type = match value.get("rule_trigger_type") {
+            Some(JsonValue::Number(n)) => n.as_str().parse::<u8>().unwrap_or(0),
+            _ => 0,
+        };
+        let user_id = match value.get("user_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("user_id"))) };
+        let channel_id = match value.get("channel_id") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        let message_id = match value.get("message_id") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        let content = match value.get("content") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => String::new() };
+        Ok(AutoModerationActionExecutionEvent { guild_id, rule_id, rule_trigger_type, user_id, channel_id, message_id, content })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn rule_id(&self) -> &str { self.rule_id.as_str() }
+    pub fn rule_trigger_type(&self) -> u8 { self.rule_trigger_type }
+    pub fn user_id(&self) -> &str { self.user_id.as_str() }
+    pub fn channel_id(&self) -> Option<&str> { match &self.channel_id { Some(s) => Some(s.as_str()), None => None } }
+    pub fn message_id(&self) -> Option<&str> { match &self.message_id { Some(s) => Some(s.as_str()), None => None } }
+    pub fn content(&self) -> &str { self.content.as_str() }
 }
