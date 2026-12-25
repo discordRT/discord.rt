@@ -4,8 +4,8 @@
 
 use crate::{
     model::{
-        AuditLog, AuditLogEntry, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError,
-        SoundboardSound, StageInstance, Sticker, ThreadMember, User,
+        AuditLog, AuditLogEntry, AutoModerationRule, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError, PruneCount,
+        SoundboardSound, StageInstance, Sticker, ThreadList, ThreadMember, User,
     },
     ApiFailure, DiscordRest, JsonValue, Routes, Snowflake,
 };
@@ -510,13 +510,21 @@ impl DiscordRest {
     }
 
     /// GET /guilds/{guild.id}/threads/active — lists active threads.
-    pub fn list_active_threads(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_active_threads(guild_id).as_str(), None)
+    pub fn list_active_threads(&self, guild_id: Snowflake) -> Result<ThreadList, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_active_threads(guild_id).as_str(), None)?;
+        match ThreadList::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
+
+    /// GET /guilds/{guild.id}/prune — gets prune count.
+    pub fn get_guild_prune_count(&self, guild_id: Snowflake) -> Result<PruneCount, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_prune(guild_id).as_str(), None)?;
+        match PruneCount::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// POST /guilds/{guild.id}/prune — begins a guild prune.
-    pub fn begin_guild_prune(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("POST", Routes::guild_prune(guild_id).as_str(), Some(body))
+    pub fn begin_guild_prune(&self, guild_id: Snowflake, body: &str) -> Result<PruneCount, ApiFailure> {
+        let value = self.request_json("POST", Routes::guild_prune(guild_id).as_str(), Some(body))?;
+        match PruneCount::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// PATCH /guilds/{guild.id}/members/@me/nick — changes the bot's nickname.
@@ -531,19 +539,34 @@ impl DiscordRest {
     // ---- Auto moderation, scheduled events, stage instances ----
 
     /// GET /guilds/{guild.id}/auto-moderation/rules — lists auto moderation rules.
-    pub fn list_auto_moderation_rules(&self, guild_id: Snowflake) -> Result<Vec<JsonValue>, ApiFailure> {
-        self.request_json("GET", Routes::guild_auto_moderation_rules(guild_id).as_str(), None)
-            .and_then(|v| match v { JsonValue::Array(items) => Ok(items), _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("auto_moderation_rules")))) })
+    pub fn list_auto_moderation_rules(&self, guild_id: Snowflake) -> Result<Vec<AutoModerationRule>, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_auto_moderation_rules(guild_id).as_str(), None)?;
+        match value {
+            JsonValue::Array(items) => {
+                let mut out: Vec<AutoModerationRule> = Vec::new();
+                for item in items.as_slice() { out.push(AutoModerationRule::from_json(item).map_err(|e| ApiFailure::InvalidModel(e))?); }
+                Ok(out)
+            }
+            _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("auto_moderation_rules")))),
+        }
+    }
+
+    /// GET /guilds/{guild.id}/auto-moderation/rules/{rule.id} — gets an auto moderation rule.
+    pub fn get_auto_moderation_rule(&self, guild_id: Snowflake, rule_id: Snowflake) -> Result<AutoModerationRule, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_auto_moderation_rule(guild_id, rule_id).as_str(), None)?;
+        AutoModerationRule::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
     /// POST /guilds/{guild.id}/auto-moderation/rules — creates an auto moderation rule.
-    pub fn create_auto_moderation_rule(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("POST", Routes::guild_auto_moderation_rules(guild_id).as_str(), Some(body))
+    pub fn create_auto_moderation_rule(&self, guild_id: Snowflake, body: &str) -> Result<AutoModerationRule, ApiFailure> {
+        let value = self.request_json("POST", Routes::guild_auto_moderation_rules(guild_id).as_str(), Some(body))?;
+        AutoModerationRule::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
     /// PATCH /guilds/{guild.id}/auto-moderation/rules/{rule.id} — modifies a rule.
-    pub fn modify_auto_moderation_rule(&self, guild_id: Snowflake, rule_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PATCH", Routes::guild_auto_moderation_rule(guild_id, rule_id).as_str(), Some(body))
+    pub fn modify_auto_moderation_rule(&self, guild_id: Snowflake, rule_id: Snowflake, body: &str) -> Result<AutoModerationRule, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::guild_auto_moderation_rule(guild_id, rule_id).as_str(), Some(body))?;
+        AutoModerationRule::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
     /// DELETE /guilds/{guild.id}/auto-moderation/rules/{rule.id} — deletes a rule.
