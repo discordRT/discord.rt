@@ -1932,7 +1932,10 @@ impl GatewayBot {
     pub fn from_json(value: &JsonValue) -> Result<GatewayBot, ModelError> {
         let url = require_string(value, "url")?;
         let shards = require_u32(value, "shards")?;
-        let ssl = require_object(value, "session_start_limit")?;
+        let ssl = match value.get("session_start_limit") {
+            Some(v) => v,
+            None => return Err(ModelError::MissingField(String::from("session_start_limit"))),
+        };
         let session_start_limit = SessionStartLimit::from_json(ssl)?;
         Ok(GatewayBot { url, shards, session_start_limit })
     }
