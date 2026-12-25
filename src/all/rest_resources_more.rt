@@ -175,23 +175,31 @@ impl DiscordRest {
     }
 
     /// GET /channels/{channel.id}/threads/archived/public — lists public archived threads.
-    pub fn list_public_archived_threads(&self, channel_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::channel_threads(channel_id, ArchivedThreadType::Public).as_str(), None)
+    pub fn list_public_archived_threads(&self, channel_id: Snowflake) -> Result<ThreadList, ApiFailure> {
+        let value = self.request_json("GET", Routes::channel_threads(channel_id, ArchivedThreadType::Public).as_str(), None)?;
+        match ThreadList::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /channels/{channel.id}/threads/archived/private — lists private archived threads.
-    pub fn list_private_archived_threads(&self, channel_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::channel_threads(channel_id, ArchivedThreadType::Private).as_str(), None)
+    pub fn list_private_archived_threads(&self, channel_id: Snowflake) -> Result<ThreadList, ApiFailure> {
+        let value = self.request_json("GET", Routes::channel_threads(channel_id, ArchivedThreadType::Private).as_str(), None)?;
+        match ThreadList::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /channels/{channel.id}/users/@me/threads/archived/private — lists joined private archived threads.
-    pub fn list_joined_private_archived_threads(&self, channel_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::channel_joined_archived_threads(channel_id).as_str(), None)
+    pub fn list_joined_private_archived_threads(&self, channel_id: Snowflake) -> Result<ThreadList, ApiFailure> {
+        let value = self.request_json("GET", Routes::channel_joined_archived_threads(channel_id).as_str(), None)?;
+        match ThreadList::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /channels/{channel.id}/polls/{message.id}/answers/{answer.id} — gets poll answer voters.
-    pub fn get_poll_answer_voters(&self, channel_id: Snowflake, message_id: Snowflake, answer_id: u64) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::poll_answer_voters(channel_id, message_id, answer_id).as_str(), None)
+    pub fn get_poll_answer_voters(&self, channel_id: Snowflake, message_id: Snowflake, answer_id: u64) -> Result<Vec<User>, ApiFailure> {
+        let value = self.request_json("GET", Routes::poll_answer_voters(channel_id, message_id, answer_id).as_str(), None)?;
+        let users = match value.get("users") {
+            Some(v) => v,
+            None => return Err(ApiFailure::InvalidModel(ModelError::MissingField(String::from("users")))),
+        };
+        decode_array(users, "poll_answer_voters", |v| User::from_json(v))
     }
 
     /// POST /channels/{channel.id}/polls/{message.id}/expire — ends a poll.
