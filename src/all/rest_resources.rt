@@ -5,7 +5,7 @@
 use crate::{
     model::{
         ApplicationCommand, AuditLog, AuditLogEntry, AutoModerationRule, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError, PruneCount,
-        SoundboardSound, StageInstance, Sticker, ThreadList, ThreadMember, User,
+        SoundboardSound, StageInstance, Sticker, StickerPack, ThreadList, ThreadMember, User,
     },
     ApiFailure, DiscordRest, JsonValue, Routes, Snowflake,
 };
@@ -207,8 +207,20 @@ impl DiscordRest {
     }
 
     /// GET /sticker-packs — lists nitro sticker packs.
-    pub fn list_sticker_packs(&self) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::sticker_packs().as_str(), None)
+    pub fn list_sticker_packs(&self) -> Result<Vec<StickerPack>, ApiFailure> {
+        let value = self.request_json("GET", Routes::sticker_packs().as_str(), None)?;
+        let items = match value.get("sticker_packs") {
+            Some(v) => v,
+            None => &value,
+        };
+        let arr = array_items(items, "sticker_packs")?;
+        let mut out: Vec<StickerPack> = Vec::new();
+        let mut index = 0;
+        while index < arr.len() {
+            out.push(StickerPack::from_json(&arr[index]).map_err(|e| ApiFailure::InvalidModel(e))?);
+            index += 1;
+        }
+        Ok(out)
     }
 
     // ---- Audit log ----

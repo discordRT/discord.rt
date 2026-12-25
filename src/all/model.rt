@@ -1879,6 +1879,68 @@ impl Connection {
     pub fn connection_type(&self) -> &str { self.type_.as_str() }
     pub fn verified(&self) -> Option<bool> { self.verified }
 }
+
+/// Gateway URL response.
+#[derive(Drop, PartialEq, Eq)]
+pub struct GatewayUrl {
+    url: String,
+}
+
+impl GatewayUrl {
+    pub fn from_json(value: &JsonValue) -> Result<GatewayUrl, ModelError> {
+        let url = require_string(value, "url")?;
+        Ok(GatewayUrl { url })
+    }
+    pub fn url(&self) -> &str { self.url.as_str() }
+}
+
+/// Guild MFA level response.
+#[derive(Drop, PartialEq, Eq)]
+pub struct MfaLevel {
+    level: u8,
+}
+
+impl MfaLevel {
+    pub fn from_json(value: &JsonValue) -> Result<MfaLevel, ModelError> {
+        let level = require_u8(value, "level")?;
+        Ok(MfaLevel { level })
+    }
+    pub fn level(&self) -> u8 { self.level }
+}
+
+/// Guild soundboard sounds list response.
+#[derive(Drop)]
+pub struct SoundboardSoundList {
+    items: Vec<SoundboardSound>,
+}
+
+impl SoundboardSoundList {
+    pub fn from_json(value: &JsonValue) -> Result<SoundboardSoundList, ModelError> {
+        let items = require_object_array(value, "items", |v| SoundboardSound::from_json(v))?;
+        Ok(SoundboardSoundList { items })
+    }
+    pub fn items(&self) -> &[SoundboardSound] { self.items.as_slice() }
+}
+
+/// Sticker Pack (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct StickerPack {
+    id: Snowflake,
+    name: String,
+    description: String,
+}
+
+impl StickerPack {
+    pub fn from_json(value: &JsonValue) -> Result<StickerPack, ModelError> {
+        let id = require_snowflake(value, "id")?;
+        let name = require_string(value, "name")?;
+        let description = require_string(value, "description")?;
+        Ok(StickerPack { id, name, description })
+    }
+    pub fn id(&self) -> Snowflake { self.id }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn description(&self) -> &str { self.description.as_str() }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};

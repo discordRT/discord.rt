@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Application, ApplicationCommand, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, ModelError, PruneCount, Role, Sku, SoundboardSound, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
+        Application, ApplicationCommand, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, GatewayUrl, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, MfaLevel, ModelError, PruneCount, Role, Sku, SoundboardSound, SoundboardSoundList, StickerPack, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -40,8 +40,9 @@ impl DiscordRest {
     // ---- Gateway ----
 
     /// GET /gateway — returns a Gateway URL payload.
-    pub fn get_gateway(&self) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::gateway().as_str(), None)
+    pub fn get_gateway(&self) -> Result<GatewayUrl, ApiFailure> {
+        let value = self.request_json("GET", Routes::gateway().as_str(), None)?;
+        match GatewayUrl::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
     // ---- Voice regions ----
     /// GET /guilds/{guild.id}/regions — lists guild voice regions.
@@ -239,8 +240,9 @@ impl DiscordRest {
     }
 
     /// POST /guilds/{guild.id}/mfa — modifies guild MFA level.
-    pub fn modify_guild_mfa(&self, guild_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("POST", Routes::guild_mfa(guild_id).as_str(), Some(body))
+    pub fn modify_guild_mfa(&self, guild_id: Snowflake, body: &str) -> Result<MfaLevel, ApiFailure> {
+        let value = self.request_json("POST", Routes::guild_mfa(guild_id).as_str(), Some(body))?;
+        match MfaLevel::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
 
@@ -507,8 +509,9 @@ impl DiscordRest {
     }
 
     /// GET /guilds/{guild.id}/soundboard-sounds — lists guild soundboard sounds.
-    pub fn list_guild_soundboard_sounds(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_soundboard_sounds(guild_id).as_str(), None)
+    pub fn list_guild_soundboard_sounds(&self, guild_id: Snowflake) -> Result<SoundboardSoundList, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_soundboard_sounds(guild_id).as_str(), None)?;
+        match SoundboardSoundList::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /guilds/{guild.id}/soundboard-sounds/{sound.id} — gets a guild soundboard sound.
@@ -535,13 +538,19 @@ impl DiscordRest {
     }
 
     /// GET /sticker-packs/{pack.id} — gets a sticker pack.
-    pub fn get_sticker_pack(&self, pack_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::sticker_pack(pack_id).as_str(), None)
+    pub fn get_sticker_pack(&self, pack_id: Snowflake) -> Result<StickerPack, ApiFailure> {
+        let value = self.request_json("GET", Routes::sticker_pack(pack_id).as_str(), None)?;
+        match StickerPack::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /sticker-packs — lists nitro sticker packs (legacy route name).
-    pub fn list_nitro_sticker_packs(&self) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::nitro_sticker_packs().as_str(), None)
+    pub fn list_nitro_sticker_packs(&self) -> Result<Vec<StickerPack>, ApiFailure> {
+        let value = self.request_json("GET", Routes::nitro_sticker_packs().as_str(), None)?;
+        let items = match value.get("sticker_packs") {
+            Some(v) => v,
+            None => &value,
+        };
+        decode_array(items, "sticker_packs", |v| StickerPack::from_json(v))
     }
 
     /// GET /guilds/{guild.id}/scheduled-events/{event.id}/users — gets scheduled event users.
