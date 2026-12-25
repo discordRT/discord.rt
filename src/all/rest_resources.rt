@@ -4,7 +4,7 @@
 
 use crate::{
     model::{
-        ApplicationCommand, AuditLog, AuditLogEntry, AutoModerationRule, BulkBanRequest, BulkBanResponse, CreateInviteRequest, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError, PruneCount,
+        ApplicationCommand, AuditLog, AuditLogEntry, AutoModerationRule, BulkBanRequest, BulkBanResponse, CreateGuildBanRequest, CreateInviteRequest, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError, PruneCount,
         SoundboardSound, StageInstance, Sticker, StickerPack, ThreadList, ThreadMember, User,
     },
     ApiFailure, DiscordRest, JsonValue, Routes, Snowflake,
@@ -529,6 +529,12 @@ impl DiscordRest {
     /// PUT /guilds/{guild.id}/bans/{user.id} — bans a user.
     pub fn create_guild_ban(&self, guild_id: Snowflake, user_id: Snowflake, body: &str) -> Result<(), ApiFailure> {
         self.request_empty("PUT", Routes::guild_ban(guild_id, user_id).as_str(), Some(body))
+    }
+
+    /// PUT /guilds/{guild.id}/bans/{user.id} — bans a user with a typed request body.
+    pub fn create_guild_ban_typed(&self, guild_id: Snowflake, user_id: Snowflake, req: &CreateGuildBanRequest) -> Result<(), ApiFailure> {
+        let body = req.to_json();
+        self.create_guild_ban(guild_id, user_id, body.as_str())
     }
 
     /// DELETE /guilds/{guild.id}/bans/{user.id} — unbans a user.

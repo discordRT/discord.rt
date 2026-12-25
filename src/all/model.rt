@@ -1882,6 +1882,28 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for PUT /guilds/{guild.id}/bans/{user.id}.
+#[derive(Drop)]
+pub struct CreateGuildBanRequest {
+    delete_message_seconds: Option<u32>,
+}
+
+impl CreateGuildBanRequest {
+    pub fn new() -> CreateGuildBanRequest {
+        CreateGuildBanRequest { delete_message_seconds: None }
+    }
+    pub fn set_delete_message_seconds(&mut self, seconds: u32) { self.delete_message_seconds = Some(seconds); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        match self.delete_message_seconds {
+            Some(v) => { out.push_str("\"delete_message_seconds\":"); out.push_str(v.to_string().as_str()); }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /channels/{channel.id}/invites.
 #[derive(Drop)]
 pub struct CreateInviteRequest {
@@ -2728,5 +2750,13 @@ mod tests {
         assert!(json.contains("\"max_age\":86400"));
         assert!(json.contains("\"max_uses\":10"));
         assert!(json.contains("\"unique\":true"));
+    }
+
+    #[test]
+    fn builds_create_guild_ban_request() {
+        let mut req = super::CreateGuildBanRequest::new();
+        req.set_delete_message_seconds(86400);
+        let json = req.to_json();
+        assert!(json.contains("\"delete_message_seconds\":86400"));
     }
 }
