@@ -116,6 +116,28 @@ impl DiscordRest {
         }
     }
 
+    /// GET /channels/{channel.id}/messages — lists messages in a channel.
+    pub fn list_channel_messages(&self, channel_id: Snowflake) -> Result<Vec<Message>, ApiFailure> {
+        let route = Routes::channel_messages(channel_id);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        decode_message_array(&value)
+    }
+
+    /// GET /channels/{channel.id}/messages?limit={limit} — lists messages in a channel with a limit.
+    pub fn list_channel_messages_limit(&self, channel_id: Snowflake, limit: u32) -> Result<Vec<Message>, ApiFailure> {
+        let route = format!("{}?limit={}", Routes::channel_messages(channel_id).as_str(), limit);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        decode_message_array(&value)
+    }
+
     /// POST /channels/{channel.id}/messages — sends a validated message payload.
     pub fn create_message(
         &self,
@@ -635,6 +657,23 @@ fn decode_guild_member_array(value: &JsonValue) -> Result<Vec<GuildMember>, ApiF
     while index < items.len() {
         match GuildMember::from_json(&items[index]) {
             Ok(member) => out.push(member),
+            Err(error) => return Err(ApiFailure::InvalidModel(error)),
+        }
+        index += 1;
+    }
+    Ok(out)
+}
+
+fn decode_message_array(value: &JsonValue) -> Result<Vec<Message>, ApiFailure> {
+    let items = match value {
+        JsonValue::Array(items) => items,
+        _ => return Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("messages")))),
+    };
+    let mut out: Vec<Message> = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        match Message::from_json(&items[index]) {
+            Ok(message) => out.push(message),
             Err(error) => return Err(ApiFailure::InvalidModel(error)),
         }
         index += 1;
