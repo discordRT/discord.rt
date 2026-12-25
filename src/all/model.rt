@@ -209,6 +209,7 @@ pub struct Message {
     pinned: bool,
     guild_id: Option<Snowflake>,
     kind: Option<u16>,
+    poll: Option<Poll>,
 }
 
 impl Message {
@@ -247,6 +248,10 @@ impl Message {
             Some(_) => return Err(ModelError::WrongType(String::from("mention_roles"))),
             None => {}
         }
+        let poll = match value.get("poll") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => Some(Poll::from_json(v)?),
+        };
         Ok(Message {
             id: require_snowflake(value, "id")?,
             channel_id: require_snowflake(value, "channel_id")?,
@@ -261,6 +266,7 @@ impl Message {
             pinned: optional_bool_or(value, "pinned", false)?,
             guild_id: optional_snowflake(value, "guild_id")?,
             kind: optional_u16(value, "type")?,
+            poll,
         })
     }
 
