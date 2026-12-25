@@ -29,6 +29,8 @@ pub const XCHACHA20_RTPSIZE_NONCE_BYTES: usize = 4;
 pub const XSALSA20_LITE_RTPSIZE_NONCE_BYTES: usize = 4;
 /// XSalsa20-Poly1305 MAC size.
 pub const XSALSA20_MAC_BYTES: usize = 16;
+/// XSalsa20-Poly1305 nonce size.
+pub const XSALSA20_NONCE_BYTES: usize = 24;
 
 #[derive(Drop, Debug, PartialEq, Eq)]
 pub enum VoiceCryptoError {
@@ -230,6 +232,17 @@ mod tests {
         let out = super::decrypt_xsalsa20_poly1305_lite_rtpsize(&key, header.len(), packet.as_slice()).unwrap();
         assert_eq!(out.as_slice(), plaintext);
     }
+
+    #[test]
+    fn round_trips_xsalsa20_poly1305_suffix() {
+        let key = [4u8; 32];
+        let nonce24 = [1u8; 24];
+        let header = [0x80u8, 0x78u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x03u8, 0xC0u8, 0x00u8, 0x00u8, 0x30u8, 0x39u8];
+        let plaintext = b"hello suffix";
+        let packet = super::encrypt_xsalsa20_poly1305_suffix(&key, &nonce24, &header, plaintext).unwrap();
+        let out = super::decrypt_xsalsa20_poly1305_suffix(&key, header.len(), packet.as_slice()).unwrap();
+        assert_eq!(out.as_slice(), plaintext);
+    }
 }
 
 
@@ -308,6 +321,9 @@ pub fn encrypt_voice_packet(mode: &str, key: &[u8], nonce4: &[u8], header: &[u8]
     if mode == "xsalsa20_poly1305_lite_rtpsize" {
         return encrypt_xsalsa20_poly1305_lite_rtpsize(key, nonce4, header, plaintext);
     }
+    if mode == "xsalsa20_poly1305_suffix" {
+        return encrypt_xsalsa20_poly1305_suffix(key, nonce4, header, plaintext);
+    }
     Err(VoiceCryptoError::UnsupportedMode(String::from(mode)))
 }
 
@@ -321,6 +337,9 @@ pub fn decrypt_voice_packet(mode: &str, key: &[u8], header_len: usize, packet: &
     }
     if mode == "xsalsa20_poly1305_lite_rtpsize" {
         return decrypt_xsalsa20_poly1305_lite_rtpsize(key, header_len, packet);
+    }
+    if mode == "xsalsa20_poly1305_suffix" {
+        return decrypt_xsalsa20_poly1305_suffix(key, header_len, packet);
     }
     Err(VoiceCryptoError::UnsupportedMode(String::from(mode)))
 }
@@ -377,6 +396,65 @@ pub fn decrypt_xsalsa20_poly1305_lite_rtpsize(key: &[u8], header_len: usize, pac
         discord_voice_xsalsa20_poly1305_decrypt(
             key.as_ptr(), key.len(),
             nonce.as_ptr(), nonce.len(),
+            ciphertext.as_ptr(), ciphertext.len(),
+            plain.as_mut_ptr(), plain.len(), &mut out_len as *mut usize,
+        )
+    };
+    if code != VC_OK { return Err(map_err(code)); }
+    plain.truncate(out_len);
+    Ok(plain)
+}
+
+
+/// Encrypts an RTP voice packet using xsalsa20_poly1305_suffix.
+/// Packet layout: [header (unencrypted)] [ciphertext+mac] [24-byte nonce].
+pub fn encrypt_xsalsa20_poly1305_suffix(key: &[u8], nonce24: &[u8], header: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    if key.len() != AES256_KEY_BYTES { return Err(VoiceCryptoError::InvalidArgument); }
+    if nonce24.len() != XSALSA20_NONCE_BYTES { return Err(VoiceCryptoError::InvalidArgument); }
+    let mut cipher: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    let cap = plaintext.len() + XSALSA20_MAC_BYTES;
+    while i < cap { cipher.push(0u8); i += 1; }
+    let mut out_len: usize = 0;
+    let code = unsafe {
+        discord_voice_xsalsa20_poly1305_encrypt(
+            key.as_ptr(), key.len(),
+            nonce24.as_ptr(), nonce24.len(),
+            plaintext.as_ptr(), plaintext.len(),
+            cipher.as_mut_ptr(), cipher.len(), &mut out_len as *mut usize,
+        )
+    };
+    if code != VC_OK { return Err(map_err(code)); }
+    cipher.truncate(out_len);
+
+    let mut packet: Vec<u8> = Vec::new();
+    let mut h: usize = 0;
+    while h < header.len() { packet.push(header[h]); h += 1; }
+    let mut cidx: usize = 0;
+    while cidx < cipher.len() { packet.push(cipher[cidx]); cidx += 1; }
+    let mut n: usize = 0;
+    while n < nonce24.len() { packet.push(nonce24[n]); n += 1; }
+    Ok(packet)
+}
+
+/// Decrypts an xsalsa20_poly1305_suffix packet.
+pub fn decrypt_xsalsa20_poly1305_suffix(key: &[u8], header_len: usize, packet: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    if key.len() != AES256_KEY_BYTES { return Err(VoiceCryptoError::InvalidArgument); }
+    if packet.len() < header_len + XSALSA20_NONCE_BYTES + XSALSA20_MAC_BYTES {
+        return Err(VoiceCryptoError::InvalidArgument);
+    }
+    let nonce_start = packet.len() - XSALSA20_NONCE_BYTES;
+    let nonce24 = &packet[nonce_start..packet.len()];
+    let ciphertext = &packet[header_len..nonce_start];
+
+    let mut plain: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < ciphertext.len() { plain.push(0u8); i += 1; }
+    let mut out_len: usize = 0;
+    let code = unsafe {
+        discord_voice_xsalsa20_poly1305_decrypt(
+            key.as_ptr(), key.len(),
+            nonce24.as_ptr(), nonce24.len(),
             ciphertext.as_ptr(), ciphertext.len(),
             plain.as_mut_ptr(), plain.len(), &mut out_len as *mut usize,
         )
