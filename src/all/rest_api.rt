@@ -426,6 +426,17 @@ impl DiscordRest {
         decode_guild_member_array(&value)
     }
 
+    /// GET /guilds/{guild.id}/members?limit={limit} — lists guild members with a limit.
+    pub fn list_guild_members_limit(&self, guild_id: Snowflake, limit: u32) -> Result<Vec<GuildMember>, ApiFailure> {
+        let route = format!("{}?limit={}", Routes::guild_members(guild_id).as_str(), limit);
+        let response = match self.client.get(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        decode_guild_member_array(&value)
+    }
+
     /// GET /guilds/{guild.id}/members/{user.id} — fetches a guild member.
     pub fn get_guild_member(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<GuildMember, ApiFailure> {
         let route = Routes::guild_member(guild_id, Some(user_id));
