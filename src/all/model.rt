@@ -2730,4 +2730,3 @@ mod tests {
         assert!(json.contains("\"unique\":true"));
     }
 }
-}
