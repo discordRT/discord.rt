@@ -563,6 +563,27 @@ impl DiscordRest {
         }
     }
 
+
+
+    /// GET /guilds/{guild.id}/audit-logs?limit={limit} — decodes audit_log_entries only.
+    pub fn list_audit_log_entries_limit(&self, guild_id: Snowflake, limit: u32) -> Result<Vec<AuditLogEntry>, ApiFailure> {
+        let route = format!("{}?limit={}", Routes::guild_audit_log(guild_id).as_str(), limit);
+        let value = self.request_json("GET", route.as_str(), None)?;
+        let entries = match value.get("audit_log_entries") {
+            Some(JsonValue::Array(items)) => items.as_slice(),
+            _ => return Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("audit_log_entries")))),
+        };
+        let mut out: Vec<AuditLogEntry> = Vec::new();
+        let mut index = 0;
+        while index < entries.len() {
+            match AuditLogEntry::from_json(&entries[index]) {
+                Ok(entry) => out.push(entry),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
     // ---- Auto moderation, scheduled events, stage instances ----
 
     /// GET /guilds/{guild.id}/auto-moderation/rules — lists auto moderation rules.
