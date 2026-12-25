@@ -51,3 +51,50 @@ mod tests {
         assert_eq!(payload.as_slice(), b"opus");
     }
 }
+
+
+/// Minimal voice media session state (sequence/timestamp/nonce counter).
+#[derive(Drop)]
+pub struct VoiceMediaSession {
+    mode: String,
+    key: Vec<u8>,
+    ssrc: u32,
+    sequence: u16,
+    timestamp: u32,
+    nonce: u32,
+}
+
+impl VoiceMediaSession {
+    pub fn new(mode: &str, key: Vec<u8>, ssrc: u32) -> VoiceMediaSession {
+        VoiceMediaSession {
+            mode: String::from(mode),
+            key,
+            ssrc,
+            sequence: 0,
+            timestamp: 0,
+            nonce: 0,
+        }
+    }
+
+    pub fn mode(&self) -> &str { self.mode.as_str() }
+    pub fn ssrc(&self) -> u32 { self.ssrc }
+    pub fn sequence(&self) -> u16 { self.sequence }
+    pub fn timestamp(&self) -> u32 { self.timestamp }
+    pub fn next_nonce(&self) -> u32 { self.nonce }
+
+    /// Builds the next encrypted Opus voice packet and advances sequence/timestamp/nonce.
+    pub fn encrypt_opus_frame(&mut self, opus_payload: &[u8], samples: u32) -> Result<Vec<u8>, VoiceCryptoError> {
+        let header = RtpHeader { sequence: self.sequence, timestamp: self.timestamp, ssrc: self.ssrc };
+        let nonce4 = [(self.nonce >> 24) as u8, ((self.nonce >> 16) & 0xff) as u8, ((self.nonce >> 8) & 0xff) as u8, (self.nonce & 0xff) as u8];
+        let packet = build_voice_packet(self.mode.as_str(), self.key.as_slice(), &nonce4, header, opus_payload)?;
+        self.sequence = self.sequence.wrapping_add(1);
+        self.timestamp = self.timestamp.wrapping_add(samples);
+        self.nonce = self.nonce.wrapping_add(1);
+        Ok(packet)
+    }
+
+    /// Decrypts a received voice packet.
+    pub fn decrypt_packet(&self, packet: &[u8]) -> Result<(RtpHeader, Vec<u8>), VoiceCryptoError> {
+        open_voice_packet(self.mode.as_str(), self.key.as_slice(), packet)
+    }
+}
