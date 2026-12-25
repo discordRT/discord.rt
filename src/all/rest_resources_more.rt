@@ -724,7 +724,7 @@ mod tests_more {
         let gateway = r#"{"url":"wss://gateway.discord.gg"}"#;
         let (port, handle) = spawn_server(http_response("200 OK", gateway));
         let got = test_api(port).get_gateway().unwrap();
-        assert_eq!(got.get("url").unwrap().as_str(), Some("wss://gateway.discord.gg"));
+        assert_eq!(got.url(), "wss://gateway.discord.gg");
         assert!(handle.join().unwrap().starts_with("GET /gateway HTTP/1.1\r\n"));
 
         let user = r#"{"id":"42","username":"bot","discriminator":"0001"}"#;
