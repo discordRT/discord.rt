@@ -159,6 +159,17 @@ mod tests {
         assert_eq!(exec, DaveAction::ExecuteTransition(9));
         assert_eq!(s.state(), DaveState::Active);
     }
+
+    #[test]
+    fn apply_opcode_wires_commit_welcome() {
+        let mut s = DaveSession::new();
+        let _ = s.on_prepare_transition(7, 1);
+        let action = super::apply_opcode(&mut s, super::DAVE_OP_MLS_COMMIT_WELCOME, Some(7));
+        assert_eq!(action, DaveAction::None);
+        assert_eq!(s.state(), DaveState::PendingTransition);
+        let exec = super::apply_opcode(&mut s, super::DAVE_OP_DAVE_EXECUTE_TRANSITION, Some(7));
+        assert_eq!(exec, DaveAction::ExecuteTransition(7));
+    }
 }
 
 
@@ -199,6 +210,12 @@ pub fn apply_opcode(session: &mut DaveSession, opcode: u16, transition_id: Optio
     if opcode == DAVE_OP_DAVE_MLS_PREPARE_TRANSITION || opcode == DAVE_OP_MLS_ANNOUNCE_COMMIT_TRANSITION {
         match transition_id {
             Some(id) => return session.on_prepare_transition(id, 1),
+            None => return DaveAction::None,
+        }
+    }
+    if opcode == DAVE_OP_MLS_COMMIT_WELCOME || opcode == DAVE_OP_MLS_WELCOME {
+        match transition_id {
+            Some(id) => return session.on_commit_welcome(id),
             None => return DaveAction::None,
         }
     }
