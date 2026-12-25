@@ -6,7 +6,7 @@
 
 use crate::{
     json::{parse, JsonError, JsonValue},
-    model::{Channel, DiscordApiError, Guild, GuildMember, Message, ModelError, Role, User, VoiceRegion, VoiceState, Webhook},
+    model::{Channel, DiscordApiError, GatewayBot, Guild, GuildMember, Message, ModelError, Role, User, VoiceRegion, VoiceState, Webhook},
     rest::{RestClient, RestError, RestResponse},
     MessageCreate, Routes, Snowflake,
 };
@@ -169,13 +169,14 @@ impl DiscordRest {
     }
 
     /// GET /gateway/bot — returns the raw gateway bot payload (url, shards, session_start_limit).
-    pub fn get_gateway_bot(&self) -> Result<JsonValue, ApiFailure> {
+    pub fn get_gateway_bot(&self) -> Result<GatewayBot, ApiFailure> {
         let route = Routes::gateway_bot();
         let response = match self.client.get(route.as_str()) {
             Ok(response) => response,
             Err(error) => return Err(ApiFailure::Transport(error)),
         };
-        decode_response(&response)
+        let value = decode_response(&response)?;
+        GatewayBot::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
     /// GET /guilds/{guild.id} — fetches a guild.

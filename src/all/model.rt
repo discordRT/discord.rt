@@ -1897,6 +1897,50 @@ impl Connection {
     pub fn verified(&self) -> Option<bool> { self.verified }
 }
 
+/// Session start limit object from GET /gateway/bot.
+#[derive(Drop, PartialEq, Eq)]
+pub struct SessionStartLimit {
+    total: u32,
+    remaining: u32,
+    reset_after: u32,
+    max_concurrency: u32,
+}
+
+impl SessionStartLimit {
+    pub fn from_json(value: &JsonValue) -> Result<SessionStartLimit, ModelError> {
+        let total = require_u32(value, "total")?;
+        let remaining = require_u32(value, "remaining")?;
+        let reset_after = require_u32(value, "reset_after")?;
+        let max_concurrency = require_u32(value, "max_concurrency")?;
+        Ok(SessionStartLimit { total, remaining, reset_after, max_concurrency })
+    }
+    pub fn total(&self) -> u32 { self.total }
+    pub fn remaining(&self) -> u32 { self.remaining }
+    pub fn reset_after(&self) -> u32 { self.reset_after }
+    pub fn max_concurrency(&self) -> u32 { self.max_concurrency }
+}
+
+/// Response from GET /gateway/bot.
+#[derive(Drop, PartialEq, Eq)]
+pub struct GatewayBot {
+    url: String,
+    shards: u32,
+    session_start_limit: SessionStartLimit,
+}
+
+impl GatewayBot {
+    pub fn from_json(value: &JsonValue) -> Result<GatewayBot, ModelError> {
+        let url = require_string(value, "url")?;
+        let shards = require_u32(value, "shards")?;
+        let ssl = require_object(value, "session_start_limit")?;
+        let session_start_limit = SessionStartLimit::from_json(ssl)?;
+        Ok(GatewayBot { url, shards, session_start_limit })
+    }
+    pub fn url(&self) -> &str { self.url.as_str() }
+    pub fn shards(&self) -> u32 { self.shards }
+    pub fn session_start_limit(&self) -> &SessionStartLimit { &self.session_start_limit }
+}
+
 /// Gateway URL response.
 #[derive(Drop, PartialEq, Eq)]
 pub struct GatewayUrl {
@@ -2480,5 +2524,15 @@ mod tests {
         assert_eq!(r.banned_users()[0].get(), 1);
         assert_eq!(r.banned_users()[1].get(), 2);
         assert_eq!(r.failed_users()[0].get(), 3);
+    }
+
+    #[test]
+    fn decodes_gateway_bot() {
+        let v = parse(r#"{"url":"wss://gateway.discord.gg","shards":2,"session_start_limit":{"total":1000,"remaining":999,"reset_after":14400000,"max_concurrency":1}}"#).unwrap();
+        let g = super::GatewayBot::from_json(&v).unwrap();
+        assert_eq!(g.url(), "wss://gateway.discord.gg");
+        assert_eq!(g.shards(), 2);
+        assert_eq!(g.session_start_limit().remaining(), 999);
+        assert_eq!(g.session_start_limit().max_concurrency(), 1);
     }
 }
