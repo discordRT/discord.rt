@@ -2044,6 +2044,72 @@ impl IncidentsData {
     pub fn invites_disabled_until(&self) -> Option<&str> { option_str(&self.invites_disabled_until) }
     pub fn dms_disabled_until(&self) -> Option<&str> { option_str(&self.dms_disabled_until) }
 }
+
+/// Guild Member Verification (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct MemberVerification {
+    version: Option<String>,
+    description: Option<String>,
+    form_fields_json: String,
+}
+
+impl MemberVerification {
+    pub fn from_json(value: &JsonValue) -> Result<MemberVerification, ModelError> {
+        let version = optional_string(value, "version")?;
+        let description = optional_string(value, "description")?;
+        let form_fields_json = match value.get("form_fields") {
+            Some(v) => { let mut s = String::new(); v.to_json(&mut s); s }
+            None => String::from("[]"),
+        };
+        Ok(MemberVerification { version, description, form_fields_json })
+    }
+    pub fn version(&self) -> Option<&str> { option_str(&self.version) }
+    pub fn description(&self) -> Option<&str> { option_str(&self.description) }
+    pub fn form_fields_json(&self) -> &str { self.form_fields_json.as_str() }
+}
+
+/// Activity Instance (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct ActivityInstance {
+    application_id: Snowflake,
+    instance_id: String,
+    launch_id: Snowflake,
+}
+
+impl ActivityInstance {
+    pub fn from_json(value: &JsonValue) -> Result<ActivityInstance, ModelError> {
+        let application_id = require_snowflake(value, "application_id")?;
+        let instance_id = require_string(value, "instance_id")?;
+        let launch_id = require_snowflake(value, "launch_id")?;
+        Ok(ActivityInstance { application_id, instance_id, launch_id })
+    }
+    pub fn application_id(&self) -> Snowflake { self.application_id }
+    pub fn instance_id(&self) -> &str { self.instance_id.as_str() }
+    pub fn launch_id(&self) -> Snowflake { self.launch_id }
+}
+
+/// OAuth2 Token Response (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct OAuth2TokenResponse {
+    access_token: String,
+    token_type: String,
+    scope: Option<String>,
+    refresh_token: Option<String>,
+}
+
+impl OAuth2TokenResponse {
+    pub fn from_json(value: &JsonValue) -> Result<OAuth2TokenResponse, ModelError> {
+        let access_token = require_string(value, "access_token")?;
+        let token_type = require_string(value, "token_type")?;
+        let scope = optional_string(value, "scope")?;
+        let refresh_token = optional_string(value, "refresh_token")?;
+        Ok(OAuth2TokenResponse { access_token, token_type, scope, refresh_token })
+    }
+    pub fn access_token(&self) -> &str { self.access_token.as_str() }
+    pub fn token_type(&self) -> &str { self.token_type.as_str() }
+    pub fn scope(&self) -> Option<&str> { option_str(&self.scope) }
+    pub fn refresh_token(&self) -> Option<&str> { option_str(&self.refresh_token) }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
