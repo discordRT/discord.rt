@@ -486,3 +486,64 @@ impl GuildScheduledEventUserEvent {
     pub fn user_id(&self) -> &str { self.user_id.as_str() }
     pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
 }
+
+
+/// THREAD_MEMBERS_UPDATE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct ThreadMembersUpdateEvent {
+    id: String,
+    guild_id: String,
+    member_count: u32,
+}
+
+impl ThreadMembersUpdateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<ThreadMembersUpdateEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let id = match value.get("id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("id"))) };
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        let member_count = match value.get("member_count") {
+            Some(JsonValue::Number(n)) => n.as_str().parse::<u32>().unwrap_or(0),
+            _ => 0,
+        };
+        Ok(ThreadMembersUpdateEvent { id, guild_id, member_count })
+    }
+    pub fn id(&self) -> &str { self.id.as_str() }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn member_count(&self) -> u32 { self.member_count }
+}
+
+/// MESSAGE_REACTION_REMOVE_ALL event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct MessageReactionRemoveAllEvent {
+    channel_id: String,
+    message_id: String,
+    guild_id: Option<String>,
+}
+
+impl MessageReactionRemoveAllEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<MessageReactionRemoveAllEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let channel_id = match value.get("channel_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("channel_id"))) };
+        let message_id = match value.get("message_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("message_id"))) };
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => Some(String::from(s.as_str())), _ => None };
+        Ok(MessageReactionRemoveAllEvent { channel_id, message_id, guild_id })
+    }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+    pub fn message_id(&self) -> &str { self.message_id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(s) => Some(s.as_str()), None => None } }
+}
+
+/// GUILD_INTEGRATIONS_UPDATE event (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct GuildIntegrationsUpdateEvent {
+    guild_id: String,
+}
+
+impl GuildIntegrationsUpdateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildIntegrationsUpdateEvent, ModelError> {
+        let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
+        let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
+        Ok(GuildIntegrationsUpdateEvent { guild_id })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+}

@@ -2110,6 +2110,34 @@ impl OAuth2TokenResponse {
     pub fn scope(&self) -> Option<&str> { option_str(&self.scope) }
     pub fn refresh_token(&self) -> Option<&str> { option_str(&self.refresh_token) }
 }
+
+/// OAuth2 Authorization info (core fields).
+#[derive(Drop, PartialEq, Eq)]
+pub struct OAuth2Authorization {
+    scopes: Vec<String>,
+    expires: Option<String>,
+    application_id: Option<Snowflake>,
+}
+
+impl OAuth2Authorization {
+    pub fn from_json(value: &JsonValue) -> Result<OAuth2Authorization, ModelError> {
+        let mut scopes: Vec<String> = Vec::new();
+        if let Some(JsonValue::Array(items)) = value.get("scopes") {
+            for item in items.as_slice() {
+                if let JsonValue::String(s) = item { scopes.push(String::from(s.as_str())); }
+            }
+        }
+        let expires = optional_string(value, "expires")?;
+        let application_id = match value.get("application") {
+            Some(app) => optional_snowflake(app, "id")?,
+            None => None,
+        };
+        Ok(OAuth2Authorization { scopes, expires, application_id })
+    }
+    pub fn scopes(&self) -> &[String] { self.scopes.as_slice() }
+    pub fn expires(&self) -> Option<&str> { option_str(&self.expires) }
+    pub fn application_id(&self) -> Option<Snowflake> { self.application_id }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};

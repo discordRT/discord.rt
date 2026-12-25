@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        ActivityInstance, Application, ApplicationCommand, ApplicationCommandPermissions, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, GatewayUrl, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, IncidentsData, Integration, InviteTargetUsersJobStatus, MemberVerification, Message, MessagePinList, MfaLevel, ModelError, OAuth2TokenResponse, PruneCount, Role, Sku, SoundboardSound, SoundboardSoundList, StickerPack, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
+        ActivityInstance, Application, ApplicationCommand, ApplicationCommandPermissions, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, GatewayUrl, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, IncidentsData, Integration, InviteTargetUsersJobStatus, MemberVerification, Message, MessagePinList, MfaLevel, ModelError, OAuth2Authorization, OAuth2TokenResponse, PruneCount, Role, Sku, SoundboardSound, SoundboardSoundList, StickerPack, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -609,8 +609,9 @@ impl DiscordRest {
     }
 
     /// GET /oauth2/@me — gets current OAuth2 authorization.
-    pub fn get_current_oauth2_authorization(&self) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::oauth2_current_authorization().as_str(), None)
+    pub fn get_current_oauth2_authorization(&self) -> Result<OAuth2Authorization, ApiFailure> {
+        let value = self.request_json("GET", Routes::oauth2_current_authorization().as_str(), None)?;
+        match OAuth2Authorization::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
     /// GET /oauth2/authorize — OAuth2 authorize endpoint (returns route payload).
