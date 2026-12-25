@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        Application, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, ModelError, PruneCount, Role, Sku, SoundboardSound, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
+        Application, ApplicationCommand, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, Message, ModelError, PruneCount, Role, Sku, SoundboardSound, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -389,13 +389,15 @@ impl DiscordRest {
     // ---- Application commands / permissions / role connection metadata ----
 
     /// GET /applications/{application.id}/guilds/{guild.id}/commands/{command.id} — gets a guild command.
-    pub fn get_guild_command(&self, application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::application_guild_command(application_id, guild_id, command_id).as_str(), None)
+    pub fn get_guild_command(&self, application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake) -> Result<ApplicationCommand, ApiFailure> {
+        let value = self.request_json("GET", Routes::application_guild_command(application_id, guild_id, command_id).as_str(), None)?;
+        ApplicationCommand::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
     /// PATCH /applications/{application.id}/guilds/{guild.id}/commands/{command.id} — edits a guild command.
-    pub fn edit_guild_command(&self, application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake, body: &str) -> Result<JsonValue, ApiFailure> {
-        self.request_json("PATCH", Routes::application_guild_command(application_id, guild_id, command_id).as_str(), Some(body))
+    pub fn edit_guild_command(&self, application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake, body: &str) -> Result<ApplicationCommand, ApiFailure> {
+        let value = self.request_json("PATCH", Routes::application_guild_command(application_id, guild_id, command_id).as_str(), Some(body))?;
+        ApplicationCommand::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
     /// DELETE /applications/{application.id}/guilds/{guild.id}/commands/{command.id} — deletes a guild command.
