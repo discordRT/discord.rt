@@ -152,6 +152,7 @@ mod tests {
     #[test]
     fn handles_commit_welcome_transition() {
         let mut s = DaveSession::new();
+        let _ = s.on_prepare_transition(9, 1);
         let _ = s.on_commit_welcome(9);
         assert_eq!(s.state(), DaveState::PendingTransition);
         let exec = s.on_execute_transition(9);
