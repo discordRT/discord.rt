@@ -231,6 +231,13 @@ impl DiscordRest {
         match AuditLog::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
+    /// GET /guilds/{guild.id}/audit-logs?limit={limit} — returns the typed audit log object with a limit.
+    pub fn get_audit_log_limit(&self, guild_id: Snowflake, limit: u32) -> Result<AuditLog, ApiFailure> {
+        let route = format!("{}?limit={}", Routes::guild_audit_log(guild_id).as_str(), limit);
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match AuditLog::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
+
     /// GET /guilds/{guild.id}/audit-logs — decodes audit_log_entries only.
     pub fn list_audit_log_entries(&self, guild_id: Snowflake) -> Result<Vec<AuditLogEntry>, ApiFailure> {
         let value = self.request_json("GET", Routes::guild_audit_log(guild_id).as_str(), None)?;
