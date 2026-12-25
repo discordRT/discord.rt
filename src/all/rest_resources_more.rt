@@ -67,6 +67,13 @@ impl DiscordRest {
         decode_array(&value, "guilds", |v| CurrentUserGuild::from_json(v))
     }
 
+    /// GET /users/@me/guilds?limit={limit} — lists current user's guilds with a limit.
+    pub fn list_current_user_guilds_limit(&self, limit: u32) -> Result<Vec<CurrentUserGuild>, ApiFailure> {
+        let route = format!("{}?limit={}", Routes::user_guilds().as_str(), limit);
+        let value = self.request_json("GET", route.as_str(), None)?;
+        decode_array(&value, "guilds", |v| CurrentUserGuild::from_json(v))
+    }
+
     /// GET /users/@me/guilds/{guild.id}/member — returns current user's guild member.
     pub fn get_current_user_guild_member(&self, guild_id: Snowflake) -> Result<GuildMember, ApiFailure> {
         let value = self.request_json("GET", Routes::user_guild_member(guild_id).as_str(), None)?;
