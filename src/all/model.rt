@@ -1882,6 +1882,43 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for POST /guilds/{guild.id}/bulk-ban.
+#[derive(Drop)]
+pub struct BulkBanRequest {
+    user_ids: Vec<Snowflake>,
+    delete_message_seconds: Option<u32>,
+}
+
+impl BulkBanRequest {
+    pub fn new(user_ids: Vec<Snowflake>) -> BulkBanRequest {
+        BulkBanRequest { user_ids, delete_message_seconds: None }
+    }
+    pub fn set_delete_message_seconds(&mut self, seconds: u32) {
+        self.delete_message_seconds = Some(seconds);
+    }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"user_ids\":[");
+        let mut i: usize = 0;
+        while i < self.user_ids.len() {
+            if i > 0 { out.push(','); }
+            out.push('"');
+            out.push_str(self.user_ids[i].to_string().as_str());
+            out.push('"');
+            i += 1;
+        }
+        out.push(']');
+        match self.delete_message_seconds {
+            Some(v) => {
+                out.push_str(",\"delete_message_seconds\":");
+                out.push_str(v.to_string().as_str());
+            }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Response from POST /guilds/{guild.id}/bulk-ban.
 #[derive(Drop)]
 pub struct BulkBanResponse {
@@ -2629,5 +2666,14 @@ mod tests {
         assert_eq!(r[0].count(), 2);
         assert_eq!(r[1].role_id().get(), 456);
         assert_eq!(r[1].count(), 10);
+    }
+
+    #[test]
+    fn builds_bulk_ban_request() {
+        let mut req = super::BulkBanRequest::new(Vec::new());
+        req.set_delete_message_seconds(3600);
+        let json = req.to_json();
+        assert!(json.contains("\"user_ids\":[]"));
+        assert!(json.contains("\"delete_message_seconds\":3600"));
     }
 }
