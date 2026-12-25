@@ -171,3 +171,31 @@ pub fn build_transition_frame(transition_id: u16, payload: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+
+/// Applies a DAVE voice gateway opcode to the session state.
+/// For transition-carrying opcodes, transition_id should be parsed from the binary payload.
+pub fn apply_opcode(session: &mut DaveSession, opcode: u16, transition_id: Option<u16>) -> DaveAction {
+    if opcode == DAVE_OP_DAVE_MLS_EXTERNAL_SENDER_PACKAGE || opcode == DAVE_OP_MLS_EXTERNAL_SENDER {
+        return DaveAction::SendKeyPackage;
+    }
+    if opcode == DAVE_OP_DAVE_MLS_PREPARE_TRANSITION || opcode == DAVE_OP_MLS_ANNOUNCE_COMMIT_TRANSITION {
+        match transition_id {
+            Some(id) => return session.on_prepare_transition(id, 1),
+            None => return DaveAction::None,
+        }
+    }
+    if opcode == DAVE_OP_DAVE_EXECUTE_TRANSITION {
+        match transition_id {
+            Some(id) => return session.on_execute_transition(id),
+            None => return DaveAction::None,
+        }
+    }
+    if opcode == DAVE_OP_MLS_INVALID_COMMIT_WELCOME {
+        match transition_id {
+            Some(id) => return session.on_invalid_commit_welcome(id),
+            None => return DaveAction::None,
+        }
+    }
+    DaveAction::None
+}
