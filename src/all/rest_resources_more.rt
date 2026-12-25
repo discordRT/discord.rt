@@ -5,7 +5,7 @@
 
 use crate::{
     model::{
-        ActivityInstance, Application, ApplicationCommand, ApplicationCommandPermissions, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, GatewayUrl, Guild, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, IncidentsData, Integration, InviteTargetUsersJobStatus, MemberVerification, Message, MessagePinList, MfaLevel, ModelError, OAuth2Authorization, OAuth2TokenResponse, PruneCount, Role, Sku, SoundboardSound, SoundboardSoundList, StickerPack, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
+        ActivityInstance, Application, ApplicationCommand, ApplicationCommandPermissions, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, AutoModerationRule, Channel, Connection, CurrentUserGuild, Emoji, Entitlement, FollowedChannel, GatewayUrl, Guild, GuildMember, GuildMessageSearchResult, GuildOnboarding, GuildPreview, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, IncidentsData, Integration, InviteTargetUsersJobStatus, MemberVerification, Message, MessagePinList, MfaLevel, ModelError, OAuth2Authorization, OAuth2TokenResponse, PruneCount, Role, Sku, SoundboardSound, SoundboardSoundList, StickerPack, Subscription, ThreadList, User, VoiceRegion, Webhook, WelcomeScreen,
     },
     ApiFailure, ArchivedThreadType, DiscordRest, JsonValue, Routes, Snowflake, WebhookPlatform,
 };
@@ -236,8 +236,9 @@ impl DiscordRest {
     }
 
     /// GET /guilds/{guild.id}/messages/search — searches guild messages.
-    pub fn search_guild_messages(&self, guild_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        self.request_json("GET", Routes::guild_messages_search(guild_id).as_str(), None)
+    pub fn search_guild_messages(&self, guild_id: Snowflake) -> Result<GuildMessageSearchResult, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_messages_search(guild_id).as_str(), None)?;
+        GuildMessageSearchResult::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
     /// POST /guilds/{guild.id}/mfa — modifies guild MFA level.

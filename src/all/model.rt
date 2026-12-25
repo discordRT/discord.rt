@@ -1811,6 +1811,46 @@ impl ThreadList {
     pub fn members(&self) -> &[ThreadMember] { self.members.as_slice() }
 }
 
+/// Response from GET /guilds/{guild.id}/messages/search.
+#[derive(Drop)]
+pub struct GuildMessageSearchResult {
+    total_results: u32,
+    messages: Vec<Vec<Message>>,
+}
+
+impl GuildMessageSearchResult {
+    pub fn from_json(value: &JsonValue) -> Result<GuildMessageSearchResult, ModelError> {
+        let total_results = require_u32(value, "total_results")?;
+        let groups_val = match value.get("messages") {
+            Some(v) => v,
+            None => return Err(ModelError::MissingField(String::from("messages"))),
+        };
+        let groups = match groups_val {
+            JsonValue::Array(items) => items,
+            _ => return Err(ModelError::WrongType(String::from("messages"))),
+        };
+        let mut out: Vec<Vec<Message>> = Vec::new();
+        let mut i: usize = 0;
+        while i < groups.len() {
+            let group = match &groups[i] {
+                JsonValue::Array(items) => items,
+                _ => return Err(ModelError::WrongType(String::from("messages[]"))),
+            };
+            let mut inner: Vec<Message> = Vec::new();
+            let mut j: usize = 0;
+            while j < group.len() {
+                inner.push(Message::from_json(&group[j])?);
+                j += 1;
+            }
+            out.push(inner);
+            i += 1;
+        }
+        Ok(GuildMessageSearchResult { total_results, messages: out })
+    }
+    pub fn total_results(&self) -> u32 { self.total_results }
+    pub fn messages(&self) -> &[Vec<Message>] { self.messages.as_slice() }
+}
+
 /// Response from POST /guilds/{guild.id}/bulk-ban.
 #[derive(Drop)]
 pub struct BulkBanResponse {
@@ -2537,5 +2577,15 @@ mod tests {
         assert_eq!(g.shards(), 2);
         assert_eq!(g.session_start_limit().remaining(), 999);
         assert_eq!(g.session_start_limit().max_concurrency(), 1);
+    }
+
+    #[test]
+    fn decodes_guild_message_search_result() {
+        let v = parse(r#"{"total_results":1,"messages":[[{"id":"123456789012345678","channel_id":"41771983423143937","author":{"id":"80351110224678912","username":"Nelly","discriminator":"1337"},"content":"hola","timestamp":"2026-12-24T16:00:00.000000+00:00","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":["999"],"pinned":false}]]}"#).unwrap();
+        let r = super::GuildMessageSearchResult::from_json(&v).unwrap();
+        assert_eq!(r.total_results(), 1);
+        assert_eq!(r.messages().len(), 1);
+        assert_eq!(r.messages()[0].len(), 1);
+        assert_eq!(r.messages()[0][0].content(), "hola");
     }
 }
