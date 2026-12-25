@@ -4,7 +4,7 @@
 
 use crate::{
     model::{
-        ApplicationCommand, AuditLog, AuditLogEntry, AutoModerationRule, BulkBanRequest, BulkBanResponse, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError, PruneCount,
+        ApplicationCommand, AuditLog, AuditLogEntry, AutoModerationRule, BulkBanRequest, BulkBanResponse, CreateInviteRequest, Channel, Emoji, GuildBan, GuildScheduledEvent, Interaction, Invite, Message, ModelError, PruneCount,
         SoundboardSound, StageInstance, Sticker, StickerPack, ThreadList, ThreadMember, User,
     },
     ApiFailure, DiscordRest, JsonValue, Routes, Snowflake,
@@ -65,6 +65,12 @@ impl DiscordRest {
         }
     }
 
+
+    /// POST /channels/{channel.id}/invites — creates an invite with a typed request body.
+    pub fn create_channel_invite_typed(&self, channel_id: Snowflake, req: &CreateInviteRequest) -> Result<Invite, ApiFailure> {
+        let body = req.to_json();
+        self.create_channel_invite(channel_id, body.as_str())
+    }
     /// GET /guilds/{guild.id}/invites — lists guild invites.
     pub fn list_guild_invites(&self, guild_id: Snowflake) -> Result<Vec<Invite>, ApiFailure> {
         let value = self.request_json("GET", Routes::guild_invites(guild_id).as_str(), None)?;

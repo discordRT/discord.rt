@@ -1882,6 +1882,47 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for POST /channels/{channel.id}/invites.
+#[derive(Drop)]
+pub struct CreateInviteRequest {
+    max_age: Option<u32>,
+    max_uses: Option<u32>,
+    temporary: Option<bool>,
+    unique: Option<bool>,
+}
+
+impl CreateInviteRequest {
+    pub fn new() -> CreateInviteRequest {
+        CreateInviteRequest { max_age: None, max_uses: None, temporary: None, unique: None }
+    }
+    pub fn set_max_age(&mut self, seconds: u32) { self.max_age = Some(seconds); }
+    pub fn set_max_uses(&mut self, uses: u32) { self.max_uses = Some(uses); }
+    pub fn set_temporary(&mut self, temporary: bool) { self.temporary = Some(temporary); }
+    pub fn set_unique(&mut self, unique: bool) { self.unique = Some(unique); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match self.max_age {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"max_age\":"); out.push_str(v.to_string().as_str()); first = false; }
+            None => {}
+        }
+        match self.max_uses {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"max_uses\":"); out.push_str(v.to_string().as_str()); first = false; }
+            None => {}
+        }
+        match self.temporary {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"temporary\":"); out.push_str(if v { "true" } else { "false" }); first = false; }
+            None => {}
+        }
+        match self.unique {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"unique\":"); out.push_str(if v { "true" } else { "false" }); first = false; }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/bulk-ban.
 #[derive(Drop)]
 pub struct BulkBanRequest {
@@ -2676,4 +2717,17 @@ mod tests {
         assert!(json.contains("\"user_ids\":[]"));
         assert!(json.contains("\"delete_message_seconds\":3600"));
     }
+
+    #[test]
+    fn builds_create_invite_request() {
+        let mut req = super::CreateInviteRequest::new();
+        req.set_max_age(86400);
+        req.set_max_uses(10);
+        req.set_unique(true);
+        let json = req.to_json();
+        assert!(json.contains("\"max_age\":86400"));
+        assert!(json.contains("\"max_uses\":10"));
+        assert!(json.contains("\"unique\":true"));
+    }
+}
 }
