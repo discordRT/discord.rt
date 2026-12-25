@@ -1,0 +1,53 @@
+//! Voice media packet helpers.
+//! Builds and parses encrypted RTP voice packets for supported official modes.
+
+use crate::{
+    voice_crypto::{decrypt_voice_packet, encrypt_voice_packet, VoiceCryptoError},
+    voice_rtp::{build_rtp_header, parse_rtp_header, RtpHeader, RTP_HEADER_BYTES},
+};
+use std::string::String;
+use std::vec::Vec;
+
+/// Builds an encrypted RTP voice packet.
+pub fn build_voice_packet(
+    mode: &str,
+    key: &[u8],
+    nonce4: &[u8],
+    header: RtpHeader,
+    opus_payload: &[u8],
+) -> Result<Vec<u8>, VoiceCryptoError> {
+    let header_bytes = build_rtp_header(header);
+    encrypt_voice_packet(mode, key, nonce4, header_bytes.as_slice(), opus_payload)
+}
+
+/// Decrypts a voice packet and returns (header, opus_payload).
+pub fn open_voice_packet(
+    mode: &str,
+    key: &[u8],
+    packet: &[u8],
+) -> Result<(RtpHeader, Vec<u8>), VoiceCryptoError> {
+    let header = match parse_rtp_header(packet) {
+        Some(h) => h,
+        None => return Err(VoiceCryptoError::InvalidArgument),
+    };
+    let plaintext = decrypt_voice_packet(mode, key, RTP_HEADER_BYTES, packet)?;
+    Ok((header, plaintext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_voice_packet, open_voice_packet};
+    use crate::voice_rtp::RtpHeader;
+
+    #[test]
+    fn round_trips_voice_packet_aes256_gcm() {
+        let key = [5u8; 32];
+        let nonce4 = [0u8, 0u8, 0u8, 1u8];
+        let header = RtpHeader { sequence: 7, timestamp: 960, ssrc: 42 };
+        let packet = build_voice_packet("aead_aes256_gcm_rtpsize", &key, &nonce4, header, b"opus").unwrap();
+        let (h, payload) = open_voice_packet("aead_aes256_gcm_rtpsize", &key, packet.as_slice()).unwrap();
+        assert_eq!(h.sequence, 7);
+        assert_eq!(h.ssrc, 42);
+        assert_eq!(payload.as_slice(), b"opus");
+    }
+}

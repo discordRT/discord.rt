@@ -268,3 +268,26 @@ pub fn decrypt_aead_xchacha20_poly1305_rtpsize(key: &[u8], header_len: usize, pa
     plain.truncate(out_len);
     Ok(plain)
 }
+
+
+/// Encrypts a voice packet for the given official mode.
+pub fn encrypt_voice_packet(mode: &str, key: &[u8], nonce4: &[u8], header: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    if mode == "aead_aes256_gcm_rtpsize" {
+        return encrypt_aead_aes256_gcm_rtpsize(key, nonce4, header, plaintext);
+    }
+    if mode == "aead_xchacha20_poly1305_rtpsize" {
+        return encrypt_aead_xchacha20_poly1305_rtpsize(key, nonce4, header, plaintext);
+    }
+    Err(VoiceCryptoError::UnsupportedMode(String::from(mode)))
+}
+
+/// Decrypts a voice packet for the given official mode.
+pub fn decrypt_voice_packet(mode: &str, key: &[u8], header_len: usize, packet: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    if mode == "aead_aes256_gcm_rtpsize" {
+        return decrypt_aead_aes256_gcm_rtpsize(key, header_len, packet);
+    }
+    if mode == "aead_xchacha20_poly1305_rtpsize" {
+        return decrypt_aead_xchacha20_poly1305_rtpsize(key, header_len, packet);
+    }
+    Err(VoiceCryptoError::UnsupportedMode(String::from(mode)))
+}

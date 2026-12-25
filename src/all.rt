@@ -35,6 +35,7 @@ pub mod text_input;
 pub mod text_input_style;
 pub mod voice_connection;
 pub mod voice_crypto;
+pub mod voice_media;
 pub mod voice_gateway;
 pub mod voice_rtp;
 pub mod voice_udp;
