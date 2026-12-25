@@ -170,3 +170,40 @@ int32_t discord_voice_xchacha20_poly1305_decrypt(
     *out_len = (size_t)mlen;
     return VC_OK;
 }
+
+
+int32_t discord_voice_xsalsa20_poly1305_encrypt(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *plaintext, size_t plaintext_len,
+    uint8_t *out, size_t out_cap, size_t *out_len
+) {
+    ensure_sodium_init();
+    if (key == NULL || key_len != crypto_secretbox_KEYBYTES) return VC_ERR_INVALID_ARGUMENT;
+    if (nonce == NULL || nonce_len != crypto_secretbox_NONCEBYTES) return VC_ERR_INVALID_ARGUMENT;
+    if (!valid_slice(plaintext, plaintext_len) || out == NULL || out_len == NULL) return VC_ERR_INVALID_ARGUMENT;
+    if (out_cap < plaintext_len + crypto_secretbox_MACBYTES) return VC_ERR_BUFFER_TOO_SMALL;
+    int rc = crypto_secretbox_easy(out, plaintext, (unsigned long long)plaintext_len, nonce, key);
+    if (rc != 0) return VC_ERR_ENCRYPT;
+    *out_len = plaintext_len + crypto_secretbox_MACBYTES;
+    return VC_OK;
+}
+
+int32_t discord_voice_xsalsa20_poly1305_decrypt(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *ciphertext, size_t ciphertext_len,
+    uint8_t *out, size_t out_cap, size_t *out_len
+) {
+    ensure_sodium_init();
+    if (key == NULL || key_len != crypto_secretbox_KEYBYTES) return VC_ERR_INVALID_ARGUMENT;
+    if (nonce == NULL || nonce_len != crypto_secretbox_NONCEBYTES) return VC_ERR_INVALID_ARGUMENT;
+    if (!valid_slice(ciphertext, ciphertext_len) || out == NULL || out_len == NULL) return VC_ERR_INVALID_ARGUMENT;
+    if (ciphertext_len < crypto_secretbox_MACBYTES) return VC_ERR_INVALID_ARGUMENT;
+    size_t mlen = ciphertext_len - crypto_secretbox_MACBYTES;
+    if (out_cap < mlen) return VC_ERR_BUFFER_TOO_SMALL;
+    int rc = crypto_secretbox_open_easy(out, ciphertext, (unsigned long long)ciphertext_len, nonce, key);
+    if (rc != 0) return VC_ERR_DECRYPT;
+    *out_len = mlen;
+    return VC_OK;
+}
