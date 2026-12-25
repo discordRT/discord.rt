@@ -145,6 +145,23 @@ impl VoiceDaveMessage {
     pub fn op(&self) -> u8 { self.op }
     pub fn data_json(&self) -> Option<&str> { option_str(&self.data_json) }
     pub fn sequence(&self) -> Option<u32> { self.sequence }
+
+    /// Applies this DAVE message to a DaveSession (protocol-level state only).
+    pub fn apply_to(&self, session: &mut crate::dave::DaveSession) -> crate::dave::DaveAction {
+        let transition_id = match self.data_json() {
+            Some(text) => {
+                match crate::json::parse(text) {
+                    Ok(value) => match value.get("transition_id") {
+                        Some(crate::JsonValue::Number(n)) => n.as_str().parse::<u16>().ok(),
+                        _ => None,
+                    },
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        };
+        crate::dave::apply_opcode(session, self.op as u16, transition_id)
+    }
 }
 
 /// What the voice connection loop should do after processing a payload.
