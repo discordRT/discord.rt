@@ -582,6 +582,12 @@ impl DiscordRest {
         }
     }
 
+    /// PATCH /guilds/{guild.id}/members/{user.id} — modifies a guild member with a typed request body.
+    pub fn modify_guild_member_typed(&self, guild_id: Snowflake, user_id: Snowflake, req: &crate::model::ModifyGuildMemberRequest) -> Result<GuildMember, ApiFailure> {
+        let body = req.to_json();
+        self.modify_guild_member(guild_id, user_id, body.as_str())
+    }
+
     /// GET /guilds/{guild.id}/members — lists guild members.
     pub fn list_guild_members(&self, guild_id: Snowflake) -> Result<Vec<GuildMember>, ApiFailure> {
         let route = Routes::guild_members(guild_id);

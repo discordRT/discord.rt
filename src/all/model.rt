@@ -1949,6 +1949,122 @@ impl AddGuildMemberRequest {
     }
 }
 
+/// Request body for PATCH /guilds/{guild.id}/members/{user.id}.
+#[derive(Drop)]
+pub struct ModifyGuildMemberRequest {
+    nick: Option<String>,
+    roles: Option<Vec<Snowflake>>,
+    mute: Option<bool>,
+    deaf: Option<bool>,
+    channel_id: Option<Snowflake>,
+    communication_disabled_until: Option<String>,
+    flags: Option<u32>,
+}
+
+impl ModifyGuildMemberRequest {
+    pub fn new() -> ModifyGuildMemberRequest {
+        ModifyGuildMemberRequest {
+            nick: None,
+            roles: None,
+            mute: None,
+            deaf: None,
+            channel_id: None,
+            communication_disabled_until: None,
+            flags: None,
+        }
+    }
+    pub fn set_nick(&mut self, nick: &str) { self.nick = Some(String::from(nick)); }
+    pub fn set_roles(&mut self, roles: Vec<Snowflake>) { self.roles = Some(roles); }
+    pub fn set_mute(&mut self, mute: bool) { self.mute = Some(mute); }
+    pub fn set_deaf(&mut self, deaf: bool) { self.deaf = Some(deaf); }
+    pub fn set_channel_id(&mut self, channel_id: Snowflake) { self.channel_id = Some(channel_id); }
+    pub fn set_communication_disabled_until(&mut self, until: &str) { self.communication_disabled_until = Some(String::from(until)); }
+    pub fn set_flags(&mut self, flags: u32) { self.flags = Some(flags); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match &self.nick {
+            Some(v) => {
+                if !first { out.push(','); }
+                out.push_str("\"nick\":");
+                let mut s = String::new();
+                crate::json::JsonValue::String(v.clone()).to_json(&mut s);
+                out.push_str(s.as_str());
+                first = false;
+            }
+            None => {}
+        }
+        match &self.roles {
+            Some(v) => {
+                if !first { out.push(','); }
+                out.push_str("\"roles\":[");
+                let mut i: usize = 0;
+                while i < v.len() {
+                    if i > 0 { out.push(','); }
+                    out.push('"');
+                    out.push_str(v[i].to_string().as_str());
+                    out.push('"');
+                    i += 1;
+                }
+                out.push(']');
+                first = false;
+            }
+            None => {}
+        }
+        match self.mute {
+            Some(v) => {
+                if !first { out.push(','); }
+                out.push_str("\"mute\":");
+                out.push_str(if v { "true" } else { "false" });
+                first = false;
+            }
+            None => {}
+        }
+        match self.deaf {
+            Some(v) => {
+                if !first { out.push(','); }
+                out.push_str("\"deaf\":");
+                out.push_str(if v { "true" } else { "false" });
+                first = false;
+            }
+            None => {}
+        }
+        match self.channel_id {
+            Some(v) => {
+                if !first { out.push(','); }
+                out.push_str("\"channel_id\":");
+                out.push('"');
+                out.push_str(v.to_string().as_str());
+                out.push('"');
+                first = false;
+            }
+            None => {}
+        }
+        match &self.communication_disabled_until {
+            Some(v) => {
+                if !first { out.push(','); }
+                out.push_str("\"communication_disabled_until\":");
+                let mut s = String::new();
+                crate::json::JsonValue::String(v.clone()).to_json(&mut s);
+                out.push_str(s.as_str());
+                first = false;
+            }
+            None => {}
+        }
+        match self.flags {
+            Some(v) => {
+                if !first { out.push(','); }
+                out.push_str("\"flags\":");
+                out.push_str(v.to_string().as_str());
+                first = false;
+            }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/emojis.
 #[derive(Drop)]
 pub struct CreateGuildEmojiRequest {
@@ -3221,5 +3337,25 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"access_token\":\"token\""));
         assert!(json.contains("\"nick\":\"Sam\""));
+    }
+
+    #[test]
+    fn builds_modify_guild_member_request() {
+        let mut req = super::ModifyGuildMemberRequest::new();
+        req.set_nick("Sam");
+        req.set_roles(vec![crate::snowflake::Snowflake::new(1), crate::snowflake::Snowflake::new(2)]);
+        req.set_mute(true);
+        req.set_deaf(false);
+        req.set_channel_id(crate::snowflake::Snowflake::new(5));
+        req.set_communication_disabled_until("2027-01-01T00:00:00Z");
+        req.set_flags(4);
+        let json = req.to_json();
+        assert!(json.contains("\"nick\":\"Sam\""));
+        assert!(json.contains("\"roles\":[\"1\",\"2\"]"));
+        assert!(json.contains("\"mute\":true"));
+        assert!(json.contains("\"deaf\":false"));
+        assert!(json.contains("\"channel_id\":\"5\""));
+        assert!(json.contains("\"communication_disabled_until\":\"2027-01-01T00:00:00Z\""));
+        assert!(json.contains("\"flags\":4"));
     }
 }
