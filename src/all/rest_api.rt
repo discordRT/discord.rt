@@ -537,7 +537,7 @@ impl DiscordRest {
 
     /// DELETE /guilds/{guild.id}/members/{user.id} — removes a guild member.
     pub fn remove_guild_member(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<(), ApiFailure> {
-        let route = Routes::guild_member(guild_id, user_id);
+        let route = Routes::guild_member(guild_id, Some(user_id));
         let response = match self.client.delete(route.as_str()) {
             Ok(response) => response,
             Err(error) => return Err(ApiFailure::Transport(error)),
@@ -547,7 +547,7 @@ impl DiscordRest {
 
     /// PATCH /guilds/{guild.id}/members/{user.id} — modifies a guild member.
     pub fn modify_guild_member(&self, guild_id: Snowflake, user_id: Snowflake, body: &str) -> Result<GuildMember, ApiFailure> {
-        let route = Routes::guild_member(guild_id, user_id);
+        let route = Routes::guild_member(guild_id, Some(user_id));
         let response = match self.client.patch_json(route.as_str(), body) {
             Ok(response) => response,
             Err(error) => return Err(ApiFailure::Transport(error)),
