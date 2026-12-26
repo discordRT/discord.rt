@@ -2434,20 +2434,58 @@ impl ModifyCurrentMemberRequest {
     }
 }
 
+/// Request body element for welcome screen channels.
+#[derive(Drop)]
+pub struct WelcomeScreenChannelRequest {
+    channel_id: Snowflake,
+    description: String,
+    emoji_id: Option<Snowflake>,
+    emoji_name: Option<String>,
+}
+impl WelcomeScreenChannelRequest {
+    pub fn new(channel_id: Snowflake, description: &str) -> WelcomeScreenChannelRequest {
+        WelcomeScreenChannelRequest { channel_id, description: String::from(description), emoji_id: None, emoji_name: None }
+    }
+    pub fn set_emoji_id(&mut self, emoji_id: Snowflake) { self.emoji_id = Some(emoji_id); }
+    pub fn set_emoji_name(&mut self, emoji_name: &str) { self.emoji_name = Some(String::from(emoji_name)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"channel_id\":\"");
+        out.push_str(self.channel_id.to_string().as_str());
+        out.push_str("\",\"description\":");
+        let mut d = String::new(); crate::json::JsonValue::String(self.description.clone()).to_json(&mut d); out.push_str(d.as_str());
+        match self.emoji_id { Some(v) => { out.push_str(",\"emoji_id\":\""); out.push_str(v.to_string().as_str()); out.push('"'); } None => {} }
+        match &self.emoji_name { Some(v) => { out.push_str(",\"emoji_name\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); } None => {} }
+        out.push('}'); out
+    }
+}
+
 /// Request body for PATCH /guilds/{guild.id}/welcome-screen.
 #[derive(Drop)]
 pub struct ModifyGuildWelcomeScreenRequest {
     enabled: Option<bool>,
     description: Option<String>,
+    welcome_channels: Option<Vec<WelcomeScreenChannelRequest>>,
 }
 impl ModifyGuildWelcomeScreenRequest {
-    pub fn new() -> ModifyGuildWelcomeScreenRequest { ModifyGuildWelcomeScreenRequest { enabled: None, description: None } }
+    pub fn new() -> ModifyGuildWelcomeScreenRequest { ModifyGuildWelcomeScreenRequest { enabled: None, description: None, welcome_channels: None } }
     pub fn set_enabled(&mut self, enabled: bool) { self.enabled = Some(enabled); }
     pub fn set_description(&mut self, description: &str) { self.description = Some(String::from(description)); }
+    pub fn set_welcome_channels(&mut self, channels: Vec<WelcomeScreenChannelRequest>) { self.welcome_channels = Some(channels); }
     pub fn to_json(&self) -> String {
         let mut out = String::from("{"); let mut first=true;
         match self.enabled { Some(v) => { if !first { out.push(','); } out.push_str("\"enabled\":"); out.push_str(if v {"true"} else {"false"}); first=false; } None => {} }
         match &self.description { Some(v) => { if !first { out.push(','); } out.push_str("\"description\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first=false; } None => {} }
+        match &self.welcome_channels {
+            Some(chs) => {
+                if !first { out.push(','); }
+                out.push_str("\"welcome_channels\":[");
+                let mut i: usize = 0;
+                while i < chs.len() { if i > 0 { out.push(','); } out.push_str(chs[i].to_json().as_str()); i += 1; }
+                out.push(']');
+                first=false;
+            }
+            None => {}
+        }
         out.push('}'); out
     }
 }
@@ -3760,6 +3798,20 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"enabled\":true"));
         assert!(json.contains("\"description\":\"Welcome!\""));
+    }
+
+    #[test]
+    fn builds_modify_guild_welcome_screen_request_with_channels() {
+        let mut req = super::ModifyGuildWelcomeScreenRequest::new();
+        req.set_enabled(true);
+        let mut ch = super::WelcomeScreenChannelRequest::new(crate::snowflake::Snowflake::new(10), "Rules");
+        ch.set_emoji_name("wave");
+        req.set_welcome_channels(vec![ch]);
+        let json = req.to_json();
+        assert!(json.contains("\"welcome_channels\":["));
+        assert!(json.contains("\"channel_id\":\"10\""));
+        assert!(json.contains("\"description\":\"Rules\""));
+        assert!(json.contains("\"emoji_name\":\"wave\""));
     }
 
     #[test]
