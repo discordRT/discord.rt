@@ -2207,6 +2207,73 @@ impl CreateGuildRoleRequest {
     }
 }
 
+/// Request body for PATCH /guilds/{guild.id}/roles/{role.id}.
+#[derive(Drop)]
+pub struct ModifyGuildRoleRequest {
+    name: Option<String>,
+    permissions: Option<String>,
+    color: Option<u32>,
+    hoist: Option<bool>,
+    mentionable: Option<bool>,
+    icon: Option<String>,
+    unicode_emoji: Option<String>,
+}
+
+impl ModifyGuildRoleRequest {
+    pub fn new() -> ModifyGuildRoleRequest {
+        ModifyGuildRoleRequest {
+            name: None,
+            permissions: None,
+            color: None,
+            hoist: None,
+            mentionable: None,
+            icon: None,
+            unicode_emoji: None,
+        }
+    }
+    pub fn set_name(&mut self, name: &str) { self.name = Some(String::from(name)); }
+    pub fn set_permissions(&mut self, permissions: &str) { self.permissions = Some(String::from(permissions)); }
+    pub fn set_color(&mut self, color: u32) { self.color = Some(color); }
+    pub fn set_hoist(&mut self, hoist: bool) { self.hoist = Some(hoist); }
+    pub fn set_mentionable(&mut self, mentionable: bool) { self.mentionable = Some(mentionable); }
+    pub fn set_icon(&mut self, icon: &str) { self.icon = Some(String::from(icon)); }
+    pub fn set_unicode_emoji(&mut self, emoji: &str) { self.unicode_emoji = Some(String::from(emoji)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match &self.name {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"name\":"); let mut s = String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first = false; }
+            None => {}
+        }
+        match &self.permissions {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"permissions\":"); let mut s = String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first = false; }
+            None => {}
+        }
+        match self.color {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"color\":"); out.push_str(v.to_string().as_str()); first = false; }
+            None => {}
+        }
+        match self.hoist {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"hoist\":"); out.push_str(if v { "true" } else { "false" }); first = false; }
+            None => {}
+        }
+        match self.mentionable {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"mentionable\":"); out.push_str(if v { "true" } else { "false" }); first = false; }
+            None => {}
+        }
+        match &self.icon {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"icon\":"); let mut s = String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first = false; }
+            None => {}
+        }
+        match &self.unicode_emoji {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"unicode_emoji\":"); let mut s = String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first = false; }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for PUT /channels/{channel.id}/permissions/{overwrite.id}.
 #[derive(Drop)]
 pub struct EditChannelPermissionsRequest {
@@ -3277,6 +3344,24 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"name\":\"Mods\""));
         assert!(json.contains("\"hoist\":true"));
+    }
+
+    #[test]
+    fn builds_modify_guild_role_request() {
+        let mut req = super::ModifyGuildRoleRequest::new();
+        req.set_name("Mods");
+        req.set_permissions("8");
+        req.set_color(16711935);
+        req.set_mentionable(true);
+        req.set_icon("data:image/png;base64,AAA=");
+        req.set_unicode_emoji("rocket");
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"Mods\""));
+        assert!(json.contains("\"permissions\":\"8\""));
+        assert!(json.contains("\"color\":16711935"));
+        assert!(json.contains("\"mentionable\":true"));
+        assert!(json.contains("\"icon\":\"data:image/png;base64,AAA=\""));
+        assert!(json.contains("\"unicode_emoji\":\"rocket\""));
     }
 
     #[test]

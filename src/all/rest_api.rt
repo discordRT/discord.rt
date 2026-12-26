@@ -699,6 +699,12 @@ impl DiscordRest {
         }
     }
 
+    /// PATCH /guilds/{guild.id}/roles/{role.id} — modifies a guild role with a typed request body.
+    pub fn modify_guild_role_typed(&self, guild_id: Snowflake, role_id: Snowflake, req: &crate::model::ModifyGuildRoleRequest) -> Result<Role, ApiFailure> {
+        let body = req.to_json();
+        self.modify_guild_role(guild_id, role_id, body.as_str())
+    }
+
     /// DELETE /guilds/{guild.id}/roles/{role.id} — deletes a guild role.
     pub fn delete_guild_role(&self, guild_id: Snowflake, role_id: Snowflake) -> Result<(), ApiFailure> {
         let route = Routes::guild_role(guild_id, role_id);
