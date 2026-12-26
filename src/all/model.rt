@@ -1882,6 +1882,24 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for POST /users/@me/channels (DM).
+#[derive(Drop)]
+pub struct CreateDmRequest {
+    recipient_id: Snowflake,
+}
+
+impl CreateDmRequest {
+    pub fn new(recipient_id: Snowflake) -> CreateDmRequest {
+        CreateDmRequest { recipient_id }
+    }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"recipient_id\":\"");
+        out.push_str(self.recipient_id.to_string().as_str());
+        out.push_str("\"}");
+        out
+    }
+}
+
 /// Request body for PUT /guilds/{guild.id}/bans/{user.id}.
 #[derive(Drop)]
 pub struct CreateGuildBanRequest {
@@ -2758,5 +2776,12 @@ mod tests {
         req.set_delete_message_seconds(86400);
         let json = req.to_json();
         assert!(json.contains("\"delete_message_seconds\":86400"));
+    }
+
+    #[test]
+    fn builds_create_dm_request() {
+        let req = super::CreateDmRequest::new(crate::snowflake::Snowflake::new(99));
+        let json = req.to_json();
+        assert!(json.contains("\"recipient_id\":\"99\""));
     }
 }
