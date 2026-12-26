@@ -254,9 +254,23 @@ impl DiscordRest {
         decode_array(&value, "guild_members", |v| GuildMember::from_json(v))
     }
 
+    /// GET /guilds/{guild.id}/members/search?query={query}&limit={limit} - searches guild members.
+    pub fn search_guild_members_query(&self, guild_id: Snowflake, query: &str, limit: u32) -> Result<Vec<GuildMember>, ApiFailure> {
+        let route = format!("{}?query={}&limit={}", Routes::guild_members_search(guild_id).as_str(), query, limit);
+        let value = self.request_json("GET", route.as_str(), None)?;
+        decode_array(&value, "guild_members", |v| GuildMember::from_json(v))
+    }
+
     /// GET /guilds/{guild.id}/messages/search — searches guild messages.
     pub fn search_guild_messages(&self, guild_id: Snowflake) -> Result<GuildMessageSearchResult, ApiFailure> {
         let value = self.request_json("GET", Routes::guild_messages_search(guild_id).as_str(), None)?;
+        GuildMessageSearchResult::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
+    }
+
+    /// GET /guilds/{guild.id}/messages/search?{query} - searches guild messages with raw query string.
+    pub fn search_guild_messages_query(&self, guild_id: Snowflake, query: &str) -> Result<GuildMessageSearchResult, ApiFailure> {
+        let route = format!("{}?{}", Routes::guild_messages_search(guild_id).as_str(), query);
+        let value = self.request_json("GET", route.as_str(), None)?;
         GuildMessageSearchResult::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
