@@ -190,6 +190,12 @@ impl DiscordRest {
         }
     }
 
+    /// PATCH /channels/{channel.id}/messages/{message.id} — edits a message with a typed request body.
+    pub fn edit_message_typed(&self, channel_id: Snowflake, message_id: Snowflake, req: &crate::model::EditMessageRequest) -> Result<Message, ApiFailure> {
+        let body = req.to_json();
+        self.edit_message(channel_id, message_id, body.as_str())
+    }
+
     /// DELETE /channels/{channel.id}/messages/{message.id}.
     pub fn delete_message(
         &self,

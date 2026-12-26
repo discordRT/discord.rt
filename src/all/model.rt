@@ -1882,6 +1882,26 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for PATCH /channels/{channel.id}/messages/{message.id}.
+#[derive(Drop)]
+pub struct EditMessageRequest {
+    content: Option<String>,
+}
+
+impl EditMessageRequest {
+    pub fn new() -> EditMessageRequest { EditMessageRequest { content: None } }
+    pub fn set_content(&mut self, content: &str) { self.content = Some(String::from(content)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        match &self.content {
+            Some(v) => { out.push_str("\"content\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); }
+            None => { out.push_str("\"content\":null"); }
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/scheduled-events.
 #[derive(Drop)]
 pub struct CreateGuildScheduledEventRequest {
@@ -3100,5 +3120,13 @@ mod tests {
         assert!(json.contains("\"name\":\"Party\""));
         assert!(json.contains("\"entity_type\":2"));
         assert!(json.contains("\"channel_id\":\"5\""));
+    }
+
+    #[test]
+    fn builds_edit_message_request() {
+        let mut req = super::EditMessageRequest::new();
+        req.set_content("hello");
+        let json = req.to_json();
+        assert!(json.contains("\"content\":\"hello\""));
     }
 }
