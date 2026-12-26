@@ -552,6 +552,12 @@ impl DiscordRest {
         }
     }
 
+    /// PUT /guilds/{guild.id}/members/{user.id} — adds a guild member with a typed request body.
+    pub fn add_guild_member_typed(&self, guild_id: Snowflake, user_id: Snowflake, req: &crate::model::AddGuildMemberRequest) -> Result<Option<GuildMember>, ApiFailure> {
+        let body = req.to_json();
+        self.add_guild_member(guild_id, user_id, body.as_str())
+    }
+
     /// DELETE /guilds/{guild.id}/members/{user.id} — removes a guild member.
     pub fn remove_guild_member(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<(), ApiFailure> {
         let route = Routes::guild_member(guild_id, Some(user_id));

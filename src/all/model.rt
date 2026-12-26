@@ -1922,6 +1922,33 @@ impl ModifyGuildEmojiRequest {
     }
 }
 
+/// Request body for PUT /guilds/{guild.id}/members/{user.id}.
+#[derive(Drop)]
+pub struct AddGuildMemberRequest {
+    access_token: String,
+    nick: Option<String>,
+    mute: Option<bool>,
+    deaf: Option<bool>,
+}
+
+impl AddGuildMemberRequest {
+    pub fn new(access_token: &str) -> AddGuildMemberRequest {
+        AddGuildMemberRequest { access_token: String::from(access_token), nick: None, mute: None, deaf: None }
+    }
+    pub fn set_nick(&mut self, nick: &str) { self.nick = Some(String::from(nick)); }
+    pub fn set_mute(&mut self, mute: bool) { self.mute = Some(mute); }
+    pub fn set_deaf(&mut self, deaf: bool) { self.deaf = Some(deaf); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"access_token\":");
+        let mut s = String::new(); crate::json::JsonValue::String(self.access_token.clone()).to_json(&mut s); out.push_str(s.as_str());
+        match &self.nick { Some(v) => { out.push_str(",\"nick\":"); let mut n=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut n); out.push_str(n.as_str()); } None => {} }
+        match self.mute { Some(v) => { out.push_str(",\"mute\":"); out.push_str(if v {"true"} else {"false"}); } None => {} }
+        match self.deaf { Some(v) => { out.push_str(",\"deaf\":"); out.push_str(if v {"true"} else {"false"}); } None => {} }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/emojis.
 #[derive(Drop)]
 pub struct CreateGuildEmojiRequest {
@@ -3185,5 +3212,14 @@ mod tests {
         req.set_name("nicer");
         let json = req.to_json();
         assert!(json.contains("\"name\":\"nicer\""));
+    }
+
+    #[test]
+    fn builds_add_guild_member_request() {
+        let mut req = super::AddGuildMemberRequest::new("token");
+        req.set_nick("Sam");
+        let json = req.to_json();
+        assert!(json.contains("\"access_token\":\"token\""));
+        assert!(json.contains("\"nick\":\"Sam\""));
     }
 }
