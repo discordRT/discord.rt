@@ -1882,6 +1882,35 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for POST /stage-instances.
+#[derive(Drop)]
+pub struct CreateStageInstanceRequest {
+    channel_id: Snowflake,
+    topic: String,
+    privacy_level: Option<u8>,
+    send_start_notification: Option<bool>,
+}
+
+impl CreateStageInstanceRequest {
+    pub fn new(channel_id: Snowflake, topic: &str) -> CreateStageInstanceRequest {
+        CreateStageInstanceRequest { channel_id, topic: String::from(topic), privacy_level: None, send_start_notification: None }
+    }
+    pub fn set_privacy_level(&mut self, v: u8) { self.privacy_level = Some(v); }
+    pub fn set_send_start_notification(&mut self, v: bool) { self.send_start_notification = Some(v); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"channel_id\":\"");
+        out.push_str(self.channel_id.to_string().as_str());
+        out.push_str("\",\"topic\":");
+        let mut s = String::new();
+        crate::json::JsonValue::String(self.topic.clone()).to_json(&mut s);
+        out.push_str(s.as_str());
+        match self.privacy_level { Some(v)=>{ out.push_str(",\"privacy_level\":"); out.push_str(v.to_string().as_str()); } None=>{} }
+        match self.send_start_notification { Some(v)=>{ out.push_str(",\"send_start_notification\":"); out.push_str(if v {"true"} else {"false"}); } None=>{} }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /channels/{channel.id}/threads.
 #[derive(Drop)]
 pub struct CreateThreadRequest {
@@ -3019,5 +3048,13 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"name\":\"help\""));
         assert!(json.contains("\"auto_archive_duration\":60"));
+    }
+
+    #[test]
+    fn builds_create_stage_instance_request() {
+        let req = super::CreateStageInstanceRequest::new(crate::snowflake::Snowflake::new(10), "Town Hall");
+        let json = req.to_json();
+        assert!(json.contains("\"channel_id\":\"10\""));
+        assert!(json.contains("\"topic\":\"Town Hall\""));
     }
 }
