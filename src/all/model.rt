@@ -1882,6 +1882,36 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for PUT /channels/{channel.id}/permissions/{overwrite.id}.
+#[derive(Drop)]
+pub struct EditChannelPermissionsRequest {
+    kind: u8,
+    allow: Option<String>,
+    deny: Option<String>,
+}
+
+impl EditChannelPermissionsRequest {
+    pub fn new(kind: u8) -> EditChannelPermissionsRequest {
+        EditChannelPermissionsRequest { kind, allow: None, deny: None }
+    }
+    pub fn set_allow(&mut self, allow: &str) { self.allow = Some(String::from(allow)); }
+    pub fn set_deny(&mut self, deny: &str) { self.deny = Some(String::from(deny)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"type\":");
+        out.push_str(self.kind.to_string().as_str());
+        match &self.allow {
+            Some(v) => { out.push_str(",\"allow\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); }
+            None => {}
+        }
+        match &self.deny {
+            Some(v) => { out.push_str(",\"deny\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/channels.
 #[derive(Drop)]
 pub struct CreateGuildChannelRequest {
@@ -2901,5 +2931,16 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"name\":\"general\""));
         assert!(json.contains("\"type\":0"));
+    }
+
+    #[test]
+    fn builds_edit_channel_permissions_request() {
+        let mut req = super::EditChannelPermissionsRequest::new(1);
+        req.set_allow("1024");
+        req.set_deny("2048");
+        let json = req.to_json();
+        assert!(json.contains("\"type\":1"));
+        assert!(json.contains("\"allow\":\"1024\""));
+        assert!(json.contains("\"deny\":\"2048\""));
     }
 }

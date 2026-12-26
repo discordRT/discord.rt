@@ -147,6 +147,12 @@ impl DiscordRest {
         self.request_empty("PUT", Routes::channel_permission(channel_id, overwrite_id).as_str(), Some(body))
     }
 
+    /// PUT /channels/{channel.id}/permissions/{overwrite.id} — edits channel permissions with a typed request body.
+    pub fn edit_channel_permissions_typed(&self, channel_id: Snowflake, overwrite_id: Snowflake, req: &crate::model::EditChannelPermissionsRequest) -> Result<(), ApiFailure> {
+        let body = req.to_json();
+        self.edit_channel_permissions(channel_id, overwrite_id, body.as_str())
+    }
+
     /// DELETE /channels/{channel.id}/permissions/{overwrite.id} — deletes a channel permission overwrite.
     pub fn delete_channel_permission(&self, channel_id: Snowflake, overwrite_id: Snowflake) -> Result<(), ApiFailure> {
         self.request_empty("DELETE", Routes::channel_permission(channel_id, overwrite_id).as_str(), None)
