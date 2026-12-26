@@ -1882,6 +1882,32 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for PATCH /guilds/{guild.id}/members/@me.
+#[derive(Drop)]
+pub struct ModifyCurrentMemberRequest {
+    nick: Option<String>,
+}
+
+impl ModifyCurrentMemberRequest {
+    pub fn new() -> ModifyCurrentMemberRequest { ModifyCurrentMemberRequest { nick: None } }
+    pub fn set_nick(&mut self, nick: &str) { self.nick = Some(String::from(nick)); }
+    pub fn clear_nick(&mut self) { self.nick = None; }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        match &self.nick {
+            Some(n) => {
+                out.push_str("\"nick\":");
+                let mut s = String::new();
+                crate::json::JsonValue::String(n.clone()).to_json(&mut s);
+                out.push_str(s.as_str());
+            }
+            None => { out.push_str("\"nick\":null"); }
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /channels/{channel.id}/webhooks.
 #[derive(Drop)]
 pub struct CreateWebhookRequest {
@@ -2821,5 +2847,13 @@ mod tests {
         let req = super::CreateWebhookRequest::new("Captain Hook");
         let json = req.to_json();
         assert!(json.contains("\"name\":\"Captain Hook\""));
+    }
+
+    #[test]
+    fn builds_modify_current_member_request() {
+        let mut req = super::ModifyCurrentMemberRequest::new();
+        req.set_nick("New Nick");
+        let json = req.to_json();
+        assert!(json.contains("\"nick\":\"New Nick\""));
     }
 }

@@ -583,6 +583,12 @@ impl DiscordRest {
 
 
 
+    /// PATCH /guilds/{guild.id}/members/@me — modifies current member with a typed request body.
+    pub fn modify_current_member_typed(&self, guild_id: Snowflake, req: &crate::model::ModifyCurrentMemberRequest) -> Result<String, ApiFailure> {
+        let body = req.to_json();
+        self.modify_current_member_nickname(guild_id, body.as_str())
+    }
+
     /// GET /guilds/{guild.id}/audit-logs?limit={limit} — decodes audit_log_entries only.
     pub fn list_audit_log_entries_limit(&self, guild_id: Snowflake, limit: u32) -> Result<Vec<AuditLogEntry>, ApiFailure> {
         let route = format!("{}?limit={}", Routes::guild_audit_log(guild_id).as_str(), limit);
