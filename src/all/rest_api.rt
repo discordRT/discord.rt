@@ -263,6 +263,30 @@ impl DiscordRest {
         }
     }
 
+    /// PATCH /guilds/{guild.id} — modifies a guild.
+    pub fn modify_guild(&self, guild_id: Snowflake, body: &str) -> Result<Guild, ApiFailure> {
+        let route = Routes::guild(guild_id);
+        let response = match self.client.patch_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Guild::from_json(&value) {
+            Ok(guild) => Ok(guild),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// DELETE /guilds/{guild.id} — deletes a guild.
+    pub fn delete_guild(&self, guild_id: Snowflake) -> Result<(), ApiFailure> {
+        let route = Routes::guild(guild_id);
+        let response = match self.client.delete(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        ensure_success(&response)
+    }
+
     /// GET /guilds/{guild.id}/channels — lists guild channels.
     pub fn list_guild_channels(&self, guild_id: Snowflake) -> Result<Vec<Channel>, ApiFailure> {
         let route = Routes::guild_channels(guild_id);
