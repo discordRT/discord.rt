@@ -568,6 +568,12 @@ impl DiscordRest {
         }
     }
 
+    /// POST /guilds/{guild.id}/roles — creates a guild role with a typed request body.
+    pub fn create_guild_role_typed(&self, guild_id: Snowflake, req: &crate::model::CreateGuildRoleRequest) -> Result<Role, ApiFailure> {
+        let body = req.to_json();
+        self.create_guild_role(guild_id, body.as_str())
+    }
+
     /// PATCH /guilds/{guild.id}/roles/{role.id} — modifies a guild role.
     pub fn modify_guild_role(&self, guild_id: Snowflake, role_id: Snowflake, body: &str) -> Result<Role, ApiFailure> {
         let route = Routes::guild_role(guild_id, role_id);

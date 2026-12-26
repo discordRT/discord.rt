@@ -1882,6 +1882,38 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for POST /guilds/{guild.id}/roles.
+#[derive(Drop)]
+pub struct CreateGuildRoleRequest {
+    name: Option<String>,
+    permissions: Option<String>,
+    color: Option<u32>,
+    hoist: Option<bool>,
+    mentionable: Option<bool>,
+}
+
+impl CreateGuildRoleRequest {
+    pub fn new() -> CreateGuildRoleRequest {
+        CreateGuildRoleRequest { name: None, permissions: None, color: None, hoist: None, mentionable: None }
+    }
+    pub fn set_name(&mut self, name: &str) { self.name = Some(String::from(name)); }
+    pub fn set_permissions(&mut self, permissions: &str) { self.permissions = Some(String::from(permissions)); }
+    pub fn set_color(&mut self, color: u32) { self.color = Some(color); }
+    pub fn set_hoist(&mut self, hoist: bool) { self.hoist = Some(hoist); }
+    pub fn set_mentionable(&mut self, mentionable: bool) { self.mentionable = Some(mentionable); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match &self.name { Some(v) => { if !first { out.push(','); } out.push_str("\"name\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first=false; } None => {} }
+        match &self.permissions { Some(v) => { if !first { out.push(','); } out.push_str("\"permissions\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first=false; } None => {} }
+        match self.color { Some(v) => { if !first { out.push(','); } out.push_str("\"color\":"); out.push_str(v.to_string().as_str()); first=false; } None => {} }
+        match self.hoist { Some(v) => { if !first { out.push(','); } out.push_str("\"hoist\":"); out.push_str(if v {"true"} else {"false"}); first=false; } None => {} }
+        match self.mentionable { Some(v) => { if !first { out.push(','); } out.push_str("\"mentionable\":"); out.push_str(if v {"true"} else {"false"}); first=false; } None => {} }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for PUT /channels/{channel.id}/permissions/{overwrite.id}.
 #[derive(Drop)]
 pub struct EditChannelPermissionsRequest {
@@ -2942,5 +2974,15 @@ mod tests {
         assert!(json.contains("\"type\":1"));
         assert!(json.contains("\"allow\":\"1024\""));
         assert!(json.contains("\"deny\":\"2048\""));
+    }
+
+    #[test]
+    fn builds_create_guild_role_request() {
+        let mut req = super::CreateGuildRoleRequest::new();
+        req.set_name("Mods");
+        req.set_hoist(true);
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"Mods\""));
+        assert!(json.contains("\"hoist\":true"));
     }
 }
