@@ -130,6 +130,12 @@ impl DiscordRest {
         }
     }
 
+    /// PATCH /channels/{channel.id} - modifies a channel with a typed request body.
+    pub fn modify_channel_typed(&self, channel_id: Snowflake, req: &crate::model::ModifyChannelRequest) -> Result<Channel, ApiFailure> {
+        let body = req.to_json();
+        self.modify_channel(channel_id, body.as_str())
+    }
+
     /// DELETE /channels/{channel.id} — deletes/closes a channel.
     pub fn delete_channel(&self, channel_id: Snowflake) -> Result<Channel, ApiFailure> {
         let route = Routes::channel(channel_id);

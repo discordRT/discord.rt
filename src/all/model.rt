@@ -2376,6 +2376,38 @@ impl CreateGuildChannelRequest {
     }
 }
 
+/// Request body for PATCH /channels/{channel.id}.
+#[derive(Drop)]
+pub struct ModifyChannelRequest {
+    name: Option<String>,
+    topic: Option<String>,
+    nsfw: Option<bool>,
+    rate_limit_per_user: Option<u32>,
+    parent_id: Option<Snowflake>,
+}
+
+impl ModifyChannelRequest {
+    pub fn new() -> ModifyChannelRequest {
+        ModifyChannelRequest { name: None, topic: None, nsfw: None, rate_limit_per_user: None, parent_id: None }
+    }
+    pub fn set_name(&mut self, name: &str) { self.name = Some(String::from(name)); }
+    pub fn set_topic(&mut self, topic: &str) { self.topic = Some(String::from(topic)); }
+    pub fn set_nsfw(&mut self, nsfw: bool) { self.nsfw = Some(nsfw); }
+    pub fn set_rate_limit_per_user(&mut self, seconds: u32) { self.rate_limit_per_user = Some(seconds); }
+    pub fn set_parent_id(&mut self, parent_id: Snowflake) { self.parent_id = Some(parent_id); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match &self.name { Some(v) => { if !first { out.push(','); } out.push_str("\"name\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first=false; } None => {} }
+        match &self.topic { Some(v) => { if !first { out.push(','); } out.push_str("\"topic\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first=false; } None => {} }
+        match self.nsfw { Some(v) => { if !first { out.push(','); } out.push_str("\"nsfw\":"); out.push_str(if v {"true"} else {"false"}); first=false; } None => {} }
+        match self.rate_limit_per_user { Some(v) => { if !first { out.push(','); } out.push_str("\"rate_limit_per_user\":"); out.push_str(v.to_string().as_str()); first=false; } None => {} }
+        match self.parent_id { Some(v) => { if !first { out.push(','); } out.push_str("\"parent_id\":\""); out.push_str(v.to_string().as_str()); out.push('"'); first=false; } None => {} }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for PATCH /guilds/{guild.id}/members/@me.
 #[derive(Drop)]
 pub struct ModifyCurrentMemberRequest {
@@ -3537,6 +3569,22 @@ mod tests {
         assert!(json.contains("\"name\":\"wave\""));
         assert!(json.contains("\"description\":\"A friendly wave\""));
         assert!(json.contains("\"tags\":\"wave,hello\""));
+    }
+
+    #[test]
+    fn builds_modify_channel_request() {
+        let mut req = super::ModifyChannelRequest::new();
+        req.set_name("general");
+        req.set_topic("chat");
+        req.set_nsfw(false);
+        req.set_rate_limit_per_user(10);
+        req.set_parent_id(crate::snowflake::Snowflake::new(7));
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"general\""));
+        assert!(json.contains("\"topic\":\"chat\""));
+        assert!(json.contains("\"nsfw\":false"));
+        assert!(json.contains("\"rate_limit_per_user\":10"));
+        assert!(json.contains("\"parent_id\":\"7\""));
     }
 
     #[test]
