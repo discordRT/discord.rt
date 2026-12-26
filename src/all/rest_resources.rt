@@ -219,6 +219,12 @@ impl DiscordRest {
         }
     }
 
+    /// PATCH /guilds/{guild.id}/stickers/{sticker.id} - modifies a guild sticker with a typed request body.
+    pub fn modify_guild_sticker_typed(&self, guild_id: Snowflake, sticker_id: Snowflake, req: &crate::model::ModifyGuildStickerRequest) -> Result<Sticker, ApiFailure> {
+        let body = req.to_json();
+        self.modify_guild_sticker(guild_id, sticker_id, body.as_str())
+    }
+
     /// DELETE /guilds/{guild.id}/stickers/{sticker.id} — deletes a guild sticker.
     pub fn delete_guild_sticker(&self, guild_id: Snowflake, sticker_id: Snowflake) -> Result<(), ApiFailure> {
         self.request_empty("DELETE", Routes::guild_sticker(guild_id, sticker_id).as_str(), None)

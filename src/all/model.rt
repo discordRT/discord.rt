@@ -2065,6 +2065,41 @@ impl ModifyGuildMemberRequest {
     }
 }
 
+/// Request body for PATCH /guilds/{guild.id}/stickers/{sticker.id}.
+#[derive(Drop)]
+pub struct ModifyGuildStickerRequest {
+    name: Option<String>,
+    description: Option<String>,
+    tags: Option<String>,
+}
+
+impl ModifyGuildStickerRequest {
+    pub fn new() -> ModifyGuildStickerRequest {
+        ModifyGuildStickerRequest { name: None, description: None, tags: None }
+    }
+    pub fn set_name(&mut self, name: &str) { self.name = Some(String::from(name)); }
+    pub fn set_description(&mut self, description: &str) { self.description = Some(String::from(description)); }
+    pub fn set_tags(&mut self, tags: &str) { self.tags = Some(String::from(tags)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match &self.name {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"name\":"); let mut s = String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first = false; }
+            None => {}
+        }
+        match &self.description {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"description\":"); let mut s = String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first = false; }
+            None => {}
+        }
+        match &self.tags {
+            Some(v) => { if !first { out.push(','); } out.push_str("\"tags\":"); let mut s = String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first = false; }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/emojis.
 #[derive(Drop)]
 pub struct CreateGuildEmojiRequest {
@@ -3490,6 +3525,18 @@ mod tests {
         assert!(json.contains("\"name\":\"Captain Hook\""));
         assert!(json.contains("\"avatar\":\"data:image/png;base64,AAA=\""));
         assert!(json.contains("\"channel_id\":\"9\""));
+    }
+
+    #[test]
+    fn builds_modify_guild_sticker_request() {
+        let mut req = super::ModifyGuildStickerRequest::new();
+        req.set_name("wave");
+        req.set_description("A friendly wave");
+        req.set_tags("wave,hello");
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"wave\""));
+        assert!(json.contains("\"description\":\"A friendly wave\""));
+        assert!(json.contains("\"tags\":\"wave,hello\""));
     }
 
     #[test]
