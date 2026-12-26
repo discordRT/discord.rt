@@ -1882,6 +1882,37 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for POST /channels/{channel.id}/webhooks.
+#[derive(Drop)]
+pub struct CreateWebhookRequest {
+    name: String,
+    avatar: Option<String>,
+}
+
+impl CreateWebhookRequest {
+    pub fn new(name: &str) -> CreateWebhookRequest {
+        CreateWebhookRequest { name: String::from(name), avatar: None }
+    }
+    pub fn set_avatar(&mut self, avatar: &str) { self.avatar = Some(String::from(avatar)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"name\":");
+        let mut name_json = String::new();
+        crate::json::JsonValue::String(self.name.clone()).to_json(&mut name_json);
+        out.push_str(name_json.as_str());
+        match &self.avatar {
+            Some(a) => {
+                out.push_str(",\"avatar\":");
+                let mut a_json = String::new();
+                crate::json::JsonValue::String(a.clone()).to_json(&mut a_json);
+                out.push_str(a_json.as_str());
+            }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /users/@me/channels (DM).
 #[derive(Drop)]
 pub struct CreateDmRequest {
@@ -2783,5 +2814,12 @@ mod tests {
         let req = super::CreateDmRequest::new(crate::snowflake::Snowflake::new(99));
         let json = req.to_json();
         assert!(json.contains("\"recipient_id\":\"99\""));
+    }
+
+    #[test]
+    fn builds_create_webhook_request() {
+        let req = super::CreateWebhookRequest::new("Captain Hook");
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"Captain Hook\""));
     }
 }

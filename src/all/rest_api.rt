@@ -313,6 +313,12 @@ impl DiscordRest {
         }
     }
 
+    /// POST /channels/{channel.id}/webhooks — creates a webhook with a typed request body.
+    pub fn create_webhook_typed(&self, channel_id: Snowflake, req: &crate::model::CreateWebhookRequest) -> Result<Webhook, ApiFailure> {
+        let body = req.to_json();
+        self.create_webhook(channel_id, body.as_str())
+    }
+
     /// GET /channels/{channel.id}/webhooks — lists channel webhooks.
     pub fn list_channel_webhooks(&self, channel_id: Snowflake) -> Result<Vec<Webhook>, ApiFailure> {
         let route = Routes::channel_webhooks(channel_id);
