@@ -123,6 +123,12 @@ impl DiscordRest {
         }
     }
 
+    /// POST /guilds/{guild.id}/emojis — creates a guild emoji with a typed request body.
+    pub fn create_guild_emoji_typed(&self, guild_id: Snowflake, req: &crate::model::CreateGuildEmojiRequest) -> Result<Emoji, ApiFailure> {
+        let body = req.to_json();
+        self.create_guild_emoji(guild_id, body.as_str())
+    }
+
     /// PATCH /guilds/{guild.id}/emojis/{emoji.id} — modifies a guild emoji.
     pub fn modify_guild_emoji(&self, guild_id: Snowflake, emoji_id: Snowflake, body: &str) -> Result<Emoji, ApiFailure> {
         let value = self.request_json("PATCH", Routes::guild_emoji(guild_id, emoji_id).as_str(), Some(body))?;

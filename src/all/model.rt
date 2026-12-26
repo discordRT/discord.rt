@@ -1902,6 +1902,27 @@ impl EditMessageRequest {
     }
 }
 
+/// Request body for POST /guilds/{guild.id}/emojis.
+#[derive(Drop)]
+pub struct CreateGuildEmojiRequest {
+    name: String,
+    image: String,
+}
+
+impl CreateGuildEmojiRequest {
+    pub fn new(name: &str, image: &str) -> CreateGuildEmojiRequest {
+        CreateGuildEmojiRequest { name: String::from(name), image: String::from(image) }
+    }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"name\":");
+        let mut s = String::new(); crate::json::JsonValue::String(self.name.clone()).to_json(&mut s); out.push_str(s.as_str());
+        out.push_str(",\"image\":");
+        let mut i = String::new(); crate::json::JsonValue::String(self.image.clone()).to_json(&mut i); out.push_str(i.as_str());
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/scheduled-events.
 #[derive(Drop)]
 pub struct CreateGuildScheduledEventRequest {
@@ -3128,5 +3149,13 @@ mod tests {
         req.set_content("hello");
         let json = req.to_json();
         assert!(json.contains("\"content\":\"hello\""));
+    }
+
+    #[test]
+    fn builds_create_guild_emoji_request() {
+        let req = super::CreateGuildEmojiRequest::new("nice", "data:image/png;base64,AAA=");
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"nice\""));
+        assert!(json.contains("\"image\":\"data:image/png;base64,AAA=\""));
     }
 }
