@@ -674,6 +674,12 @@ impl DiscordRest {
         match GuildScheduledEvent::from_json(&value) { Ok(event) => Ok(event), Err(error) => Err(ApiFailure::InvalidModel(error)) }
     }
 
+    /// POST /guilds/{guild.id}/scheduled-events — creates a scheduled event with a typed request body.
+    pub fn create_guild_scheduled_event_typed(&self, guild_id: Snowflake, req: &crate::model::CreateGuildScheduledEventRequest) -> Result<GuildScheduledEvent, ApiFailure> {
+        let body = req.to_json();
+        self.create_guild_scheduled_event(guild_id, body.as_str())
+    }
+
     /// GET /guilds/{guild.id}/scheduled-events/{event.id} — fetches a scheduled event.
     pub fn get_guild_scheduled_event(&self, guild_id: Snowflake, event_id: Snowflake) -> Result<GuildScheduledEvent, ApiFailure> {
         let value = self.request_json("GET", Routes::guild_scheduled_event(guild_id, event_id).as_str(), None)?;

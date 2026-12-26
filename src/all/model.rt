@@ -1882,6 +1882,40 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for POST /guilds/{guild.id}/scheduled-events.
+#[derive(Drop)]
+pub struct CreateGuildScheduledEventRequest {
+    name: String,
+    scheduled_start_time: String,
+    privacy_level: u8,
+    entity_type: u8,
+    channel_id: Option<Snowflake>,
+    description: Option<String>,
+    scheduled_end_time: Option<String>,
+}
+
+impl CreateGuildScheduledEventRequest {
+    pub fn new(name: &str, scheduled_start_time: &str, privacy_level: u8, entity_type: u8) -> CreateGuildScheduledEventRequest {
+        CreateGuildScheduledEventRequest { name: String::from(name), scheduled_start_time: String::from(scheduled_start_time), privacy_level, entity_type, channel_id: None, description: None, scheduled_end_time: None }
+    }
+    pub fn set_channel_id(&mut self, channel_id: Snowflake) { self.channel_id = Some(channel_id); }
+    pub fn set_description(&mut self, description: &str) { self.description = Some(String::from(description)); }
+    pub fn set_scheduled_end_time(&mut self, value: &str) { self.scheduled_end_time = Some(String::from(value)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"name\":");
+        let mut s = String::new(); crate::json::JsonValue::String(self.name.clone()).to_json(&mut s); out.push_str(s.as_str());
+        out.push_str(",\"scheduled_start_time\":");
+        let mut t = String::new(); crate::json::JsonValue::String(self.scheduled_start_time.clone()).to_json(&mut t); out.push_str(t.as_str());
+        out.push_str(",\"privacy_level\":"); out.push_str(self.privacy_level.to_string().as_str());
+        out.push_str(",\"entity_type\":"); out.push_str(self.entity_type.to_string().as_str());
+        match self.channel_id { Some(id) => { out.push_str(",\"channel_id\":\""); out.push_str(id.to_string().as_str()); out.push('"'); } None => {} }
+        match &self.description { Some(v) => { out.push_str(",\"description\":"); let mut d=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut d); out.push_str(d.as_str()); } None => {} }
+        match &self.scheduled_end_time { Some(v) => { out.push_str(",\"scheduled_end_time\":"); let mut e=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut e); out.push_str(e.as_str()); } None => {} }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /stage-instances.
 #[derive(Drop)]
 pub struct CreateStageInstanceRequest {
@@ -3056,5 +3090,15 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"channel_id\":\"10\""));
         assert!(json.contains("\"topic\":\"Town Hall\""));
+    }
+
+    #[test]
+    fn builds_create_guild_scheduled_event_request() {
+        let mut req = super::CreateGuildScheduledEventRequest::new("Party", "2026-12-30T00:00:00Z", 2, 2);
+        req.set_channel_id(crate::snowflake::Snowflake::new(5));
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"Party\""));
+        assert!(json.contains("\"entity_type\":2"));
+        assert!(json.contains("\"channel_id\":\"5\""));
     }
 }
