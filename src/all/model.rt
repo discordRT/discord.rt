@@ -1922,6 +1922,30 @@ impl ModifyGuildEmojiRequest {
     }
 }
 
+/// Request body for PUT /guilds/{guild.id}/onboarding.
+#[derive(Drop)]
+pub struct ModifyGuildOnboardingRequest {
+    enabled: Option<bool>,
+    mode: Option<u8>,
+    default_channel_ids: Option<Vec<Snowflake>>,
+}
+impl ModifyGuildOnboardingRequest {
+    pub fn new() -> ModifyGuildOnboardingRequest { ModifyGuildOnboardingRequest { enabled: None, mode: None, default_channel_ids: None } }
+    pub fn set_enabled(&mut self, enabled: bool) { self.enabled = Some(enabled); }
+    pub fn set_mode(&mut self, mode: u8) { self.mode = Some(mode); }
+    pub fn set_default_channel_ids(&mut self, ids: Vec<Snowflake>) { self.default_channel_ids = Some(ids); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match self.enabled { Some(v) => { members.push((String::from("enabled"), JsonValue::Bool(v))); } None => {} }
+        match self.mode { Some(v) => { members.push((String::from("mode"), JsonValue::Number(v.to_string()))); } None => {} }
+        match &self.default_channel_ids { Some(v) => { let mut ids: Vec<JsonValue> = Vec::new(); let mut i: usize = 0; while i < v.len() { ids.push(JsonValue::String(v[i].to_string())); i += 1; } members.push((String::from("default_channel_ids"), JsonValue::Array(ids))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for PUT /guilds/{guild.id}/members/{user.id}.
 #[derive(Drop)]
 pub struct AddGuildMemberRequest {
@@ -3812,6 +3836,20 @@ mod tests {
         assert!(json.contains("\"channel_id\":\"10\""));
         assert!(json.contains("\"description\":\"Rules\""));
         assert!(json.contains("\"emoji_name\":\"wave\""));
+    }
+
+    #[test]
+    fn builds_modify_guild_onboarding_request() {
+        let mut req = super::ModifyGuildOnboardingRequest::new();
+        req.set_enabled(true);
+        req.set_mode(1);
+        req.set_default_channel_ids(vec![crate::snowflake::Snowflake::new(7), crate::snowflake::Snowflake::new(8)]);
+        let json = req.to_json();
+        assert!(json.contains("enabled"));
+        assert!(json.contains("true"));
+        assert!(json.contains("mode"));
+        assert!(json.contains("default_channel_ids"));
+        assert!(json.contains("7"));
     }
 
     #[test]
