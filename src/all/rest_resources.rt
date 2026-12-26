@@ -404,6 +404,23 @@ impl DiscordRest {
         Ok(out)
     }
 
+    /// GET /channels/{channel.id}/messages/{message.id}/reactions/{emoji}?limit={limit}
+    pub fn get_reactions_limit(&self, channel_id: Snowflake, message_id: Snowflake, emoji: &str, limit: u32) -> Result<Vec<User>, ApiFailure> {
+        let route = format!("{}?limit={}", Routes::channel_message_reaction(channel_id, message_id, emoji).as_str(), limit);
+        let value = self.request_json("GET", route.as_str(), None)?;
+        let items = array_items(&value, "users")?;
+        let mut out: Vec<User> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            match User::from_json(&items[index]) {
+                Ok(user) => out.push(user),
+                Err(error) => return Err(ApiFailure::InvalidModel(error)),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
     /// DELETE /channels/{channel.id}/messages/{message.id}/reactions
     pub fn delete_all_reactions(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), ApiFailure> {
         self.request_empty("DELETE", Routes::channel_message_all_reactions(channel_id, message_id).as_str(), None)
