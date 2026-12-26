@@ -138,6 +138,12 @@ impl DiscordRest {
         }
     }
 
+    /// PATCH /guilds/{guild.id}/emojis/{emoji.id} — modifies a guild emoji with a typed request body.
+    pub fn modify_guild_emoji_typed(&self, guild_id: Snowflake, emoji_id: Snowflake, req: &crate::model::ModifyGuildEmojiRequest) -> Result<Emoji, ApiFailure> {
+        let body = req.to_json();
+        self.modify_guild_emoji(guild_id, emoji_id, body.as_str())
+    }
+
     /// DELETE /guilds/{guild.id}/emojis/{emoji.id} — deletes a guild emoji.
     pub fn delete_guild_emoji(&self, guild_id: Snowflake, emoji_id: Snowflake) -> Result<(), ApiFailure> {
         self.request_empty("DELETE", Routes::guild_emoji(guild_id, emoji_id).as_str(), None)

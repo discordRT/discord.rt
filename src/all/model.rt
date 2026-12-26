@@ -1902,6 +1902,26 @@ impl EditMessageRequest {
     }
 }
 
+/// Request body for PATCH /guilds/{guild.id}/emojis/{emoji.id}.
+#[derive(Drop)]
+pub struct ModifyGuildEmojiRequest {
+    name: Option<String>,
+}
+
+impl ModifyGuildEmojiRequest {
+    pub fn new() -> ModifyGuildEmojiRequest { ModifyGuildEmojiRequest { name: None } }
+    pub fn set_name(&mut self, name: &str) { self.name = Some(String::from(name)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        match &self.name {
+            Some(v) => { out.push_str("\"name\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/emojis.
 #[derive(Drop)]
 pub struct CreateGuildEmojiRequest {
@@ -3157,5 +3177,13 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"name\":\"nice\""));
         assert!(json.contains("\"image\":\"data:image/png;base64,AAA=\""));
+    }
+
+    #[test]
+    fn builds_modify_guild_emoji_request() {
+        let mut req = super::ModifyGuildEmojiRequest::new();
+        req.set_name("nicer");
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"nicer\""));
     }
 }
