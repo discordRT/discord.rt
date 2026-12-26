@@ -2434,6 +2434,26 @@ impl ModifyCurrentMemberRequest {
     }
 }
 
+/// Request body for POST /guilds/{guild.id}/incident-actions.
+#[derive(Drop)]
+pub struct ModifyGuildIncidentActionsRequest {
+    invites_disabled_until: Option<String>,
+    dms_disabled_until: Option<String>,
+}
+impl ModifyGuildIncidentActionsRequest {
+    pub fn new() -> ModifyGuildIncidentActionsRequest { ModifyGuildIncidentActionsRequest { invites_disabled_until: None, dms_disabled_until: None } }
+    pub fn set_invites_disabled_until(&mut self, value: &str) { self.invites_disabled_until = Some(String::from(value)); }
+    pub fn set_dms_disabled_until(&mut self, value: &str) { self.dms_disabled_until = Some(String::from(value)); }
+    pub fn clear_invites_disabled_until(&mut self) { self.invites_disabled_until = None; }
+    pub fn clear_dms_disabled_until(&mut self) { self.dms_disabled_until = None; }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{"); let mut first=true;
+        match &self.invites_disabled_until { Some(v) => { if !first { out.push(','); } out.push_str("\"invites_disabled_until\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first=false; } None => {} }
+        match &self.dms_disabled_until { Some(v) => { if !first { out.push(','); } out.push_str("\"dms_disabled_until\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first=false; } None => {} }
+        out.push('}'); out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/templates.
 #[derive(Drop)]
 pub struct CreateGuildTemplateRequest {
@@ -3702,6 +3722,16 @@ mod tests {
         req.set_name("Renamed");
         let json = req.to_json();
         assert!(json.contains("\"name\":\"Renamed\""));
+    }
+
+    #[test]
+    fn builds_modify_guild_incident_actions_request() {
+        let mut req = super::ModifyGuildIncidentActionsRequest::new();
+        req.set_invites_disabled_until("2027-01-01T00:00:00Z");
+        req.set_dms_disabled_until("2027-01-02T00:00:00Z");
+        let json = req.to_json();
+        assert!(json.contains("\"invites_disabled_until\":\"2027-01-01T00:00:00Z\""));
+        assert!(json.contains("\"dms_disabled_until\":\"2027-01-02T00:00:00Z\""));
     }
 
     #[test]

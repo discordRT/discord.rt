@@ -381,6 +381,12 @@ impl DiscordRest {
         match IncidentsData::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
+    /// POST /guilds/{guild.id}/incident-actions - modifies guild incident actions with a typed request body.
+    pub fn modify_guild_incident_actions_typed(&self, guild_id: Snowflake, req: &crate::model::ModifyGuildIncidentActionsRequest) -> Result<IncidentsData, ApiFailure> {
+        let body = req.to_json();
+        self.modify_guild_incident_actions(guild_id, body.as_str())
+    }
+
     /// GET /guilds/{guild.id}/members/@me — gets current guild member.
     pub fn get_current_guild_member(&self, guild_id: Snowflake) -> Result<GuildMember, ApiFailure> {
         let value = self.request_json("GET", Routes::current_guild_member(guild_id).as_str(), None)?;
