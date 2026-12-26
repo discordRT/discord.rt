@@ -363,6 +363,12 @@ impl DiscordRest {
         match WelcomeScreen::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
+    /// PATCH /guilds/{guild.id}/welcome-screen - modifies guild welcome screen with a typed request body.
+    pub fn modify_guild_welcome_screen_typed(&self, guild_id: Snowflake, req: &crate::model::ModifyGuildWelcomeScreenRequest) -> Result<WelcomeScreen, ApiFailure> {
+        let body = req.to_json();
+        self.modify_guild_welcome_screen(guild_id, body.as_str())
+    }
+
     /// GET /guilds/{guild.id}/onboarding — gets guild onboarding.
     pub fn get_guild_onboarding(&self, guild_id: Snowflake) -> Result<GuildOnboarding, ApiFailure> {
         let value = self.request_json("GET", Routes::guild_onboarding(guild_id).as_str(), None)?;
