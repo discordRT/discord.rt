@@ -535,6 +535,23 @@ impl DiscordRest {
         ensure_success(&response)
     }
 
+    /// PUT /guilds/{guild.id}/members/{user.id} — adds a guild member (requires OAuth2 access token).
+    pub fn add_guild_member(&self, guild_id: Snowflake, user_id: Snowflake, body: &str) -> Result<Option<GuildMember>, ApiFailure> {
+        let route = Routes::guild_member(guild_id, Some(user_id));
+        let response = match self.client.put_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        if response.status() == 204 || response.body().trim().is_empty() {
+            if response.is_success() { return Ok(None); }
+        }
+        let value = decode_response(&response)?;
+        match GuildMember::from_json(&value) {
+            Ok(member) => Ok(Some(member)),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
     /// DELETE /guilds/{guild.id}/members/{user.id} — removes a guild member.
     pub fn remove_guild_member(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<(), ApiFailure> {
         let route = Routes::guild_member(guild_id, Some(user_id));
