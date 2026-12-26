@@ -461,6 +461,12 @@ impl DiscordRest {
         }
     }
 
+    /// PATCH /webhooks/{webhook.id} - modifies a webhook with a typed request body.
+    pub fn modify_webhook_typed(&self, webhook_id: Snowflake, req: &crate::model::ModifyWebhookRequest) -> Result<Webhook, ApiFailure> {
+        let body = req.to_json();
+        self.modify_webhook(webhook_id, body.as_str())
+    }
+
     /// DELETE /webhooks/{webhook.id} — deletes a webhook.
     pub fn delete_webhook(&self, webhook_id: Snowflake) -> Result<(), ApiFailure> {
         let route = Routes::webhook(webhook_id, None);

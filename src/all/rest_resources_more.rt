@@ -127,6 +127,12 @@ impl DiscordRest {
         let value = self.request_json("PATCH", Routes::webhook(webhook_id, Some(token)).as_str(), Some(body))?;
         match Webhook::from_json(&value) { Ok(w) => Ok(w), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
+    /// PATCH /webhooks/{webhook.id}/{webhook.token} - modifies a webhook with token using a typed request body.
+    pub fn modify_webhook_with_token_typed(&self, webhook_id: Snowflake, token: &str, req: &crate::model::ModifyWebhookRequest) -> Result<Webhook, ApiFailure> {
+        let body = req.to_json();
+        self.modify_webhook_with_token(webhook_id, token, body.as_str())
+    }
+
     /// DELETE /webhooks/{webhook.id}/{webhook.token} — deletes a webhook with token.
     pub fn delete_webhook_with_token(&self, webhook_id: Snowflake, token: &str) -> Result<(), ApiFailure> {
         self.request_empty("DELETE", Routes::webhook(webhook_id, Some(token)).as_str(), None)
