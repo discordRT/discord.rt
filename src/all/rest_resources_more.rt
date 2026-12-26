@@ -61,6 +61,12 @@ impl DiscordRest {
         }
     }
 
+    /// PATCH /users/@me - modifies the current user with a typed request body.
+    pub fn modify_current_user_typed(&self, req: &crate::model::ModifyCurrentUserRequest) -> Result<User, ApiFailure> {
+        let body = req.to_json();
+        self.modify_current_user(body.as_str())
+    }
+
     /// GET /users/@me/guilds — lists current user guilds (partial guild objects).
     pub fn list_current_user_guilds(&self) -> Result<Vec<CurrentUserGuild>, ApiFailure> {
         let value = self.request_json("GET", Routes::user_guilds().as_str(), None)?;

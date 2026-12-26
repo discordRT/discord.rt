@@ -2434,6 +2434,30 @@ impl ModifyCurrentMemberRequest {
     }
 }
 
+/// Request body for PATCH /users/@me.
+#[derive(Drop)]
+pub struct ModifyCurrentUserRequest {
+    username: Option<String>,
+    avatar: Option<String>,
+    banner: Option<String>,
+}
+
+impl ModifyCurrentUserRequest {
+    pub fn new() -> ModifyCurrentUserRequest { ModifyCurrentUserRequest { username: None, avatar: None, banner: None } }
+    pub fn set_username(&mut self, username: &str) { self.username = Some(String::from(username)); }
+    pub fn set_avatar(&mut self, avatar: &str) { self.avatar = Some(String::from(avatar)); }
+    pub fn set_banner(&mut self, banner: &str) { self.banner = Some(String::from(banner)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match &self.username { Some(v) => { if !first { out.push(','); } out.push_str("\"username\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first=false; } None => {} }
+        match &self.avatar { Some(v) => { if !first { out.push(','); } out.push_str("\"avatar\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first=false; } None => {} }
+        match &self.banner { Some(v) => { if !first { out.push(','); } out.push_str("\"banner\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first=false; } None => {} }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /channels/{channel.id}/webhooks.
 #[derive(Drop)]
 pub struct CreateWebhookRequest {
@@ -3585,6 +3609,16 @@ mod tests {
         assert!(json.contains("\"nsfw\":false"));
         assert!(json.contains("\"rate_limit_per_user\":10"));
         assert!(json.contains("\"parent_id\":\"7\""));
+    }
+
+    #[test]
+    fn builds_modify_current_user_request() {
+        let mut req = super::ModifyCurrentUserRequest::new();
+        req.set_username("newname");
+        req.set_avatar("data:image/png;base64,AAA=");
+        let json = req.to_json();
+        assert!(json.contains("\"username\":\"newname\""));
+        assert!(json.contains("\"avatar\":\"data:image/png;base64,AAA=\""));
     }
 
     #[test]
