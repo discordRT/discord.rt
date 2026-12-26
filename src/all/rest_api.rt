@@ -240,6 +240,26 @@ impl DiscordRest {
         decode_channel_array(&value)
     }
 
+    /// POST /guilds/{guild.id}/channels — creates a guild channel.
+    pub fn create_guild_channel(&self, guild_id: Snowflake, body: &str) -> Result<Channel, ApiFailure> {
+        let route = Routes::guild_channels(guild_id);
+        let response = match self.client.post_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Channel::from_json(&value) {
+            Ok(channel) => Ok(channel),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// POST /guilds/{guild.id}/channels — creates a guild channel with a typed request body.
+    pub fn create_guild_channel_typed(&self, guild_id: Snowflake, req: &crate::model::CreateGuildChannelRequest) -> Result<Channel, ApiFailure> {
+        let body = req.to_json();
+        self.create_guild_channel(guild_id, body.as_str())
+    }
+
     /// GET /voice/regions — lists available voice regions.
     pub fn list_voice_regions(&self) -> Result<Vec<VoiceRegion>, ApiFailure> {
         let route = Routes::voice_regions();

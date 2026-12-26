@@ -1882,6 +1882,43 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for POST /guilds/{guild.id}/channels.
+#[derive(Drop)]
+pub struct CreateGuildChannelRequest {
+    name: String,
+    kind: Option<u8>,
+    topic: Option<String>,
+}
+
+impl CreateGuildChannelRequest {
+    pub fn new(name: &str) -> CreateGuildChannelRequest {
+        CreateGuildChannelRequest { name: String::from(name), kind: None, topic: None }
+    }
+    pub fn set_kind(&mut self, kind: u8) { self.kind = Some(kind); }
+    pub fn set_topic(&mut self, topic: &str) { self.topic = Some(String::from(topic)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"name\":");
+        let mut s = String::new();
+        crate::json::JsonValue::String(self.name.clone()).to_json(&mut s);
+        out.push_str(s.as_str());
+        match self.kind {
+            Some(k) => { out.push_str(",\"type\":"); out.push_str(k.to_string().as_str()); }
+            None => {}
+        }
+        match &self.topic {
+            Some(t) => {
+                out.push_str(",\"topic\":");
+                let mut ts = String::new();
+                crate::json::JsonValue::String(t.clone()).to_json(&mut ts);
+                out.push_str(ts.as_str());
+            }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for PATCH /guilds/{guild.id}/members/@me.
 #[derive(Drop)]
 pub struct ModifyCurrentMemberRequest {
@@ -2855,5 +2892,14 @@ mod tests {
         req.set_nick("New Nick");
         let json = req.to_json();
         assert!(json.contains("\"nick\":\"New Nick\""));
+    }
+
+    #[test]
+    fn builds_create_guild_channel_request() {
+        let mut req = super::CreateGuildChannelRequest::new("general");
+        req.set_kind(0);
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"general\""));
+        assert!(json.contains("\"type\":0"));
     }
 }
