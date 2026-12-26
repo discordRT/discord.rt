@@ -116,6 +116,34 @@ impl DiscordRest {
         }
     }
 
+    /// PATCH /channels/{channel.id} — modifies a channel.
+    pub fn modify_channel(&self, channel_id: Snowflake, body: &str) -> Result<Channel, ApiFailure> {
+        let route = Routes::channel(channel_id);
+        let response = match self.client.patch_json(route.as_str(), body) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Channel::from_json(&value) {
+            Ok(channel) => Ok(channel),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    /// DELETE /channels/{channel.id} — deletes/closes a channel.
+    pub fn delete_channel(&self, channel_id: Snowflake) -> Result<Channel, ApiFailure> {
+        let route = Routes::channel(channel_id);
+        let response = match self.client.delete(route.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Channel::from_json(&value) {
+            Ok(channel) => Ok(channel),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
     /// GET /channels/{channel.id}/messages/{message.id} — fetches a single message.
     pub fn get_channel_message(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<Message, ApiFailure> {
         let route = Routes::channel_message(channel_id, message_id);
