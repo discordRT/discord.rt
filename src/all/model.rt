@@ -1882,6 +1882,32 @@ pub fn parse_role_member_counts(value: &JsonValue) -> Result<Vec<RoleMemberCount
     Ok(out)
 }
 
+/// Request body for POST /channels/{channel.id}/threads.
+#[derive(Drop)]
+pub struct CreateThreadRequest {
+    name: String,
+    auto_archive_duration: Option<u32>,
+    rate_limit_per_user: Option<u32>,
+}
+
+impl CreateThreadRequest {
+    pub fn new(name: &str) -> CreateThreadRequest {
+        CreateThreadRequest { name: String::from(name), auto_archive_duration: None, rate_limit_per_user: None }
+    }
+    pub fn set_auto_archive_duration(&mut self, minutes: u32) { self.auto_archive_duration = Some(minutes); }
+    pub fn set_rate_limit_per_user(&mut self, seconds: u32) { self.rate_limit_per_user = Some(seconds); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"name\":");
+        let mut s = String::new();
+        crate::json::JsonValue::String(self.name.clone()).to_json(&mut s);
+        out.push_str(s.as_str());
+        match self.auto_archive_duration { Some(v) => { out.push_str(",\"auto_archive_duration\":"); out.push_str(v.to_string().as_str()); } None => {} }
+        match self.rate_limit_per_user { Some(v) => { out.push_str(",\"rate_limit_per_user\":"); out.push_str(v.to_string().as_str()); } None => {} }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/roles.
 #[derive(Drop)]
 pub struct CreateGuildRoleRequest {
@@ -2984,5 +3010,14 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"name\":\"Mods\""));
         assert!(json.contains("\"hoist\":true"));
+    }
+
+    #[test]
+    fn builds_create_thread_request() {
+        let mut req = super::CreateThreadRequest::new("help");
+        req.set_auto_archive_duration(60);
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"help\""));
+        assert!(json.contains("\"auto_archive_duration\":60"));
     }
 }
