@@ -413,6 +413,12 @@ impl DiscordRest {
         match GuildTemplate::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
+    /// POST /guilds/{guild.id}/templates - creates a guild template with a typed request body.
+    pub fn create_guild_template_typed(&self, guild_id: Snowflake, req: &crate::model::CreateGuildTemplateRequest) -> Result<GuildTemplate, ApiFailure> {
+        let body = req.to_json();
+        self.create_guild_template(guild_id, body.as_str())
+    }
+
     /// PUT /guilds/{guild.id}/templates/{template.code} — syncs a guild template.
     pub fn sync_guild_template(&self, guild_id: Snowflake, code: &str) -> Result<GuildTemplate, ApiFailure> {
         let value = self.request_json("PUT", Routes::guild_template(guild_id, code).as_str(), None)?;
@@ -423,6 +429,12 @@ impl DiscordRest {
     pub fn modify_guild_template(&self, guild_id: Snowflake, code: &str, body: &str) -> Result<GuildTemplate, ApiFailure> {
         let value = self.request_json("PATCH", Routes::guild_template(guild_id, code).as_str(), Some(body))?;
         match GuildTemplate::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
+
+    /// PATCH /guilds/{guild.id}/templates/{template.code} - modifies a guild template with a typed request body.
+    pub fn modify_guild_template_typed(&self, guild_id: Snowflake, code: &str, req: &crate::model::ModifyGuildTemplateRequest) -> Result<GuildTemplate, ApiFailure> {
+        let body = req.to_json();
+        self.modify_guild_template(guild_id, code, body.as_str())
     }
 
     /// DELETE /guilds/{guild.id}/templates/{template.code} — deletes a guild template.

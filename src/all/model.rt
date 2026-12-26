@@ -2434,6 +2434,41 @@ impl ModifyCurrentMemberRequest {
     }
 }
 
+/// Request body for POST /guilds/{guild.id}/templates.
+#[derive(Drop)]
+pub struct CreateGuildTemplateRequest {
+    name: String,
+    description: Option<String>,
+}
+impl CreateGuildTemplateRequest {
+    pub fn new(name: &str) -> CreateGuildTemplateRequest { CreateGuildTemplateRequest { name: String::from(name), description: None } }
+    pub fn set_description(&mut self, description: &str) { self.description = Some(String::from(description)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"name\":");
+        let mut s = String::new(); crate::json::JsonValue::String(self.name.clone()).to_json(&mut s); out.push_str(s.as_str());
+        match &self.description { Some(v) => { out.push_str(",\"description\":"); let mut d=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut d); out.push_str(d.as_str()); } None => {} }
+        out.push('}'); out
+    }
+}
+
+/// Request body for PATCH /guilds/{guild.id}/templates/{template.code}.
+#[derive(Drop)]
+pub struct ModifyGuildTemplateRequest {
+    name: Option<String>,
+    description: Option<String>,
+}
+impl ModifyGuildTemplateRequest {
+    pub fn new() -> ModifyGuildTemplateRequest { ModifyGuildTemplateRequest { name: None, description: None } }
+    pub fn set_name(&mut self, name: &str) { self.name = Some(String::from(name)); }
+    pub fn set_description(&mut self, description: &str) { self.description = Some(String::from(description)); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{"); let mut first=true;
+        match &self.name { Some(v) => { if !first { out.push(','); } out.push_str("\"name\":"); let mut s=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut s); out.push_str(s.as_str()); first=false; } None => {} }
+        match &self.description { Some(v) => { if !first { out.push(','); } out.push_str("\"description\":"); let mut d=String::new(); crate::json::JsonValue::String(v.clone()).to_json(&mut d); out.push_str(d.as_str()); first=false; } None => {} }
+        out.push('}'); out
+    }
+}
+
 /// Request body for PATCH /guilds/{guild.id}/widget.
 #[derive(Drop)]
 pub struct ModifyGuildWidgetSettingsRequest {
@@ -3650,6 +3685,23 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"enabled\":true"));
         assert!(json.contains("\"channel_id\":\"42\""));
+    }
+
+    #[test]
+    fn builds_create_guild_template_request() {
+        let mut req = super::CreateGuildTemplateRequest::new("My Template");
+        req.set_description("desc");
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"My Template\""));
+        assert!(json.contains("\"description\":\"desc\""));
+    }
+
+    #[test]
+    fn builds_modify_guild_template_request() {
+        let mut req = super::ModifyGuildTemplateRequest::new();
+        req.set_name("Renamed");
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"Renamed\""));
     }
 
     #[test]
