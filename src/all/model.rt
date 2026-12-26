@@ -2434,6 +2434,27 @@ impl ModifyCurrentMemberRequest {
     }
 }
 
+/// Request body for PATCH /guilds/{guild.id}/widget.
+#[derive(Drop)]
+pub struct ModifyGuildWidgetSettingsRequest {
+    enabled: Option<bool>,
+    channel_id: Option<Snowflake>,
+}
+
+impl ModifyGuildWidgetSettingsRequest {
+    pub fn new() -> ModifyGuildWidgetSettingsRequest { ModifyGuildWidgetSettingsRequest { enabled: None, channel_id: None } }
+    pub fn set_enabled(&mut self, enabled: bool) { self.enabled = Some(enabled); }
+    pub fn set_channel_id(&mut self, channel_id: Snowflake) { self.channel_id = Some(channel_id); }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match self.enabled { Some(v) => { if !first { out.push(','); } out.push_str("\"enabled\":"); out.push_str(if v {"true"} else {"false"}); first=false; } None => {} }
+        match self.channel_id { Some(v) => { if !first { out.push(','); } out.push_str("\"channel_id\":\""); out.push_str(v.to_string().as_str()); out.push('"'); first=false; } None => {} }
+        out.push('}');
+        out
+    }
+}
+
 /// Request body for PATCH /users/@me.
 #[derive(Drop)]
 pub struct ModifyCurrentUserRequest {
@@ -3619,6 +3640,16 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"username\":\"newname\""));
         assert!(json.contains("\"avatar\":\"data:image/png;base64,AAA=\""));
+    }
+
+    #[test]
+    fn builds_modify_guild_widget_settings_request() {
+        let mut req = super::ModifyGuildWidgetSettingsRequest::new();
+        req.set_enabled(true);
+        req.set_channel_id(crate::snowflake::Snowflake::new(42));
+        let json = req.to_json();
+        assert!(json.contains("\"enabled\":true"));
+        assert!(json.contains("\"channel_id\":\"42\""));
     }
 
     #[test]

@@ -333,6 +333,12 @@ impl DiscordRest {
         match GuildWidgetSettings::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
+    /// PATCH /guilds/{guild.id}/widget - modifies guild widget settings with a typed request body.
+    pub fn modify_guild_widget_settings_typed(&self, guild_id: Snowflake, req: &crate::model::ModifyGuildWidgetSettingsRequest) -> Result<GuildWidgetSettings, ApiFailure> {
+        let body = req.to_json();
+        self.modify_guild_widget_settings(guild_id, body.as_str())
+    }
+
     /// GET /guilds/{guild.id}/widget.json — gets guild widget JSON.
     pub fn get_guild_widget(&self, guild_id: Snowflake) -> Result<GuildWidget, ApiFailure> {
         let value = self.request_json("GET", Routes::guild_widget_json(guild_id).as_str(), None)?;
