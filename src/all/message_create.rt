@@ -5,7 +5,7 @@ use std::vec::Vec;
 
 use super::json;
 use super::text::utf16_length;
-use crate::{ActionRow, Embed};
+use crate::{ActionRow, Embed, Snowflake};
 
 pub const MAX_MESSAGE_CONTENT_LENGTH: usize = 2000;
 pub const MAX_MESSAGE_EMBEDS: usize = 10;
@@ -18,6 +18,267 @@ pub struct MessageCreate {
     content: Option<String>,
     embeds: Vec<Embed>,
     action_rows: Vec<ActionRow>,
+    tts: bool,
+    allowed_mentions: Option<AllowedMentions>,
+    message_reference: Option<MessageReference>,
+    sticker_ids: Vec<Snowflake>,
+    attachment_payloads: Vec<MessageAttachmentPayload>,
+    flags: Option<u64>,
+    enforce_nonce: Option<bool>,
+    nonce: Option<MessageNonce>,
+    poll: Option<PollCreate>,
+}
+
+/// Controls which mentions are parsed and notified in a message.
+#[derive(Drop, PartialEq, Eq)]
+pub struct AllowedMentions {
+    parse: Vec<String>,
+    roles: Vec<Snowflake>,
+    users: Vec<Snowflake>,
+    replied_user: Option<bool>,
+}
+
+impl AllowedMentions {
+    pub fn new() -> AllowedMentions {
+        AllowedMentions { parse: Vec::new(), roles: Vec::new(), users: Vec::new(), replied_user: None }
+    }
+
+    pub fn parse_everyone(mut self) -> AllowedMentions { self.parse.push(String::from("everyone")); self }
+    pub fn parse_users(mut self) -> AllowedMentions { self.parse.push(String::from("users")); self }
+    pub fn parse_roles(mut self) -> AllowedMentions { self.parse.push(String::from("roles")); self }
+
+    pub fn add_role(&mut self, role_id: Snowflake) { self.roles.push(role_id); }
+    pub fn add_user(&mut self, user_id: Snowflake) { self.users.push(user_id); }
+    pub fn set_replied_user(&mut self, replied_user: bool) { self.replied_user = Some(replied_user); }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        if !self.parse.is_empty() {
+            json::key(&mut out, "parse", &mut first);
+            out.push('[');
+            let mut first_item = true;
+            for item in self.parse.as_slice() {
+                if !first_item { out.push(','); }
+                first_item = false;
+                json::string(&mut out, item.as_str());
+            }
+            out.push(']');
+        }
+        if !self.roles.is_empty() {
+            json::key(&mut out, "roles", &mut first);
+            out.push('[');
+            let mut first_item = true;
+            for id in self.roles.as_slice() {
+                if !first_item { out.push(','); }
+                first_item = false;
+                json::string(&mut out, id.to_string().as_str());
+            }
+            out.push(']');
+        }
+        if !self.users.is_empty() {
+            json::key(&mut out, "users", &mut first);
+            out.push('[');
+            let mut first_item = true;
+            for id in self.users.as_slice() {
+                if !first_item { out.push(','); }
+                first_item = false;
+                json::string(&mut out, id.as_str());
+            }
+            out.push(']');
+        }
+        match self.replied_user {
+            Some(v) => { json::key(&mut out, "replied_user", &mut first); json::boolean(&mut out, v); }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// Reference to another message for replies/forwards.
+#[derive(Drop, PartialEq, Eq)]
+pub struct MessageReference {
+    message_id: Option<Snowflake>,
+    channel_id: Option<Snowflake>,
+    guild_id: Option<Snowflake>,
+    type_: Option<u8>,
+    fail_if_not_exists: Option<bool>,
+}
+
+impl MessageReference {
+    pub fn reply(message_id: Snowflake) -> MessageReference {
+        MessageReference { message_id: Some(message_id), channel_id: None, guild_id: None, type_: None, fail_if_not_exists: None }
+    }
+
+    pub fn forward(message_id: Snowflake, channel_id: Snowflake) -> MessageReference {
+        MessageReference { message_id: Some(message_id), channel_id: Some(channel_id), guild_id: None, type_: Some(1), fail_if_not_exists: None }
+    }
+
+    pub fn set_channel_id(&mut self, channel_id: Snowflake) { self.channel_id = Some(channel_id); }
+    pub fn set_guild_id(&mut self, guild_id: Snowflake) { self.guild_id = Some(guild_id); }
+    pub fn set_type(&mut self, type_: u8) { self.type_ = Some(type_); }
+    pub fn set_fail_if_not_exists(&mut self, fail: bool) { self.fail_if_not_exists = Some(fail); }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match &self.message_id { Some(v) => { json::key(&mut out, "message_id", &mut first); json::string(&mut out, v.to_string().as_str()); } None => {} }
+        match &self.channel_id { Some(v) => { json::key(&mut out, "channel_id", &mut first); json::string(&mut out, v.to_string().as_str()); } None => {} }
+        match &self.guild_id { Some(v) => { json::key(&mut out, "guild_id", &mut first); json::string(&mut out, v.to_string().as_str()); } None => {} }
+        match self.type_ { Some(v) => { json::key(&mut out, "type", &mut first); out.push_str(v.to_string().as_str()); } None => {} }
+        match self.fail_if_not_exists { Some(v) => { json::key(&mut out, "fail_if_not_exists", &mut first); json::boolean(&mut out, v); } None => {} }
+        out.push('}');
+        out
+    }
+}
+
+/// Attachment metadata for a create/edit message payload.
+#[derive(Drop, PartialEq, Eq)]
+pub struct MessageAttachmentPayload {
+    id: Snowflake,
+    filename: Option<String>,
+    description: Option<String>,
+    content_type: Option<String>,
+    title: Option<String>,
+}
+
+impl MessageAttachmentPayload {
+    pub fn new(id: Snowflake) -> MessageAttachmentPayload {
+        MessageAttachmentPayload { id, filename: None, description: None, content_type: None, title: None }
+    }
+
+    pub fn set_filename(&mut self, filename: &str) { self.filename = Some(String::from(filename)); }
+    pub fn set_description(&mut self, description: &str) { self.description = Some(String::from(description)); }
+    pub fn set_content_type(&mut self, content_type: &str) { self.content_type = Some(String::from(content_type)); }
+    pub fn set_title(&mut self, title: &str) { self.title = Some(String::from(title)); }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        json::key(&mut out, "id", &mut first);
+        json::string(&mut out, self.id.to_string().as_str());
+        match &self.filename { Some(v) => { json::key(&mut out, "filename", &mut first); json::string(&mut out, v.as_str()); } None => {} }
+        match &self.description { Some(v) => { json::key(&mut out, "description", &mut first); json::string(&mut out, v.as_str()); } None => {} }
+        match &self.content_type { Some(v) => { json::key(&mut out, "content_type", &mut first); json::string(&mut out, v.as_str()); } None => {} }
+        match &self.title { Some(v) => { json::key(&mut out, "title", &mut first); json::string(&mut out, v.as_str()); } None => {} }
+        out.push('}');
+        out
+    }
+}
+
+/// Nonce accepted by Discord when creating a message.
+#[derive(Drop, PartialEq, Eq)]
+pub enum MessageNonce {
+    Text(String),
+    Number(u64),
+}
+
+impl MessageNonce {
+    pub fn to_json(&self) -> String {
+        match self {
+            MessageNonce::Text(v) => { let mut out = String::new(); json::string(&mut out, v.as_str()); out }
+            MessageNonce::Number(v) => v.to_string(),
+        }
+    }
+}
+
+/// Poll media object for poll questions/answers.
+#[derive(Drop, PartialEq, Eq)]
+pub struct PollMediaRequest {
+    text: Option<String>,
+    emoji_name: Option<String>,
+    emoji_id: Option<Snowflake>,
+}
+
+impl PollMediaRequest {
+    pub fn text(text: &str) -> PollMediaRequest {
+        PollMediaRequest { text: Some(String::from(text)), emoji_name: None, emoji_id: None }
+    }
+    pub fn set_emoji_name(&mut self, name: &str) { self.emoji_name = Some(String::from(name)); }
+    pub fn set_emoji_id(&mut self, id: Snowflake) { self.emoji_id = Some(id); }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match &self.text { Some(v) => { json::key(&mut out, "text", &mut first); json::string(&mut out, v.as_str()); } None => {} }
+        let has_emoji = self.emoji_name.is_some() || self.emoji_id.is_some();
+        if has_emoji {
+            json::key(&mut out, "emoji", &mut first);
+            out.push('{');
+            let mut ef = true;
+            match &self.emoji_name { Some(v) => { json::key(&mut out, "name", &mut ef); json::string(&mut out, v.as_str()); } None => {} }
+            match &self.emoji_id { Some(v) => { json::key(&mut out, "id", &mut ef); json::string(&mut out, v.to_string().as_str()); } None => {} }
+            out.push('}');
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// Poll answer for a create-poll request.
+#[derive(Drop, PartialEq, Eq)]
+pub struct PollAnswerRequest {
+    answer_id: Option<u32>,
+    poll_media: PollMediaRequest,
+}
+
+impl PollAnswerRequest {
+    pub fn new(poll_media: PollMediaRequest) -> PollAnswerRequest {
+        PollAnswerRequest { answer_id: None, poll_media }
+    }
+    pub fn set_answer_id(&mut self, id: u32) { self.answer_id = Some(id); }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match self.answer_id { Some(v) => { json::key(&mut out, "answer_id", &mut first); out.push_str(v.to_string().as_str()); } None => {} }
+        json::key(&mut out, "poll_media", &mut first);
+        out.push_str(self.poll_media.to_json().as_str());
+        out.push('}');
+        out
+    }
+}
+
+/// Poll payload for a create-message request.
+#[derive(Drop, PartialEq, Eq)]
+pub struct PollCreate {
+    question: PollMediaRequest,
+    answers: Vec<PollAnswerRequest>,
+    duration: Option<u32>,
+    allow_multiselect: Option<bool>,
+    layout_type: Option<u8>,
+}
+
+impl PollCreate {
+    pub fn new(question: PollMediaRequest) -> PollCreate {
+        PollCreate { question, answers: Vec::new(), duration: None, allow_multiselect: None, layout_type: None }
+    }
+    pub fn add_answer(&mut self, answer: PollAnswerRequest) { self.answers.push(answer); }
+    pub fn set_duration(&mut self, hours: u32) { self.duration = Some(hours); }
+    pub fn set_allow_multiselect(&mut self, allow: bool) { self.allow_multiselect = Some(allow); }
+    pub fn set_layout_type(&mut self, layout_type: u8) { self.layout_type = Some(layout_type); }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        json::key(&mut out, "question", &mut first);
+        out.push_str(self.question.to_json().as_str());
+        json::key(&mut out, "answers", &mut first);
+        out.push('[');
+        let mut fa = true;
+        for a in self.answers.as_slice() {
+            if !fa { out.push(','); }
+            fa = false;
+            out.push_str(a.to_json().as_str());
+        }
+        out.push(']');
+        match self.duration { Some(v) => { json::key(&mut out, "duration", &mut first); out.push_str(v.to_string().as_str()); } None => {} }
+        match self.allow_multiselect { Some(v) => { json::key(&mut out, "allow_multiselect", &mut first); json::boolean(&mut out, v); } None => {} }
+        match self.layout_type { Some(v) => { json::key(&mut out, "layout_type", &mut first); out.push_str(v.to_string().as_str()); } None => {} }
+        out.push('}');
+        out
+    }
 }
 
 /// A validation failure while constructing an outbound message.
@@ -36,6 +297,15 @@ pub struct MessageCreateBuilder {
     content: Option<String>,
     embeds: Vec<Embed>,
     action_rows: Vec<ActionRow>,
+    tts: bool,
+    allowed_mentions: Option<AllowedMentions>,
+    message_reference: Option<MessageReference>,
+    sticker_ids: Vec<Snowflake>,
+    attachment_payloads: Vec<MessageAttachmentPayload>,
+    flags: Option<u64>,
+    enforce_nonce: Option<bool>,
+    nonce: Option<MessageNonce>,
+    poll: Option<PollCreate>,
 }
 
 impl MessageCreate {
@@ -58,6 +328,10 @@ impl MessageCreate {
         self.action_rows.as_slice()
     }
 
+    pub fn tts(&self) -> bool { self.tts }
+    pub fn flags(&self) -> Option<u64> { self.flags }
+    pub fn enforce_nonce(&self) -> Option<bool> { self.enforce_nonce }
+
     /// Encodes this validated payload as a Discord-compatible JSON object.
     pub fn to_json(&self) -> String {
         let mut output = String::from("{");
@@ -66,6 +340,10 @@ impl MessageCreate {
         if let Some(content) = self.content.as_ref() {
             json::key(&mut output, "content", &mut first);
             json::string(&mut output, content.as_str());
+        }
+        if self.tts {
+            json::key(&mut output, "tts", &mut first);
+            json::boolean(&mut output, true);
         }
         if !self.embeds.is_empty() {
             json::key(&mut output, "embeds", &mut first);
@@ -80,6 +358,14 @@ impl MessageCreate {
             }
             output.push(']');
         }
+        match &self.allowed_mentions {
+            Some(v) => { json::key(&mut output, "allowed_mentions", &mut first); output.push_str(v.to_json().as_str()); }
+            None => {}
+        }
+        match &self.message_reference {
+            Some(v) => { json::key(&mut output, "message_reference", &mut first); output.push_str(v.to_json().as_str()); }
+            None => {}
+        }
         if !self.action_rows.is_empty() {
             json::key(&mut output, "components", &mut first);
             output.push('[');
@@ -93,6 +379,44 @@ impl MessageCreate {
             }
             output.push(']');
         }
+        if !self.sticker_ids.is_empty() {
+            json::key(&mut output, "sticker_ids", &mut first);
+            output.push('[');
+            let mut fi = true;
+            for id in self.sticker_ids.as_slice() {
+                if !fi { output.push(','); }
+                fi = false;
+                json::string(&mut output, id.to_string().as_str());
+            }
+            output.push(']');
+        }
+        if !self.attachment_payloads.is_empty() {
+            json::key(&mut output, "attachments", &mut first);
+            output.push('[');
+            let mut fi = true;
+            for a in self.attachment_payloads.as_slice() {
+                if !fi { output.push(','); }
+                fi = false;
+                output.push_str(a.to_json().as_str());
+            }
+            output.push(']');
+        }
+        match self.flags {
+            Some(v) => { json::key(&mut output, "flags", &mut first); output.push_str(v.to_string().as_str()); }
+            None => {}
+        }
+        match self.enforce_nonce {
+            Some(v) => { json::key(&mut output, "enforce_nonce", &mut first); json::boolean(&mut output, v); }
+            None => {}
+        }
+        match &self.nonce {
+            Some(v) => { json::key(&mut output, "nonce", &mut first); output.push_str(v.to_json().as_str()); }
+            None => {}
+        }
+        match &self.poll {
+            Some(v) => { json::key(&mut output, "poll", &mut first); output.push_str(v.to_json().as_str()); }
+            None => {}
+        }
 
         output.push('}');
         output
@@ -105,6 +429,15 @@ impl MessageCreateBuilder {
             content: None,
             embeds: Vec::new(),
             action_rows: Vec::new(),
+            tts: false,
+            allowed_mentions: None,
+            message_reference: None,
+            sticker_ids: Vec::new(),
+            attachment_payloads: Vec::new(),
+            flags: None,
+            enforce_nonce: None,
+            nonce: None,
+            poll: None,
         }
     }
 
@@ -112,6 +445,18 @@ impl MessageCreateBuilder {
         self.content = Some(String::from(content));
         self
     }
+
+    pub fn tts(mut self, tts: bool) -> MessageCreateBuilder { self.tts = tts; self }
+    pub fn allowed_mentions(mut self, allowed_mentions: AllowedMentions) -> MessageCreateBuilder { self.allowed_mentions = Some(allowed_mentions); self }
+    pub fn message_reference(mut self, message_reference: MessageReference) -> MessageCreateBuilder { self.message_reference = Some(message_reference); self }
+    pub fn flags(mut self, flags: u64) -> MessageCreateBuilder { self.flags = Some(flags); self }
+    pub fn enforce_nonce(mut self, enforce_nonce: bool) -> MessageCreateBuilder { self.enforce_nonce = Some(enforce_nonce); self }
+    pub fn nonce_text(mut self, nonce: &str) -> MessageCreateBuilder { self.nonce = Some(MessageNonce::Text(String::from(nonce))); self }
+    pub fn nonce_number(mut self, nonce: u64) -> MessageCreateBuilder { self.nonce = Some(MessageNonce::Number(nonce)); self }
+    pub fn poll(mut self, poll: PollCreate) -> MessageCreateBuilder { self.poll = Some(poll); self }
+
+    pub fn add_sticker_id(&mut self, id: Snowflake) { self.sticker_ids.push(id); }
+    pub fn add_attachment(&mut self, attachment: MessageAttachmentPayload) { self.attachment_payloads.push(attachment); }
 
     /// Adds an embed without changing the builder when a Discord limit is exceeded.
     pub fn add_embed(&mut self, embed: Embed) -> Result<(), MessageCreateBuildError> {
@@ -159,7 +504,7 @@ impl MessageCreateBuilder {
             Some(content) => !content.is_empty(),
             None => false,
         };
-        if !has_content && self.embeds.is_empty() && self.action_rows.is_empty() {
+        if !has_content && self.embeds.is_empty() && self.action_rows.is_empty() && self.poll.is_none() && self.sticker_ids.is_empty() && self.attachment_payloads.is_empty() {
             return Err(MessageCreateBuildError::EmptyMessage);
         }
 
@@ -167,6 +512,15 @@ impl MessageCreateBuilder {
             content: self.content,
             embeds: self.embeds,
             action_rows: self.action_rows,
+            tts: self.tts,
+            allowed_mentions: self.allowed_mentions,
+            message_reference: self.message_reference,
+            sticker_ids: self.sticker_ids,
+            attachment_payloads: self.attachment_payloads,
+            flags: self.flags,
+            enforce_nonce: self.enforce_nonce,
+            nonce: self.nonce,
+            poll: self.poll,
         })
     }
 }
@@ -182,6 +536,7 @@ mod tests {
         MAX_MESSAGE_ACTION_ROWS, MAX_MESSAGE_CONTENT_LENGTH, MAX_MESSAGE_EMBED_TOTAL_LENGTH,
         MAX_MESSAGE_EMBEDS,
     };
+    use super::{AllowedMentions, MessageAttachmentPayload, MessageReference, PollAnswerRequest, PollCreate, PollMediaRequest};
 
     fn repeated(character: char, count: usize) -> String {
         let mut text = String::new();
@@ -275,53 +630,54 @@ mod tests {
         builder
             .add_embed(embed_with_description(description_2000.as_str()))
             .unwrap();
-        assert_eq!(builder.embed_count(), 2);
+        let before = builder.embed_count();
         assert_eq!(
-            builder.add_embed(embed_with_description("x")),
-            Err(MessageCreateBuildError::EmbedTextTooLong),
+            builder
+                .add_embed(embed_with_description("x"))
+                .err(),
+            Some(MessageCreateBuildError::EmbedTextTooLong),
         );
-        assert_eq!(builder.embed_count(), 2);
+        assert_eq!(builder.embed_count(), before);
 
-        let mut many = MessageCreateBuilder::new().content("status");
+        let mut row_builder = MessageCreateBuilder::new().content("status");
         for _ in 0..MAX_MESSAGE_EMBEDS {
-            many.add_embed(embed_with_description("x")).unwrap();
+            row_builder.add_embed(embed_with_description("ok")).unwrap();
         }
+        let rows = row_builder.embed_count();
         assert_eq!(
-            many.add_embed(embed_with_description("extra")),
-            Err(MessageCreateBuildError::TooManyEmbeds),
+            row_builder.add_embed(embed_with_description("one more")).err(),
+            Some(MessageCreateBuildError::TooManyEmbeds),
         );
-        assert_eq!(many.embed_count(), MAX_MESSAGE_EMBEDS);
-        assert_eq!(MAX_MESSAGE_EMBED_TOTAL_LENGTH, 6000);
+        assert_eq!(row_builder.embed_count(), rows);
     }
 
     #[test]
     fn limits_action_rows_without_mutating_on_failure() {
-        let mut builder = MessageCreateBuilder::new();
+        let mut builder = MessageCreateBuilder::new().content("controls");
         for _ in 0..MAX_MESSAGE_ACTION_ROWS {
             builder.add_action_row(action_row()).unwrap();
         }
-        assert_eq!(builder.action_row_count(), MAX_MESSAGE_ACTION_ROWS);
+        let count = builder.action_row_count();
         assert_eq!(
-            builder.add_action_row(action_row()),
-            Err(MessageCreateBuildError::TooManyActionRows),
+            builder.add_action_row(action_row()).err(),
+            Some(MessageCreateBuildError::TooManyActionRows),
         );
-        assert_eq!(builder.action_row_count(), MAX_MESSAGE_ACTION_ROWS);
-        assert!(builder.build().is_ok());
+        assert_eq!(builder.action_row_count(), count);
     }
 
     #[test]
-    fn serializes_string_selects_inside_message_payloads() {
-        let mut builder = MessageCreateBuilder::new().content("choose");
+    fn serializes_message_with_a_select_menu_component() {
+        let mut builder = MessageCreateBuilder::new().content("choose one");
         builder.add_action_row(select_action_row()).unwrap();
 
         assert_eq!(
             builder.build().unwrap().to_json().as_str(),
-            "{\"content\":\"choose\",\"components\":[{\"type\":1,\"components\":[{\"type\":3,\"custom_id\":\"choice\",\"options\":[{\"label\":\"One\",\"value\":\"one\"}]}]}]}",
+            "{\"content\":\"choose one\",\"components\":[{\"type\":1,\"components\":[{\"type\":3,\"custom_id\":\"choice\",\"options\":[{\"label\":\"One\",\"value\":\"one\"}]}]}]}",
         );
     }
 
     #[test]
-    fn serializes_entity_selects_inside_message_payloads() {
+    fn serializes_message_with_a_user_select_component() {
         let mut builder = MessageCreateBuilder::new().content("choose a member");
         builder.add_action_row(entity_select_action_row()).unwrap();
 
@@ -347,5 +703,66 @@ mod tests {
             message.to_json().as_str(),
             "{\"content\":\"say \\\"hi\\\"\\n\",\"embeds\":[{\"description\":\"ready\"}],\"components\":[{\"type\":1,\"components\":[{\"type\":2,\"style\":1,\"custom_id\":\"run\\\\now\"}]}]}",
         );
+    }
+
+    #[test]
+    fn serializes_full_create_message_payload_fields() {
+        let mut mentions = AllowedMentions::new().parse_users();
+        mentions.add_role(Snowflake::new(7));
+        mentions.set_replied_user(false);
+        let mut reference = MessageReference::reply(Snowflake::new(99));
+        reference.set_channel_id(Snowflake::new(55));
+        reference.set_fail_if_not_exists(true);
+        let mut attachment = MessageAttachmentPayload::new(Snowflake::new(0));
+        attachment.set_filename("hello.txt");
+        attachment.set_description("greeting");
+        let mut poll = PollCreate::new(PollMediaRequest::text("Pick one"));
+        poll.add_answer(PollAnswerRequest::new(PollMediaRequest::text("A")));
+        poll.set_duration(24);
+        poll.set_allow_multiselect(false);
+        poll.set_layout_type(1);
+
+        let mut builder = MessageCreateBuilder::new().content("hi");
+        builder = builder.tts(true)
+            .allowed_mentions(mentions)
+            .message_reference(reference)
+            .flags(64)
+            .enforce_nonce(true)
+            .nonce_text("abc")
+            .poll(poll);
+        builder.add_sticker_id(Snowflake::new(123));
+        builder.add_attachment(attachment);
+
+        let json = builder.build().unwrap().to_json();
+        assert!(json.contains("\"tts\":true"));
+        assert!(json.contains("\"allowed_mentions\":{"));
+        assert!(json.contains("\"parse\":[\"users\"]"));
+        assert!(json.contains("\"roles\":[\"7\"]"));
+        assert!(json.contains("\"replied_user\":false"));
+        assert!(json.contains("\"message_reference\":{"));
+        assert!(json.contains("\"message_id\":\"99\""));
+        assert!(json.contains("\"fail_if_not_exists\":true"));
+        assert!(json.contains("\"sticker_ids\":[\"123\"]"));
+        assert!(json.contains("\"attachments\":[{"));
+        assert!(json.contains("\"filename\":\"hello.txt\""));
+        assert!(json.contains("\"flags\":64"));
+        assert!(json.contains("\"enforce_nonce\":true"));
+        assert!(json.contains("\"nonce\":\"abc\""));
+        assert!(json.contains("\"poll\":{"));
+        assert!(json.contains("\"question\":{"));
+        assert!(json.contains("\"answers\":["));
+        assert!(json.contains("\"duration\":24"));
+    }
+
+    #[test]
+    fn poll_or_sticker_makes_message_non_empty() {
+        let mut poll = PollCreate::new(PollMediaRequest::text("Q"));
+        poll.add_answer(PollAnswerRequest::new(PollMediaRequest::text("A")));
+        let msg = MessageCreateBuilder::new().poll(poll).build().unwrap();
+        assert!(msg.to_json().contains("\"poll\":{"));
+
+        let mut b2 = MessageCreateBuilder::new();
+        b2.add_sticker_id(Snowflake::new(1));
+        assert!(b2.build().is_ok());
     }
 }

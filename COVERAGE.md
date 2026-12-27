@@ -63,7 +63,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 ### Channel / Messages / Threads / Invites / Pins / Reactions / Polls
 - Total métodos: 36
 - [hecho] `bulk_delete_messages` (+ typed body/helper)
-- [parcial] `create_message`
+- [hecho] `create_message` (payload tipado completo: content/tts/embeds/allowed_mentions/message_reference/components/sticker_ids/attachments metadata/flags/enforce_nonce/nonce/poll + builder + helper tipado + tests)
 - [hecho] `create_own_reaction` (typed helper)
 - [hecho] `crosspost_message` (typed)
 - [hecho] `delete_all_reactions` (typed helper)

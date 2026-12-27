@@ -72,9 +72,10 @@ pub use model::{
 };
 pub use rest_api::{ApiFailure, DiscordRest};
 pub use message_create::{
-    MessageCreate, MessageCreateBuildError, MessageCreateBuilder,
-    MAX_MESSAGE_ACTION_ROWS, MAX_MESSAGE_CONTENT_LENGTH, MAX_MESSAGE_EMBED_TOTAL_LENGTH,
-    MAX_MESSAGE_EMBEDS,
+    AllowedMentions, MessageAttachmentPayload, MessageCreate, MessageCreateBuildError,
+    MessageCreateBuilder, MessageNonce, MessageReference, PollAnswerRequest, PollCreate,
+    PollMediaRequest, MAX_MESSAGE_ACTION_ROWS, MAX_MESSAGE_CONTENT_LENGTH,
+    MAX_MESSAGE_EMBED_TOTAL_LENGTH, MAX_MESSAGE_EMBEDS,
 };
 pub use modal::{
     Modal, ModalBuildError, ModalBuilder, MAX_MODAL_CUSTOM_ID_LENGTH,
