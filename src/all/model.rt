@@ -4259,6 +4259,278 @@ impl OAuth2Authorization {
     pub fn expires(&self) -> Option<&str> { option_str(&self.expires) }
     pub fn application_id(&self) -> Option<Snowflake> { self.application_id }
 }
+
+/// Request body for DELETE /channels/{channel.id}/messages/bulk-delete (2-100 message ids).
+#[derive(Drop, Debug, PartialEq, Eq)]
+pub struct BulkDeleteMessagesRequest {
+    message_ids: Vec<Snowflake>,
+}
+
+impl BulkDeleteMessagesRequest {
+    pub fn new(message_ids: Vec<Snowflake>) -> BulkDeleteMessagesRequest {
+        BulkDeleteMessagesRequest { message_ids }
+    }
+    pub fn message_ids(&self) -> &[Snowflake] { self.message_ids.as_slice() }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{"messages":[");
+        let mut i: usize = 0;
+        while i < self.message_ids.len() {
+            if i > 0 { out.push(','); }
+            out.push('"');
+            out.push_str(self.message_ids[i].to_string().as_str());
+            out.push('"');
+            i += 1;
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+/// Query params for GET /channels/{channel.id}/messages/{message.id}/reactions/{emoji}.
+#[derive(Drop, Debug, PartialEq, Eq)]
+pub struct GetReactionsQuery {
+    type_: Option<u8>,
+    after: Option<Snowflake>,
+    limit: Option<u32>,
+}
+
+impl GetReactionsQuery {
+    pub fn new() -> GetReactionsQuery {
+        GetReactionsQuery { type_: None, after: None, limit: None }
+    }
+    pub fn set_type(&mut self, type_: u8) { self.type_ = Some(type_); }
+    pub fn set_after(&mut self, after: Snowflake) { self.after = Some(after); }
+    pub fn set_limit(&mut self, limit: u32) { self.limit = Some(limit); }
+    pub fn to_query_string(&self) -> String {
+        let mut out = String::new();
+        let mut has = false;
+        match self.type_ {
+            Some(v) => {
+                out.push_str("?type=");
+                out.push_str(v.to_string().as_str());
+                has = true;
+            }
+            None => {}
+        }
+        match self.after {
+            Some(v) => {
+                if has { out.push_str("&after="); } else { out.push_str("?after="); has = true; }
+                out.push_str(v.to_string().as_str());
+            }
+            None => {}
+        }
+        match self.limit {
+            Some(v) => {
+                if has { out.push_str("&limit="); } else { out.push_str("?limit="); }
+                out.push_str(v.to_string().as_str());
+            }
+            None => {}
+        }
+        out
+    }
+}
+
+/// Query params for GET /channels/{channel.id}/messages/pins.
+#[derive(Drop, Debug, PartialEq, Eq)]
+pub struct ListPinsQuery {
+    before: Option<String>,
+    limit: Option<u32>,
+}
+
+impl ListPinsQuery {
+    pub fn new() -> ListPinsQuery { ListPinsQuery { before: None, limit: None } }
+    pub fn set_before(&mut self, before: &str) { self.before = Some(String::from(before)); }
+    pub fn set_limit(&mut self, limit: u32) { self.limit = Some(limit); }
+    pub fn to_query_string(&self) -> String {
+        let mut out = String::new();
+        let mut has = false;
+        match &self.before {
+            Some(v) => {
+                out.push_str("?before=");
+                let mut i: usize = 0;
+                let bytes = v.as_bytes();
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    let is_unreserved = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' || b == b'.' || b == b'~';
+                    if is_unreserved {
+                        out.push(b as char);
+                    } else {
+                        let hex = "0123456789ABCDEF";
+                        let hi = ((b >> 4) & 0x0f) as usize;
+                        let lo = (b & 0x0f) as usize;
+                        out.push('%');
+                        out.push(hex.as_bytes()[hi] as char);
+                        out.push(hex.as_bytes()[lo] as char);
+                    }
+                    i += 1;
+                }
+                has = true;
+            }
+            None => {}
+        }
+        match self.limit {
+            Some(v) => {
+                if has { out.push_str("&limit="); } else { out.push_str("?limit="); }
+                out.push_str(v.to_string().as_str());
+            }
+            None => {}
+        }
+        out
+    }
+}
+
+/// Query params for GET /channels/{channel.id}/polls/{message.id}/answers/{answer_id}.
+#[derive(Drop, Debug, PartialEq, Eq)]
+pub struct GetPollAnswerVotersQuery {
+    after: Option<Snowflake>,
+    limit: Option<u32>,
+}
+
+impl GetPollAnswerVotersQuery {
+    pub fn new() -> GetPollAnswerVotersQuery { GetPollAnswerVotersQuery { after: None, limit: None } }
+    pub fn set_after(&mut self, after: Snowflake) { self.after = Some(after); }
+    pub fn set_limit(&mut self, limit: u32) { self.limit = Some(limit); }
+    pub fn to_query_string(&self) -> String {
+        let mut out = String::new();
+        let mut has = false;
+        match self.after {
+            Some(v) => {
+                out.push_str("?after=");
+                out.push_str(v.to_string().as_str());
+                has = true;
+            }
+            None => {}
+        }
+        match self.limit {
+            Some(v) => {
+                if has { out.push_str("&limit="); } else { out.push_str("?limit="); }
+                out.push_str(v.to_string().as_str());
+            }
+            None => {}
+        }
+        out
+    }
+}
+
+/// Response for GET poll answer voters.
+#[derive(Drop, PartialEq, Eq)]
+pub struct PollAnswerVotersResponse {
+    users: Vec<User>,
+}
+
+impl PollAnswerVotersResponse {
+    pub fn from_json(value: &JsonValue) -> Result<PollAnswerVotersResponse, ModelError> {
+        let users = require_object_array(value, "users", |v| User::from_json(v))?;
+        Ok(PollAnswerVotersResponse { users })
+    }
+    pub fn users(&self) -> &[User] { self.users.as_slice() }
+}
+
+/// Emoji in a message reaction.
+#[derive(Drop, PartialEq, Eq)]
+pub struct ReactionEmoji {
+    id: Option<Snowflake>,
+    name: Option<String>,
+    animated: bool,
+}
+
+impl ReactionEmoji {
+    pub fn from_json(value: &JsonValue) -> Result<ReactionEmoji, ModelError> {
+        let id = optional_snowflake(value, "id")?;
+        let name = optional_string(value, "name")?;
+        let animated = optional_bool(value, "animated")?.unwrap_or(false);
+        Ok(ReactionEmoji { id, name, animated })
+    }
+    pub fn id(&self) -> Option<Snowflake> { self.id }
+    pub fn name(&self) -> Option<&str> { option_str(&self.name) }
+    pub fn animated(&self) -> bool { self.animated }
+}
+
+/// Count details for a message reaction.
+#[derive(Drop, PartialEq, Eq)]
+pub struct ReactionCountDetails {
+    burst: u64,
+    normal: u64,
+}
+
+impl ReactionCountDetails {
+    pub fn from_json(value: &JsonValue) -> Result<ReactionCountDetails, ModelError> {
+        let burst = require_u64(value, "burst")?;
+        let normal = require_u64(value, "normal")?;
+        Ok(ReactionCountDetails { burst, normal })
+    }
+    pub fn burst(&self) -> u64 { self.burst }
+    pub fn normal(&self) -> u64 { self.normal }
+}
+
+/// A message reaction object.
+#[derive(Drop, PartialEq, Eq)]
+pub struct MessageReaction {
+    emoji: ReactionEmoji,
+    count: u64,
+    count_details: ReactionCountDetails,
+    me: bool,
+    me_burst: bool,
+}
+
+impl MessageReaction {
+    pub fn from_json(value: &JsonValue) -> Result<MessageReaction, ModelError> {
+        let emoji = match value.get("emoji") {
+            Some(v) => ReactionEmoji::from_json(v)?,
+            None => return Err(ModelError::MissingField(String::from("emoji"))),
+        };
+        let count = require_u64(value, "count")?;
+        let count_details = match value.get("count_details") {
+            Some(v) => ReactionCountDetails::from_json(v)?,
+            None => return Err(ModelError::MissingField(String::from("count_details"))),
+        };
+        let me = optional_bool(value, "me")?.unwrap_or(false);
+        let me_burst = optional_bool(value, "me_burst")?.unwrap_or(false);
+        Ok(MessageReaction { emoji, count, count_details, me, me_burst })
+    }
+    pub fn emoji(&self) -> &ReactionEmoji { &self.emoji }
+    pub fn count(&self) -> u64 { self.count }
+    pub fn count_details(&self) -> &ReactionCountDetails { &self.count_details }
+    pub fn me(&self) -> bool { self.me }
+    pub fn me_burst(&self) -> bool { self.me_burst }
+}
+
+/// A pinned message item (GET /channels/{channel.id}/messages/pins).
+#[derive(Drop, PartialEq, Eq)]
+pub struct PinnedMessageItem {
+    pinned_at: String,
+    message: Message,
+}
+
+impl PinnedMessageItem {
+    pub fn from_json(value: &JsonValue) -> Result<PinnedMessageItem, ModelError> {
+        let pinned_at = require_string(value, "pinned_at")?;
+        let message = match value.get("message") {
+            Some(v) => Message::from_json(v)?,
+            None => return Err(ModelError::MissingField(String::from("message"))),
+        };
+        Ok(PinnedMessageItem { pinned_at, message })
+    }
+    pub fn pinned_at(&self) -> &str { self.pinned_at.as_str() }
+    pub fn message(&self) -> &Message { &self.message }
+}
+
+/// Response for GET /channels/{channel.id}/messages/pins.
+#[derive(Drop, PartialEq, Eq)]
+pub struct PinnedMessagesResponse {
+    items: Vec<PinnedMessageItem>,
+    has_more: bool,
+}
+
+impl PinnedMessagesResponse {
+    pub fn from_json(value: &JsonValue) -> Result<PinnedMessagesResponse, ModelError> {
+        let items = require_object_array(value, "items", |v| PinnedMessageItem::from_json(v))?;
+        let has_more = require_bool(value, "has_more")?;
+        Ok(PinnedMessagesResponse { items, has_more })
+    }
+    pub fn items(&self) -> &[PinnedMessageItem] { self.items.as_slice() }
+    pub fn has_more(&self) -> bool { self.has_more }
+}
 #[cfg(test)]
 mod tests {
     use super::{Channel, DiscordApiError, Message, ModelError, User};
@@ -5311,5 +5583,57 @@ mod tests {
         assert!(json.contains("\"channel_id\":\"5\""));
         assert!(json.contains("\"communication_disabled_until\":\"2027-01-01T00:00:00Z\""));
         assert!(json.contains("\"flags\":4"));
+    }
+}
+
+
+#[cfg(test)]
+mod pins_reactions_polls_tests {
+    use super::{BulkDeleteMessagesRequest, GetPollAnswerVotersQuery, GetReactionsQuery, ListPinsQuery, MessageReaction, PinnedMessagesResponse, PollAnswerVotersResponse};
+    use crate::snowflake::Snowflake;
+
+    #[test]
+    fn builds_bulk_delete_and_queries() {
+        let req = BulkDeleteMessagesRequest::new(vec![Snowflake::new(1), Snowflake::new(2), Snowflake::new(3)]);
+        assert_eq!(req.to_json(), "{"messages":["1","2","3"]}");
+
+        let mut q = GetReactionsQuery::new();
+        q.set_type(1);
+        q.set_after(Snowflake::new(10));
+        q.set_limit(25);
+        assert_eq!(q.to_query_string(), "?type=1&after=10&limit=25");
+
+        let mut pins = ListPinsQuery::new();
+        pins.set_before("2026-01-01T00:00:00+00:00");
+        pins.set_limit(50);
+        let qs = pins.to_query_string();
+        assert!(qs.starts_with("?before="));
+        assert!(qs.contains("limit=50"));
+        assert!(qs.contains("%3A"));
+
+        let mut voters = GetPollAnswerVotersQuery::new();
+        voters.set_after(Snowflake::new(9));
+        voters.set_limit(100);
+        assert_eq!(voters.to_query_string(), "?after=9&limit=100");
+    }
+
+    #[test]
+    fn decodes_pinned_messages_reactions_and_voters() {
+        let pinned = r#"{"items":[{"pinned_at":"2026-01-01T00:00:00Z","message":{"id":"99","channel_id":"1","author":{"id":"2","username":"u","discriminator":"0001"},"content":"hi","timestamp":"2026-01-01T00:00:00Z"}}],"has_more":false}"#;
+        let parsed = PinnedMessagesResponse::from_json(&crate::json::parse(pinned).unwrap()).unwrap();
+        assert_eq!(parsed.items().len(), 1);
+        assert!(!parsed.has_more());
+        assert_eq!(parsed.items()[0].message().content(), "hi");
+
+        let reaction = r#"{"emoji":{"id":null,"name":"🔥"},"count":3,"count_details":{"burst":1,"normal":2},"burst_colors":[],"me_burst":false,"me":true}"#;
+        let r = MessageReaction::from_json(&crate::json::parse(reaction).unwrap()).unwrap();
+        assert_eq!(r.count(), 3);
+        assert_eq!(r.count_details().normal(), 2);
+        assert!(r.me());
+
+        let voters = r#"{"users":[{"id":"7","username":"a","discriminator":"0001","avatar":null,"public_flags":0,"flags":0,"global_name":null,"primary_guild":null}]}"#;
+        let v = PollAnswerVotersResponse::from_json(&crate::json::parse(voters).unwrap()).unwrap();
+        assert_eq!(v.users().len(), 1);
+        assert_eq!(v.users()[0].username(), "a");
     }
 }

@@ -838,6 +838,90 @@ pub fn edit_guild_command(&self, application_id: Snowflake, guild_id: Snowflake,
         self.request_empty("POST", Routes::oauth2_token_revocation().as_str(), Some(body))
     }
 
+
+    // ---- Reactions / Pins / Polls / Typing / Bulk delete (typed) ----
+
+    /// POST /channels/{channel.id}/messages/bulk-delete
+    pub fn bulk_delete_messages_typed(&self, channel_id: Snowflake, req: &crate::model::BulkDeleteMessagesRequest) -> Result<(), ApiFailure> {
+        let body = req.to_json();
+        self.request_empty("POST", Routes::channel_bulk_delete(channel_id).as_str(), Some(body.as_str()))
+    }
+
+    /// GET /channels/{channel.id}/messages/{message.id}/reactions/{emoji}
+    pub fn list_message_reactions_typed(&self, channel_id: Snowflake, message_id: Snowflake, emoji: &str, query: &crate::model::GetReactionsQuery) -> Result<Vec<User>, ApiFailure> {
+        let mut route = Routes::channel_message_reaction(channel_id, message_id, emoji).as_str().to_string();
+        route.push_str(query.to_query_string().as_str());
+        let value = self.request_json("GET", route.as_str(), None)?;
+        decode_array(&value, "users", |v| User::from_json(v))
+    }
+
+    /// DELETE /channels/{channel.id}/messages/{message.id}/reactions
+    pub fn delete_all_message_reactions_typed(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::channel_message_all_reactions(channel_id, message_id).as_str(), None)
+    }
+
+    /// DELETE /channels/{channel.id}/messages/{message.id}/reactions/{emoji}
+    pub fn delete_all_message_reactions_for_emoji_typed(&self, channel_id: Snowflake, message_id: Snowflake, emoji: &str) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::channel_message_reaction(channel_id, message_id, emoji).as_str(), None)
+    }
+
+    /// PUT /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/@me
+    pub fn add_own_message_reaction_typed(&self, channel_id: Snowflake, message_id: Snowflake, emoji: &str) -> Result<(), ApiFailure> {
+        self.request_empty("PUT", Routes::channel_message_own_reaction(channel_id, message_id, emoji).as_str(), None)
+    }
+
+    /// DELETE /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/@me
+    pub fn delete_own_message_reaction_typed(&self, channel_id: Snowflake, message_id: Snowflake, emoji: &str) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::channel_message_own_reaction(channel_id, message_id, emoji).as_str(), None)
+    }
+
+    /// DELETE /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/{user.id}
+    pub fn delete_user_message_reaction_typed(&self, channel_id: Snowflake, message_id: Snowflake, emoji: &str, user_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::channel_message_user_reaction(channel_id, message_id, emoji, user_id).as_str(), None)
+    }
+
+    /// GET /channels/{channel.id}/messages/pins
+    pub fn list_channel_pins_typed(&self, channel_id: Snowflake, query: &crate::model::ListPinsQuery) -> Result<crate::model::PinnedMessagesResponse, ApiFailure> {
+        let mut route = Routes::channel_messages_pins(channel_id).as_str().to_string();
+        route.push_str(query.to_query_string().as_str());
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match crate::model::PinnedMessagesResponse::from_json(&value) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(ApiFailure::InvalidModel(e)),
+        }
+    }
+
+    /// PUT /channels/{channel.id}/messages/pins/{message.id}
+    pub fn pin_message_typed(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("PUT", Routes::channel_messages_pin(channel_id, message_id).as_str(), None)
+    }
+
+    /// DELETE /channels/{channel.id}/messages/pins/{message.id}
+    pub fn unpin_message_typed(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::channel_messages_pin(channel_id, message_id).as_str(), None)
+    }
+
+    /// GET /channels/{channel.id}/polls/{message.id}/answers/{answer_id}
+    pub fn get_poll_answer_voters_typed(&self, channel_id: Snowflake, message_id: Snowflake, answer_id: u32, query: &crate::model::GetPollAnswerVotersQuery) -> Result<crate::model::PollAnswerVotersResponse, ApiFailure> {
+        let mut route = Routes::poll_answer_voters(channel_id, message_id, answer_id as u64).as_str().to_string();
+        route.push_str(query.to_query_string().as_str());
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match crate::model::PollAnswerVotersResponse::from_json(&value) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(ApiFailure::InvalidModel(e)),
+        }
+    }
+
+    /// POST /channels/{channel.id}/polls/{message.id}/expire
+    pub fn expire_poll_typed(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<Message, ApiFailure> {
+        let value = self.request_json("POST", Routes::expire_poll(channel_id, message_id).as_str(), None)?;
+        match Message::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
+
+    /// POST /channels/{channel.id}/typing
+    pub fn trigger_typing_typed(&self, channel_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("POST", Routes::channel_typing(channel_id).as_str(), None)
+    }
 }
 
 #[cfg(test)]
@@ -964,5 +1048,78 @@ mod tests_more {
         let (port, handle) = spawn_server(http_response("204 No Content", ""));
         test_api(port).send_soundboard_sound(Snowflake::new(7), r#"{"sound_id":"1"}"#).unwrap();
         assert!(handle.join().unwrap().starts_with("POST /channels/7/send-soundboard-sound HTTP/1.1\r\n"));
+    }
+}
+
+    #[test]
+    fn reactions_pins_polls_typing_and_bulk_delete_typed() {
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        let req = crate::model::BulkDeleteMessagesRequest::new(vec![Snowflake::new(1), Snowflake::new(2)]);
+        test_api(port).bulk_delete_messages_typed(Snowflake::new(10), &req).unwrap();
+        let req_text = handle.join().unwrap();
+        assert!(req_text.starts_with("POST /channels/10/messages/bulk-delete HTTP/1.1\r\n"));
+        assert!(req_text.contains("{\"messages\":[\"1\",\"2\"]}"));
+
+        let users = r#"[{"id":"7","username":"a","discriminator":"0001","avatar":null,"public_flags":0,"flags":0,"global_name":null,"primary_guild":null}]"#;
+        let (port, handle) = spawn_server(http_response("200 OK", users));
+        let mut q = crate::model::GetReactionsQuery::new();
+        q.set_limit(10);
+        let got = test_api(port).list_message_reactions_typed(Snowflake::new(10), Snowflake::new(20), "🔥", &q).unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(handle.join().unwrap().starts_with("GET /channels/10/messages/20/reactions/"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).add_own_message_reaction_typed(Snowflake::new(10), Snowflake::new(20), "🔥").unwrap();
+        assert!(handle.join().unwrap().contains("PUT /channels/10/messages/20/reactions/"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).delete_own_message_reaction_typed(Snowflake::new(10), Snowflake::new(20), "🔥").unwrap();
+        assert!(handle.join().unwrap().contains("DELETE /channels/10/messages/20/reactions/"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).delete_user_message_reaction_typed(Snowflake::new(10), Snowflake::new(20), "🔥", Snowflake::new(7)).unwrap();
+        assert!(handle.join().unwrap().contains("/reactions/"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).delete_all_message_reactions_for_emoji_typed(Snowflake::new(10), Snowflake::new(20), "🔥").unwrap();
+        assert!(handle.join().unwrap().contains("DELETE /channels/10/messages/20/reactions/"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).delete_all_message_reactions_typed(Snowflake::new(10), Snowflake::new(20)).unwrap();
+        assert!(handle.join().unwrap().starts_with("DELETE /channels/10/messages/20/reactions HTTP/1.1\r\n"));
+
+        let pins = r#"{"items":[{"pinned_at":"2026-01-01T00:00:00Z","message":{"id":"99","channel_id":"10","author":{"id":"2","username":"u","discriminator":"0001"},"content":"hi","timestamp":"2026-01-01T00:00:00Z"}}],"has_more":false}"#;
+        let (port, handle) = spawn_server(http_response("200 OK", pins));
+        let mut pq = crate::model::ListPinsQuery::new();
+        pq.set_limit(1);
+        let got = test_api(port).list_channel_pins_typed(Snowflake::new(10), &pq).unwrap();
+        assert_eq!(got.items().len(), 1);
+        assert!(handle.join().unwrap().starts_with("GET /channels/10/messages/pins?limit=1 HTTP/1.1\r\n"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).pin_message_typed(Snowflake::new(10), Snowflake::new(99)).unwrap();
+        assert!(handle.join().unwrap().starts_with("PUT /channels/10/messages/pins/99 HTTP/1.1\r\n"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).unpin_message_typed(Snowflake::new(10), Snowflake::new(99)).unwrap();
+        assert!(handle.join().unwrap().starts_with("DELETE /channels/10/messages/pins/99 HTTP/1.1\r\n"));
+
+        let voters = r#"{"users":[{"id":"7","username":"a","discriminator":"0001","avatar":null,"public_flags":0,"flags":0,"global_name":null,"primary_guild":null}]}"#;
+        let (port, handle) = spawn_server(http_response("200 OK", voters));
+        let mut vq = crate::model::GetPollAnswerVotersQuery::new();
+        vq.set_limit(10);
+        let got = test_api(port).get_poll_answer_voters_typed(Snowflake::new(10), Snowflake::new(20), 1, &vq).unwrap();
+        assert_eq!(got.users().len(), 1);
+        assert!(handle.join().unwrap().starts_with("GET /channels/10/polls/20/answers/1?limit=10 HTTP/1.1\r\n"));
+
+        let msg = r#"{"id":"20","channel_id":"10","author":{"id":"2","username":"u","discriminator":"0001"},"content":"poll","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let (port, handle) = spawn_server(http_response("200 OK", msg));
+        let got = test_api(port).expire_poll_typed(Snowflake::new(10), Snowflake::new(20)).unwrap();
+        assert_eq!(got.id().to_string(), "20");
+        assert!(handle.join().unwrap().starts_with("POST /channels/10/polls/20/expire HTTP/1.1\r\n"));
+
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).trigger_typing_typed(Snowflake::new(10)).unwrap();
+        assert!(handle.join().unwrap().starts_with("POST /channels/10/typing HTTP/1.1\r\n"));
     }
 }

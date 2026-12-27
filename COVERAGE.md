@@ -62,42 +62,42 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 
 ### Channel / Messages / Threads / Invites / Pins / Reactions / Polls
 - Total métodos: 36
-- [parcial] `bulk_delete_messages`
+- [hecho] `bulk_delete_messages` (+ typed body/helper)
 - [parcial] `create_message`
-- [parcial] `create_own_reaction`
+- [hecho] `create_own_reaction` (typed helper)
 - [parcial] `crosspost_message`
-- [parcial] `delete_all_reactions`
+- [hecho] `delete_all_reactions` (typed helper)
 - [parcial] `delete_channel`
 - [parcial] `delete_channel_permission`
 - [parcial] `delete_message`
-- [parcial] `delete_own_reaction`
+- [hecho] `delete_own_reaction` (typed helper)
 - [hecho] `edit_channel_permissions` (+ typed helper)
 - [hecho] `edit_message` (+ typed helper)
-- [parcial] `expire_poll`
+- [hecho] `expire_poll` (+ typed helper)
 - [hecho] `follow_announcement_channel` (+ typed helper)
 - [parcial] `get_channel`
 - [parcial] `get_channel_message`
 - [parcial] `get_message`
-- [parcial] `get_poll_answer_voters`
-- [parcial] `get_reactions`
-- [parcial] `get_reactions_limit`
+- [hecho] `get_poll_answer_voters` (+ typed query/helper)
+- [hecho] `get_reactions` (+ typed query/helper)
+- [hecho] `get_reactions` limit/query cubierto por `GetReactionsQuery`
 - [parcial] `join_thread`
 - [parcial] `leave_thread`
 - [parcial] `list_active_threads`
-- [parcial] `list_channel_message_pins`
+- [hecho] `list_channel_message_pins` (+ typed query/helper)
 - [parcial] `list_channel_messages`
 - [parcial] `list_channel_messages_limit`
 - [parcial] `list_joined_private_archived_threads`
-- [parcial] `list_pinned_messages`
+- [hecho] `list_pinned_messages`/pins nuevos (typed response)
 - [parcial] `list_private_archived_threads`
 - [parcial] `list_public_archived_threads`
 - [hecho] `modify_channel` (+ typed helper)
-- [parcial] `pin_channel_message`
-- [parcial] `pin_message`
+- [hecho] `pin_channel_message`/`pin_message` (typed helper)
+- [hecho] `pin_message` (typed helper, endpoint nuevo)
 - [hecho] `start_thread` (+ typed helper)
-- [parcial] `trigger_typing`
-- [parcial] `unpin_channel_message`
-- [parcial] `unpin_message`
+- [hecho] `trigger_typing` (typed helper)
+- [hecho] `unpin_channel_message`/`unpin_message` (typed helper)
+- [hecho] `unpin_message` (typed helper, endpoint nuevo)
 
 ### Emoji
 - Total métodos: 5
@@ -229,7 +229,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - [hecho] `add_group_dm_recipient` (+ typed helper)
 - [parcial] `bulk_ban_users`
 - [hecho] `create_dm` (+ typed helper)
-- [parcial] `delete_user_reaction`
+- [hecho] `delete_user_reaction` (typed helper)
 - [parcial] `get_current_user`
 - [parcial] `get_current_user_voice_state`
 - [parcial] `get_user`
