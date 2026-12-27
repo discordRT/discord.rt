@@ -1053,7 +1053,9 @@ mod tests_more {
     #[test]
     fn reactions_pins_polls_typing_and_bulk_delete_typed() {
         let (port, handle) = spawn_server(http_response("204 No Content", ""));
-        let req = crate::model::BulkDeleteMessagesRequest::new(vec![Snowflake::new(1), Snowflake::new(2)]);
+        let mut req = crate::model::BulkDeleteMessagesRequest::new();
+        req.add_message(Snowflake::new(1));
+        req.add_message(Snowflake::new(2));
         test_api(port).bulk_delete_messages_typed(Snowflake::new(10), &req).unwrap();
         let req_text = handle.join().unwrap();
         assert!(req_text.starts_with("POST /channels/10/messages/bulk-delete HTTP/1.1\r\n"));

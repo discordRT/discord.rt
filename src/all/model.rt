@@ -4260,32 +4260,6 @@ impl OAuth2Authorization {
     pub fn application_id(&self) -> Option<Snowflake> { self.application_id }
 }
 
-/// Request body for DELETE /channels/{channel.id}/messages/bulk-delete (2-100 message ids).
-#[derive(Drop, Debug, PartialEq, Eq)]
-pub struct BulkDeleteMessagesRequest {
-    message_ids: Vec<Snowflake>,
-}
-
-impl BulkDeleteMessagesRequest {
-    pub fn new(message_ids: Vec<Snowflake>) -> BulkDeleteMessagesRequest {
-        BulkDeleteMessagesRequest { message_ids }
-    }
-    pub fn message_ids(&self) -> &[Snowflake] { self.message_ids.as_slice() }
-    pub fn to_json(&self) -> String {
-        let mut out = String::from("{"messages":[");
-        let mut i: usize = 0;
-        while i < self.message_ids.len() {
-            if i > 0 { out.push(','); }
-            out.push('"');
-            out.push_str(self.message_ids[i].to_string().as_str());
-            out.push('"');
-            i += 1;
-        }
-        out.push_str("]}");
-        out
-    }
-}
-
 /// Query params for GET /channels/{channel.id}/messages/{message.id}/reactions/{emoji}.
 #[derive(Drop, Debug, PartialEq, Eq)]
 pub struct GetReactionsQuery {
@@ -5594,7 +5568,10 @@ mod pins_reactions_polls_tests {
 
     #[test]
     fn builds_bulk_delete_and_queries() {
-        let req = BulkDeleteMessagesRequest::new(vec![Snowflake::new(1), Snowflake::new(2), Snowflake::new(3)]);
+        let mut req = BulkDeleteMessagesRequest::new();
+        req.add_message(Snowflake::new(1));
+        req.add_message(Snowflake::new(2));
+        req.add_message(Snowflake::new(3));
         assert_eq!(req.to_json(), r#"{"messages":["1","2","3"]}"#);
 
         let mut q = GetReactionsQuery::new();
