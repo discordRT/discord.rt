@@ -47,6 +47,8 @@ def sanitize_type(name):
     return s
 
 def snow_hint(prop):
+    if prop == "custom_id" or prop.endswith("_custom_id"):
+        return False
     return prop == "id" or prop.endswith("_id") or prop.endswith("_ids")
 
 def is_null_branch(b):
@@ -87,6 +89,9 @@ class Gen:
                 n += 1
             used.add(gn)
             self.name_map[name] = gn
+        self.union_enums = []
+        self.union_by_sig = {}
+        self.used_union_names = set()
 
     def _decodable_structs(self, text):
         out = set()
@@ -135,7 +140,86 @@ class Gen:
             return ("JsonValue", ("json", None))
         if any(k in target for k in ("oneOf", "anyOf", "allOf")):
             return self.resolve(target, prop, seen | {refname})
+        if t in ("string", "integer", "number", "boolean"):
+            return self.resolve(target, prop, seen | {refname})
         return ("JsonValue", ("json", None))
+
+    def const_union_prim(self, branches):
+        vals = [b.get("const") for b in branches]
+        if vals and all(isinstance(v, bool) for v in vals):
+            return ("bool", ("bool", None))
+        if vals and all(isinstance(v, int) and not isinstance(v, bool) for v in vals):
+            return ("i64", ("i64", None))
+        if vals and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+            return ("String", ("num", None))
+        if vals and all(isinstance(v, str) for v in vals):
+            return ("String", ("str", None))
+        return ("JsonValue", ("json", None))
+
+    def union_variant_label(self, rust_type, kind):
+        if kind == "ref" or kind == "union":
+            t = rust_type
+            if t.startswith("crate::model::"):
+                t = t[len("crate::model::"):]
+            if t.startswith("crate::model_generated::"):
+                t = t[len("crate::model_generated::"):]
+            return sanitize_type(t)
+        if kind == "str":
+            return "Text"
+        if kind == "snow":
+            return "Snowflake"
+        if kind == "i64":
+            return "Integer"
+        if kind == "bool":
+            return "Bool"
+        if kind == "num":
+            return "Number"
+        return "Raw"
+
+    def make_union(self, branches, prop, seen):
+        descs = []
+        sig = []
+        for b in branches:
+            if not isinstance(b, dict):
+                return ("JsonValue", ("json", None))
+            t, d = self.resolve(b, prop, seen)
+            kind = d[0]
+            if kind not in ("ref", "union", "str", "snow", "i64", "bool", "num"):
+                return ("JsonValue", ("json", None))
+            key = (kind, t)
+            if key in sig:
+                continue
+            sig.append(key)
+            descs.append((t, d))
+        if len(descs) < 2:
+            if len(descs) == 1:
+                return descs[0][1]
+            return ("JsonValue", ("json", None))
+        sig_key = tuple(sig)
+        existing = self.union_by_sig.get(sig_key)
+        if existing is not None:
+            return (existing, ("union", existing))
+        base = "ModelUnion" + pascal_name(prop)
+        name = base
+        n = 2
+        while name in self.used_union_names or name in self.name_map.values():
+            name = base + str(n)
+            n += 1
+        self.used_union_names.add(name)
+        used_v = set()
+        variants = []
+        for t, d in descs:
+            label = self.union_variant_label(t, d[0])
+            cand = label
+            k = 2
+            while cand in used_v:
+                cand = label + str(k)
+                k += 1
+            used_v.add(cand)
+            variants.append((cand, t, d))
+        self.union_enums.append((name, variants))
+        self.union_by_sig[sig_key] = name
+        return (name, ("union", name))
 
     def resolve(self, schema, prop, seen=frozenset()):
         if not isinstance(schema, dict):
@@ -148,7 +232,13 @@ class Gen:
                 branches = [b for b in schema[key] if not is_null_branch(b)]
                 if len(branches) == 1:
                     return self.resolve(branches[0], prop, seen)
-                return ("JsonValue", ("json", None))
+                if branches and all(isinstance(b, dict) and "const" in b for b in branches):
+                    return self.const_union_prim(branches)
+                if branches and all(isinstance(b, dict) and b.get("type") == "string" for b in branches):
+                    return ("String", ("str", None))
+                if branches and all(isinstance(b, dict) and b.get("type") == "integer" for b in branches):
+                    return ("i64", ("i64", None))
+                return self.make_union(branches, prop, seen)
         if "allOf" in schema and schema.get("allOf") is not None:
             branches = schema["allOf"]
             if len(branches) == 1:
@@ -176,6 +266,12 @@ class Gen:
             inner_t, inner_d = self.resolve(schema.get("items") or {}, prop, seen)
             return ("Vec<" + inner_t + ">", ("arr", (inner_t, inner_d)))
         if t == "object":
+            ap = schema.get("additionalProperties")
+            if isinstance(ap, dict) and ap:
+                inner_t, inner_d = self.resolve(ap, prop, seen)
+                if inner_d[0] in ("ref", "union", "str", "snow", "i64", "bool", "num"):
+                    return ("Vec<(String, " + inner_t + ")>", ("typedmap", (inner_t, inner_d)))
+                return ("Vec<(String, JsonValue)>", ("map", None))
             if schema.get("additionalProperties"):
                 return ("Vec<(String, JsonValue)>", ("map", None))
             return ("JsonValue", ("json", None))
@@ -209,6 +305,11 @@ class Gen:
             return "d_map(" + var + ", " + prop_literal + ")"
         if kind == "ref":
             return arg + "::from_json(" + var + ")"
+        if kind == "union":
+            return arg + "::from_json(" + var + ")"
+        if kind == "typedmap":
+            inner_t, inner_d = arg
+            return "d_typedmap(" + var + ", " + prop_literal + ", |item| " + self.decode_expr(inner_d, "item", prop_literal) + ")"
         if kind == "arr":
             inner_t, inner_d = arg
             return "d_arr(" + var + ", " + prop_literal + ", |item| " + self.decode_expr(inner_d, "item", prop_literal) + ")"
@@ -224,7 +325,7 @@ class Gen:
             return "    pub fn " + fname + "(&self) -> &str { self." + fname + ".as_str() }"
         if kind in ("snow", "i64", "bool"):
             return "    pub fn " + fname + "(&self) -> " + ret + " { self." + fname + " }"
-        if kind == "arr" or kind == "map":
+        if kind == "arr" or kind == "map" or kind == "typedmap":
             elem = rust_type[4:-1] if rust_type.startswith("Vec<") else "JsonValue"
             if optional:
                 body = "match &self." + fname + " { Some(v) => Some(v.as_slice()), None => None }"
@@ -324,6 +425,24 @@ where
         _ => Err(ModelError::WrongType(String::from(name))),
     }
 }
+
+fn d_typedmap<T, F>(v: &JsonValue, name: &str, f: F) -> Result<Vec<(String, T)>, ModelError>
+where
+    F: Fn(&JsonValue) -> Result<T, ModelError>,
+{
+    match v {
+        JsonValue::Object(pairs) => {
+            let mut out: Vec<(String, T)> = Vec::new();
+            let mut i = 0;
+            while i < pairs.len() {
+                out.push((pairs[i].0.clone(), f(&pairs[i].1)?));
+                i += 1;
+            }
+            Ok(out)
+        }
+        _ => Err(ModelError::WrongType(String::from(name))),
+    }
+}
 '''
 
 def gen_models(gen):
@@ -411,6 +530,52 @@ def gen_models(gen):
         out.append("    }")
         for prop, fname, rust_type, dec, optional in fields:
             out.append(gen.accessor(fname, rust_type, dec, optional))
+        out.append("}")
+        out.append("")
+        count += 1
+    for uname, variants in gen.union_enums:
+        out.append("#[derive(Drop)]")
+        out.append("pub enum " + uname + " {")
+        for vname, t, d in variants:
+            out.append("    " + vname + "(" + t + "),")
+        out.append("}")
+        out.append("impl " + uname + " {")
+        out.append("    pub fn from_json(root: &JsonValue) -> Result<" + uname + ", ModelError> {")
+        for vname, t, d in variants:
+            kind = d[0]
+            if kind == "ref" or kind == "union":
+                out.append("        match " + t + "::from_json(root) {")
+                out.append("            Ok(v) => { return Ok(" + uname + "::" + vname + "(v)); }")
+                out.append("            Err(_) => {}")
+                out.append("        }")
+            elif kind == "str":
+                out.append("        match root {")
+                out.append("            JsonValue::String(s) => { return Ok(" + uname + "::" + vname + "(String::from(s.as_str()))); }")
+                out.append("            _ => {}")
+                out.append("        }")
+            elif kind == "num":
+                out.append("        match root {")
+                out.append("            JsonValue::Number(n) => { return Ok(" + uname + "::" + vname + "(String::from(n.as_str()))); }")
+                out.append("            _ => {}")
+                out.append("        }")
+            else:
+                helper = {"i64": "d_i64", "bool": "d_bool", "snow": "d_snow"}[kind]
+                out.append("        match " + helper + "(root, \"" + uname + "\") {")
+                out.append("            Ok(v) => { return Ok(" + uname + "::" + vname + "(v)); }")
+                out.append("            Err(_) => {}")
+                out.append("        }")
+        out.append("        Err(ModelError::WrongType(String::from(\"" + uname + "\")))")
+        out.append("    }")
+        for vname, t, d in variants:
+            kind = d[0]
+            mname = snake_name(vname)
+            out.append("    pub fn is_" + mname + "(&self) -> bool { match self { " + uname + "::" + vname + "(_) => true, _ => false } }")
+            if kind in ("i64", "bool", "snow"):
+                out.append("    pub fn as_" + mname + "(&self) -> Option<" + t + "> { match self { " + uname + "::" + vname + "(v) => Some(*v), _ => None } }")
+            elif kind in ("str", "num"):
+                out.append("    pub fn as_" + mname + "(&self) -> Option<&str> { match self { " + uname + "::" + vname + "(v) => Some(v.as_str()), _ => None } }")
+            else:
+                out.append("    pub fn as_" + mname + "(&self) -> Option<&" + t + "> { match self { " + uname + "::" + vname + "(v) => Some(v), _ => None } }")
         out.append("}")
         out.append("")
         count += 1
@@ -516,14 +681,128 @@ def pascal_name(name):
 def json_literal(name):
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
+def snake_name(name):
+    out = ""
+    i = 0
+    while i < len(name):
+        ch = name[i]
+        if ch.isupper() and i > 0:
+            prev = name[i - 1]
+            nxt = name[i + 1] if i + 1 < len(name) else ""
+            if (not prev.isupper()) or (nxt != "" and nxt.islower()):
+                out += "_"
+        out += ch.lower()
+        i += 1
+    if not out:
+        out = "value"
+    if out[0].isdigit():
+        out = "v_" + out
+    if out in KEYWORDS:
+        out += "_"
+    return out
+
+DECODE_HELPERS = '''
+fn opt_decode<T, F>(parent: &JsonValue, name: &str, f: F) -> Result<Option<T>, ModelError>
+where
+    F: Fn(&JsonValue) -> Result<T, ModelError>,
+{
+    match parent.get(name) {
+        None => Ok(None),
+        Some(JsonValue::Null) => Ok(None),
+        Some(v) => Ok(Some(f(v)?)),
+    }
+}
+
+fn d_str(v: &JsonValue, name: &str) -> Result<String, ModelError> {
+    match v {
+        JsonValue::String(s) => Ok(String::from(s.as_str())),
+        _ => Err(ModelError::WrongType(String::from(name))),
+    }
+}
+
+fn d_snow(v: &JsonValue, name: &str) -> Result<Snowflake, ModelError> {
+    match v {
+        JsonValue::String(s) => match s.as_str().parse::<u64>() {
+            Ok(n) => Ok(Snowflake::new(n)),
+            Err(_) => Err(ModelError::InvalidSnowflake(String::from(name))),
+        },
+        _ => Err(ModelError::WrongType(String::from(name))),
+    }
+}
+
+fn d_i64(v: &JsonValue, name: &str) -> Result<i64, ModelError> {
+    match v {
+        JsonValue::Number(n) => match n.as_str().parse::<i64>() {
+            Ok(x) => Ok(x),
+            Err(_) => Err(ModelError::InvalidInteger(String::from(name))),
+        },
+        _ => Err(ModelError::WrongType(String::from(name))),
+    }
+}
+
+fn d_num(v: &JsonValue, name: &str) -> Result<String, ModelError> {
+    match v {
+        JsonValue::Number(n) => Ok(String::from(n.as_str())),
+        _ => Err(ModelError::WrongType(String::from(name))),
+    }
+}
+
+fn d_bool(v: &JsonValue, name: &str) -> Result<bool, ModelError> {
+    match v {
+        JsonValue::Bool(b) => Ok(*b),
+        _ => Err(ModelError::WrongType(String::from(name))),
+    }
+}
+
+fn d_json(v: &JsonValue) -> Result<JsonValue, ModelError> {
+    Ok(v.clone())
+}
+
+fn d_arr<T, F>(v: &JsonValue, name: &str, f: F) -> Result<Vec<T>, ModelError>
+where
+    F: Fn(&JsonValue) -> Result<T, ModelError>,
+{
+    match v {
+        JsonValue::Array(items) => {
+            let mut out: Vec<T> = Vec::new();
+            let mut index: usize = 0;
+            while index < items.len() {
+                out.push(f(&items[index])?);
+                index += 1;
+            }
+            Ok(out)
+        }
+        _ => Err(ModelError::WrongType(String::from(name))),
+    }
+}
+
+fn d_map<T, F>(v: &JsonValue, name: &str, f: F) -> Result<Vec<(String, T)>, ModelError>
+where
+    F: Fn(&JsonValue) -> Result<T, ModelError>,
+{
+    match v {
+        JsonValue::Object(pairs) => {
+            let mut out: Vec<(String, T)> = Vec::new();
+            let mut index: usize = 0;
+            while index < pairs.len() {
+                out.push((pairs[index].0.clone(), f(&pairs[index].1)?));
+                index += 1;
+            }
+            Ok(out)
+        }
+        _ => Err(ModelError::WrongType(String::from(name))),
+    }
+}
+'''
+
 QUERY_HELPERS = '''
-fn query_separator(out: &mut String) {
+pub fn query_separator(out: &mut String) {
     if out.len() > 0 {
         out.push('&');
     }
 }
 
-fn query_hex(n: u8) -> char {
+pub fn query_hex(n: u8) -> char {
     if n < 10 {
         (b'0' + n) as char
     } else {
@@ -531,7 +810,7 @@ fn query_hex(n: u8) -> char {
     }
 }
 
-fn query_encode(out: &mut String, value: &str) {
+pub fn query_encode(out: &mut String, value: &str) {
     let bytes = value.as_bytes();
     let mut index: usize = 0;
     while index < bytes.len() {
@@ -548,7 +827,7 @@ fn query_encode(out: &mut String, value: &str) {
     }
 }
 
-fn query_append_str(out: &mut String, key: &str, value: &Option<String>) {
+pub fn query_append_str(out: &mut String, key: &str, value: &Option<String>) {
     match value {
         Some(v) => {
             query_separator(out);
@@ -560,7 +839,7 @@ fn query_append_str(out: &mut String, key: &str, value: &Option<String>) {
     }
 }
 
-fn query_append_snow(out: &mut String, key: &str, value: &Option<Snowflake>) {
+pub fn query_append_snow(out: &mut String, key: &str, value: &Option<Snowflake>) {
     match value {
         Some(v) => {
             query_separator(out);
@@ -572,7 +851,7 @@ fn query_append_snow(out: &mut String, key: &str, value: &Option<Snowflake>) {
     }
 }
 
-fn query_append_i64(out: &mut String, key: &str, value: &Option<i64>) {
+pub fn query_append_i64(out: &mut String, key: &str, value: &Option<i64>) {
     match value {
         Some(v) => {
             query_separator(out);
@@ -584,7 +863,7 @@ fn query_append_i64(out: &mut String, key: &str, value: &Option<i64>) {
     }
 }
 
-fn query_append_bool(out: &mut String, key: &str, value: &Option<bool>) {
+pub fn query_append_bool(out: &mut String, key: &str, value: &Option<bool>) {
     match value {
         Some(v) => {
             query_separator(out);
@@ -600,7 +879,7 @@ fn query_append_bool(out: &mut String, key: &str, value: &Option<bool>) {
     }
 }
 
-fn query_append_str_list(out: &mut String, key: &str, value: &Option<Vec<String>>) {
+pub fn query_append_str_list(out: &mut String, key: &str, value: &Option<Vec<String>>) {
     match value {
         Some(items) => {
             let mut index: usize = 0;
@@ -616,7 +895,7 @@ fn query_append_str_list(out: &mut String, key: &str, value: &Option<Vec<String>
     }
 }
 
-fn query_append_i64_list(out: &mut String, key: &str, value: &Option<Vec<i64>>) {
+pub fn query_append_i64_list(out: &mut String, key: &str, value: &Option<Vec<i64>>) {
     match value {
         Some(items) => {
             let mut index: usize = 0;
@@ -632,7 +911,7 @@ fn query_append_i64_list(out: &mut String, key: &str, value: &Option<Vec<i64>>) 
     }
 }
 
-fn decode_vec<T, F>(value: &JsonValue, f: F) -> Result<Vec<T>, ApiFailure>
+pub fn decode_vec<T, F>(value: &JsonValue, f: F) -> Result<Vec<T>, ApiFailure>
 where
     F: Fn(&JsonValue) -> Result<T, ModelError>,
 {
@@ -665,6 +944,9 @@ class TypedGen:
         self.structs = []
         self.ops = []
         self.used_query = set()
+        self.unions = []
+        self.union_by_sig = {}
+        self.variants_by_sig = {}
         self.prepare()
 
     def walk_refs(self, x, out):
@@ -770,6 +1052,70 @@ class TypedGen:
         t = {"str": "String", "snow": "Snowflake", "bool": "bool", "i64": "i64", "num": "String", "json": "JsonValue"}[k]
         return {"k": k, "t": t}
 
+    def desc_sig(self, d):
+        if d["k"] == "ref":
+            return ("ref", d["t"])
+        return (d["k"],)
+
+    def union_variant_name(self, desc, used):
+        k = desc["k"]
+        if k == "ref":
+            base = desc["t"]
+            if base.startswith("Req"):
+                base = base[3:]
+            name = sanitize_type(base)
+        elif k == "str":
+            name = "Text"
+        elif k == "snow":
+            name = "Snowflake"
+        elif k == "i64":
+            name = "Integer"
+        elif k == "bool":
+            name = "Bool"
+        elif k == "num":
+            name = "Number"
+        else:
+            name = "Raw"
+        cand = name
+        n = 2
+        while cand in used:
+            cand = name + str(n)
+            n += 1
+        used.add(cand)
+        return cand
+
+    def make_union(self, branches, prop, struct_key, seen):
+        descs = []
+        sig = []
+        for b in branches:
+            d = self.resolve(b, prop, struct_key, seen)
+            if d["k"] not in ("ref", "str", "snow", "i64", "bool", "num"):
+                return self.prim("json")
+            s = self.desc_sig(d)
+            if s in sig:
+                continue
+            sig.append(s)
+            descs.append(d)
+        if len(descs) == 0:
+            return self.prim("json")
+        if len(descs) == 1:
+            return descs[0]
+        key = tuple(sig)
+        if key in self.union_by_sig:
+            return {"k": "union", "t": self.union_by_sig[key], "variants": self.variants_by_sig[key]}
+        ctx = ""
+        if struct_key:
+            ctx = pascal_name(struct_key.replace("__inline__", ""))
+        name = self.unique_type("ReqUnion" + ctx + pascal_name(prop))
+        used = set()
+        variants = []
+        for d in descs:
+            variants.append((self.union_variant_name(d, used), d))
+        self.unions.append((name, variants))
+        self.union_by_sig[key] = name
+        self.variants_by_sig[key] = variants
+        return {"k": "union", "t": name, "variants": variants}
+
     def resolve(self, sch, prop, struct_key, seen):
         if not isinstance(sch, dict):
             return self.prim("json")
@@ -793,7 +1139,7 @@ class TypedGen:
                     return self.prim("str")
                 if branches and all(isinstance(b, dict) and b.get("type") == "integer" for b in branches):
                     return self.prim("i64")
-                return self.prim("json")
+                return self.make_union(branches, prop, struct_key, seen)
         if sch.get("allOf"):
             branches = [b for b in sch["allOf"] if not is_null_branch(b)]
             if len(branches) == 1:
@@ -826,7 +1172,7 @@ class TypedGen:
             ap = sch.get("additionalProperties")
             if isinstance(ap, dict) and ap:
                 val = self.resolve(ap, prop, struct_key, seen)
-                if val["k"] in ("arr", "map", "ref"):
+                if val["k"] in ("arr", "map", "ref", "union"):
                     val = self.prim("json")
                 return {"k": "map", "t": "Vec<(String, " + val["t"] + ")>", "val": val}
             if ap is True:
@@ -876,7 +1222,7 @@ class TypedGen:
             return ["if *" + var + " {", "    " + out_var + ".push_str(\"true\");", "} else {", "    " + out_var + ".push_str(\"false\");", "}"]
         if k == "json":
             return [var + ".to_json(&mut " + out_var + ");"]
-        if k == "ref":
+        if k == "ref" or k == "union":
             return [out_var + ".push_str(" + var + ".to_json().as_str());"]
         return [var + ".to_json(&mut " + out_var + ");"]
 
@@ -894,7 +1240,7 @@ class TypedGen:
             return ["if *" + v + " {", pad + out_var + ".push_str(\"true\");", "} else {", pad + out_var + ".push_str(\"false\");", "}"]
         if k == "json":
             return [v + ".to_json(&mut " + out_var + ");"]
-        if k == "ref":
+        if k == "ref" or k == "union":
             return [out_var + ".push_str(" + v + ".to_json().as_str());"]
         if k == "arr":
             elem_lines = self.emit_elem(desc["elem"], "item", out_var)
@@ -938,6 +1284,28 @@ class TypedGen:
             lines += ["}", out_var + ".push('}');"]
             return lines
         return []
+
+    def decode_req(self, desc, var, lit):
+        k = desc["k"]
+        if k == "str":
+            return "d_str(" + var + ", " + lit + ")"
+        if k == "snow":
+            return "d_snow(" + var + ", " + lit + ")"
+        if k == "i64":
+            return "d_i64(" + var + ", " + lit + ")"
+        if k == "num":
+            return "d_num(" + var + ", " + lit + ")"
+        if k == "bool":
+            return "d_bool(" + var + ", " + lit + ")"
+        if k == "json":
+            return "d_json(" + var + ")"
+        if k == "ref" or k == "union":
+            return desc["t"] + "::from_json(" + var + ")"
+        if k == "arr":
+            return "d_arr(" + var + ", " + lit + ", |item| " + self.decode_req(desc["elem"], "item", lit) + ")"
+        if k == "map":
+            return "d_map(" + var + ", " + lit + ", |item| " + self.decode_req(desc["val"], "item", lit) + ")"
+        return "d_json(" + var + ")"
 
     def emit_struct(self, tname, schema, key):
         out = []
@@ -993,6 +1361,15 @@ class TypedGen:
             out.append("        }")
         out.append("        out.push('}');")
         out.append("        out")
+        out.append("    }")
+        out.append("    pub fn from_json(root: &JsonValue) -> Result<" + tname + ", ModelError> {")
+        for prop, fname, desc in fields:
+            lit = json_literal(prop)
+            out.append("        let " + fname + " = opt_decode(root, " + lit + ", |v| " + self.decode_req(desc, "v", lit) + ")?;")
+        out.append("        Ok(" + tname + " {")
+        for prop, fname, desc in fields:
+            out.append("            " + fname + ",")
+        out.append("        })")
         out.append("    }")
         out.append("}")
         out.append("")
@@ -1148,7 +1525,7 @@ class TypedGen:
             return "bool"
         if k == "json":
             return "&JsonValue"
-        if k == "ref":
+        if k == "ref" or k == "union":
             return "&" + desc["t"]
         if k == "arr":
             return "&" + desc["t"]
@@ -1159,7 +1536,7 @@ class TypedGen:
     def body_serialize(self, desc):
         k = desc["k"]
         out = []
-        if k == "ref":
+        if k == "ref" or k == "union":
             out.append("        let body_text = body.to_json();")
         elif k == "json":
             out.append("        let mut body_text = String::new();")
@@ -1185,7 +1562,7 @@ class TypedGen:
             out.append("            if !first_item { body_text.push(','); }")
             out.append("            first_item = false;")
             ek = elem["k"]
-            if ek == "ref":
+            if ek == "ref" or ek == "union":
                 out.append("            body_text.push_str(item.to_json().as_str());")
             elif ek == "json":
                 out.append("            item.to_json(&mut body_text);")
@@ -1293,6 +1670,82 @@ class TypedGen:
             return {"kind": "json"}
         return {"kind": "json"}
 
+    def emit_union_enum(self, name, variants):
+        out = []
+        out.append("#[derive(Drop)]")
+        out.append("pub enum " + name + " {")
+        for vname, d in variants:
+            out.append("    " + vname + "(" + d["t"] + "),")
+        out.append("}")
+        out.append("impl " + name + " {")
+        out.append("    pub fn to_json(&self) -> String {")
+        out.append("        match self {")
+        for vname, d in variants:
+            out.append("            " + name + "::" + vname + "(v) => {")
+            if d["k"] == "ref":
+                out.append("                v.to_json()")
+            else:
+                out.append("                let mut out = String::new();")
+                for line in self.emit_value(d, "out", "v", "                "):
+                    out.append("                " + line)
+                out.append("                out")
+            out.append("            }")
+        out.append("        }")
+        out.append("    }")
+        out.append("    pub fn from_json(root: &JsonValue) -> Result<" + name + ", ModelError> {")
+        for vname, d in variants:
+            k = d["k"]
+            if k == "ref":
+                out.append("        match " + d["t"] + "::from_json(root) {")
+                out.append("            Ok(v) => { return Ok(" + name + "::" + vname + "(v)); }")
+                out.append("            Err(_) => {}")
+                out.append("        }")
+            elif k == "str":
+                out.append("        match root {")
+                out.append("            JsonValue::String(s) => { return Ok(" + name + "::" + vname + "(String::from(s.as_str()))); }")
+                out.append("            _ => {}")
+                out.append("        }")
+            elif k == "num":
+                out.append("        match root {")
+                out.append("            JsonValue::Number(n) => { return Ok(" + name + "::" + vname + "(String::from(n.as_str()))); }")
+                out.append("            _ => {}")
+                out.append("        }")
+            elif k == "bool":
+                out.append("        match root {")
+                out.append("            JsonValue::Bool(b) => { return Ok(" + name + "::" + vname + "(*b)); }")
+                out.append("            _ => {}")
+                out.append("        }")
+            else:
+                helper = {"i64": "d_i64", "snow": "d_snow"}[k]
+                out.append("        match " + helper + "(root, \"" + name + "\") {")
+                out.append("            Ok(v) => { return Ok(" + name + "::" + vname + "(v)); }")
+                out.append("            Err(_) => {}")
+                out.append("        }")
+        out.append("        Err(ModelError::WrongType(String::from(\"" + name + "\")))")
+        out.append("    }")
+        reserved = set(["to_json", "encode", "from_json"])
+        for vname, d in variants:
+            k = d["k"]
+            fn = snake_name(vname)
+            if fn in reserved:
+                fn = fn + "_value"
+            if k == "str" or k == "num":
+                out.append("    pub fn " + fn + "(value: &str) -> " + name + " { " + name + "::" + vname + "(String::from(value)) }")
+            else:
+                out.append("    pub fn " + fn + "(value: " + d["t"] + ") -> " + name + " { " + name + "::" + vname + "(value) }")
+            out.append("    pub fn is_" + snake_name(vname) + "(&self) -> bool { match self { " + name + "::" + vname + "(_) => true, _ => false } }")
+            k = d["k"]
+            if k in ("i64", "bool", "snow"):
+                out.append("    pub fn as_" + snake_name(vname) + "(&self) -> Option<" + d["t"] + "> { match self { " + name + "::" + vname + "(v) => Some(*v), _ => None } }")
+            elif k in ("str", "num"):
+                out.append("    pub fn as_" + snake_name(vname) + "(&self) -> Option<&str> { match self { " + name + "::" + vname + "(v) => Some(v.as_str()), _ => None } }")
+            else:
+                out.append("    pub fn as_" + snake_name(vname) + "(&self) -> Option<&" + d["t"] + "> { match self { " + name + "::" + vname + "(v) => Some(v), _ => None } }")
+        out.append("    pub fn encode(&self) -> String { self.to_json() }")
+        out.append("}")
+        out.append("")
+        return out
+
     def emit_typed_method(self, op, qname):
         out = []
         m = op["mname"]
@@ -1305,11 +1758,13 @@ class TypedGen:
         if qname is not None:
             sig.append("query: Option<&" + qname + ">")
             call_args.append("query_text.as_str()")
-        body_desc = self.resolve_body(op)
+        body_desc = op.get("body_desc")
         if body_desc is not None:
             sig.append("body: " + self.body_param_type(body_desc))
             call_args.append("Some(body_text.as_str())")
-        resp = self.resolve_response(op)
+        resp = op.get("resp_desc")
+        if resp is None:
+            resp = {"kind": "unit"}
         if resp["kind"] == "unit":
             ret = "()"
         elif resp["kind"] == "json":
@@ -1358,15 +1813,23 @@ def gen_typed(base, spec):
     out.append("use std::string::String;")
     out.append("use std::vec::Vec;")
     out.append("")
+    out.append(DECODE_HELPERS)
     out.append(QUERY_HELPERS)
     struct_count = 0
     field_count = 0
     query_count = 0
     method_count = 0
+    union_count = 0
+    for op in tg.ops:
+        op["body_desc"] = tg.resolve_body(op)
+        op["resp_desc"] = tg.resolve_response(op)
     for tname, schema, key in tg.structs:
         out.extend(tg.emit_struct(tname, schema, key))
         struct_count += 1
         field_count += len(schema.get("properties") or {})
+    for uname, variants in tg.unions:
+        out.extend(tg.emit_union_enum(uname, variants))
+        union_count += 1
     query_by_op = {}
     for op in tg.ops:
         qname, qlines = tg.emit_query_struct(op)
@@ -1379,8 +1842,109 @@ def gen_typed(base, spec):
         out.extend(tg.emit_typed_method(op, query_by_op.get(op["mname"])))
         method_count += 1
     out.append("}")
-    return "\n".join(out), struct_count, field_count, query_count, method_count
+    return "\n".join(out), struct_count, field_count, query_count, method_count, union_count
 
+
+
+def const_name(title, value):
+    raw = title if title else str(value)
+    s = re.sub(r"[^A-Za-z0-9]+", "_", raw).strip("_").upper()
+    if not s:
+        s = "V_" + re.sub(r"[^A-Za-z0-9]+", "_", str(value)).strip("_")
+    if s[0].isdigit():
+        s = "V_" + s
+    return s
+
+def gen_enums(spec):
+    schemas = spec.get("components", {}).get("schemas", {})
+    out = []
+    out.append("//! Generated constant namespaces for OpenAPI const-union schemas")
+    out.append("//! (discord/discord-api-spec). Regenerate with scripts/generate_rest.py.")
+    out.append("")
+    out.append("use std::string::String;")
+    out.append("")
+    used = set()
+    count = 0
+    for name, sch in schemas.items():
+        if not isinstance(sch, dict):
+            continue
+        branches = None
+        for key in ("oneOf", "anyOf"):
+            if sch.get(key):
+                branches = sch[key]
+                break
+        if not branches:
+            continue
+        if not all(isinstance(b, dict) and "const" in b for b in branches):
+            continue
+        vals = [b["const"] for b in branches]
+        if all(isinstance(v, str) for v in vals):
+            kind = "str"
+        elif all(isinstance(v, bool) for v in vals):
+            kind = "bool"
+        elif all(isinstance(v, int) and not isinstance(v, bool) for v in vals):
+            kind = "int"
+        else:
+            continue
+        base = sanitize_type(name) + "Values"
+        ename = base
+        n = 2
+        while ename in used:
+            ename = base + str(n)
+            n += 1
+        used.add(ename)
+        seen_consts = set()
+        items = []
+        for b in branches:
+            v = b["const"]
+            cname = const_name(b.get("title"), v)
+            cand = cname
+            k = 2
+            while cand in seen_consts:
+                cand = cname + "_" + str(k)
+                k += 1
+            seen_consts.add(cand)
+            items.append((cand, v))
+        out.append("pub struct " + ename + ";")
+        out.append("impl " + ename + " {")
+        for cname, v in items:
+            if kind == "str":
+                lit = '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+                out.append("    pub const " + cname + ": &str = " + lit + ";")
+            elif kind == "int":
+                out.append("    pub const " + cname + ": i64 = " + str(v) + ";")
+            else:
+                out.append("    pub const " + cname + ": bool = " + ("true" if v else "false") + ";")
+        if kind == "str":
+            out.append("    pub fn is_known(value: &str) -> bool {")
+            out.append("        match value {")
+            pats = []
+            for cname, v in items:
+                lit = '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+                pats.append(lit)
+            out.append("            " + " | ".join(pats) + " => true,")
+            out.append("            _ => false,")
+            out.append("        }")
+            out.append("    }")
+        elif kind == "int":
+            out.append("    pub fn is_known(value: i64) -> bool {")
+            out.append("        match value {")
+            out.append("            " + " | ".join(str(v) for _, v in items) + " => true,")
+            out.append("            _ => false,")
+            out.append("        }")
+            out.append("    }")
+        else:
+            out.append("    pub fn is_known(value: bool) -> bool {")
+            out.append("        match value {")
+            out.append("            " + " | ".join("true" if v else "false" for _, v in items) + " => true,")
+            out.append("            _ => false,")
+            out.append("        }")
+            out.append("    }")
+        out.append("    pub fn count() -> usize { " + str(len(items)) + " }")
+        out.append("}")
+        out.append("")
+        count += 1
+    return "\n".join(out), count
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
@@ -1409,13 +1973,16 @@ def main():
     gen = Gen(spec, model_text)
     model_out, model_count = gen_models(gen)
     rest_out, op_count = gen_rest(spec)
-    typed_out, req_structs, req_fields, query_structs, typed_methods = gen_typed(gen, spec)
+    typed_out, req_structs, req_fields, query_structs, typed_methods, union_enums = gen_typed(gen, spec)
+    enums_out, enum_count = gen_enums(spec)
     with open(os.path.join(root, "src", "all", "model_generated.rt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(model_out)
     with open(os.path.join(root, "src", "all", "rest_generated.rt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(rest_out)
     with open(os.path.join(root, "src", "all", "typed_generated.rt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(typed_out)
+    with open(os.path.join(root, "src", "all", "enums_generated.rt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(enums_out)
     print("spec:", spec_path)
     print("operations:", op_count)
     print("models:", model_count)
@@ -1423,6 +1990,8 @@ def main():
     print("typed request structs:", req_structs, "fields:", req_fields)
     print("typed query structs:", query_structs)
     print("typed helpers:", typed_methods)
+    print("typed unions:", union_enums)
+    print("enum namespaces:", enum_count)
     return 0
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ pub mod gateway_events;
 pub mod gateway_session;
 pub mod gateway_shard;
 pub mod gateway_ws;
+pub mod enums_generated;
 pub mod entity_select;
 pub mod json;
 pub mod message_create;
@@ -28,6 +29,7 @@ pub mod rest_api;
 pub mod rest_resources;
 pub mod rest_resources_more;
 pub mod rest_generated;
+pub mod guild_requests;
 pub mod intents;
 mod text;
 pub mod message_type;
@@ -37,6 +39,7 @@ pub mod routes;
 pub mod snowflake;
 pub mod string_select;
 pub mod text_input;
+pub mod interactions_layer;
 pub mod text_input_style;
 pub mod typed_checks;
 pub mod typed_generated;
@@ -47,6 +50,7 @@ pub mod voice_media;
 pub mod voice_gateway;
 pub mod voice_rtp;
 pub mod voice_udp;
+pub mod webhooks_layer;
 
 pub use action_row::{ActionRow, ActionRowBuildError, ActionRowBuilder, MAX_BUTTONS_PER_ROW};
 pub use bitfield::Bitfield;
@@ -66,6 +70,7 @@ pub use embed::{
     MAX_EMBED_FIELD_NAME_LENGTH, MAX_EMBED_FIELD_VALUE_LENGTH, MAX_EMBED_FOOTER_LENGTH,
     MAX_EMBED_TITLE_LENGTH, MAX_EMBED_TOTAL_LENGTH,
 };
+pub use enums_generated::*;
 pub use entity_select::{
     EntitySelectMenu, EntitySelectMenuBuildError, EntitySelectMenuBuilder,
     EntitySelectType, SelectDefaultValue, MAX_ENTITY_SELECT_CUSTOM_ID_LENGTH,
@@ -103,6 +108,20 @@ pub use voice_gateway::{
 pub use voice_udp::{
     ip_discovery_request, parse_ip_discovery_response, IpDiscoveryResult, VoiceUdpError,
     VoiceUdpSocket, IP_DISCOVERY_PACKET_BYTES, MAX_VOICE_DATAGRAM_BYTES,
+};
+pub use guild_requests::{
+    CreateGuildRequest, GuildBanListQuery, GuildMemberListQuery, GuildMemberSearchQuery,
+    GuildPruneCountQuery, GuildWidgetImageQuery, ModifyGuildRequest,
+};
+pub use interactions_layer::{
+    AutocompleteChoice, FollowupMessageBody, InteractionCallbackData, InteractionResponse,
+    CALLBACK_APPLICATION_COMMAND_AUTOCOMPLETE_RESULT, CALLBACK_CHANNEL_MESSAGE_WITH_SOURCE,
+    CALLBACK_DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE, CALLBACK_DEFERRED_UPDATE_MESSAGE,
+    CALLBACK_LAUNCH_ACTIVITY, CALLBACK_MODAL, CALLBACK_PONG, CALLBACK_PREMIUM_REQUIRED,
+    CALLBACK_UPDATE_MESSAGE,
+};
+pub use webhooks_layer::{
+    WebhookExecuteBody, WebhookExecuteQuery, WebhookMessageEditBody, WebhookMessageQuery,
 };
 pub use intents::Intents;
 pub use json::{JsonError, JsonValue, MAX_JSON_DEPTH};

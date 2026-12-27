@@ -1,0 +1,411 @@
+use super::json;
+use crate::json::JsonValue;
+use crate::{ActionRow, AllowedMentions, ApiFailure, DiscordRest, Embed, Snowflake};
+use std::string::String;
+use std::vec::Vec;
+
+pub const CALLBACK_PONG: u32 = 1;
+pub const CALLBACK_CHANNEL_MESSAGE_WITH_SOURCE: u32 = 4;
+pub const CALLBACK_DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE: u32 = 5;
+pub const CALLBACK_DEFERRED_UPDATE_MESSAGE: u32 = 6;
+pub const CALLBACK_UPDATE_MESSAGE: u32 = 7;
+pub const CALLBACK_APPLICATION_COMMAND_AUTOCOMPLETE_RESULT: u32 = 8;
+pub const CALLBACK_MODAL: u32 = 9;
+pub const CALLBACK_PREMIUM_REQUIRED: u32 = 10;
+pub const CALLBACK_LAUNCH_ACTIVITY: u32 = 12;
+
+#[derive(Drop)]
+pub struct AutocompleteChoice {
+    name: String,
+    value: String,
+}
+
+impl AutocompleteChoice {
+    pub fn new(name: &str, value: &str) -> AutocompleteChoice {
+        AutocompleteChoice { name: String::from(name), value: String::from(value) }
+    }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn value(&self) -> &str { self.value.as_str() }
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"name\":");
+        json::string(&mut out, self.name.as_str());
+        out.push_str(",\"value\":");
+        json::string(&mut out, self.value.as_str());
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct InteractionCallbackData {
+    content: Option<String>,
+    tts: Option<bool>,
+    embeds: Vec<Embed>,
+    allowed_mentions: Option<AllowedMentions>,
+    flags: Option<u32>,
+    components: Vec<ActionRow>,
+    choices: Vec<AutocompleteChoice>,
+    custom_id: Option<String>,
+    title: Option<String>,
+}
+
+impl InteractionCallbackData {
+    pub fn new() -> InteractionCallbackData {
+        InteractionCallbackData {
+            content: None,
+            tts: None,
+            embeds: Vec::new(),
+            allowed_mentions: None,
+            flags: None,
+            components: Vec::new(),
+            choices: Vec::new(),
+            custom_id: None,
+            title: None,
+        }
+    }
+    pub fn set_content(&mut self, value: &str) { self.content = Some(String::from(value)); }
+    pub fn set_tts(&mut self, value: bool) { self.tts = Some(value); }
+    pub fn add_embed(&mut self, value: Embed) { self.embeds.push(value); }
+    pub fn set_allowed_mentions(&mut self, value: AllowedMentions) { self.allowed_mentions = Some(value); }
+    pub fn set_flags(&mut self, value: u32) { self.flags = Some(value); }
+    pub fn set_ephemeral(&mut self) { self.flags = Some(64); }
+    pub fn add_component(&mut self, value: ActionRow) { self.components.push(value); }
+    pub fn add_choice(&mut self, value: AutocompleteChoice) { self.choices.push(value); }
+    pub fn set_custom_id(&mut self, value: &str) { self.custom_id = Some(String::from(value)); }
+    pub fn set_title(&mut self, value: &str) { self.title = Some(String::from(value)); }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match &self.content {
+            Some(v) => { json::key(&mut out, "content", &mut first); json::string(&mut out, v.as_str()); }
+            None => {}
+        }
+        match self.tts {
+            Some(v) => {
+                json::key(&mut out, "tts", &mut first);
+                if v { out.push_str("true"); } else { out.push_str("false"); }
+            }
+            None => {}
+        }
+        if !self.embeds.is_empty() {
+            json::key(&mut out, "embeds", &mut first);
+            out.push('[');
+            let mut first_item = true;
+            for item in self.embeds.as_slice() {
+                if !first_item { out.push(','); }
+                first_item = false;
+                out.push_str(item.to_json().as_str());
+            }
+            out.push(']');
+        }
+        match &self.allowed_mentions {
+            Some(v) => { json::key(&mut out, "allowed_mentions", &mut first); out.push_str(v.to_json().as_str()); }
+            None => {}
+        }
+        match self.flags {
+            Some(v) => { json::key(&mut out, "flags", &mut first); out.push_str(v.to_string().as_str()); }
+            None => {}
+        }
+        if !self.components.is_empty() {
+            json::key(&mut out, "components", &mut first);
+            out.push('[');
+            let mut first_item = true;
+            for item in self.components.as_slice() {
+                if !first_item { out.push(','); }
+                first_item = false;
+                out.push_str(item.to_json().as_str());
+            }
+            out.push(']');
+        }
+        if !self.choices.is_empty() {
+            json::key(&mut out, "choices", &mut first);
+            out.push('[');
+            let mut first_item = true;
+            for item in self.choices.as_slice() {
+                if !first_item { out.push(','); }
+                first_item = false;
+                out.push_str(item.to_json().as_str());
+            }
+            out.push(']');
+        }
+        match &self.custom_id {
+            Some(v) => { json::key(&mut out, "custom_id", &mut first); json::string(&mut out, v.as_str()); }
+            None => {}
+        }
+        match &self.title {
+            Some(v) => { json::key(&mut out, "title", &mut first); json::string(&mut out, v.as_str()); }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct InteractionResponse {
+    kind: u32,
+    data: Option<InteractionCallbackData>,
+}
+
+impl InteractionResponse {
+    pub fn new(kind: u32) -> InteractionResponse {
+        InteractionResponse { kind, data: None }
+    }
+    pub fn kind(&self) -> u32 { self.kind }
+    pub fn set_data(&mut self, data: InteractionCallbackData) { self.data = Some(data); }
+
+    pub fn pong() -> InteractionResponse {
+        InteractionResponse::new(CALLBACK_PONG)
+    }
+    pub fn channel_message(data: InteractionCallbackData) -> InteractionResponse {
+        let mut response = InteractionResponse::new(CALLBACK_CHANNEL_MESSAGE_WITH_SOURCE);
+        response.set_data(data);
+        response
+    }
+    pub fn deferred_channel_message(ephemeral: bool) -> InteractionResponse {
+        let mut data = InteractionCallbackData::new();
+        if ephemeral {
+            data.set_ephemeral();
+        }
+        let mut response = InteractionResponse::new(CALLBACK_DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE);
+        response.set_data(data);
+        response
+    }
+    pub fn deferred_update_message() -> InteractionResponse {
+        InteractionResponse::new(CALLBACK_DEFERRED_UPDATE_MESSAGE)
+    }
+    pub fn update_message(data: InteractionCallbackData) -> InteractionResponse {
+        let mut response = InteractionResponse::new(CALLBACK_UPDATE_MESSAGE);
+        response.set_data(data);
+        response
+    }
+    pub fn autocomplete(choices: Vec<AutocompleteChoice>) -> InteractionResponse {
+        let mut data = InteractionCallbackData::new();
+        for choice in choices {
+            data.add_choice(choice);
+        }
+        let mut response = InteractionResponse::new(CALLBACK_APPLICATION_COMMAND_AUTOCOMPLETE_RESULT);
+        response.set_data(data);
+        response
+    }
+    pub fn modal(data: InteractionCallbackData) -> InteractionResponse {
+        let mut response = InteractionResponse::new(CALLBACK_MODAL);
+        response.set_data(data);
+        response
+    }
+    pub fn premium_required() -> InteractionResponse {
+        InteractionResponse::new(CALLBACK_PREMIUM_REQUIRED)
+    }
+    pub fn launch_activity() -> InteractionResponse {
+        InteractionResponse::new(CALLBACK_LAUNCH_ACTIVITY)
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"type\":");
+        out.push_str(self.kind.to_string().as_str());
+        match &self.data {
+            Some(v) => {
+                out.push_str(",\"data\":");
+                out.push_str(v.to_json().as_str());
+            }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct FollowupMessageBody {
+    content: Option<String>,
+    tts: Option<bool>,
+    embeds: Vec<Embed>,
+    allowed_mentions: Option<AllowedMentions>,
+    flags: Option<u32>,
+    components: Vec<ActionRow>,
+}
+
+impl FollowupMessageBody {
+    pub fn new() -> FollowupMessageBody {
+        FollowupMessageBody {
+            content: None,
+            tts: None,
+            embeds: Vec::new(),
+            allowed_mentions: None,
+            flags: None,
+            components: Vec::new(),
+        }
+    }
+    pub fn set_content(&mut self, value: &str) { self.content = Some(String::from(value)); }
+    pub fn set_tts(&mut self, value: bool) { self.tts = Some(value); }
+    pub fn add_embed(&mut self, value: Embed) { self.embeds.push(value); }
+    pub fn set_allowed_mentions(&mut self, value: AllowedMentions) { self.allowed_mentions = Some(value); }
+    pub fn set_flags(&mut self, value: u32) { self.flags = Some(value); }
+    pub fn set_ephemeral(&mut self) { self.flags = Some(64); }
+    pub fn add_component(&mut self, value: ActionRow) { self.components.push(value); }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        match &self.content {
+            Some(v) => { json::key(&mut out, "content", &mut first); json::string(&mut out, v.as_str()); }
+            None => {}
+        }
+        match self.tts {
+            Some(v) => {
+                json::key(&mut out, "tts", &mut first);
+                if v { out.push_str("true"); } else { out.push_str("false"); }
+            }
+            None => {}
+        }
+        if !self.embeds.is_empty() {
+            json::key(&mut out, "embeds", &mut first);
+            out.push('[');
+            let mut first_item = true;
+            for item in self.embeds.as_slice() {
+                if !first_item { out.push(','); }
+                first_item = false;
+                out.push_str(item.to_json().as_str());
+            }
+            out.push(']');
+        }
+        match &self.allowed_mentions {
+            Some(v) => { json::key(&mut out, "allowed_mentions", &mut first); out.push_str(v.to_json().as_str()); }
+            None => {}
+        }
+        match self.flags {
+            Some(v) => { json::key(&mut out, "flags", &mut first); out.push_str(v.to_string().as_str()); }
+            None => {}
+        }
+        if !self.components.is_empty() {
+            json::key(&mut out, "components", &mut first);
+            out.push('[');
+            let mut first_item = true;
+            for item in self.components.as_slice() {
+                if !first_item { out.push(','); }
+                first_item = false;
+                out.push_str(item.to_json().as_str());
+            }
+            out.push(']');
+        }
+        out.push('}');
+        out
+    }
+}
+
+impl DiscordRest {
+    pub fn interaction_callback(&self, interaction_id: Snowflake, token: &str, response: &InteractionResponse) -> Result<(), ApiFailure> {
+        let route = format!("/interactions/{}/{}/callback", interaction_id, token);
+        let text = response.to_json();
+        self.request_empty("POST", route.as_str(), Some(text.as_str()))
+    }
+
+    pub fn interaction_followup_create(&self, application_id: Snowflake, token: &str, body: &FollowupMessageBody) -> Result<JsonValue, ApiFailure> {
+        let route = format!("/webhooks/{}/{}", application_id, token);
+        let text = body.to_json();
+        self.request_json("POST", route.as_str(), Some(text.as_str()))
+    }
+
+    pub fn interaction_followup_edit(&self, application_id: Snowflake, token: &str, message_id: Snowflake, body: &FollowupMessageBody) -> Result<JsonValue, ApiFailure> {
+        let route = format!("/webhooks/{}/{}/messages/{}", application_id, token, message_id);
+        let text = body.to_json();
+        self.request_json("PATCH", route.as_str(), Some(text.as_str()))
+    }
+
+    pub fn interaction_followup_delete(&self, application_id: Snowflake, token: &str, message_id: Snowflake) -> Result<(), ApiFailure> {
+        let route = format!("/webhooks/{}/{}/messages/{}", application_id, token, message_id);
+        self.request_empty("DELETE", route.as_str(), None)
+    }
+
+    pub fn interaction_original_get(&self, application_id: Snowflake, token: &str) -> Result<JsonValue, ApiFailure> {
+        let route = format!("/webhooks/{}/{}/messages/@original", application_id, token);
+        self.request_json("GET", route.as_str(), None)
+    }
+
+    pub fn interaction_original_edit(&self, application_id: Snowflake, token: &str, body: &FollowupMessageBody) -> Result<JsonValue, ApiFailure> {
+        let route = format!("/webhooks/{}/{}/messages/@original", application_id, token);
+        let text = body.to_json();
+        self.request_json("PATCH", route.as_str(), Some(text.as_str()))
+    }
+
+    pub fn interaction_original_delete(&self, application_id: Snowflake, token: &str) -> Result<(), ApiFailure> {
+        let route = format!("/webhooks/{}/{}/messages/@original", application_id, token);
+        self.request_empty("DELETE", route.as_str(), None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AutocompleteChoice, FollowupMessageBody, InteractionCallbackData, InteractionResponse,
+        CALLBACK_CHANNEL_MESSAGE_WITH_SOURCE, CALLBACK_DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
+        CALLBACK_MODAL, CALLBACK_PONG, CALLBACK_PREMIUM_REQUIRED,
+    };
+    use crate::EmbedBuilder;
+
+    #[test]
+    fn builds_interaction_responses() {
+        assert_eq!(InteractionResponse::pong().to_json(), r#"{"type":1}"#);
+        assert_eq!(InteractionResponse::pong().kind(), CALLBACK_PONG);
+        assert_eq!(InteractionResponse::premium_required().to_json(), r#"{"type":10}"#);
+        assert_eq!(InteractionResponse::premium_required().kind(), CALLBACK_PREMIUM_REQUIRED);
+        assert_eq!(
+            InteractionResponse::deferred_channel_message(true).to_json(),
+            r#"{"type":5,"data":{"flags":64}}"#
+        );
+        assert_eq!(
+            InteractionResponse::deferred_channel_message(false).to_json(),
+            r#"{"type":5,"data":{}}"#
+        );
+        assert_eq!(InteractionResponse::deferred_update_message().to_json(), r#"{"type":6}"#);
+
+        let mut data = InteractionCallbackData::new();
+        data.set_content("hello");
+        data.set_tts(false);
+        let embed = EmbedBuilder::new().title("Title").build().unwrap();
+        data.add_embed(embed);
+        data.set_flags(64);
+        let response = InteractionResponse::channel_message(data);
+        assert_eq!(
+            response.to_json(),
+            r#"{"type":4,"data":{"content":"hello","tts":false,"embeds":[{"title":"Title"}],"flags":64}}"#
+        );
+        assert_eq!(response.kind(), CALLBACK_CHANNEL_MESSAGE_WITH_SOURCE);
+    }
+
+    #[test]
+    fn builds_autocomplete_modal_and_followup_payloads() {
+        let mut choices: Vec<AutocompleteChoice> = Vec::new();
+        choices.push(AutocompleteChoice::new("One", "1"));
+        let response = InteractionResponse::autocomplete(choices);
+        assert_eq!(
+            response.to_json(),
+            r#"{"type":8,"data":{"choices":[{"name":"One","value":"1"}]}}"#
+        );
+        let choice = AutocompleteChoice::new("Two", "2");
+        assert_eq!(choice.name(), "Two");
+        assert_eq!(choice.value(), "2");
+
+        let mut modal = InteractionCallbackData::new();
+        modal.set_title("Feedback");
+        modal.set_custom_id("feedback_modal");
+        let response = InteractionResponse::modal(modal);
+        assert_eq!(
+            response.to_json(),
+            r#"{"type":9,"data":{"custom_id":"feedback_modal","title":"Feedback"}}"#
+        );
+
+        let mut followup = FollowupMessageBody::new();
+        assert_eq!(followup.to_json(), "{}");
+        followup.set_content("later");
+        followup.set_ephemeral();
+        followup.set_tts(true);
+        let embed = EmbedBuilder::new().description("D").build().unwrap();
+        followup.add_embed(embed);
+        assert_eq!(
+            followup.to_json(),
+            r#"{"content":"later","tts":true,"embeds":[{"description":"D"}],"flags":64}"#
+        );
+    }
+}

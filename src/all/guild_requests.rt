@@ -1,0 +1,574 @@
+use super::json;
+use crate::model::{Guild, GuildBan, GuildMember, ModelError, PruneCount};
+use crate::typed_generated::{
+    decode_vec, query_append_bool, query_append_i64, query_append_snow, query_append_str,
+    query_separator, query_encode, ReqCreateGuildChannelRequest,
+};
+use crate::{ApiFailure, DiscordRest, Snowflake};
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct CreateGuildRequest {
+    name: String,
+    icon: Option<String>,
+    verification_level: Option<u32>,
+    default_message_notifications: Option<u32>,
+    explicit_content_filter: Option<u32>,
+    afk_timeout: Option<u32>,
+    afk_channel_id: Option<Snowflake>,
+    system_channel_id: Option<Snowflake>,
+    system_channel_flags: Option<u32>,
+    channels: Option<Vec<ReqCreateGuildChannelRequest>>,
+}
+
+impl CreateGuildRequest {
+    pub fn new(name: &str) -> CreateGuildRequest {
+        CreateGuildRequest {
+            name: String::from(name),
+            icon: None,
+            verification_level: None,
+            default_message_notifications: None,
+            explicit_content_filter: None,
+            afk_timeout: None,
+            afk_channel_id: None,
+            system_channel_id: None,
+            system_channel_flags: None,
+            channels: None,
+        }
+    }
+
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn set_icon(&mut self, value: &str) { self.icon = Some(String::from(value)); }
+    pub fn set_verification_level(&mut self, value: u32) { self.verification_level = Some(value); }
+    pub fn set_default_message_notifications(&mut self, value: u32) { self.default_message_notifications = Some(value); }
+    pub fn set_explicit_content_filter(&mut self, value: u32) { self.explicit_content_filter = Some(value); }
+    pub fn set_afk_timeout(&mut self, value: u32) { self.afk_timeout = Some(value); }
+    pub fn set_afk_channel_id(&mut self, value: Snowflake) { self.afk_channel_id = Some(value); }
+    pub fn set_system_channel_id(&mut self, value: Snowflake) { self.system_channel_id = Some(value); }
+    pub fn set_system_channel_flags(&mut self, value: u32) { self.system_channel_flags = Some(value); }
+    pub fn set_channels(&mut self, value: Vec<ReqCreateGuildChannelRequest>) { self.channels = Some(value); }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        json::key(&mut out, "name", &mut first);
+        json::string(&mut out, self.name.as_str());
+        match &self.icon {
+            Some(v) => { json::key(&mut out, "icon", &mut first); json::string(&mut out, v.as_str()); }
+            None => {}
+        }
+        match self.verification_level {
+            Some(v) => { json::key(&mut out, "verification_level", &mut first); out.push_str(v.to_string().as_str()); }
+            None => {}
+        }
+        match self.default_message_notifications {
+            Some(v) => { json::key(&mut out, "default_message_notifications", &mut first); out.push_str(v.to_string().as_str()); }
+            None => {}
+        }
+        match self.explicit_content_filter {
+            Some(v) => { json::key(&mut out, "explicit_content_filter", &mut first); out.push_str(v.to_string().as_str()); }
+            None => {}
+        }
+        match self.afk_timeout {
+            Some(v) => { json::key(&mut out, "afk_timeout", &mut first); out.push_str(v.to_string().as_str()); }
+            None => {}
+        }
+        match self.afk_channel_id {
+            Some(v) => { json::key(&mut out, "afk_channel_id", &mut first); json::string(&mut out, v.to_string().as_str()); }
+            None => {}
+        }
+        match self.system_channel_id {
+            Some(v) => { json::key(&mut out, "system_channel_id", &mut first); json::string(&mut out, v.to_string().as_str()); }
+            None => {}
+        }
+        match self.system_channel_flags {
+            Some(v) => { json::key(&mut out, "system_channel_flags", &mut first); out.push_str(v.to_string().as_str()); }
+            None => {}
+        }
+        match &self.channels {
+            Some(items) => {
+                json::key(&mut out, "channels", &mut first);
+                out.push('[');
+                let mut first_item = true;
+                for item in items.as_slice() {
+                    if !first_item { out.push(','); }
+                    first_item = false;
+                    out.push_str(item.to_json().as_str());
+                }
+                out.push(']');
+            }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct ModifyGuildRequest {
+    name: Option<String>,
+    description: Option<String>,
+    region: Option<String>,
+    icon: Option<String>,
+    verification_level: Option<u32>,
+    default_message_notifications: Option<u32>,
+    explicit_content_filter: Option<u32>,
+    afk_channel_id: Option<Snowflake>,
+    afk_timeout: Option<u32>,
+    system_channel_id: Option<Snowflake>,
+    system_channel_flags: Option<u32>,
+    owner_id: Option<Snowflake>,
+    splash: Option<String>,
+    discovery_splash: Option<String>,
+    banner: Option<String>,
+    rules_channel_id: Option<Snowflake>,
+    public_updates_channel_id: Option<Snowflake>,
+    preferred_locale: Option<String>,
+    premium_progress_bar_enabled: Option<bool>,
+    safety_alerts_channel_id: Option<Snowflake>,
+    features: Option<Vec<String>>,
+}
+
+fn push_str_field(out: &mut String, first: &mut bool, key: &str, value: &Option<String>) {
+    match value {
+        Some(v) => {
+            json::key(out, key, first);
+            json::string(out, v.as_str());
+        }
+        None => {}
+    }
+}
+
+fn push_u32_field(out: &mut String, first: &mut bool, key: &str, value: Option<u32>) {
+    match value {
+        Some(v) => {
+            json::key(out, key, first);
+            out.push_str(v.to_string().as_str());
+        }
+        None => {}
+    }
+}
+
+fn push_snow_field(out: &mut String, first: &mut bool, key: &str, value: Option<Snowflake>) {
+    match value {
+        Some(v) => {
+            json::key(out, key, first);
+            json::string(out, v.to_string().as_str());
+        }
+        None => {}
+    }
+}
+
+fn push_bool_field(out: &mut String, first: &mut bool, key: &str, value: Option<bool>) {
+    match value {
+        Some(v) => {
+            json::key(out, key, first);
+            if v { out.push_str("true"); } else { out.push_str("false"); }
+        }
+        None => {}
+    }
+}
+
+impl ModifyGuildRequest {
+    pub fn new() -> ModifyGuildRequest {
+        ModifyGuildRequest {
+            name: None,
+            description: None,
+            region: None,
+            icon: None,
+            verification_level: None,
+            default_message_notifications: None,
+            explicit_content_filter: None,
+            afk_channel_id: None,
+            afk_timeout: None,
+            system_channel_id: None,
+            system_channel_flags: None,
+            owner_id: None,
+            splash: None,
+            discovery_splash: None,
+            banner: None,
+            rules_channel_id: None,
+            public_updates_channel_id: None,
+            preferred_locale: None,
+            premium_progress_bar_enabled: None,
+            safety_alerts_channel_id: None,
+            features: None,
+        }
+    }
+
+    pub fn set_name(&mut self, value: &str) { self.name = Some(String::from(value)); }
+    pub fn set_description(&mut self, value: &str) { self.description = Some(String::from(value)); }
+    pub fn set_region(&mut self, value: &str) { self.region = Some(String::from(value)); }
+    pub fn set_icon(&mut self, value: &str) { self.icon = Some(String::from(value)); }
+    pub fn set_verification_level(&mut self, value: u32) { self.verification_level = Some(value); }
+    pub fn set_default_message_notifications(&mut self, value: u32) { self.default_message_notifications = Some(value); }
+    pub fn set_explicit_content_filter(&mut self, value: u32) { self.explicit_content_filter = Some(value); }
+    pub fn set_afk_channel_id(&mut self, value: Snowflake) { self.afk_channel_id = Some(value); }
+    pub fn set_afk_timeout(&mut self, value: u32) { self.afk_timeout = Some(value); }
+    pub fn set_system_channel_id(&mut self, value: Snowflake) { self.system_channel_id = Some(value); }
+    pub fn set_system_channel_flags(&mut self, value: u32) { self.system_channel_flags = Some(value); }
+    pub fn set_owner_id(&mut self, value: Snowflake) { self.owner_id = Some(value); }
+    pub fn set_splash(&mut self, value: &str) { self.splash = Some(String::from(value)); }
+    pub fn set_discovery_splash(&mut self, value: &str) { self.discovery_splash = Some(String::from(value)); }
+    pub fn set_banner(&mut self, value: &str) { self.banner = Some(String::from(value)); }
+    pub fn set_rules_channel_id(&mut self, value: Snowflake) { self.rules_channel_id = Some(value); }
+    pub fn set_public_updates_channel_id(&mut self, value: Snowflake) { self.public_updates_channel_id = Some(value); }
+    pub fn set_preferred_locale(&mut self, value: &str) { self.preferred_locale = Some(String::from(value)); }
+    pub fn set_premium_progress_bar_enabled(&mut self, value: bool) { self.premium_progress_bar_enabled = Some(value); }
+    pub fn set_safety_alerts_channel_id(&mut self, value: Snowflake) { self.safety_alerts_channel_id = Some(value); }
+    pub fn set_features(&mut self, value: Vec<String>) { self.features = Some(value); }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        push_str_field(&mut out, &mut first, "name", &self.name);
+        push_str_field(&mut out, &mut first, "description", &self.description);
+        push_str_field(&mut out, &mut first, "region", &self.region);
+        push_str_field(&mut out, &mut first, "icon", &self.icon);
+        push_u32_field(&mut out, &mut first, "verification_level", self.verification_level);
+        push_u32_field(&mut out, &mut first, "default_message_notifications", self.default_message_notifications);
+        push_u32_field(&mut out, &mut first, "explicit_content_filter", self.explicit_content_filter);
+        push_snow_field(&mut out, &mut first, "afk_channel_id", self.afk_channel_id);
+        push_u32_field(&mut out, &mut first, "afk_timeout", self.afk_timeout);
+        push_snow_field(&mut out, &mut first, "system_channel_id", self.system_channel_id);
+        push_u32_field(&mut out, &mut first, "system_channel_flags", self.system_channel_flags);
+        push_snow_field(&mut out, &mut first, "owner_id", self.owner_id);
+        push_str_field(&mut out, &mut first, "splash", &self.splash);
+        push_str_field(&mut out, &mut first, "discovery_splash", &self.discovery_splash);
+        push_str_field(&mut out, &mut first, "banner", &self.banner);
+        push_snow_field(&mut out, &mut first, "rules_channel_id", self.rules_channel_id);
+        push_snow_field(&mut out, &mut first, "public_updates_channel_id", self.public_updates_channel_id);
+        push_str_field(&mut out, &mut first, "preferred_locale", &self.preferred_locale);
+        push_bool_field(&mut out, &mut first, "premium_progress_bar_enabled", self.premium_progress_bar_enabled);
+        push_snow_field(&mut out, &mut first, "safety_alerts_channel_id", self.safety_alerts_channel_id);
+        match &self.features {
+            Some(items) => {
+                json::key(&mut out, "features", &mut first);
+                out.push('[');
+                let mut first_item = true;
+                for item in items.as_slice() {
+                    if !first_item { out.push(','); }
+                    first_item = false;
+                    json::string(&mut out, item.as_str());
+                }
+                out.push(']');
+            }
+            None => {}
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct GuildMemberListQuery {
+    limit: Option<i64>,
+    after: Option<Snowflake>,
+}
+
+impl GuildMemberListQuery {
+    pub fn new() -> GuildMemberListQuery {
+        GuildMemberListQuery { limit: None, after: None }
+    }
+    pub fn set_limit(&mut self, value: u32) { self.limit = Some(value as i64); }
+    pub fn set_after(&mut self, value: Snowflake) { self.after = Some(value); }
+    pub fn to_query(&self) -> String {
+        let mut out = String::new();
+        query_append_i64(&mut out, "limit", &self.limit);
+        query_append_snow(&mut out, "after", &self.after);
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct GuildMemberSearchQuery {
+    query: Option<String>,
+    limit: Option<i64>,
+}
+
+impl GuildMemberSearchQuery {
+    pub fn new(query: &str) -> GuildMemberSearchQuery {
+        GuildMemberSearchQuery { query: Some(String::from(query)), limit: None }
+    }
+    pub fn set_query(&mut self, value: &str) { self.query = Some(String::from(value)); }
+    pub fn set_limit(&mut self, value: u32) { self.limit = Some(value as i64); }
+    pub fn to_query(&self) -> String {
+        let mut out = String::new();
+        query_append_str(&mut out, "query", &self.query);
+        query_append_i64(&mut out, "limit", &self.limit);
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct GuildBanListQuery {
+    limit: Option<i64>,
+    before: Option<Snowflake>,
+    after: Option<Snowflake>,
+}
+
+impl GuildBanListQuery {
+    pub fn new() -> GuildBanListQuery {
+        GuildBanListQuery { limit: None, before: None, after: None }
+    }
+    pub fn set_limit(&mut self, value: u32) { self.limit = Some(value as i64); }
+    pub fn set_before(&mut self, value: Snowflake) { self.before = Some(value); }
+    pub fn set_after(&mut self, value: Snowflake) { self.after = Some(value); }
+    pub fn to_query(&self) -> String {
+        let mut out = String::new();
+        query_append_i64(&mut out, "limit", &self.limit);
+        query_append_snow(&mut out, "before", &self.before);
+        query_append_snow(&mut out, "after", &self.after);
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct GuildPruneCountQuery {
+    days: Option<i64>,
+    include_roles: Option<Vec<Snowflake>>,
+    compute_prune_count: Option<bool>,
+}
+
+impl GuildPruneCountQuery {
+    pub fn new() -> GuildPruneCountQuery {
+        GuildPruneCountQuery { days: None, include_roles: None, compute_prune_count: None }
+    }
+    pub fn set_days(&mut self, value: u32) { self.days = Some(value as i64); }
+    pub fn set_include_roles(&mut self, value: Vec<Snowflake>) { self.include_roles = Some(value); }
+    pub fn set_compute_prune_count(&mut self, value: bool) { self.compute_prune_count = Some(value); }
+    pub fn to_query(&self) -> String {
+        let mut out = String::new();
+        query_append_i64(&mut out, "days", &self.days);
+        match &self.include_roles {
+            Some(roles) => {
+                query_separator(&mut out);
+                query_encode(&mut out, "include_roles");
+                out.push('=');
+                let mut index: usize = 0;
+                while index < roles.len() {
+                    if index > 0 { out.push(','); }
+                    out.push_str(roles[index].to_string().as_str());
+                    index += 1;
+                }
+            }
+            None => {}
+        }
+        query_append_bool(&mut out, "compute_prune_count", &self.compute_prune_count);
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct GuildWidgetImageQuery {
+    style: Option<String>,
+}
+
+impl GuildWidgetImageQuery {
+    pub fn new() -> GuildWidgetImageQuery { GuildWidgetImageQuery { style: None } }
+    pub fn set_style(&mut self, value: &str) { self.style = Some(String::from(value)); }
+    pub fn to_query(&self) -> String {
+        let mut out = String::new();
+        query_append_str(&mut out, "style", &self.style);
+        out
+    }
+}
+
+fn with_query(base: &str, query: &str) -> String {
+    let mut route = String::from(base);
+    if query.len() > 0 {
+        route.push('?');
+        route.push_str(query);
+    }
+    route
+}
+
+impl DiscordRest {
+    pub fn guild_create(&self, body: &CreateGuildRequest) -> Result<Guild, ApiFailure> {
+        let text = body.to_json();
+        let value = self.request_json("POST", "/guilds", Some(text.as_str()))?;
+        match Guild::from_json(&value) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(ApiFailure::InvalidModel(e)),
+        }
+    }
+
+    pub fn guild_modify(&self, guild_id: Snowflake, body: &ModifyGuildRequest) -> Result<Guild, ApiFailure> {
+        let text = body.to_json();
+        let route = format!("/guilds/{}", guild_id);
+        let value = self.request_json("PATCH", route.as_str(), Some(text.as_str()))?;
+        match Guild::from_json(&value) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(ApiFailure::InvalidModel(e)),
+        }
+    }
+
+    pub fn guild_delete(&self, guild_id: Snowflake) -> Result<(), ApiFailure> {
+        let route = format!("/guilds/{}", guild_id);
+        self.request_empty("DELETE", route.as_str(), None)
+    }
+
+    pub fn guild_leave(&self, guild_id: Snowflake) -> Result<(), ApiFailure> {
+        let route = format!("/users/@me/guilds/{}", guild_id);
+        self.request_empty("DELETE", route.as_str(), None)
+    }
+
+    pub fn guild_members_list(&self, guild_id: Snowflake, query: Option<&GuildMemberListQuery>) -> Result<Vec<GuildMember>, ApiFailure> {
+        let query_text = match query {
+            Some(value) => value.to_query(),
+            None => String::from(""),
+        };
+        let base = format!("/guilds/{}/members", guild_id);
+        let route = with_query(base.as_str(), query_text.as_str());
+        let value = self.request_json("GET", route.as_str(), None)?;
+        decode_vec(&value, |item| GuildMember::from_json(item))
+    }
+
+    pub fn guild_members_search(&self, guild_id: Snowflake, query: &GuildMemberSearchQuery) -> Result<Vec<GuildMember>, ApiFailure> {
+        let query_text = query.to_query();
+        let base = format!("/guilds/{}/members/search", guild_id);
+        let route = with_query(base.as_str(), query_text.as_str());
+        let value = self.request_json("GET", route.as_str(), None)?;
+        decode_vec(&value, |item| GuildMember::from_json(item))
+    }
+
+    pub fn guild_member_get(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<GuildMember, ApiFailure> {
+        let route = format!("/guilds/{}/members/{}", guild_id, user_id);
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match GuildMember::from_json(&value) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(ApiFailure::InvalidModel(e)),
+        }
+    }
+
+    pub fn guild_bans_list(&self, guild_id: Snowflake, query: Option<&GuildBanListQuery>) -> Result<Vec<GuildBan>, ApiFailure> {
+        let query_text = match query {
+            Some(value) => value.to_query(),
+            None => String::from(""),
+        };
+        let base = format!("/guilds/{}/bans", guild_id);
+        let route = with_query(base.as_str(), query_text.as_str());
+        let value = self.request_json("GET", route.as_str(), None)?;
+        decode_vec(&value, |item| GuildBan::from_json(item))
+    }
+
+    pub fn guild_prune_count(&self, guild_id: Snowflake, query: &GuildPruneCountQuery) -> Result<PruneCount, ApiFailure> {
+        let query_text = query.to_query();
+        let base = format!("/guilds/{}/prune", guild_id);
+        let route = with_query(base.as_str(), query_text.as_str());
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match PruneCount::from_json(&value) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(ApiFailure::InvalidModel(e)),
+        }
+    }
+
+    pub fn guild_widget_image_route(&self, guild_id: Snowflake, query: &GuildWidgetImageQuery) -> String {
+        let query_text = query.to_query();
+        let base = format!("/guilds/{}/widget.png", guild_id);
+        with_query(base.as_str(), query_text.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CreateGuildRequest, GuildBanListQuery, GuildMemberListQuery, GuildMemberSearchQuery,
+        GuildPruneCountQuery, GuildWidgetImageQuery, ModifyGuildRequest, with_query,
+    };
+    use crate::Snowflake;
+
+    fn sf(value: u64) -> Snowflake { Snowflake::new(value) }
+
+    #[test]
+    fn serializes_create_and_modify_guild_requests() {
+        let mut request = CreateGuildRequest::new("My Guild");
+        assert_eq!(request.to_json(), r#"{"name":"My Guild"}"#);
+        request.set_icon("abc");
+        request.set_verification_level(2);
+        request.set_default_message_notifications(1);
+        request.set_explicit_content_filter(0);
+        request.set_afk_timeout(300);
+        request.set_afk_channel_id(sf(10));
+        request.set_system_channel_id(sf(11));
+        request.set_system_channel_flags(2);
+        assert_eq!(
+            request.to_json(),
+            r#"{"name":"My Guild","icon":"abc","verification_level":2,"default_message_notifications":1,"explicit_content_filter":0,"afk_timeout":300,"afk_channel_id":"10","system_channel_id":"11","system_channel_flags":2}"#
+        );
+        let mut channels: Vec<crate::typed_generated::ReqCreateGuildChannelRequest> = Vec::new();
+        let mut channel = crate::typed_generated::ReqCreateGuildChannelRequest::new();
+        channel.set_name("general");
+        channels.push(channel);
+        request.set_channels(channels);
+        assert!(request.to_json().contains(r#""channels":[{"name":"general"}]"#));
+
+        let mut modify = ModifyGuildRequest::new();
+        assert_eq!(modify.to_json(), "{}");
+        modify.set_name("Renamed");
+        modify.set_description("desc");
+        modify.set_region("us");
+        modify.set_icon("icon");
+        modify.set_verification_level(3);
+        modify.set_default_message_notifications(0);
+        modify.set_explicit_content_filter(2);
+        modify.set_afk_channel_id(sf(1));
+        modify.set_afk_timeout(60);
+        modify.set_system_channel_id(sf(2));
+        modify.set_system_channel_flags(1);
+        modify.set_owner_id(sf(3));
+        modify.set_splash("splash");
+        modify.set_discovery_splash("disc");
+        modify.set_banner("banner");
+        modify.set_rules_channel_id(sf(4));
+        modify.set_public_updates_channel_id(sf(5));
+        modify.set_preferred_locale("es-ES");
+        modify.set_premium_progress_bar_enabled(true);
+        modify.set_safety_alerts_channel_id(sf(6));
+        let mut features: Vec<String> = Vec::new();
+        features.push(String::from("COMMUNITY"));
+        modify.set_features(features);
+        assert_eq!(
+            modify.to_json(),
+            r#"{"name":"Renamed","description":"desc","region":"us","icon":"icon","verification_level":3,"default_message_notifications":0,"explicit_content_filter":2,"afk_channel_id":"1","afk_timeout":60,"system_channel_id":"2","system_channel_flags":1,"owner_id":"3","splash":"splash","discovery_splash":"disc","banner":"banner","rules_channel_id":"4","public_updates_channel_id":"5","preferred_locale":"es-ES","premium_progress_bar_enabled":true,"safety_alerts_channel_id":"6","features":["COMMUNITY"]}"#
+        );
+    }
+
+    #[test]
+    fn encodes_guild_queries() {
+        let mut members = GuildMemberListQuery::new();
+        assert_eq!(members.to_query(), "");
+        members.set_limit(100);
+        members.set_after(sf(77));
+        assert_eq!(members.to_query(), "limit=100&after=77");
+
+        let mut search = GuildMemberSearchQuery::new("a b");
+        search.set_limit(5);
+        assert_eq!(search.to_query(), "query=a%20b&limit=5");
+
+        let mut bans = GuildBanListQuery::new();
+        bans.set_limit(10);
+        bans.set_before(sf(20));
+        bans.set_after(sf(10));
+        assert_eq!(bans.to_query(), "limit=10&before=20&after=10");
+
+        let mut prune = GuildPruneCountQuery::new();
+        prune.set_days(7);
+        let mut roles: Vec<Snowflake> = Vec::new();
+        roles.push(sf(1));
+        roles.push(sf(2));
+        prune.set_include_roles(roles);
+        prune.set_compute_prune_count(true);
+        assert_eq!(prune.to_query(), "days=7&include_roles=1,2&compute_prune_count=true");
+
+        let mut widget = GuildWidgetImageQuery::new();
+        widget.set_style("shield");
+        assert_eq!(widget.to_query(), "style=shield");
+        assert_eq!(
+            with_query("/guilds/1/widget.png", widget.to_query().as_str()),
+            "/guilds/1/widget.png?style=shield"
+        );
+        assert_eq!(with_query("/guilds/1/widget.png", ""), "/guilds/1/widget.png");
+    }
+}
