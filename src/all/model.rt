@@ -2367,6 +2367,29 @@ impl CreateGuildRoleRequest {
     }
 }
 
+/// Request body for PATCH /guilds/{guild.id}/voice-states/{user.id}.
+#[derive(Drop)]
+pub struct ModifyUserVoiceStateRequest {
+    channel_id: Option<Snowflake>,
+    suppress: Option<bool>,
+}
+impl ModifyUserVoiceStateRequest {
+    pub fn new() -> ModifyUserVoiceStateRequest {
+        ModifyUserVoiceStateRequest { channel_id: None, suppress: None }
+    }
+    pub fn set_channel_id(&mut self, channel_id: Snowflake) { self.channel_id = Some(channel_id); }
+    pub fn set_suppress(&mut self, suppress: bool) { self.suppress = Some(suppress); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match self.channel_id { Some(v) => { members.push((String::from("channel_id"), JsonValue::String(v.to_string()))); } None => {} }
+        match self.suppress { Some(v) => { members.push((String::from("suppress"), JsonValue::Bool(v))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for PATCH /guilds/{guild.id}/voice-states/@me.
 #[derive(Drop)]
 pub struct ModifyCurrentUserVoiceStateRequest {
@@ -4051,6 +4074,16 @@ mod tests {
         assert!(json.contains("false"));
         assert!(json.contains("include_roles"));
         assert!(json.contains("1"));
+    }
+
+    #[test]
+    fn builds_modify_user_voice_state_request() {
+        let mut req = super::ModifyUserVoiceStateRequest::new();
+        req.set_channel_id(crate::snowflake::Snowflake::new(55));
+        req.set_suppress(true);
+        let json = req.to_json();
+        assert!(json.contains("\"channel_id\":\"55\""));
+        assert!(json.contains("\"suppress\":true"));
     }
 
     #[test]

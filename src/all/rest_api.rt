@@ -389,6 +389,12 @@ impl DiscordRest {
         ensure_success(&response)
     }
 
+    /// PATCH /guilds/{guild.id}/voice-states/{user.id} - updates another user's voice state with a typed request body.
+    pub fn modify_user_voice_state_typed(&self, guild_id: Snowflake, user_id: Snowflake, req: &crate::model::ModifyUserVoiceStateRequest) -> Result<(), ApiFailure> {
+        let body = req.to_json();
+        self.modify_user_voice_state(guild_id, user_id, body.as_str())
+    }
+
     /// POST /channels/{channel.id}/webhooks — creates a webhook.
     pub fn create_webhook(&self, channel_id: Snowflake, body: &str) -> Result<Webhook, ApiFailure> {
         let route = Routes::channel_webhooks(channel_id);
