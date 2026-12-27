@@ -2938,6 +2938,28 @@ impl ModifyWebhookRequest {
     }
 }
 
+/// Request body for POST /channels/{channel.id}/send-soundboard-sound.
+#[derive(Drop)]
+pub struct SendSoundboardSoundRequest {
+    sound_id: Snowflake,
+    source_guild_id: Option<Snowflake>,
+}
+impl SendSoundboardSoundRequest {
+    pub fn new(sound_id: Snowflake) -> SendSoundboardSoundRequest {
+        SendSoundboardSoundRequest { sound_id, source_guild_id: None }
+    }
+    pub fn set_source_guild_id(&mut self, source_guild_id: Snowflake) { self.source_guild_id = Some(source_guild_id); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("sound_id"), JsonValue::String(self.sound_id.to_string())));
+        match self.source_guild_id { Some(v) => { members.push((String::from("source_guild_id"), JsonValue::String(v.to_string()))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for POST /channels/{channel.id}/followers.
 #[derive(Drop)]
 pub struct FollowAnnouncementChannelRequest {
@@ -4115,6 +4137,15 @@ mod tests {
         assert!(json.contains("false"));
         assert!(json.contains("include_roles"));
         assert!(json.contains("1"));
+    }
+
+    #[test]
+    fn builds_send_soundboard_sound_request() {
+        let mut req = super::SendSoundboardSoundRequest::new(crate::snowflake::Snowflake::new(10));
+        req.set_source_guild_id(crate::snowflake::Snowflake::new(20));
+        let json = req.to_json();
+        assert!(json.contains("\"sound_id\":\"10\""));
+        assert!(json.contains("\"source_guild_id\":\"20\""));
     }
 
     #[test]
