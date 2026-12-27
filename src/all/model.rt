@@ -1459,6 +1459,9 @@ pub struct OnboardingPromptOption {
     role_ids: Vec<Snowflake>,
     title: String,
     description: Option<String>,
+    emoji_id: Option<Snowflake>,
+    emoji_name: Option<String>,
+    emoji_animated: Option<bool>,
 }
 
 impl OnboardingPromptOption {
@@ -1468,13 +1471,19 @@ impl OnboardingPromptOption {
         let role_ids = require_snowflake_array(value, "role_ids")?;
         let title = require_string(value, "title")?;
         let description = optional_string(value, "description")?;
-        Ok(OnboardingPromptOption { id, channel_ids, role_ids, title, description })
+        let emoji_id = optional_snowflake(value, "emoji_id")?;
+        let emoji_name = optional_string(value, "emoji_name")?;
+        let emoji_animated = optional_bool(value, "emoji_animated")?;
+        Ok(OnboardingPromptOption { id, channel_ids, role_ids, title, description, emoji_id, emoji_name, emoji_animated })
     }
     pub fn id(&self) -> Snowflake { self.id }
     pub fn channel_ids(&self) -> &[Snowflake] { self.channel_ids.as_slice() }
     pub fn role_ids(&self) -> &[Snowflake] { self.role_ids.as_slice() }
     pub fn title(&self) -> &str { self.title.as_str() }
     pub fn description(&self) -> Option<&str> { option_str(&self.description) }
+    pub fn emoji_id(&self) -> Option<Snowflake> { self.emoji_id }
+    pub fn emoji_name(&self) -> Option<&str> { option_str(&self.emoji_name) }
+    pub fn emoji_animated(&self) -> Option<bool> { self.emoji_animated }
 }
 
 /// A Guild Onboarding prompt (core fields).
@@ -3308,6 +3317,17 @@ mod tests {
     use crate::json::parse;
     use crate::Snowflake;
     use std::string::String;
+
+    #[test]
+    fn decodes_onboarding_prompt_option_with_emoji() {
+        let body = r#"{"id":"1234","channel_ids":["5","6"],"role_ids":[],"title":"Chat","description":null,"emoji_id":"99","emoji_name":"wave","emoji_animated":true}"#;
+        let value = parse(body).unwrap();
+        let option = super::OnboardingPromptOption::from_json(&value).unwrap();
+        assert_eq!(option.id(), Snowflake::new(1234));
+        assert_eq!(option.emoji_id(), Some(Snowflake::new(99)));
+        assert_eq!(option.emoji_name(), Some("wave"));
+        assert_eq!(option.emoji_animated(), Some(true));
+    }
 
     #[test]
     fn decodes_official_user_example() {
