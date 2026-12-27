@@ -279,6 +279,7 @@ pub struct GatewayState {
     session_id: Option<String>,
     resume_url: Option<String>,
     identified: bool,
+    shard: Option<(u32, u32)>,
 }
 
 impl GatewayState {
@@ -294,7 +295,26 @@ impl GatewayState {
             session_id: None,
             resume_url: None,
             identified: false,
+            shard: None,
         }
+    }
+
+    pub fn set_shard(&mut self, shard_id: u32, shard_count: u32) {
+        self.shard = Some((shard_id, shard_count));
+    }
+
+    pub fn shard(&self) -> Option<(u32, u32)> {
+        self.shard
+    }
+
+    pub fn reset_session(&mut self) {
+        self.session_id = None;
+        self.resume_url = None;
+        self.sequence = None;
+        self.identified = false;
+        self.heartbeat_interval_ms = None;
+        self.last_heartbeat_ms = None;
+        self.last_ack_ms = None;
     }
 
     pub fn sequence(&self) -> Option<u32> { self.sequence }
@@ -361,9 +381,15 @@ impl GatewayState {
                         resume_sequence.unwrap(),
                     )?));
                 }
-                Ok(GatewayAction::Send(identify_json(
+                let mut options = IdentifyOptions::new();
+                match self.shard {
+                    Some((shard_id, shard_count)) => options.set_shard(shard_id, shard_count),
+                    None => {}
+                }
+                Ok(GatewayAction::Send(identify_json_ex(
                     self.token.as_str(),
                     self.intents,
+                    &options,
                 )?))
             }
             OP_HEARTBEAT_ACK => {

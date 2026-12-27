@@ -1,0 +1,970 @@
+use crate::gateway::{
+    GatewayAction, GatewayDispatch, GatewayError, GatewayPayload, GatewayState, MAX_GATEWAY_PAYLOAD_BYTES,
+};
+use crate::Intents;
+use std::string::String;
+use std::vec::Vec;
+
+pub const DEFAULT_BACKOFF_BASE_MS: u64 = 1_000;
+pub const MAX_BACKOFF_MS: u64 = 60_000;
+pub const IDENTIFY_RATE_WINDOW_MS: u64 = 5_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardError {
+    InvalidShardId,
+    InvalidShardCount,
+    InvalidMaxConcurrency,
+    InvalidWindow,
+    InvalidBackoffPolicy,
+    Closed,
+    Protocol(GatewayError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardSpec {
+    id: u32,
+    count: u32,
+}
+
+impl ShardSpec {
+    pub fn new(id: u32, count: u32) -> Result<ShardSpec, ShardError> {
+        if count == 0 {
+            return Err(ShardError::InvalidShardCount);
+        }
+        if id >= count {
+            return Err(ShardError::InvalidShardId);
+        }
+        Ok(ShardSpec { id, count })
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub fn tuple(&self) -> (u32, u32) {
+        (self.id, self.count)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardPhase {
+    Disconnected,
+    Connecting,
+    AwaitingIdentify,
+    Identifying,
+    Ready,
+    Reconnecting,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardConnect {
+    Fresh,
+    Resume,
+}
+
+#[derive(Drop)]
+pub enum ShardEvent {
+    Send(String),
+    Dispatch(GatewayDispatch),
+    Reconnecting(bool, u64),
+    Closed(u16),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconnectBackoff {
+    base_ms: u64,
+    max_ms: u64,
+    attempt: u32,
+}
+
+impl ReconnectBackoff {
+    pub fn new(base_ms: u64, max_ms: u64) -> Result<ReconnectBackoff, ShardError> {
+        if base_ms == 0 || max_ms == 0 || max_ms < base_ms {
+            return Err(ShardError::InvalidBackoffPolicy);
+        }
+        Ok(ReconnectBackoff { base_ms, max_ms, attempt: 0 })
+    }
+
+    pub fn default_policy() -> ReconnectBackoff {
+        ReconnectBackoff {
+            base_ms: DEFAULT_BACKOFF_BASE_MS,
+            max_ms: MAX_BACKOFF_MS,
+            attempt: 0,
+        }
+    }
+
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    pub fn base_ms(&self) -> u64 {
+        self.base_ms
+    }
+
+    pub fn max_ms(&self) -> u64 {
+        self.max_ms
+    }
+
+    pub fn next_delay_ms(&mut self) -> u64 {
+        let mut delay = self.base_ms;
+        let mut i: u32 = 0;
+        while i < self.attempt {
+            if delay >= self.max_ms / 2 {
+                delay = self.max_ms;
+                break;
+            }
+            delay = delay * 2;
+            i += 1;
+        }
+        if delay > self.max_ms {
+            delay = self.max_ms;
+        }
+        if self.attempt < u32::MAX {
+            self.attempt += 1;
+        }
+        delay
+    }
+
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
+}
+
+#[derive(Drop)]
+pub struct IdentifyLimiter {
+    max_concurrency: u32,
+    window_ms: u64,
+    identifies: Vec<u64>,
+}
+
+impl IdentifyLimiter {
+    pub fn new(max_concurrency: u32) -> Result<IdentifyLimiter, ShardError> {
+        IdentifyLimiter::with_window(max_concurrency, IDENTIFY_RATE_WINDOW_MS)
+    }
+
+    pub fn with_window(max_concurrency: u32, window_ms: u64) -> Result<IdentifyLimiter, ShardError> {
+        if max_concurrency == 0 {
+            return Err(ShardError::InvalidMaxConcurrency);
+        }
+        if window_ms == 0 {
+            return Err(ShardError::InvalidWindow);
+        }
+        Ok(IdentifyLimiter {
+            max_concurrency,
+            window_ms,
+            identifies: Vec::new(),
+        })
+    }
+
+    pub fn max_concurrency(&self) -> u32 {
+        self.max_concurrency
+    }
+
+    pub fn window_ms(&self) -> u64 {
+        self.window_ms
+    }
+
+    fn prune(&mut self, now_ms: u64) {
+        let mut kept: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.identifies.len() {
+            let t = self.identifies[i];
+            let expired = if now_ms >= t { now_ms - t >= self.window_ms } else { false };
+            if !expired {
+                kept.push(t);
+            }
+            i += 1;
+        }
+        self.identifies = kept;
+    }
+
+    fn active_count(&self, now_ms: u64) -> u32 {
+        let mut count: u32 = 0;
+        let mut i: usize = 0;
+        while i < self.identifies.len() {
+            let t = self.identifies[i];
+            let active = if now_ms >= t { now_ms - t < self.window_ms } else { true };
+            if active {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    pub fn used(&self, now_ms: u64) -> u32 {
+        self.active_count(now_ms)
+    }
+
+    pub fn available(&self, now_ms: u64) -> u32 {
+        let used = self.active_count(now_ms);
+        if used >= self.max_concurrency {
+            0
+        } else {
+            self.max_concurrency - used
+        }
+    }
+
+    pub fn can_identify(&self, now_ms: u64) -> bool {
+        self.active_count(now_ms) < self.max_concurrency
+    }
+
+    pub fn earliest_available_ms(&self, now_ms: u64) -> Option<u64> {
+        if self.can_identify(now_ms) {
+            return None;
+        }
+        let mut oldest: Option<u64> = None;
+        let mut i: usize = 0;
+        while i < self.identifies.len() {
+            let t = self.identifies[i];
+            let active = if now_ms >= t { now_ms - t < self.window_ms } else { true };
+            if active {
+                oldest = match oldest {
+                    Some(current) => {
+                        if t < current {
+                            Some(t)
+                        } else {
+                            Some(current)
+                        }
+                    }
+                    None => Some(t),
+                };
+            }
+            i += 1;
+        }
+        match oldest {
+            Some(t) => {
+                if t > u64::MAX - self.window_ms {
+                    Some(u64::MAX)
+                } else {
+                    let ready_at = t + self.window_ms;
+                    if ready_at < now_ms {
+                        Some(now_ms)
+                    } else {
+                        Some(ready_at)
+                    }
+                }
+            }
+            None => None,
+        }
+    }
+
+    pub fn record_identify(&mut self, now_ms: u64) -> bool {
+        self.prune(now_ms);
+        if (self.identifies.len() as u32) >= self.max_concurrency {
+            return false;
+        }
+        self.identifies.push(now_ms);
+        true
+    }
+}
+
+pub fn is_fatal_close_code(code: u16) -> bool {
+    match code {
+        4004 | 4010 | 4011 | 4012 | 4013 | 4014 => true,
+        _ => false,
+    }
+}
+
+fn saturating_add_ms(now_ms: u64, delay_ms: u64) -> u64 {
+    if now_ms > u64::MAX - delay_ms {
+        u64::MAX
+    } else {
+        now_ms + delay_ms
+    }
+}
+
+fn identify_prefix(text: &str) -> bool {
+    text.starts_with("{\"op\":2")
+}
+
+#[derive(Drop)]
+pub struct ShardRuntime {
+    token: String,
+    intents: Intents,
+    spec: ShardSpec,
+    state: GatewayState,
+    phase: ShardPhase,
+    backoff: ReconnectBackoff,
+    next_connect_ms: u64,
+    last_identify_ms: Option<u64>,
+    pending_identify: Option<String>,
+    fatal_code: Option<u16>,
+}
+
+impl ShardRuntime {
+    pub fn new(token: &str, intents: Intents, spec: ShardSpec) -> ShardRuntime {
+        let mut state = GatewayState::new(token, intents);
+        state.set_shard(spec.id(), spec.count());
+        ShardRuntime {
+            token: String::from(token),
+            intents,
+            spec,
+            state,
+            phase: ShardPhase::Disconnected,
+            backoff: ReconnectBackoff::default_policy(),
+            next_connect_ms: 0,
+            last_identify_ms: None,
+            pending_identify: None,
+            fatal_code: None,
+        }
+    }
+
+    pub fn spec(&self) -> ShardSpec {
+        self.spec
+    }
+
+    pub fn phase(&self) -> ShardPhase {
+        self.phase
+    }
+
+    pub fn next_connect_ms(&self) -> u64 {
+        self.next_connect_ms
+    }
+
+    pub fn last_identify_ms(&self) -> Option<u64> {
+        self.last_identify_ms
+    }
+
+    pub fn fatal_code(&self) -> Option<u16> {
+        self.fatal_code
+    }
+
+    pub fn backoff(&self) -> ReconnectBackoff {
+        self.backoff
+    }
+
+    pub fn backoff_mut(&mut self) -> &mut ReconnectBackoff {
+        &mut self.backoff
+    }
+
+    pub fn state(&self) -> &GatewayState {
+        &self.state
+    }
+
+    pub fn state_mut(&mut self) -> &mut GatewayState {
+        &mut self.state
+    }
+
+    pub fn resume_url(&self) -> Option<&str> {
+        self.state.resume_url()
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.state.session_id()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.phase == ShardPhase::Ready
+    }
+
+    pub fn can_resume(&self) -> bool {
+        self.state.is_identified()
+            && self.state.session_id().is_some()
+            && self.state.resume_url().is_some()
+    }
+
+    pub fn poll_connect(&mut self, now_ms: u64) -> Option<ShardConnect> {
+        if self.phase != ShardPhase::Disconnected && self.phase != ShardPhase::Reconnecting {
+            return None;
+        }
+        if now_ms < self.next_connect_ms {
+            return None;
+        }
+        self.pending_identify = None;
+        self.phase = ShardPhase::Connecting;
+        if self.can_resume() {
+            Some(ShardConnect::Resume)
+        } else {
+            Some(ShardConnect::Fresh)
+        }
+    }
+
+    pub fn flush_identify(&mut self, now_ms: u64, limiter: &mut IdentifyLimiter) -> Option<String> {
+        if self.phase != ShardPhase::AwaitingIdentify {
+            return None;
+        }
+        let payload = match &self.pending_identify {
+            Some(text) => String::from(text.as_str()),
+            None => return None,
+        };
+        if !limiter.record_identify(now_ms) {
+            return None;
+        }
+        self.pending_identify = None;
+        self.phase = ShardPhase::Identifying;
+        self.last_identify_ms = Some(now_ms);
+        Some(payload)
+    }
+
+    fn schedule_reconnect(&mut self, now_ms: u64, resume: bool) -> ShardEvent {
+        let delay = self.backoff.next_delay_ms();
+        self.pending_identify = None;
+        self.phase = ShardPhase::Reconnecting;
+        self.next_connect_ms = saturating_add_ms(now_ms, delay);
+        let resumable = resume && self.can_resume();
+        if !resumable {
+            self.state.reset_session();
+        }
+        ShardEvent::Reconnecting(resumable, delay)
+    }
+
+    fn apply_action(&mut self, action: GatewayAction, now_ms: u64, out: &mut Vec<ShardEvent>) {
+        match action {
+            GatewayAction::None => {}
+            GatewayAction::Send(text) => {
+                if identify_prefix(text.as_str()) {
+                    self.pending_identify = Some(text);
+                    self.phase = ShardPhase::AwaitingIdentify;
+                } else {
+                    out.push(ShardEvent::Send(text));
+                }
+            }
+            GatewayAction::Dispatch(event) => {
+                if event.name() == "READY" {
+                    self.phase = ShardPhase::Ready;
+                    self.backoff.reset();
+                    self.pending_identify = None;
+                } else if event.name() == "RESUMED" {
+                    self.phase = ShardPhase::Ready;
+                    self.backoff.reset();
+                    self.pending_identify = None;
+                }
+                out.push(ShardEvent::Dispatch(event));
+            }
+            GatewayAction::Reconnect(resumable) => {
+                let event = self.schedule_reconnect(now_ms, resumable);
+                out.push(event);
+            }
+            GatewayAction::FatalClose(code) => {
+                self.phase = ShardPhase::Closed;
+                self.fatal_code = Some(code);
+                self.pending_identify = None;
+                out.push(ShardEvent::Closed(code));
+            }
+        }
+    }
+
+    pub fn handle_payload(&mut self, text: &str, now_ms: u64) -> Result<Vec<ShardEvent>, ShardError> {
+        if self.phase == ShardPhase::Closed {
+            return Err(ShardError::Closed);
+        }
+        if text.as_bytes().len() > MAX_GATEWAY_PAYLOAD_BYTES {
+            return Err(ShardError::Protocol(GatewayError::PayloadTooLarge));
+        }
+        let payload = match GatewayPayload::parse(text) {
+            Ok(payload) => payload,
+            Err(error) => return Err(ShardError::Protocol(error)),
+        };
+        let action = match self.state.handle(&payload, now_ms) {
+            Ok(action) => action,
+            Err(error) => return Err(ShardError::Protocol(error)),
+        };
+        let mut out: Vec<ShardEvent> = Vec::new();
+        self.apply_action(action, now_ms, &mut out);
+        match self.state.heartbeat_due(now_ms) {
+            Ok(heartbeat) => self.apply_action(heartbeat, now_ms, &mut out),
+            Err(GatewayError::NoHeartbeatInterval) => {}
+            Err(error) => return Err(ShardError::Protocol(error)),
+        }
+        Ok(out)
+    }
+
+    pub fn tick(&mut self, now_ms: u64) -> Result<Vec<ShardEvent>, ShardError> {
+        if self.phase == ShardPhase::Closed {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<ShardEvent> = Vec::new();
+        match self.state.heartbeat_due(now_ms) {
+            Ok(action) => self.apply_action(action, now_ms, &mut out),
+            Err(GatewayError::NoHeartbeatInterval) => {}
+            Err(error) => return Err(ShardError::Protocol(error)),
+        }
+        Ok(out)
+    }
+
+    pub fn on_socket_closed(&mut self, code: u16, now_ms: u64) -> ShardEvent {
+        if is_fatal_close_code(code) {
+            self.phase = ShardPhase::Closed;
+            self.fatal_code = Some(code);
+            self.pending_identify = None;
+            return ShardEvent::Closed(code);
+        }
+        if code == 1000 {
+            self.state.reset_session();
+            return self.schedule_reconnect(now_ms, false);
+        }
+        self.schedule_reconnect(now_ms, true)
+    }
+
+    pub fn on_transport_error(&mut self, now_ms: u64) -> ShardEvent {
+        self.schedule_reconnect(now_ms, true)
+    }
+
+    pub fn close(&mut self) {
+        self.phase = ShardPhase::Closed;
+        self.fatal_code = None;
+        self.pending_identify = None;
+    }
+
+    pub fn token(&self) -> &str {
+        self.token.as_str()
+    }
+
+    pub fn intents(&self) -> Intents {
+        self.intents
+    }
+}
+
+#[derive(Drop)]
+pub struct ShardManager {
+    shards: Vec<ShardRuntime>,
+    limiter: IdentifyLimiter,
+}
+
+impl ShardManager {
+    pub fn new(
+        token: &str,
+        intents: Intents,
+        shard_count: u32,
+        max_concurrency: u32,
+    ) -> Result<ShardManager, ShardError> {
+        if shard_count == 0 {
+            return Err(ShardError::InvalidShardCount);
+        }
+        let limiter = match IdentifyLimiter::new(max_concurrency) {
+            Ok(limiter) => limiter,
+            Err(error) => return Err(error),
+        };
+        let mut shards: Vec<ShardRuntime> = Vec::new();
+        let mut id: u32 = 0;
+        while id < shard_count {
+            let spec = match ShardSpec::new(id, shard_count) {
+                Ok(spec) => spec,
+                Err(error) => return Err(error),
+            };
+            shards.push(ShardRuntime::new(token, intents, spec));
+            id += 1;
+        }
+        Ok(ShardManager { shards, limiter })
+    }
+
+    pub fn from_gateway_bot(
+        token: &str,
+        intents: Intents,
+        bot: &crate::model::GatewayBot,
+    ) -> Result<ShardManager, ShardError> {
+        let shard_count = bot.shards();
+        if shard_count == 0 {
+            return Err(ShardError::InvalidShardCount);
+        }
+        let max_concurrency = bot.session_start_limit().max_concurrency();
+        ShardManager::new(token, intents, shard_count, max_concurrency)
+    }
+
+    pub fn shard_count(&self) -> u32 {
+        self.shards.len() as u32
+    }
+
+    pub fn limiter(&self) -> &IdentifyLimiter {
+        &self.limiter
+    }
+
+    pub fn shard(&self, id: u32) -> Option<&ShardRuntime> {
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            if self.shards[i].spec().id() == id {
+                return Some(&self.shards[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn shard_mut(&mut self, id: u32) -> Option<&mut ShardRuntime> {
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            if self.shards[i].spec().id() == id {
+                return Some(&mut self.shards[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn poll_connects(&mut self, now_ms: u64) -> Vec<(u32, ShardConnect)> {
+        let mut out: Vec<(u32, ShardConnect)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            match self.shards[i].poll_connect(now_ms) {
+                Some(kind) => {
+                    let id = self.shards[i].spec().id();
+                    out.push((id, kind));
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub fn flush_identifies(&mut self, now_ms: u64) -> Vec<(u32, String)> {
+        let mut out: Vec<(u32, String)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            let attempt = self.shards[i].flush_identify(now_ms, &mut self.limiter);
+            match attempt {
+                Some(payload) => {
+                    let id = self.shards[i].spec().id();
+                    out.push((id, payload));
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub fn ready_shards(&self) -> u32 {
+        let mut ready: u32 = 0;
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            if self.shards[i].is_ready() {
+                ready += 1;
+            }
+            i += 1;
+        }
+        ready
+    }
+
+    pub fn all_ready(&self) -> bool {
+        self.shards.len() > 0 && self.ready_shards() == (self.shards.len() as u32)
+    }
+
+    pub fn close_all(&mut self) {
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            self.shards[i].close();
+            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_fatal_close_code, IdentifyLimiter, ReconnectBackoff, ShardConnect, ShardError,
+        ShardEvent, ShardManager, ShardPhase, ShardRuntime, ShardSpec,
+    };
+    use crate::gateway::GatewayDispatch;
+    use crate::json::parse;
+    use crate::model::GatewayBot;
+    use crate::Intents;
+
+    const HELLO_41250: &str = r#"{"op":10,"d":{"heartbeat_interval":41250}}"#;
+    const HELLO_10: &str = r#"{"op":10,"d":{"heartbeat_interval":10}}"#;
+    const READY: &str = r#"{"t":"READY","s":1,"op":0,"d":{"session_id":"sess-1","resume_gateway_url":"wss://resume.discord.gg/"}}"#;
+    const RESUMED: &str = r#"{"t":"RESUMED","s":5,"op":0,"d":{}}"#;
+    const OP7: &str = r#"{"op":7,"d":null}"#;
+    const OP9_FALSE: &str = r#"{"op":9,"d":false}"#;
+    const ACK: &str = r#"{"op":11,"d":null}"#;
+
+    fn event_name(event: &ShardEvent) -> &str {
+        match event {
+            ShardEvent::Dispatch(dispatch) => dispatch.name(),
+            _ => "",
+        }
+    }
+
+    #[test]
+    fn validates_shard_specs() {
+        assert_eq!(ShardSpec::new(0, 0).err(), Some(ShardError::InvalidShardCount));
+        assert_eq!(ShardSpec::new(2, 2).err(), Some(ShardError::InvalidShardId));
+        let spec = ShardSpec::new(1, 4).unwrap();
+        assert_eq!(spec.id(), 1);
+        assert_eq!(spec.count(), 4);
+        assert_eq!(spec.tuple(), (1, 4));
+        assert_eq!(ShardSpec::new(0, 1).unwrap().tuple(), (0, 1));
+    }
+
+    #[test]
+    fn backoff_doubles_caps_and_resets() {
+        assert_eq!(ReconnectBackoff::new(0, 100).err(), Some(ShardError::InvalidBackoffPolicy));
+        assert_eq!(ReconnectBackoff::new(200, 100).err(), Some(ShardError::InvalidBackoffPolicy));
+        let mut backoff = ReconnectBackoff::new(1000, 10_000).unwrap();
+        assert_eq!(backoff.next_delay_ms(), 1000);
+        assert_eq!(backoff.next_delay_ms(), 2000);
+        assert_eq!(backoff.next_delay_ms(), 4000);
+        assert_eq!(backoff.next_delay_ms(), 8000);
+        assert_eq!(backoff.next_delay_ms(), 10_000);
+        assert_eq!(backoff.next_delay_ms(), 10_000);
+        assert_eq!(backoff.attempt(), 6);
+        backoff.reset();
+        assert_eq!(backoff.attempt(), 0);
+        assert_eq!(backoff.next_delay_ms(), 1000);
+    }
+
+    #[test]
+    fn identify_limiter_enforces_concurrency_window() {
+        assert_eq!(IdentifyLimiter::new(0).err(), Some(ShardError::InvalidMaxConcurrency));
+        assert_eq!(IdentifyLimiter::with_window(1, 0).err(), Some(ShardError::InvalidWindow));
+        let mut limiter = IdentifyLimiter::with_window(2, 5_000).unwrap();
+        assert!(limiter.can_identify(0));
+        assert_eq!(limiter.available(0), 2);
+        assert_eq!(limiter.earliest_available_ms(0), None);
+        assert!(limiter.record_identify(0));
+        assert!(limiter.record_identify(100));
+        assert!(!limiter.can_identify(200));
+        assert_eq!(limiter.available(200), 0);
+        assert_eq!(limiter.used(200), 2);
+        assert_eq!(limiter.earliest_available_ms(200), Some(5000));
+        assert!(!limiter.record_identify(4999));
+        assert!(limiter.can_identify(5000));
+        assert_eq!(limiter.used(5000), 1);
+        assert!(limiter.record_identify(5000));
+        assert_eq!(limiter.used(5100), 1);
+        assert!(limiter.can_identify(5100));
+        assert_eq!(limiter.earliest_available_ms(5100), None);
+        assert!(limiter.record_identify(5100));
+        assert!(!limiter.can_identify(5200));
+        assert_eq!(limiter.earliest_available_ms(5200), Some(10_000));
+        assert!(limiter.can_identify(10_000));
+    }
+
+    #[test]
+    fn shard_runs_identify_ready_reconnect_resume_cycle() {
+        let spec = ShardSpec::new(1, 4).unwrap();
+        let mut limiter = IdentifyLimiter::new(1).unwrap();
+        let mut shard = ShardRuntime::new("bot-token", Intents::default(), spec);
+        assert_eq!(shard.phase(), ShardPhase::Disconnected);
+        assert_eq!(shard.poll_connect(100), Some(ShardConnect::Fresh));
+        assert_eq!(shard.phase(), ShardPhase::Connecting);
+        assert_eq!(shard.poll_connect(100), None);
+
+        let events = shard.handle_payload(HELLO_41250, 1000).unwrap();
+        assert_eq!(events.len(), 0);
+        assert_eq!(shard.phase(), ShardPhase::AwaitingIdentify);
+        let identify = shard.flush_identify(1000, &mut limiter).unwrap();
+        assert!(identify.starts_with("{\"op\":2,"));
+        assert!(identify.contains("\"shard\":[1,4]"));
+        assert!(identify.contains("\"token\":\"bot-token\""));
+        assert_eq!(shard.phase(), ShardPhase::Identifying);
+        assert_eq!(shard.last_identify_ms(), Some(1000));
+        assert!(shard.flush_identify(1000, &mut limiter).is_none());
+
+        let events = shard.handle_payload(READY, 2000).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event_name(&events[0]), "READY");
+        assert_eq!(shard.phase(), ShardPhase::Ready);
+        assert_eq!(shard.session_id(), Some("sess-1"));
+        assert_eq!(shard.backoff().attempt(), 0);
+        assert!(shard.is_ready());
+
+        let events = shard.handle_payload(OP7, 3000).unwrap();
+        assert_eq!(events.len(), 1);
+        match events[0] {
+            ShardEvent::Reconnecting(resumable, delay) => {
+                assert!(resumable);
+                assert_eq!(delay, 1000);
+            }
+            _ => panic!("expected reconnect"),
+        }
+        assert_eq!(shard.phase(), ShardPhase::Reconnecting);
+        assert_eq!(shard.next_connect_ms(), 4000);
+        assert_eq!(shard.poll_connect(3999), None);
+        assert_eq!(shard.poll_connect(4000), Some(ShardConnect::Resume));
+        assert_eq!(shard.resume_url(), Some("wss://resume.discord.gg/"));
+
+        let events = shard.handle_payload(HELLO_41250, 5000).unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ShardEvent::Send(payload) => {
+                assert!(payload.starts_with("{\"op\":6,"));
+                assert!(payload.contains("\"session_id\":\"sess-1\""));
+                assert!(payload.contains("\"seq\":1"));
+            }
+            _ => panic!("expected resume"),
+        }
+        let events = shard.handle_payload(RESUMED, 6000).unwrap();
+        assert_eq!(event_name(&events[0]), "RESUMED");
+        assert_eq!(shard.phase(), ShardPhase::Ready);
+    }
+
+    #[test]
+    fn shard_handles_invalid_session_fresh_and_close_codes() {
+        let spec = ShardSpec::new(0, 2).unwrap();
+        let mut limiter = IdentifyLimiter::new(1).unwrap();
+        let mut shard = ShardRuntime::new("bot-token", Intents::default(), spec);
+        assert_eq!(shard.poll_connect(0), Some(ShardConnect::Fresh));
+        let _ = shard.handle_payload(HELLO_41250, 0).unwrap();
+        let identify = shard.flush_identify(0, &mut limiter).unwrap();
+        assert!(identify.contains("\"shard\":[0,2]"));
+        let _ = shard.handle_payload(READY, 100).unwrap();
+
+        let events = shard.handle_payload(OP9_FALSE, 200).unwrap();
+        match events[0] {
+            ShardEvent::Reconnecting(resumable, delay) => {
+                assert!(!resumable);
+                assert_eq!(delay, 1000);
+            }
+            _ => panic!("expected reconnect"),
+        }
+        assert_eq!(shard.session_id(), None);
+        assert_eq!(shard.poll_connect(1200), Some(ShardConnect::Fresh));
+
+        let _ = shard.handle_payload(HELLO_41250, 1300).unwrap();
+        let _ = shard.flush_identify(5000, &mut limiter).unwrap();
+        let _ = shard.handle_payload(READY, 5100).unwrap();
+        assert!(shard.is_ready());
+
+        let event = shard.on_socket_closed(4000, 6000);
+        match event {
+            ShardEvent::Reconnecting(resumable, delay) => {
+                assert!(resumable);
+                assert_eq!(delay, 1000);
+            }
+            _ => panic!("expected resumable reconnect"),
+        }
+        assert_eq!(shard.poll_connect(7000), Some(ShardConnect::Resume));
+
+        let event = shard.on_transport_error(8000);
+        match event {
+            ShardEvent::Reconnecting(resumable, _) => assert!(resumable),
+            _ => panic!("expected reconnect"),
+        }
+        assert_eq!(shard.backoff().attempt(), 2);
+        assert!(shard.backoff().next_delay_ms() >= 2000);
+    }
+
+    #[test]
+    fn shard_normal_close_resets_session_and_fatal_codes_stop() {
+        let spec = ShardSpec::new(0, 2).unwrap();
+        let mut limiter = IdentifyLimiter::new(1).unwrap();
+        let mut shard = ShardRuntime::new("bot-token", Intents::default(), spec);
+        assert_eq!(shard.poll_connect(0), Some(ShardConnect::Fresh));
+        let _ = shard.handle_payload(HELLO_41250, 0).unwrap();
+        let _ = shard.flush_identify(0, &mut limiter).unwrap();
+        let _ = shard.handle_payload(READY, 100).unwrap();
+        let event = shard.on_socket_closed(1000, 200);
+        match event {
+            ShardEvent::Reconnecting(resumable, delay) => {
+                assert!(!resumable);
+                assert_eq!(delay, 1000);
+            }
+            _ => panic!("expected fresh reconnect"),
+        }
+        assert_eq!(shard.session_id(), None);
+        assert_eq!(shard.poll_connect(1300), Some(ShardConnect::Fresh));
+
+        assert!(is_fatal_close_code(4004));
+        assert!(is_fatal_close_code(4014));
+        assert!(!is_fatal_close_code(4000));
+        assert!(!is_fatal_close_code(1000));
+
+        let event = shard.on_socket_closed(4004, 1400);
+        match event {
+            ShardEvent::Closed(code) => assert_eq!(code, 4004),
+            _ => panic!("expected fatal close"),
+        }
+        assert_eq!(shard.phase(), ShardPhase::Closed);
+        assert_eq!(shard.fatal_code(), Some(4004));
+        assert_eq!(shard.poll_connect(99_999_999), None);
+        assert_eq!(shard.handle_payload(HELLO_41250, 1500).err(), Some(ShardError::Closed));
+    }
+
+    #[test]
+    fn shard_detects_zombie_heartbeat_without_ack() {
+        let spec = ShardSpec::new(0, 1).unwrap();
+        let mut limiter = IdentifyLimiter::new(1).unwrap();
+        let mut shard = ShardRuntime::new("bot-token", Intents::default(), spec);
+        assert_eq!(shard.poll_connect(0), Some(ShardConnect::Fresh));
+        let _ = shard.handle_payload(HELLO_10, 0).unwrap();
+        let _ = shard.flush_identify(0, &mut limiter).unwrap();
+        let _ = shard.handle_payload(READY, 0).unwrap();
+        let events = shard.tick(11).unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ShardEvent::Send(payload) => assert!(payload.starts_with("{\"op\":1,")),
+            _ => panic!("expected heartbeat"),
+        }
+        let events = shard.tick(22).unwrap();
+        assert_eq!(events.len(), 1);
+        match events[0] {
+            ShardEvent::Reconnecting(resumable, _) => assert!(resumable),
+            _ => panic!("expected zombie reconnect"),
+        }
+        assert_eq!(shard.phase(), ShardPhase::Reconnecting);
+    }
+
+    #[test]
+    fn manager_gates_identifies_with_max_concurrency() {
+        let raw = parse(r#"{"url":"wss://gateway.discord.gg","shards":2,"session_start_limit":{"total":1000,"remaining":999,"reset_after":86400000,"max_concurrency":1}}"#).unwrap();
+        let bot = GatewayBot::from_json(&raw).unwrap();
+        let mut manager = ShardManager::from_gateway_bot("bot-token", Intents::default(), &bot).unwrap();
+        assert_eq!(manager.shard_count(), 2);
+        let connects = manager.poll_connects(0);
+        assert_eq!(connects.len(), 2);
+        assert_eq!(connects[0].0, 0);
+        assert_eq!(connects[1].0, 1);
+        {
+            let shard0 = manager.shard_mut(0).unwrap();
+            let _ = shard0.handle_payload(HELLO_41250, 0).unwrap();
+        }
+        {
+            let shard1 = manager.shard_mut(1).unwrap();
+            let _ = shard1.handle_payload(HELLO_41250, 0).unwrap();
+        }
+        let first = manager.flush_identifies(0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, 0);
+        assert!(first[0].1.contains("\"shard\":[0,2]"));
+        assert_eq!(manager.flush_identifies(100).len(), 0);
+        assert_eq!(manager.shard(0).unwrap().phase(), ShardPhase::Identifying);
+        assert_eq!(manager.shard(1).unwrap().phase(), ShardPhase::AwaitingIdentify);
+        let second = manager.flush_identifies(5000);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, 1);
+        assert!(second[0].1.contains("\"shard\":[1,2]"));
+        {
+            let shard0 = manager.shard_mut(0).unwrap();
+            let _ = shard0.handle_payload(READY, 5100).unwrap();
+        }
+        {
+            let shard1 = manager.shard_mut(1).unwrap();
+            let _ = shard1.handle_payload(READY, 5200).unwrap();
+        }
+        assert_eq!(manager.ready_shards(), 2);
+        assert!(manager.all_ready());
+        manager.close_all();
+        assert_eq!(manager.ready_shards(), 0);
+        assert_eq!(ShardManager::new("t", Intents::default(), 0, 1).err(), Some(ShardError::InvalidShardCount));
+        assert_eq!(ShardManager::new("t", Intents::default(), 1, 0).err(), Some(ShardError::InvalidMaxConcurrency));
+    }
+
+    #[test]
+    fn dispatch_events_flow_through_runtime() {
+        let spec = ShardSpec::new(0, 1).unwrap();
+        let mut limiter = IdentifyLimiter::new(2).unwrap();
+        let mut shard = ShardRuntime::new("bot-token", Intents::default(), spec);
+        assert_eq!(shard.poll_connect(0), Some(ShardConnect::Fresh));
+        let _ = shard.handle_payload(HELLO_41250, 0).unwrap();
+        let _ = shard.flush_identify(0, &mut limiter).unwrap();
+        let _ = shard.handle_payload(READY, 10).unwrap();
+        let message = r#"{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{"id":"1","channel_id":"2","content":"hi"}}"#;
+        let events = shard.handle_payload(message, 20).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event_name(&events[0]), "MESSAGE_CREATE");
+        let dispatch: &GatewayDispatch = match &events[0] {
+            ShardEvent::Dispatch(dispatch) => dispatch,
+            _ => panic!("expected dispatch"),
+        };
+        assert_eq!(dispatch.sequence(), 2);
+        assert_eq!(shard.state().sequence(), Some(2));
+        let _ = shard.handle_payload(ACK, 25).unwrap();
+    }
+}
