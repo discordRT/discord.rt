@@ -4423,25 +4423,25 @@ impl ReactionEmoji {
 /// Count details for a message reaction.
 #[derive(Drop, PartialEq, Eq)]
 pub struct ReactionCountDetails {
-    burst: u64,
-    normal: u64,
+    burst: u32,
+    normal: u32,
 }
 
 impl ReactionCountDetails {
     pub fn from_json(value: &JsonValue) -> Result<ReactionCountDetails, ModelError> {
-        let burst = require_u64(value, "burst")?;
-        let normal = require_u64(value, "normal")?;
+        let burst = require_u32(value, "burst")?;
+        let normal = require_u32(value, "normal")?;
         Ok(ReactionCountDetails { burst, normal })
     }
-    pub fn burst(&self) -> u64 { self.burst }
-    pub fn normal(&self) -> u64 { self.normal }
+    pub fn burst(&self) -> u32 { self.burst }
+    pub fn normal(&self) -> u32 { self.normal }
 }
 
 /// A message reaction object.
 #[derive(Drop, PartialEq, Eq)]
 pub struct MessageReaction {
     emoji: ReactionEmoji,
-    count: u64,
+    count: u32,
     count_details: ReactionCountDetails,
     me: bool,
     me_burst: bool,
@@ -4453,7 +4453,7 @@ impl MessageReaction {
             Some(v) => ReactionEmoji::from_json(v)?,
             None => return Err(ModelError::MissingField(String::from("emoji"))),
         };
-        let count = require_u64(value, "count")?;
+        let count = require_u32(value, "count")?;
         let count_details = match value.get("count_details") {
             Some(v) => ReactionCountDetails::from_json(v)?,
             None => return Err(ModelError::MissingField(String::from("count_details"))),
@@ -4463,7 +4463,7 @@ impl MessageReaction {
         Ok(MessageReaction { emoji, count, count_details, me, me_burst })
     }
     pub fn emoji(&self) -> &ReactionEmoji { &self.emoji }
-    pub fn count(&self) -> u64 { self.count }
+    pub fn count(&self) -> u32 { self.count }
     pub fn count_details(&self) -> &ReactionCountDetails { &self.count_details }
     pub fn me(&self) -> bool { self.me }
     pub fn me_burst(&self) -> bool { self.me_burst }
