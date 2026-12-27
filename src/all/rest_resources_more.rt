@@ -211,6 +211,12 @@ impl DiscordRest {
         self.request_empty("PUT", Routes::channel_voice_status(channel_id).as_str(), Some(body))
     }
 
+    /// PUT /channels/{channel.id}/voice-status - updates voice channel status with a typed request body.
+    pub fn update_voice_channel_status_typed(&self, channel_id: Snowflake, req: &crate::model::UpdateVoiceChannelStatusRequest) -> Result<(), ApiFailure> {
+        let body = req.to_json();
+        self.update_voice_channel_status(channel_id, body.as_str())
+    }
+
     /// GET /channels/{channel.id}/messages/pins — lists pinned messages (pins endpoint).
     pub fn list_channel_message_pins(&self, channel_id: Snowflake) -> Result<MessagePinList, ApiFailure> {
         let value = self.request_json("GET", Routes::channel_messages_pins(channel_id).as_str(), None)?;
