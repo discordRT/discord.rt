@@ -4615,7 +4615,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_modify_current_member_request() {
+    fn builds_modify_current_member_request_body() {
         let mut req = super::ModifyCurrentMemberRequest::new();
         req.set_nick("newnick");
         let json = req.to_json();
