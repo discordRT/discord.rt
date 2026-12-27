@@ -4907,6 +4907,7 @@ mod tests {
     }
 
     #[test]
+    #[test]
     fn builds_application_command_option() {
         let mut opt = super::ApplicationCommandOption::new(3, "name", "The name");
         opt.set_required(true);
