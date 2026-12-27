@@ -1928,23 +1928,106 @@ pub struct ModifyGuildOnboardingRequest {
     enabled: Option<bool>,
     mode: Option<u8>,
     default_channel_ids: Option<Vec<Snowflake>>,
+    prompts: Option<Vec<OnboardingPromptRequest>>,
 }
 impl ModifyGuildOnboardingRequest {
-    pub fn new() -> ModifyGuildOnboardingRequest { ModifyGuildOnboardingRequest { enabled: None, mode: None, default_channel_ids: None } }
+    pub fn new() -> ModifyGuildOnboardingRequest { ModifyGuildOnboardingRequest { enabled: None, mode: None, default_channel_ids: None, prompts: None } }
     pub fn set_enabled(&mut self, enabled: bool) { self.enabled = Some(enabled); }
     pub fn set_mode(&mut self, mode: u8) { self.mode = Some(mode); }
     pub fn set_default_channel_ids(&mut self, ids: Vec<Snowflake>) { self.default_channel_ids = Some(ids); }
+    pub fn set_prompts(&mut self, prompts: Vec<OnboardingPromptRequest>) { self.prompts = Some(prompts); }
     pub fn to_json(&self) -> String {
         let mut members: Vec<(String, JsonValue)> = Vec::new();
         match self.enabled { Some(v) => { members.push((String::from("enabled"), JsonValue::Bool(v))); } None => {} }
         match self.mode { Some(v) => { members.push((String::from("mode"), JsonValue::Number(v.to_string()))); } None => {} }
         match &self.default_channel_ids { Some(v) => { let mut ids: Vec<JsonValue> = Vec::new(); let mut i: usize = 0; while i < v.len() { ids.push(JsonValue::String(v[i].to_string())); i += 1; } members.push((String::from("default_channel_ids"), JsonValue::Array(ids))); } None => {} }
+        match &self.prompts { Some(v) => { let mut items: Vec<JsonValue> = Vec::new(); let mut i: usize = 0; while i < v.len() { items.push(v[i].to_json_value()); i += 1; } members.push((String::from("prompts"), JsonValue::Array(items))); } None => {} }
         let value = JsonValue::Object(members);
         let mut out = String::new();
         value.to_json(&mut out);
         out
     }
 }
+
+/// Request body element for onboarding prompt options.
+#[derive(Drop)]
+pub struct OnboardingPromptOptionRequest {
+    id: Snowflake,
+    channel_ids: Vec<Snowflake>,
+    role_ids: Vec<Snowflake>,
+    title: String,
+    description: Option<String>,
+}
+impl OnboardingPromptOptionRequest {
+    pub fn new(id: Snowflake, title: &str) -> OnboardingPromptOptionRequest {
+        OnboardingPromptOptionRequest { id: id, channel_ids: Vec::new(), role_ids: Vec::new(), title: String::from(title), description: None }
+    }
+    pub fn set_channel_ids(&mut self, ids: Vec<Snowflake>) { self.channel_ids = ids; }
+    pub fn set_role_ids(&mut self, ids: Vec<Snowflake>) { self.role_ids = ids; }
+    pub fn set_description(&mut self, description: &str) { self.description = Some(String::from(description)); }
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("id"), JsonValue::String(self.id.to_string())));
+        let mut channel_values: Vec<JsonValue> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.channel_ids.len() { channel_values.push(JsonValue::String(self.channel_ids[i].to_string())); i += 1; }
+        members.push((String::from("channel_ids"), JsonValue::Array(channel_values)));
+        let mut role_values: Vec<JsonValue> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.role_ids.len() { role_values.push(JsonValue::String(self.role_ids[i].to_string())); i += 1; }
+        members.push((String::from("role_ids"), JsonValue::Array(role_values)));
+        members.push((String::from("title"), JsonValue::String(self.title.clone())));
+        match &self.description { Some(v) => { members.push((String::from("description"), JsonValue::String(v.clone()))); } None => {} }
+        JsonValue::Object(members)
+    }
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.to_json_value().to_json(&mut out);
+        out
+    }
+}
+
+/// Request body element for onboarding prompts.
+#[derive(Drop)]
+pub struct OnboardingPromptRequest {
+    id: Snowflake,
+    type_: u8,
+    options: Vec<OnboardingPromptOptionRequest>,
+    title: String,
+    single_select: bool,
+    required: bool,
+    in_onboarding: bool,
+}
+impl OnboardingPromptRequest {
+    pub fn new(id: Snowflake, title: &str) -> OnboardingPromptRequest {
+        OnboardingPromptRequest { id: id, type_: 0, options: Vec::new(), title: String::from(title), single_select: false, required: false, in_onboarding: true }
+    }
+    pub fn set_type(&mut self, type_: u8) { self.type_ = type_; }
+    pub fn set_options(&mut self, options: Vec<OnboardingPromptOptionRequest>) { self.options = options; }
+    pub fn set_single_select(&mut self, single_select: bool) { self.single_select = single_select; }
+    pub fn set_required(&mut self, required: bool) { self.required = required; }
+    pub fn set_in_onboarding(&mut self, in_onboarding: bool) { self.in_onboarding = in_onboarding; }
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("id"), JsonValue::String(self.id.to_string())));
+        members.push((String::from("type"), JsonValue::Number(self.type_.to_string())));
+        let mut option_values: Vec<JsonValue> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.options.len() { option_values.push(self.options[i].to_json_value()); i += 1; }
+        members.push((String::from("options"), JsonValue::Array(option_values)));
+        members.push((String::from("title"), JsonValue::String(self.title.clone())));
+        members.push((String::from("single_select"), JsonValue::Bool(self.single_select)));
+        members.push((String::from("required"), JsonValue::Bool(self.required)));
+        members.push((String::from("in_onboarding"), JsonValue::Bool(self.in_onboarding)));
+        JsonValue::Object(members)
+    }
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.to_json_value().to_json(&mut out);
+        out
+    }
+}
+
 
 /// Request body for PUT /guilds/{guild.id}/members/{user.id}.
 #[derive(Drop)]
@@ -3850,6 +3933,22 @@ mod tests {
         assert!(json.contains("mode"));
         assert!(json.contains("default_channel_ids"));
         assert!(json.contains("7"));
+    }
+
+    #[test]
+    fn builds_modify_guild_onboarding_request_with_prompts() {
+        let mut req = super::ModifyGuildOnboardingRequest::new();
+        let mut prompt = super::OnboardingPromptRequest::new(crate::snowflake::Snowflake::new(3), "What do you want?");
+        let mut option = super::OnboardingPromptOptionRequest::new(crate::snowflake::Snowflake::new(4), "Chat");
+        option.set_channel_ids(vec![crate::snowflake::Snowflake::new(9)]);
+        prompt.set_options(vec![option]);
+        prompt.set_required(true);
+        req.set_prompts(vec![prompt]);
+        let json = req.to_json();
+        assert!(json.contains("prompts"));
+        assert!(json.contains("What do you want?"));
+        assert!(json.contains("Chat"));
+        assert!(json.contains("channel_ids"));
     }
 
     #[test]
