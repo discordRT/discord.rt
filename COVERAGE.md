@@ -1,0 +1,315 @@
+# COVERAGE.md
+
+Inventario de cobertura de `discord.rt` frente a la especificación oficial de Discord (REST v10, Gateway v10, Voice, DAVE).
+
+Estado: `hecho` = implementado y con test/selftest en `src/all/` o cubierto por CI; `parcial` = existe pero incompleto; `falta` = no implementado.
+
+Generado/revisado manualmente a partir del código en `src/all/` (commit de referencia: rama `main`).
+
+## Resumen
+- REST: 224 métodos raw públicos + 39 helpers tipados (`*_typed`).
+- Modelos/decoders: 628 funciones/métodos públicos en `model.rt`.
+- Gateway: parser de payloads, dispatch/session/state, constantes de eventos, WS.
+- Voice: gateway voice, UDP, RTP, crypto/modos, sesión media; DAVE protocolo/sesión (MLS runtime real pendiente).
+
+## REST por recurso
+
+### Application / OAuth2
+- Total métodos: 28
+- [parcial] `consume_entitlement`
+- [parcial] `create_application_emoji`
+- [parcial] `create_test_entitlement`
+- [parcial] `delete_application_emoji`
+- [parcial] `delete_test_entitlement`
+- [parcial] `edit_application_command_permissions`
+- [parcial] `edit_current_application`
+- [parcial] `exchange_oauth2_token`
+- [parcial] `get_application_activity_instance`
+- [parcial] `get_application_command_permissions`
+- [parcial] `get_application_emoji`
+- [parcial] `get_current_application`
+- [parcial] `get_current_oauth2_application`
+- [parcial] `get_current_oauth2_authorization`
+- [parcial] `get_current_user_application_role_connection`
+- [parcial] `get_entitlement`
+- [parcial] `get_oauth2_authorization`
+- [parcial] `get_sku_subscription`
+- [parcial] `list_application_emojis`
+- [parcial] `list_application_role_connection_metadata`
+- [parcial] `list_entitlements`
+- [parcial] `list_guild_application_command_permissions`
+- [parcial] `list_sku_subscriptions`
+- [parcial] `list_skus`
+- [parcial] `modify_application_emoji`
+- [parcial] `revoke_oauth2_token`
+- [parcial] `update_application_role_connection_metadata`
+- [parcial] `update_current_user_application_role_connection`
+
+### Audit Log
+- Total métodos: 4
+- [parcial] `get_audit_log`
+- [parcial] `get_audit_log_limit`
+- [parcial] `list_audit_log_entries`
+- [parcial] `list_audit_log_entries_limit`
+
+### Auto Moderation
+- Total métodos: 5
+- [parcial] `create_auto_moderation_rule`
+- [parcial] `delete_auto_moderation_rule`
+- [parcial] `get_auto_moderation_rule`
+- [parcial] `list_auto_moderation_rules`
+- [parcial] `modify_auto_moderation_rule`
+
+### Channel / Messages / Threads / Invites / Pins / Reactions / Polls
+- Total métodos: 36
+- [parcial] `bulk_delete_messages`
+- [parcial] `create_message`
+- [parcial] `create_own_reaction`
+- [parcial] `crosspost_message`
+- [parcial] `delete_all_reactions`
+- [parcial] `delete_channel`
+- [parcial] `delete_channel_permission`
+- [parcial] `delete_message`
+- [parcial] `delete_own_reaction`
+- [hecho] `edit_channel_permissions` (+ typed helper)
+- [hecho] `edit_message` (+ typed helper)
+- [parcial] `expire_poll`
+- [hecho] `follow_announcement_channel` (+ typed helper)
+- [parcial] `get_channel`
+- [parcial] `get_channel_message`
+- [parcial] `get_message`
+- [parcial] `get_poll_answer_voters`
+- [parcial] `get_reactions`
+- [parcial] `get_reactions_limit`
+- [parcial] `join_thread`
+- [parcial] `leave_thread`
+- [parcial] `list_active_threads`
+- [parcial] `list_channel_message_pins`
+- [parcial] `list_channel_messages`
+- [parcial] `list_channel_messages_limit`
+- [parcial] `list_joined_private_archived_threads`
+- [parcial] `list_pinned_messages`
+- [parcial] `list_private_archived_threads`
+- [parcial] `list_public_archived_threads`
+- [hecho] `modify_channel` (+ typed helper)
+- [parcial] `pin_channel_message`
+- [parcial] `pin_message`
+- [hecho] `start_thread` (+ typed helper)
+- [parcial] `trigger_typing`
+- [parcial] `unpin_channel_message`
+- [parcial] `unpin_message`
+
+### Emoji
+- Total métodos: 5
+- [hecho] `create_guild_emoji` (+ typed helper)
+- [parcial] `delete_guild_emoji`
+- [parcial] `get_guild_emoji`
+- [parcial] `list_guild_emojis`
+- [hecho] `modify_guild_emoji` (+ typed helper)
+
+### Entitlement / SKU / Subscription
+- Total métodos: 0
+
+### Guild (core, roles, members, bans, prune, widget, welcome, onboarding, templates, integrations, vanity, incidents)
+- Total métodos: 62
+- [hecho] `add_guild_member` (+ typed helper)
+- [parcial] `add_guild_member_role`
+- [parcial] `add_thread_member`
+- [hecho] `begin_guild_prune` (+ typed helper)
+- [parcial] `bulk_ban`
+- [parcial] `create_guild`
+- [hecho] `create_guild_ban` (+ typed helper)
+- [hecho] `create_guild_channel` (+ typed helper)
+- [parcial] `create_guild_from_template`
+- [hecho] `create_guild_role` (+ typed helper)
+- [hecho] `create_guild_template` (+ typed helper)
+- [parcial] `delete_guild`
+- [parcial] `delete_guild_integration`
+- [parcial] `delete_guild_role`
+- [parcial] `delete_guild_template`
+- [parcial] `get_current_guild_member`
+- [parcial] `get_current_user_guild_member`
+- [parcial] `get_guild`
+- [parcial] `get_guild_ban`
+- [parcial] `get_guild_member`
+- [parcial] `get_guild_member_verification`
+- [parcial] `get_guild_onboarding`
+- [parcial] `get_guild_preview`
+- [parcial] `get_guild_prune_count`
+- [parcial] `get_guild_role`
+- [parcial] `get_guild_role_member_counts`
+- [parcial] `get_guild_template`
+- [parcial] `get_guild_vanity_url`
+- [parcial] `get_guild_welcome_screen`
+- [parcial] `get_guild_widget`
+- [parcial] `get_guild_widget_settings`
+- [parcial] `leave_guild`
+- [parcial] `list_guild_bans`
+- [parcial] `list_guild_channels`
+- [parcial] `list_guild_integrations`
+- [parcial] `list_guild_members`
+- [parcial] `list_guild_members_limit`
+- [parcial] `list_guild_roles`
+- [parcial] `list_guild_templates`
+- [parcial] `list_thread_members`
+- [parcial] `modify_current_member_nickname`
+- [parcial] `modify_guild`
+- [hecho] `modify_guild_channel_positions` (+ typed helper)
+- [hecho] `modify_guild_incident_actions` (+ typed helper)
+- [hecho] `modify_guild_member` (+ typed helper)
+- [parcial] `modify_guild_member_verification`
+- [parcial] `modify_guild_mfa`
+- [hecho] `modify_guild_onboarding` (+ typed helper)
+- [hecho] `modify_guild_role` (+ typed helper)
+- [hecho] `modify_guild_role_positions` (+ typed helper)
+- [hecho] `modify_guild_template` (+ typed helper)
+- [hecho] `modify_guild_welcome_screen` (+ typed helper)
+- [hecho] `modify_guild_widget_settings` (+ typed helper)
+- [parcial] `remove_guild_ban`
+- [parcial] `remove_guild_member`
+- [parcial] `remove_guild_member_role`
+- [parcial] `remove_thread_member`
+- [parcial] `search_guild_members`
+- [parcial] `search_guild_members_query`
+- [parcial] `search_guild_messages`
+- [parcial] `search_guild_messages_query`
+- [parcial] `sync_guild_template`
+
+### Guild Scheduled Event
+- Total métodos: 6
+- [hecho] `create_guild_scheduled_event` (+ typed helper)
+- [hecho] `delete_guild_scheduled_event`
+- [hecho] `get_guild_scheduled_event`
+- [hecho] `list_guild_scheduled_event_users`
+- [hecho] `list_guild_scheduled_events`
+- [hecho] `modify_guild_scheduled_event` (+ typed helper)
+
+### Invite
+- Total métodos: 7
+- [hecho] `create_channel_invite` (+ typed helper)
+- [parcial] `delete_invite`
+- [parcial] `get_invite`
+- [parcial] `get_invite_target_users_job_status`
+- [parcial] `list_channel_invites`
+- [parcial] `list_guild_invites`
+- [parcial] `modify_invite_target_users`
+
+### Soundboard
+- Total métodos: 7
+- [hecho] `create_guild_soundboard_sound` (+ typed helper)
+- [parcial] `delete_guild_soundboard_sound`
+- [parcial] `get_guild_soundboard_sound`
+- [parcial] `list_default_soundboard_sounds`
+- [parcial] `list_guild_soundboard_sounds`
+- [hecho] `modify_guild_soundboard_sound` (+ typed helper)
+- [hecho] `send_soundboard_sound` (+ typed helper)
+
+### Stage Instance
+- Total métodos: 5
+- [hecho] `create_stage_instance` (+ typed helper)
+- [hecho] `delete_stage_instance`
+- [hecho] `get_stage_instance`
+- [parcial] `list_stage_instances`
+- [hecho] `modify_stage_instance` (+ typed helper)
+
+### Sticker
+- Total métodos: 9
+- [parcial] `create_guild_sticker`
+- [parcial] `delete_guild_sticker`
+- [parcial] `get_guild_sticker`
+- [parcial] `get_sticker`
+- [parcial] `get_sticker_pack`
+- [parcial] `list_guild_stickers`
+- [parcial] `list_nitro_sticker_packs`
+- [parcial] `list_sticker_packs`
+- [hecho] `modify_guild_sticker` (+ typed helper)
+
+### User / DM / Connections
+- Total métodos: 15
+- [hecho] `add_group_dm_recipient` (+ typed helper)
+- [parcial] `bulk_ban_users`
+- [hecho] `create_dm` (+ typed helper)
+- [parcial] `delete_user_reaction`
+- [parcial] `get_current_user`
+- [parcial] `get_current_user_voice_state`
+- [parcial] `get_user`
+- [parcial] `get_user_voice_state`
+- [parcial] `list_current_user_connections`
+- [parcial] `list_current_user_guilds`
+- [parcial] `list_current_user_guilds_limit`
+- [hecho] `modify_current_user` (+ typed helper)
+- [hecho] `modify_current_user_voice_state` (+ typed helper)
+- [hecho] `modify_user_voice_state` (+ typed helper)
+- [parcial] `remove_group_dm_recipient`
+
+### Voice (REST)
+- Total métodos: 3
+- [parcial] `list_guild_voice_regions`
+- [parcial] `list_voice_regions`
+- [parcial] `update_voice_channel_status`
+
+### Webhook
+- Total métodos: 15
+- [hecho] `create_webhook` (+ typed helper)
+- [parcial] `delete_webhook`
+- [parcial] `delete_webhook_message`
+- [parcial] `delete_webhook_with_token`
+- [parcial] `edit_webhook_message`
+- [parcial] `execute_webhook`
+- [parcial] `execute_webhook_github`
+- [parcial] `execute_webhook_slack`
+- [parcial] `get_webhook`
+- [parcial] `get_webhook_message`
+- [parcial] `get_webhook_with_token`
+- [parcial] `list_channel_webhooks`
+- [parcial] `list_guild_webhooks`
+- [hecho] `modify_webhook` (+ typed helper)
+- [hecho] `modify_webhook_with_token` (+ typed helper)
+
+### Gateway (REST/bootstrap)
+- Total métodos: 2
+- [parcial] `get_gateway`
+- [parcial] `get_gateway_bot`
+
+### Application Commands / Interactions
+- Total métodos: 15
+- [parcial] `bulk_overwrite_global_commands`
+- [parcial] `bulk_overwrite_guild_commands`
+- [parcial] `create_global_command`
+- [parcial] `create_interaction_response`
+- [parcial] `delete_global_command`
+- [parcial] `delete_guild_command`
+- [parcial] `delete_original_interaction_response`
+- [parcial] `edit_global_command`
+- [parcial] `edit_guild_command`
+- [parcial] `edit_original_interaction_response`
+- [parcial] `get_global_command`
+- [parcial] `get_guild_command`
+- [parcial] `get_original_interaction_response`
+- [parcial] `list_global_commands`
+- [parcial] `list_guild_commands`
+
+## Gateway
+- [hecho] Payload base (op/d/t/s) y helpers de parseo (`gateway.rt`).
+- [hecho] Sesión/estado/reconnect/heartbeat/identify/resume (`gateway_session.rt`).
+- [hecho] WS cliente (`gateway_ws.rt`, `ffi/gateway_ws.c`).
+- [hecho/parcial] Dispatch/event helpers y constantes de nombre (`gateway_events.rt`) — cubrir todos los eventos Gateway v10 restantes con payloads tipados y tests.
+- [falta/parcial] Cobertura exhaustiva de todos los intents/eventos y modelos de payload para cada dispatch.
+
+## Voice
+- [hecho/parcial] Voice gateway payloads/session (`voice_gateway.rt`).
+- [hecho/parcial] UDP discovery/send/recv (`voice_udp.rt`).
+- [hecho/parcial] RTP packet build/parse (`voice_rtp.rt`).
+- [hecho/parcial] Cifrado/modos: xsalsa20_poly1305, xsalsa20_poly1305_suffix, xsalsa20_poly1305_lite_rtpsize, aead_aes256_gcm_rtpsize, aead_xchacha20_poly1305_rtpsize (`voice_crypto.rt`, `ffi/voice_crypto.c`).
+- [hecho/parcial] Voice media session (`voice_media.rt`).
+- [falta/parcial] Flujo completo de conexión voz extremo a extremo con selección de modo y manejo de todos los opcodes/casos reales.
+
+## DAVE / MLS (E2EE Voice)
+- [hecho/parcial] Superficie de protocolo/sesión/transiciones/opcodes/identificadores (`dave.rt`).
+- [falta] Runtime MLS real (RFC 9420), key schedule/ratchet, epoch handling real, integración criptográfica E2EE completa y pruebas de vectores oficiales.
+
+## Pendientes principales (siguiente trabajo)
+- Completar modelos/request/response tipados para endpoints marcados [parcial] (sin typed helper) por recurso completo.
+- Completar eventos Gateway v10 faltantes y payloads tipados.
+- Completar Voice E2EE/DAVE MLS runtime real con pruebas.
+- Añadir tests por cada recurso completado.

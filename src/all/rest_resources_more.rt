@@ -672,6 +672,12 @@ impl DiscordRest {
         match SoundboardSound::from_json(&value) { Ok(sound) => Ok(sound), Err(error) => Err(ApiFailure::InvalidModel(error)) }
     }
 
+    /// PATCH /guilds/{guild.id}/soundboard-sounds/{sound.id} - modifies a guild soundboard sound with a typed request body.
+    pub fn modify_guild_soundboard_sound_typed(&self, guild_id: Snowflake, sound_id: Snowflake, req: &crate::model::ModifyGuildSoundboardSoundRequest) -> Result<SoundboardSound, ApiFailure> {
+        let body = req.to_json();
+        self.modify_guild_soundboard_sound(guild_id, sound_id, body.as_str())
+    }
+
     /// DELETE /guilds/{guild.id}/soundboard-sounds/{sound.id} — deletes a guild soundboard sound.
     pub fn delete_guild_soundboard_sound(&self, guild_id: Snowflake, sound_id: Snowflake) -> Result<(), ApiFailure> {
         self.request_empty("DELETE", Routes::guild_soundboard_sound(guild_id, sound_id).as_str(), None)
