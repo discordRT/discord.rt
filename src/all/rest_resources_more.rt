@@ -304,6 +304,17 @@ impl DiscordRest {
         let value = self.request_json("PATCH", Routes::guild_roles(guild_id).as_str(), Some(body))?;
         decode_array(&value, "roles", |v| Role::from_json(v))
     }
+
+    /// PATCH /guilds/{guild.id}/roles - modifies guild role positions with typed request items.
+    pub fn modify_guild_role_positions_typed(&self, guild_id: Snowflake, items: &Vec<crate::model::ModifyGuildRolePositionRequest>) -> Result<Vec<Role>, ApiFailure> {
+        let mut values: Vec<JsonValue> = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() { values.push(items[i].to_json_value()); i += 1; }
+        let value = JsonValue::Array(values);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        self.modify_guild_role_positions(guild_id, out.as_str())
+    }
     /// GET /guilds/{guild.id}/roles/member-counts — gets role member counts.
     pub fn get_guild_role_member_counts(&self, guild_id: Snowflake) -> Result<Vec<crate::model::RoleMemberCount>, ApiFailure> {
         let value = self.request_json("GET", Routes::guild_role_member_counts(guild_id).as_str(), None)?;
