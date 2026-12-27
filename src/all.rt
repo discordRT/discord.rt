@@ -5,6 +5,7 @@
 pub mod action_row;
 pub mod bitfield;
 pub mod button;
+pub mod cache;
 pub mod button_style;
 pub mod collection;
 pub mod channel_type;
@@ -46,6 +47,7 @@ pub mod voice_udp;
 
 pub use action_row::{ActionRow, ActionRowBuildError, ActionRowBuilder, MAX_BUTTONS_PER_ROW};
 pub use bitfield::Bitfield;
+pub use cache::{Cache, DEFAULT_MESSAGE_CACHE_LIMIT};
 pub use button::{
     Button, ButtonBuildError, ButtonBuilder, MAX_BUTTON_CUSTOM_ID_LENGTH, MAX_BUTTON_LABEL_LENGTH,
     MAX_BUTTON_URL_LENGTH,

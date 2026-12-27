@@ -1,0 +1,1092 @@
+use crate::collection::Collection;
+use crate::gateway::GatewayDispatch;
+use crate::json::{parse, JsonValue};
+use crate::model::{Channel, Guild, GuildMember, Message, Role, User};
+use crate::snowflake::Snowflake;
+use std::string::String;
+use std::vec::Vec;
+
+pub const DEFAULT_MESSAGE_CACHE_LIMIT: usize = 200;
+
+#[derive(Drop)]
+pub struct Cache {
+    guilds: Collection<u64, Guild>,
+    channels: Collection<u64, Channel>,
+    guild_channels: Collection<u64, Vec<u64>>,
+    roles: Collection<u64, Collection<u64, Role>>,
+    members: Collection<u64, Collection<u64, GuildMember>>,
+    users: Collection<u64, User>,
+    messages: Collection<u64, Message>,
+    channel_messages: Collection<u64, Vec<u64>>,
+    message_limit: usize,
+}
+
+fn snowflake_from_str(text: &str) -> Option<Snowflake> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as u64;
+        if value > (u64::MAX - digit) / 10 {
+            return None;
+        }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    Some(Snowflake::new(value))
+}
+
+fn field_snowflake(value: &JsonValue, name: &str) -> Option<Snowflake> {
+    match value.get(name) {
+        Some(JsonValue::String(text)) => snowflake_from_str(text.as_str()),
+        _ => None,
+    }
+}
+
+fn remove_id_from_list(list: &mut Vec<u64>, id: u64) -> bool {
+    let mut index: usize = 0;
+    while index < list.len() {
+        if list[index] == id {
+            list.remove(index);
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+impl Cache {
+    pub fn new() -> Cache {
+        Cache::with_message_limit(DEFAULT_MESSAGE_CACHE_LIMIT)
+    }
+
+    pub fn with_message_limit(message_limit: usize) -> Cache {
+        Cache {
+            guilds: Collection::new(),
+            channels: Collection::new(),
+            guild_channels: Collection::new(),
+            roles: Collection::new(),
+            members: Collection::new(),
+            users: Collection::new(),
+            messages: Collection::new(),
+            channel_messages: Collection::new(),
+            message_limit,
+        }
+    }
+
+    pub fn message_limit(&self) -> usize {
+        self.message_limit
+    }
+
+    pub fn clear(&mut self) {
+        self.guilds.clear();
+        self.channels.clear();
+        self.guild_channels.clear();
+        self.roles.clear();
+        self.members.clear();
+        self.users.clear();
+        self.messages.clear();
+        self.channel_messages.clear();
+    }
+
+    pub fn put_guild(&mut self, guild: Guild) -> Option<Guild> {
+        let key = guild.id().get();
+        self.guilds.set(key, guild)
+    }
+
+    pub fn guild(&self, id: Snowflake) -> Option<&Guild> {
+        self.guilds.get(&id.get())
+    }
+
+    pub fn guild_count(&self) -> usize {
+        self.guilds.size()
+    }
+
+    pub fn remove_guild(&mut self, id: Snowflake) -> Option<Guild> {
+        let key = id.get();
+        let removed = self.guilds.delete(&key);
+        match removed {
+            Some(guild) => {
+                let mut channel_keys: Vec<u64> = Vec::new();
+                let keys = self.channels.keys();
+                let mut index: usize = 0;
+                while index < keys.len() {
+                    let channel_key = keys[index];
+                    let belongs = match self.channels.get(&channel_key) {
+                        Some(channel) => match channel.guild_id() {
+                            Some(guild_id) => guild_id.get() == key,
+                            None => false,
+                        },
+                        None => false,
+                    };
+                    if belongs {
+                        channel_keys.push(channel_key);
+                    }
+                    index += 1;
+                }
+                index = 0;
+                while index < channel_keys.len() {
+                    self.remove_channel(Snowflake::new(channel_keys[index]));
+                    index += 1;
+                }
+                self.roles.delete(&key);
+                self.members.delete(&key);
+                self.guild_channels.delete(&key);
+                Some(guild)
+            }
+            None => None,
+        }
+    }
+
+    fn unindex_guild_channel(&mut self, guild_key: u64, channel_key: u64) {
+        let mut empty = false;
+        match self.guild_channels.get_mut(&guild_key) {
+            Some(list) => {
+                remove_id_from_list(list, channel_key);
+                empty = list.len() == 0;
+            }
+            None => {}
+        }
+        if empty {
+            self.guild_channels.delete(&guild_key);
+        }
+    }
+
+    fn index_guild_channel(&mut self, guild_key: u64, channel_key: u64) {
+        let mut present = false;
+        let mut missing = false;
+        match self.guild_channels.get_mut(&guild_key) {
+            Some(list) => {
+                let mut index: usize = 0;
+                while index < list.len() {
+                    if list[index] == channel_key {
+                        present = true;
+                    }
+                    index += 1;
+                }
+                if !present {
+                    list.push(channel_key);
+                }
+            }
+            None => {
+                missing = true;
+            }
+        }
+        if missing {
+            let mut list: Vec<u64> = Vec::new();
+            list.push(channel_key);
+            self.guild_channels.set(guild_key, list);
+        }
+    }
+
+    pub fn put_channel(&mut self, channel: Channel) -> Option<Channel> {
+        let key = channel.id().get();
+        let guild_key: Option<u64> = match channel.guild_id() {
+            Some(guild_id) => Some(guild_id.get()),
+            None => None,
+        };
+        let old_guild_key: Option<u64> = match self.channels.get(&key) {
+            Some(existing) => match existing.guild_id() {
+                Some(guild_id) => Some(guild_id.get()),
+                None => None,
+            },
+            None => None,
+        };
+        match old_guild_key {
+            Some(old) => match guild_key {
+                Some(new_key) => {
+                    if old != new_key {
+                        self.unindex_guild_channel(old, key);
+                        self.index_guild_channel(new_key, key);
+                    }
+                }
+                None => self.unindex_guild_channel(old, key),
+            },
+            None => match guild_key {
+                Some(new_key) => self.index_guild_channel(new_key, key),
+                None => {}
+            },
+        }
+        self.channels.set(key, channel)
+    }
+
+    pub fn channel(&self, id: Snowflake) -> Option<&Channel> {
+        self.channels.get(&id.get())
+    }
+
+    pub fn channel_count(&self) -> usize {
+        self.channels.size()
+    }
+
+    pub fn channels_in_guild(&self, guild_id: Snowflake) -> Vec<&Channel> {
+        let mut out: Vec<&Channel> = Vec::new();
+        match self.guild_channels.get(&guild_id.get()) {
+            Some(ids) => {
+                let mut index: usize = 0;
+                while index < ids.len() {
+                    match self.channels.get(&ids[index]) {
+                        Some(channel) => out.push(channel),
+                        None => {}
+                    }
+                    index += 1;
+                }
+            }
+            None => {}
+        }
+        out
+    }
+
+    pub fn remove_channel(&mut self, id: Snowflake) -> Option<Channel> {
+        let key = id.get();
+        let removed = self.channels.delete(&key);
+        match &removed {
+            Some(channel) => match channel.guild_id() {
+                Some(guild_id) => self.unindex_guild_channel(guild_id.get(), key),
+                None => {}
+            },
+            None => {}
+        }
+        match self.channel_messages.delete(&key) {
+            Some(ids) => {
+                let mut index: usize = 0;
+                while index < ids.len() {
+                    self.messages.delete(&ids[index]);
+                    index += 1;
+                }
+            }
+            None => {}
+        }
+        removed
+    }
+
+    pub fn remove_channel_messages(&mut self, channel_id: Snowflake) -> usize {
+        let key = channel_id.get();
+        let mut removed: usize = 0;
+        match self.channel_messages.delete(&key) {
+            Some(ids) => {
+                removed = ids.len();
+                let mut index: usize = 0;
+                while index < ids.len() {
+                    self.messages.delete(&ids[index]);
+                    index += 1;
+                }
+            }
+            None => {}
+        }
+        removed
+    }
+
+    fn roles_entry(&mut self, guild_key: u64) -> &mut Collection<u64, Role> {
+        if !self.roles.has(&guild_key) {
+            self.roles.set(guild_key, Collection::new());
+        }
+        self.roles.get_mut(&guild_key).unwrap()
+    }
+
+    pub fn put_role(&mut self, guild_id: Snowflake, role: Role) -> Option<Role> {
+        let role_key = role.id().get();
+        let guild_key = guild_id.get();
+        self.roles_entry(guild_key).set(role_key, role)
+    }
+
+    pub fn role(&self, guild_id: Snowflake, role_id: Snowflake) -> Option<&Role> {
+        match self.roles.get(&guild_id.get()) {
+            Some(roles) => roles.get(&role_id.get()),
+            None => None,
+        }
+    }
+
+    pub fn role_count(&self, guild_id: Snowflake) -> usize {
+        match self.roles.get(&guild_id.get()) {
+            Some(roles) => roles.size(),
+            None => 0,
+        }
+    }
+
+    pub fn remove_role(&mut self, guild_id: Snowflake, role_id: Snowflake) -> Option<Role> {
+        let guild_key = guild_id.get();
+        let removed = match self.roles.get_mut(&guild_key) {
+            Some(roles) => roles.delete(&role_id.get()),
+            None => None,
+        };
+        let mut empty = false;
+        match self.roles.get(&guild_key) {
+            Some(roles) => {
+                empty = roles.size() == 0;
+            }
+            None => {}
+        }
+        if empty {
+            self.roles.delete(&guild_key);
+        }
+        removed
+    }
+
+    fn members_entry(&mut self, guild_key: u64) -> &mut Collection<u64, GuildMember> {
+        if !self.members.has(&guild_key) {
+            self.members.set(guild_key, Collection::new());
+        }
+        self.members.get_mut(&guild_key).unwrap()
+    }
+
+    pub fn put_member(&mut self, guild_id: Snowflake, user_id: Snowflake, member: GuildMember) -> Option<GuildMember> {
+        let member_key = user_id.get();
+        let guild_key = guild_id.get();
+        self.members_entry(guild_key).set(member_key, member)
+    }
+
+    pub fn member(&self, guild_id: Snowflake, user_id: Snowflake) -> Option<&GuildMember> {
+        match self.members.get(&guild_id.get()) {
+            Some(members) => members.get(&user_id.get()),
+            None => None,
+        }
+    }
+
+    pub fn member_count(&self, guild_id: Snowflake) -> usize {
+        match self.members.get(&guild_id.get()) {
+            Some(members) => members.size(),
+            None => 0,
+        }
+    }
+
+    pub fn remove_member(&mut self, guild_id: Snowflake, user_id: Snowflake) -> Option<GuildMember> {
+        let guild_key = guild_id.get();
+        let removed = match self.members.get_mut(&guild_key) {
+            Some(members) => members.delete(&user_id.get()),
+            None => None,
+        };
+        let mut empty = false;
+        match self.members.get(&guild_key) {
+            Some(members) => {
+                empty = members.size() == 0;
+            }
+            None => {}
+        }
+        if empty {
+            self.members.delete(&guild_key);
+        }
+        removed
+    }
+
+    pub fn put_user(&mut self, user: User) -> Option<User> {
+        let key = user.id().get();
+        self.users.set(key, user)
+    }
+
+    pub fn user(&self, id: Snowflake) -> Option<&User> {
+        self.users.get(&id.get())
+    }
+
+    pub fn user_count(&self) -> usize {
+        self.users.size()
+    }
+
+    pub fn remove_user(&mut self, id: Snowflake) -> Option<User> {
+        self.users.delete(&id.get())
+    }
+
+    pub fn put_message(&mut self, message: Message) -> Option<Message> {
+        let key = message.id().get();
+        let channel_key = message.channel_id().get();
+        let existed = self.messages.has(&key);
+        if !existed {
+            let mut missing = false;
+            match self.channel_messages.get_mut(&channel_key) {
+                Some(ids) => ids.push(key),
+                None => {
+                    missing = true;
+                }
+            }
+            if missing {
+                let mut ids: Vec<u64> = Vec::new();
+                ids.push(key);
+                self.channel_messages.set(channel_key, ids);
+            }
+        }
+        let old = self.messages.set(key, message);
+        let limit = self.message_limit;
+        if limit == 0 {
+            self.messages.delete(&key);
+            match self.channel_messages.get_mut(&channel_key) {
+                Some(ids) => {
+                    remove_id_from_list(ids, key);
+                }
+                None => {}
+            }
+            return old;
+        }
+        let mut overflow = false;
+        match self.channel_messages.get(&channel_key) {
+            Some(ids) => {
+                overflow = ids.len() > limit;
+            }
+            None => {}
+        }
+        while overflow {
+            let mut victim: u64 = 0;
+            let mut removed_ok = false;
+            match self.channel_messages.get_mut(&channel_key) {
+                Some(ids) => {
+                    if ids.len() > limit {
+                        victim = ids.remove(0);
+                        removed_ok = true;
+                    }
+                }
+                None => {}
+            }
+            if removed_ok {
+                self.messages.delete(&victim);
+            }
+            overflow = false;
+            match self.channel_messages.get(&channel_key) {
+                Some(ids) => {
+                    if ids.len() > limit {
+                        overflow = true;
+                    }
+                }
+                None => {}
+            }
+        }
+        old
+    }
+
+    pub fn message(&self, id: Snowflake) -> Option<&Message> {
+        self.messages.get(&id.get())
+    }
+
+    pub fn message_count(&self) -> usize {
+        self.messages.size()
+    }
+
+    pub fn channel_message_count(&self, channel_id: Snowflake) -> usize {
+        match self.channel_messages.get(&channel_id.get()) {
+            Some(ids) => ids.len(),
+            None => 0,
+        }
+    }
+
+    pub fn channel_messages(&self, channel_id: Snowflake) -> Vec<&Message> {
+        let mut out: Vec<&Message> = Vec::new();
+        match self.channel_messages.get(&channel_id.get()) {
+            Some(ids) => {
+                let mut index: usize = 0;
+                while index < ids.len() {
+                    match self.messages.get(&ids[index]) {
+                        Some(message) => out.push(message),
+                        None => {}
+                    }
+                    index += 1;
+                }
+            }
+            None => {}
+        }
+        out
+    }
+
+    pub fn remove_message(&mut self, id: Snowflake) -> Option<Message> {
+        let key = id.get();
+        let removed = self.messages.delete(&key);
+        match &removed {
+            Some(message) => {
+                let channel_key = message.channel_id().get();
+                let mut empty = false;
+                match self.channel_messages.get_mut(&channel_key) {
+                    Some(ids) => {
+                        remove_id_from_list(ids, key);
+                        empty = ids.len() == 0;
+                    }
+                    None => {}
+                }
+                if empty {
+                    self.channel_messages.delete(&channel_key);
+                }
+            }
+            None => {}
+        }
+        removed
+    }
+
+    pub fn apply_dispatch(&mut self, dispatch: &GatewayDispatch) -> bool {
+        let data = match parse(dispatch.data_json()) {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        let name = dispatch.name();
+        if name == "GUILD_CREATE" {
+            let mut changed = false;
+            match Guild::from_json(&data) {
+                Ok(guild) => {
+                    let guild_id = guild.id();
+                    self.put_guild(guild);
+                    changed = true;
+                    if self.put_channels_array(&data, "channels") {
+                        changed = true;
+                    }
+                    if self.put_channels_array(&data, "threads") {
+                        changed = true;
+                    }
+                    if self.put_roles_array(&data, guild_id) {
+                        changed = true;
+                    }
+                    if self.put_members_array(&data, guild_id, "members") {
+                        changed = true;
+                    }
+                }
+                Err(_) => {}
+            }
+            return changed;
+        }
+        if name == "GUILD_UPDATE" {
+            return match Guild::from_json(&data) {
+                Ok(guild) => {
+                    self.put_guild(guild);
+                    true
+                }
+                Err(_) => false,
+            };
+        }
+        if name == "GUILD_DELETE" {
+            let guild_id = match field_snowflake(&data, "id") {
+                Some(id) => id,
+                None => return false,
+            };
+            let unavailable = match data.get("unavailable") {
+                Some(JsonValue::Bool(flag)) => *flag,
+                _ => false,
+            };
+            if unavailable {
+                return match Guild::from_json(&data) {
+                    Ok(guild) => {
+                        self.put_guild(guild);
+                        true
+                    }
+                    Err(_) => false,
+                };
+            }
+            return match self.remove_guild(guild_id) {
+                Some(_) => true,
+                None => false,
+            };
+        }
+        if name == "CHANNEL_CREATE" || name == "CHANNEL_UPDATE" || name == "THREAD_CREATE" || name == "THREAD_UPDATE" {
+            return match Channel::from_json(&data) {
+                Ok(channel) => {
+                    self.put_channel(channel);
+                    true
+                }
+                Err(_) => false,
+            };
+        }
+        if name == "CHANNEL_DELETE" || name == "THREAD_DELETE" {
+            return match field_snowflake(&data, "id") {
+                Some(id) => match self.remove_channel(id) {
+                    Some(_) => true,
+                    None => false,
+                },
+                None => false,
+            };
+        }
+        if name == "GUILD_ROLE_CREATE" || name == "GUILD_ROLE_UPDATE" {
+            let guild_id = match field_snowflake(&data, "guild_id") {
+                Some(id) => id,
+                None => return false,
+            };
+            let role_value = match data.get("role") {
+                Some(value) => value,
+                None => return false,
+            };
+            return match Role::from_json(role_value) {
+                Ok(role) => {
+                    self.put_role(guild_id, role);
+                    true
+                }
+                Err(_) => false,
+            };
+        }
+        if name == "GUILD_ROLE_DELETE" {
+            let guild_id = match field_snowflake(&data, "guild_id") {
+                Some(id) => id,
+                None => return false,
+            };
+            let role_id = match field_snowflake(&data, "role_id") {
+                Some(id) => id,
+                None => return false,
+            };
+            return match self.remove_role(guild_id, role_id) {
+                Some(_) => true,
+                None => false,
+            };
+        }
+        if name == "GUILD_MEMBER_ADD" || name == "GUILD_MEMBER_UPDATE" {
+            let guild_id = match field_snowflake(&data, "guild_id") {
+                Some(id) => id,
+                None => return false,
+            };
+            match data.get("user") {
+                Some(user_value) => match User::from_json(user_value) {
+                    Ok(user) => {
+                        let user_id = user.id();
+                        self.put_user(user);
+                        return match GuildMember::from_json(&data) {
+                            Ok(member) => {
+                                self.put_member(guild_id, user_id, member);
+                                true
+                            }
+                            Err(_) => false,
+                        };
+                    }
+                    Err(_) => {}
+                },
+                None => {}
+            }
+            return false;
+        }
+        if name == "GUILD_MEMBER_REMOVE" {
+            let guild_id = match field_snowflake(&data, "guild_id") {
+                Some(id) => id,
+                None => return false,
+            };
+            let user_id = match data.get("user") {
+                Some(user_value) => match field_snowflake(user_value, "id") {
+                    Some(id) => id,
+                    None => return false,
+                },
+                None => return false,
+            };
+            return match self.remove_member(guild_id, user_id) {
+                Some(_) => true,
+                None => false,
+            };
+        }
+        if name == "GUILD_MEMBERS_CHUNK" {
+            let guild_id = match field_snowflake(&data, "guild_id") {
+                Some(id) => id,
+                None => return false,
+            };
+            return self.put_members_array(&data, guild_id, "members");
+        }
+        if name == "MESSAGE_CREATE" || name == "MESSAGE_UPDATE" {
+            match data.get("author") {
+                Some(author_value) => match User::from_json(author_value) {
+                    Ok(user) => {
+                        self.put_user(user);
+                    }
+                    Err(_) => {}
+                },
+                None => {}
+            }
+            return match Message::from_json(&data) {
+                Ok(message) => {
+                    self.put_message(message);
+                    true
+                }
+                Err(_) => false,
+            };
+        }
+        if name == "MESSAGE_DELETE" {
+            return match field_snowflake(&data, "id") {
+                Some(id) => match self.remove_message(id) {
+                    Some(_) => true,
+                    None => false,
+                },
+                None => false,
+            };
+        }
+        if name == "MESSAGE_DELETE_BULK" {
+            let mut changed = false;
+            match data.get("ids") {
+                Some(JsonValue::Array(items)) => {
+                    let mut index: usize = 0;
+                    while index < items.len() {
+                        match &items[index] {
+                            JsonValue::String(text) => match snowflake_from_str(text.as_str()) {
+                                Some(id) => match self.remove_message(id) {
+                                    Some(_) => {
+                                        changed = true;
+                                    }
+                                    None => {}
+                                },
+                                None => {}
+                            },
+                            _ => {}
+                        }
+                        index += 1;
+                    }
+                }
+                _ => {}
+            }
+            return changed;
+        }
+        if name == "USER_UPDATE" {
+            return match User::from_json(&data) {
+                Ok(user) => {
+                    self.put_user(user);
+                    true
+                }
+                Err(_) => false,
+            };
+        }
+        if name == "THREAD_LIST_SYNC" {
+            return self.put_channels_array(&data, "threads");
+        }
+        false
+    }
+
+    fn put_channels_array(&mut self, value: &JsonValue, field: &str) -> bool {
+        let mut changed = false;
+        match value.get(field) {
+            Some(JsonValue::Array(items)) => {
+                let mut index: usize = 0;
+                while index < items.len() {
+                    match Channel::from_json(&items[index]) {
+                        Ok(channel) => {
+                            self.put_channel(channel);
+                            changed = true;
+                        }
+                        Err(_) => {}
+                    }
+                    index += 1;
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    fn put_roles_array(&mut self, value: &JsonValue, guild_id: Snowflake) -> bool {
+        let mut changed = false;
+        match value.get("roles") {
+            Some(JsonValue::Array(items)) => {
+                let mut index: usize = 0;
+                while index < items.len() {
+                    match Role::from_json(&items[index]) {
+                        Ok(role) => {
+                            self.put_role(guild_id, role);
+                            changed = true;
+                        }
+                        Err(_) => {}
+                    }
+                    index += 1;
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    fn put_members_array(&mut self, value: &JsonValue, guild_id: Snowflake, field: &str) -> bool {
+        let mut changed = false;
+        match value.get(field) {
+            Some(JsonValue::Array(items)) => {
+                let mut index: usize = 0;
+                while index < items.len() {
+                    match GuildMember::from_json(&items[index]) {
+                        Ok(member) => {
+                            let user_id: Option<Snowflake> = match member.user() {
+                                Some(user) => Some(user.id()),
+                                None => None,
+                            };
+                            match user_id {
+                                Some(id) => {
+                                    match items[index].get("user") {
+                                        Some(user_json) => match User::from_json(user_json) {
+                                            Ok(user_value) => {
+                                                self.put_user(user_value);
+                                            }
+                                            Err(_) => {}
+                                        },
+                                        None => {}
+                                    }
+                                    self.put_member(guild_id, id, member);
+                                    changed = true;
+                                }
+                                None => {}
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    index += 1;
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cache;
+    use crate::gateway::GatewayDispatch;
+    use crate::json::parse;
+    use crate::model::{Channel, GuildMember, Message, Role, User};
+    use crate::Snowflake;
+
+    fn sf(value: u64) -> Snowflake {
+        Snowflake::new(value)
+    }
+
+    fn json_channel(id: &str, guild: Option<&str>) -> String {
+        let mut text = String::from("{\"id\":\"");
+        text.push_str(id);
+        text.push_str("\",\"type\":0");
+        match guild {
+            Some(guild_id) => {
+                text.push_str(",\"guild_id\":\"");
+                text.push_str(guild_id);
+                text.push_str("\"");
+            }
+            None => {}
+        }
+        text.push_str("}");
+        text
+    }
+
+    fn channel(id: &str, guild: Option<&str>) -> Channel {
+        let text = json_channel(id, guild);
+        Channel::from_json(&parse(text.as_str()).unwrap()).unwrap()
+    }
+
+    fn role(id: &str, name: &str) -> Role {
+        let mut text = String::from("{\"id\":\"");
+        text.push_str(id);
+        text.push_str("\",\"name\":\"");
+        text.push_str(name);
+        text.push_str("\",\"permissions\":\"0\"}");
+        Role::from_json(&parse(text.as_str()).unwrap()).unwrap()
+    }
+
+    fn user_json(id: &str, username: &str) -> String {
+        let mut text = String::from("{\"id\":\"");
+        text.push_str(id);
+        text.push_str("\",\"username\":\"");
+        text.push_str(username);
+        text.push_str("\",\"discriminator\":\"0\"}");
+        text
+    }
+
+    fn member(id: &str, username: &str) -> GuildMember {
+        let mut text = String::from("{\"user\":");
+        text.push_str(user_json(id, username).as_str());
+        text.push_str(",\"roles\":[]}");
+        GuildMember::from_json(&parse(text.as_str()).unwrap()).unwrap()
+    }
+
+    fn user(id: &str, username: &str) -> User {
+        let text = user_json(id, username);
+        User::from_json(&parse(text.as_str()).unwrap()).unwrap()
+    }
+
+    fn message(id: &str, channel_id: &str, author_id: &str, content: &str) -> Message {
+        let mut text = String::from("{\"id\":\"");
+        text.push_str(id);
+        text.push_str("\",\"channel_id\":\"");
+        text.push_str(channel_id);
+        text.push_str("\",\"author\":");
+        text.push_str(user_json(author_id, "author").as_str());
+        text.push_str(",\"content\":\"");
+        text.push_str(content);
+        text.push_str("\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"mentions\":[],\"mention_roles\":[]}");
+        Message::from_json(&parse(text.as_str()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn caches_guilds_channels_roles_members_and_users() {
+        let mut cache = Cache::new();
+        let guild_json = r#"{"id":"100","name":"Guild","owner":true,"unavailable":false}"#;
+        let guild = crate::model::Guild::from_json(&parse(guild_json).unwrap()).unwrap();
+        assert!(cache.put_guild(guild).is_none());
+        assert_eq!(cache.guild_count(), 1);
+        assert_eq!(cache.guild(sf(100)).unwrap().name(), "Guild");
+        assert!(cache.role(sf(100), sf(1)).is_none());
+
+        cache.put_channel(channel("200", Some("100")));
+        cache.put_channel(channel("201", Some("100")));
+        cache.put_channel(channel("202", None));
+        assert_eq!(cache.channel_count(), 3);
+        assert_eq!(cache.channel(sf(200)).unwrap().guild_id().unwrap().get(), 100);
+        let in_guild = cache.channels_in_guild(sf(100));
+        assert_eq!(in_guild.len(), 2);
+        assert_eq!(in_guild[0].id().get(), 200);
+        assert_eq!(in_guild[1].id().get(), 201);
+        assert_eq!(cache.channels_in_guild(sf(999)).len(), 0);
+
+        cache.put_channel(channel("200", None));
+        assert_eq!(cache.channels_in_guild(sf(100)).len(), 1);
+        cache.put_channel(channel("200", Some("100")));
+        assert_eq!(cache.channels_in_guild(sf(100)).len(), 2);
+
+        assert!(cache.put_role(sf(100), role("1", "Admin")).is_none());
+        assert!(cache.put_role(sf(100), role("2", "Member")).is_none());
+        assert_eq!(cache.role_count(sf(100)), 2);
+        assert_eq!(cache.role(sf(100), sf(1)).unwrap().name(), "Admin");
+        assert!(cache.role(sf(999), sf(1)).is_none());
+        assert!(cache.put_role(sf(100), role("1", "Super")).is_some());
+        assert_eq!(cache.role(sf(100), sf(1)).unwrap().name(), "Super");
+        assert!(cache.remove_role(sf(100), sf(2)).is_some());
+        assert_eq!(cache.role_count(sf(100)), 1);
+        assert!(cache.remove_role(sf(100), sf(1)).is_some());
+        assert_eq!(cache.role_count(sf(100)), 0);
+
+        assert!(cache.put_member(sf(100), sf(300), member("300", "alice")).is_none());
+        assert!(cache.put_member(sf(100), sf(301), member("301", "bob")).is_none());
+        assert_eq!(cache.member_count(sf(100)), 2);
+        assert_eq!(cache.member(sf(100), sf(300)).unwrap().user().unwrap().username(), "alice");
+        assert!(cache.member(sf(999), sf(300)).is_none());
+        assert!(cache.remove_member(sf(100), sf(301)).is_some());
+        assert_eq!(cache.member_count(sf(100)), 1);
+
+        cache.put_user(user("300", "alice"));
+        assert_eq!(cache.user_count(), 1);
+        assert_eq!(cache.user(sf(300)).unwrap().username(), "alice");
+        assert!(cache.remove_user(sf(300)).is_some());
+        assert_eq!(cache.user_count(), 0);
+
+        assert!(cache.remove_guild(sf(100)).is_some());
+        assert_eq!(cache.guild_count(), 0);
+        assert_eq!(cache.channel_count(), 1);
+        assert_eq!(cache.channel(sf(202)).unwrap().guild_id(), None);
+        assert_eq!(cache.role_count(sf(100)), 0);
+        assert_eq!(cache.member_count(sf(100)), 0);
+    }
+
+    #[test]
+    fn bounds_channel_message_cache_and_removes_consistently() {
+        let mut cache = Cache::with_message_limit(3);
+        assert_eq!(cache.message_limit(), 3);
+        cache.put_message(message("10", "500", "1", "a"));
+        cache.put_message(message("11", "500", "1", "b"));
+        cache.put_message(message("12", "500", "1", "c"));
+        assert_eq!(cache.message_count(), 3);
+        assert_eq!(cache.channel_message_count(sf(500)), 3);
+        let items = cache.channel_messages(sf(500));
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].id().get(), 10);
+        assert_eq!(items[2].content(), "c");
+
+        let replaced = cache.put_message(message("11", "500", "1", "b2"));
+        assert!(replaced.is_some());
+        assert_eq!(cache.message_count(), 3);
+        assert_eq!(cache.channel_message_count(sf(500)), 3);
+        assert_eq!(cache.message(sf(11)).unwrap().content(), "b2");
+
+        cache.put_message(message("13", "500", "1", "d"));
+        assert_eq!(cache.message_count(), 3);
+        assert!(cache.message(sf(10)).is_none());
+        assert!(cache.message(sf(11)).is_some());
+        let items = cache.channel_messages(sf(500));
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].id().get(), 11);
+        assert_eq!(items[2].id().get(), 13);
+
+        cache.put_message(message("20", "501", "1", "other"));
+        assert_eq!(cache.channel_message_count(sf(501)), 1);
+        assert_eq!(cache.message_count(), 4);
+
+        assert!(cache.remove_message(sf(12)).is_some());
+        assert_eq!(cache.channel_message_count(sf(500)), 2);
+        assert!(cache.message(sf(12)).is_none());
+        assert!(cache.remove_message(sf(12)).is_none());
+
+        assert_eq!(cache.remove_channel_messages(sf(500)), 2);
+        assert_eq!(cache.channel_message_count(sf(500)), 0);
+        assert_eq!(cache.message_count(), 1);
+
+        cache.put_channel(channel("501", Some("100")));
+        cache.put_message(message("21", "501", "1", "second"));
+        assert!(cache.remove_channel(sf(501)).is_some());
+        assert_eq!(cache.message_count(), 0);
+        assert_eq!(cache.channel_message_count(sf(501)), 0);
+
+        let mut zero = Cache::with_message_limit(0);
+        zero.put_message(message("30", "600", "1", "x"));
+        assert_eq!(zero.message_count(), 0);
+        assert_eq!(zero.channel_message_count(sf(600)), 0);
+        zero.clear();
+    }
+
+    #[test]
+    fn applies_gateway_dispatches_to_cache() {
+        let mut cache = Cache::new();
+        let guild_create = GatewayDispatch::new(
+            "GUILD_CREATE",
+            1,
+            r#"{"id":"100","name":"Guild","channels":[{"id":"200","type":0,"guild_id":"100"},{"id":"201","type":2,"guild_id":"100"}],"threads":[{"id":"202","type":11,"guild_id":"100"}],"roles":[{"id":"1","name":"Admin","permissions":"8"}],"members":[{"user":{"id":"300","username":"alice","discriminator":"0"},"roles":["1"]}]}"#,
+        );
+        assert!(cache.apply_dispatch(&guild_create));
+        assert_eq!(cache.guild_count(), 1);
+        assert_eq!(cache.channel_count(), 3);
+        assert_eq!(cache.channels_in_guild(sf(100)).len(), 3);
+        assert_eq!(cache.role_count(sf(100)), 1);
+        assert_eq!(cache.member_count(sf(100)), 1);
+        assert_eq!(cache.user_count(), 1);
+        assert_eq!(cache.member(sf(100), sf(300)).unwrap().user().unwrap().username(), "alice");
+
+        let channel_create = GatewayDispatch::new("CHANNEL_CREATE", 2, r#"{"id":"203","type":0,"guild_id":"100"}"#);
+        assert!(cache.apply_dispatch(&channel_create));
+        assert_eq!(cache.channel_count(), 4);
+        let channel_delete = GatewayDispatch::new("CHANNEL_DELETE", 3, r#"{"id":"203","type":0,"guild_id":"100"}"#);
+        assert!(cache.apply_dispatch(&channel_delete));
+        assert_eq!(cache.channel_count(), 3);
+
+        let role_update = GatewayDispatch::new("GUILD_ROLE_UPDATE", 4, r#"{"guild_id":"100","role":{"id":"1","name":"Owner","permissions":"8"}}"#);
+        assert!(cache.apply_dispatch(&role_update));
+        assert_eq!(cache.role(sf(100), sf(1)).unwrap().name(), "Owner");
+        let role_delete = GatewayDispatch::new("GUILD_ROLE_DELETE", 5, r#"{"guild_id":"100","role_id":"1"}"#);
+        assert!(cache.apply_dispatch(&role_delete));
+        assert_eq!(cache.role_count(sf(100)), 0);
+
+        let member_add = GatewayDispatch::new("GUILD_MEMBER_ADD", 6, r#"{"guild_id":"100","user":{"id":"301","username":"bob","discriminator":"0"},"roles":[]}"#);
+        assert!(cache.apply_dispatch(&member_add));
+        assert_eq!(cache.member_count(sf(100)), 2);
+        assert_eq!(cache.user_count(), 2);
+        let member_remove = GatewayDispatch::new("GUILD_MEMBER_REMOVE", 7, r#"{"guild_id":"100","user":{"id":"301","username":"bob","discriminator":"0"}}"#);
+        assert!(cache.apply_dispatch(&member_remove));
+        assert_eq!(cache.member_count(sf(100)), 1);
+
+        let message_create = GatewayDispatch::new("MESSAGE_CREATE", 8, r#"{"id":"400","channel_id":"200","author":{"id":"300","username":"alice","discriminator":"0"},"content":"hello","timestamp":"2026-01-01T00:00:00Z","mentions":[],"mention_roles":[]}"#);
+        assert!(cache.apply_dispatch(&message_create));
+        assert_eq!(cache.message_count(), 1);
+        assert_eq!(cache.channel_message_count(sf(200)), 1);
+        assert_eq!(cache.message(sf(400)).unwrap().content(), "hello");
+
+        let message_update = GatewayDispatch::new("MESSAGE_UPDATE", 9, r#"{"id":"400","channel_id":"200","author":{"id":"300","username":"alice","discriminator":"0"},"content":"edited","timestamp":"2026-01-01T00:00:00Z","mentions":[],"mention_roles":[]}"#);
+        assert!(cache.apply_dispatch(&message_update));
+        assert_eq!(cache.message_count(), 1);
+        assert_eq!(cache.message(sf(400)).unwrap().content(), "edited");
+
+        let second_message = GatewayDispatch::new("MESSAGE_CREATE", 10, r#"{"id":"401","channel_id":"200","author":{"id":"300","username":"alice","discriminator":"0"},"content":"two","timestamp":"2026-01-01T00:00:00Z","mentions":[],"mention_roles":[]}"#);
+        assert!(cache.apply_dispatch(&second_message));
+        let bulk_delete = GatewayDispatch::new("MESSAGE_DELETE_BULK", 11, r#"{"ids":["400","401"],"channel_id":"200","guild_id":"100"}"#);
+        assert!(cache.apply_dispatch(&bulk_delete));
+        assert_eq!(cache.message_count(), 0);
+        assert_eq!(cache.channel_message_count(sf(200)), 0);
+
+        let user_update = GatewayDispatch::new("USER_UPDATE", 12, r#"{"id":"300","username":"alice2","discriminator":"0"}"#);
+        assert!(cache.apply_dispatch(&user_update));
+        assert_eq!(cache.user(sf(300)).unwrap().username(), "alice2");
+
+        let chunk = GatewayDispatch::new("GUILD_MEMBERS_CHUNK", 13, r#"{"guild_id":"100","members":[{"user":{"id":"302","username":"carol","discriminator":"0"},"roles":[]}],"chunk_index":0,"chunk_count":1}"#);
+        assert!(cache.apply_dispatch(&chunk));
+        assert_eq!(cache.member_count(sf(100)), 2);
+
+        let unknown = GatewayDispatch::new("TYPING_START", 14, r#"{"channel_id":"200","user_id":"300","timestamp":0}"#);
+        assert!(!cache.apply_dispatch(&unknown));
+        let broken = GatewayDispatch::new("CHANNEL_CREATE", 15, "{not json");
+        assert!(!cache.apply_dispatch(&broken));
+
+        let guild_delete = GatewayDispatch::new("GUILD_DELETE", 16, r#"{"id":"100"}"#);
+        assert!(cache.apply_dispatch(&guild_delete));
+        assert_eq!(cache.guild_count(), 0);
+        assert_eq!(cache.channel_count(), 0);
+        assert_eq!(cache.member_count(sf(100)), 0);
+        assert_eq!(cache.message_count(), 0);
+    }
+}

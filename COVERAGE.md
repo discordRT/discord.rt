@@ -294,6 +294,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - [hecho] Sesión completa: identify (`IdentifyOptions`/`identify_json_ex`), resume, heartbeat con detección zombie, reconnect, Invalid Session, builders OP 3/4/8/31/43 (presence, voice state, chunking, soundboard, channel info) y envíos desde `GatewaySession` (`gateway_session.rt`, `gateway.rt`) con tests.
 - [hecho] WS cliente (`gateway_ws.rt`, `ffi/gateway_ws.c`).
 - [hecho] Dispatch tipado exhaustivo: `TypedDispatch::parse_typed` (79 eventos oficiales) + constantes `EVENT_*` completas (`gateway.rt`, `gateway_events.rt`) con tests.
+- [hecho] Caché opcional (`cache.rt`): guilds, channels (índice por guild), roles, members, users y mensajes con límite configurable por canal (`DEFAULT_MESSAGE_CACHE_LIMIT` = 200), cascadas al eliminar guild/canal y `apply_dispatch` para GUILD_*, CHANNEL_*, THREAD_*, GUILD_ROLE_*, GUILD_MEMBER*, GUILD_MEMBERS_CHUNK, MESSAGE_*, USER_UPDATE con tests.
 - [hecho] Sharding y reconexión: `ShardSpec`, `ShardRuntime` y `ShardManager` (identify con `shard:[id,count]`, `IdentifyLimiter` de `max_concurrency` por ventana de 5s, `ReconnectBackoff` exponencial con tope, códigos de cierre fatales vs resumibles vs 1000, op 7/9, heartbeat zombie sin ACK, resume/fresh, `from_gateway_bot`) con tests (`gateway_shard.rt`).
 - [hecho/parcial] Modelos de payload por dispatch cubiertos (completos y parciales); intents en `intents.rt`.
 
