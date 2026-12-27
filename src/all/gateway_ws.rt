@@ -21,6 +21,8 @@ const WS_ERR_CLOSED: i32 = -8;
 const CURLWS_TEXT: u32 = 1;
 const CURLWS_CONT: u32 = 4;
 const CURLWS_CLOSE: u32 = 8;
+const CURLWS_PING: u32 = 16;
+const CURLWS_PONG: u32 = 32;
 
 /// Largest reassembled Gateway TEXT message accepted, in bytes.
 pub const MAX_GATEWAY_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -44,6 +46,7 @@ unsafe extern "C" {
         buffer: &mut [u8],
         out_len: *mut usize,
         out_flags: *mut u32,
+        out_remaining: *mut usize,
         timeout_ms: u32,
     ) -> i32;
     fn discord_ws_close(handle: *mut c_void);
@@ -120,12 +123,14 @@ impl GatewaySocket {
         loop {
             let mut len: usize = 0;
             let mut flags: u32 = 0;
+            let mut remaining: usize = 0;
             let result = unsafe {
                 discord_ws_recv_frame(
                     self.handle,
                     self.buffer.as_mut_slice(),
                     &mut len,
                     &mut flags,
+                    &mut remaining,
                     timeout_ms,
                 )
             };
@@ -135,7 +140,10 @@ impl GatewaySocket {
             if flags & CURLWS_CLOSE != 0 {
                 return Err(GatewaySocketError::Closed);
             }
-            if flags & CURLWS_TEXT == 0 {
+            if flags & (CURLWS_PING | CURLWS_PONG) != 0 {
+                continue;
+            }
+            if flags & CURLWS_TEXT == 0 && !self.in_message {
                 continue;
             }
             if self.accumulator.as_bytes().len() + len > MAX_GATEWAY_MESSAGE_BYTES {
@@ -146,6 +154,10 @@ impl GatewaySocket {
                 Err(_) => return Err(GatewaySocketError::RecvFailed),
             };
             self.accumulator.push_str(text);
+            if remaining > 0 {
+                // curl_ws_recv delivers a frame in chunks; keep reading it.
+                continue;
+            }
             if flags & CURLWS_CONT == 0 {
                 self.in_message = false;
                 let mut message = String::from("");

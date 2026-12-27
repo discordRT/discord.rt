@@ -189,26 +189,28 @@ int32_t discord_ws_recv_frame(
     size_t capacity,
     size_t *out_len,
     uint32_t *out_flags,
+    size_t *out_remaining,
     uint32_t timeout_ms
 ) {
     CURL *curl = (CURL *)handle;
     if (curl == NULL || buffer == NULL || capacity == 0 || out_len == NULL ||
-        out_flags == NULL || timeout_ms == 0) {
+        out_flags == NULL || out_remaining == NULL || timeout_ms == 0) {
         return GATEWAY_WS_ERR_INVALID_ARGUMENT;
     }
     *out_len = 0;
     *out_flags = 0;
+    *out_remaining = 0;
     uint64_t deadline = monotonic_ms() + timeout_ms;
     for (;;) {
         size_t received = 0;
         const struct curl_ws_frame *meta = NULL;
         CURLcode result = curl_ws_recv(curl, buffer, capacity, &received, &meta);
         if (result == CURLE_OK) {
-            if (meta != NULL && meta->bytesleft > (curl_off_t)capacity) {
-                return GATEWAY_WS_ERR_TOO_LARGE;
-            }
             *out_len = received;
             *out_flags = meta != NULL ? (uint32_t)meta->flags : 0u;
+            *out_remaining = meta != NULL && meta->bytesleft > 0
+                ? (size_t)meta->bytesleft
+                : 0u;
             if (*out_flags & CURLWS_CLOSE) {
                 return GATEWAY_WS_ERR_CLOSED;
             }
