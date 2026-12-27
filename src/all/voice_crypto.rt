@@ -10,6 +10,7 @@ const VC_ERR_ENCRYPT: i32 = -2;
 const VC_ERR_DECRYPT: i32 = -3;
 const VC_ERR_RANDOM: i32 = -4;
 const VC_ERR_BUFFER_TOO_SMALL: i32 = -5;
+const VC_ERR_VERIFY: i32 = -6;
 
 /// Nonce bytes appended to an aead_aes256_gcm_rtpsize packet.
 pub const AES256_GCM_RTPSIZE_NONCE_BYTES: usize = 4;
@@ -39,6 +40,7 @@ pub enum VoiceCryptoError {
     Decrypt,
     Random,
     BufferTooSmall,
+    Verification,
     UnsupportedMode(String),
 }
 
@@ -48,6 +50,7 @@ fn map_err(code: i32) -> VoiceCryptoError {
     if code == VC_ERR_DECRYPT { return VoiceCryptoError::Decrypt; }
     if code == VC_ERR_RANDOM { return VoiceCryptoError::Random; }
     if code == VC_ERR_BUFFER_TOO_SMALL { return VoiceCryptoError::BufferTooSmall; }
+    if code == VC_ERR_VERIFY { return VoiceCryptoError::Verification; }
     VoiceCryptoError::Encrypt
 }
 
@@ -462,4 +465,264 @@ pub fn decrypt_xsalsa20_poly1305_suffix(key: &[u8], header_len: usize, packet: &
     if code != VC_OK { return Err(map_err(code)); }
     plain.truncate(out_len);
     Ok(plain)
+}
+
+
+// ---- MLS primitives (RFC 9420 / DAVE): SHA-256, HKDF, X25519, AES-128-GCM, Ed25519 ----
+
+unsafe extern "C" {
+    fn discord_voice_sha256(data: *const u8, data_len: usize, out32: *mut u8) -> i32;
+    fn discord_voice_hkdf_extract(salt: *const u8, salt_len: usize, ikm: *const u8, ikm_len: usize, out32: *mut u8) -> i32;
+    fn discord_voice_hkdf_expand(prk: *const u8, prk_len: usize, info: *const u8, info_len: usize, out: *mut u8, out_len: usize) -> i32;
+    fn discord_voice_x25519_keypair(pub_out: *mut u8, sec_out: *mut u8) -> i32;
+    fn discord_voice_x25519_shared(sec32: *const u8, pub32: *const u8, out32: *mut u8) -> i32;
+    fn discord_voice_aes128_gcm_encrypt(
+        key: *const u8, key_len: usize,
+        nonce: *const u8, nonce_len: usize,
+        aad: *const u8, aad_len: usize,
+        plaintext: *const u8, plaintext_len: usize,
+        out: *mut u8, out_cap: usize, out_len: *mut usize,
+    ) -> i32;
+    fn discord_voice_aes128_gcm_decrypt(
+        key: *const u8, key_len: usize,
+        nonce: *const u8, nonce_len: usize,
+        aad: *const u8, aad_len: usize,
+        ciphertext: *const u8, ciphertext_len: usize,
+        tag: *const u8, tag_len: usize,
+        out: *mut u8, out_cap: usize, out_len: *mut usize,
+    ) -> i32;
+    fn discord_voice_ed25519_keypair(pub_out: *mut u8, sec_out: *mut u8) -> i32;
+    fn discord_voice_ed25519_sign(sec64: *const u8, msg: *const u8, msg_len: usize, sig_out: *mut u8) -> i32;
+    fn discord_voice_ed25519_verify(pub32: *const u8, msg: *const u8, msg_len: usize, sig64: *const u8) -> i32;
+}
+
+/// SHA-256 digest (32 bytes).
+pub fn sha256(data: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 32 { out.push(0u8); i += 1; }
+    let code = unsafe { discord_voice_sha256(data.as_ptr(), data.len(), out.as_mut_ptr()) };
+    if code != VC_OK { return Err(map_err(code)); }
+    Ok(out)
+}
+
+/// HKDF-SHA256 extract (empty salt means 32 zero bytes, per RFC 5869).
+pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 32 { out.push(0u8); i += 1; }
+    let code = unsafe { discord_voice_hkdf_extract(salt.as_ptr(), salt.len(), ikm.as_ptr(), ikm.len(), out.as_mut_ptr()) };
+    if code != VC_OK { return Err(map_err(code)); }
+    Ok(out)
+}
+
+/// HKDF-SHA256 expand.
+pub fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Result<Vec<u8>, VoiceCryptoError> {
+    if prk.is_empty() || len == 0 { return Err(VoiceCryptoError::InvalidArgument); }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < len { out.push(0u8); i += 1; }
+    let code = unsafe { discord_voice_hkdf_expand(prk.as_ptr(), prk.len(), info.as_ptr(), info.len(), out.as_mut_ptr(), out.len()) };
+    if code != VC_OK { return Err(map_err(code)); }
+    Ok(out)
+}
+
+/// X25519 key pair (32-byte public and secret keys).
+#[derive(Drop)]
+pub struct X25519KeyPair {
+    public_key: Vec<u8>,
+    secret_key: Vec<u8>,
+}
+impl X25519KeyPair {
+    pub fn new(public_key: Vec<u8>, secret_key: Vec<u8>) -> X25519KeyPair {
+        X25519KeyPair { public_key, secret_key }
+    }
+    pub fn public_key(&self) -> &[u8] { self.public_key.as_slice() }
+    pub fn secret_key(&self) -> &[u8] { self.secret_key.as_slice() }
+}
+
+pub fn x25519_keypair() -> Result<X25519KeyPair, VoiceCryptoError> {
+    let mut public_key: Vec<u8> = Vec::new();
+    let mut secret_key: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 32 { public_key.push(0u8); secret_key.push(0u8); i += 1; }
+    let code = unsafe { discord_voice_x25519_keypair(public_key.as_mut_ptr(), secret_key.as_mut_ptr()) };
+    if code != VC_OK { return Err(map_err(code)); }
+    Ok(X25519KeyPair::new(public_key, secret_key))
+}
+
+pub fn x25519_shared(secret: &[u8], public: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    if secret.len() != 32 || public.len() != 32 { return Err(VoiceCryptoError::InvalidArgument); }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 32 { out.push(0u8); i += 1; }
+    let code = unsafe { discord_voice_x25519_shared(secret.as_ptr(), public.as_ptr(), out.as_mut_ptr()) };
+    if code != VC_OK { return Err(map_err(code)); }
+    Ok(out)
+}
+
+/// AES-128-GCM encrypt; output is ciphertext plus the full 16-byte tag.
+pub fn aes128_gcm_encrypt(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    if key.len() != 16 || nonce.len() != 12 { return Err(VoiceCryptoError::InvalidArgument); }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    let cap = plaintext.len() + 16;
+    while i < cap { out.push(0u8); i += 1; }
+    let mut out_len: usize = 0;
+    let code = unsafe {
+        discord_voice_aes128_gcm_encrypt(
+            key.as_ptr(), key.len(),
+            nonce.as_ptr(), nonce.len(),
+            aad.as_ptr(), aad.len(),
+            plaintext.as_ptr(), plaintext.len(),
+            out.as_mut_ptr(), out.len(), &mut out_len as *mut usize,
+        )
+    };
+    if code != VC_OK { return Err(map_err(code)); }
+    out.truncate(out_len);
+    Ok(out)
+}
+
+/// AES-128-GCM decrypt with an explicit tag (4..=16 bytes; DAVE uses 8 truncated).
+pub fn aes128_gcm_decrypt(key: &[u8], nonce: &[u8], aad: &[u8], ciphertext: &[u8], tag: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    if key.len() != 16 || nonce.len() != 12 || tag.len() < 4 || tag.len() > 16 { return Err(VoiceCryptoError::InvalidArgument); }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < ciphertext.len() { out.push(0u8); i += 1; }
+    let mut out_len: usize = 0;
+    let code = unsafe {
+        discord_voice_aes128_gcm_decrypt(
+            key.as_ptr(), key.len(),
+            nonce.as_ptr(), nonce.len(),
+            aad.as_ptr(), aad.len(),
+            ciphertext.as_ptr(), ciphertext.len(),
+            tag.as_ptr(), tag.len(),
+            out.as_mut_ptr(), out.len(), &mut out_len as *mut usize,
+        )
+    };
+    if code != VC_OK { return Err(map_err(code)); }
+    out.truncate(out_len);
+    Ok(out)
+}
+
+/// Ed25519 key pair (32-byte public, 64-byte secret seed+public).
+#[derive(Drop)]
+pub struct Ed25519KeyPair {
+    public_key: Vec<u8>,
+    secret_key: Vec<u8>,
+}
+impl Ed25519KeyPair {
+    pub fn new(public_key: Vec<u8>, secret_key: Vec<u8>) -> Ed25519KeyPair {
+        Ed25519KeyPair { public_key, secret_key }
+    }
+    pub fn public_key(&self) -> &[u8] { self.public_key.as_slice() }
+    pub fn secret_key(&self) -> &[u8] { self.secret_key.as_slice() }
+}
+
+pub fn ed25519_keypair() -> Result<Ed25519KeyPair, VoiceCryptoError> {
+    let mut public_key: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 32 { public_key.push(0u8); i += 1; }
+    let mut secret_key: Vec<u8> = Vec::new();
+    let mut j: usize = 0;
+    while j < 64 { secret_key.push(0u8); j += 1; }
+    let code = unsafe { discord_voice_ed25519_keypair(public_key.as_mut_ptr(), secret_key.as_mut_ptr()) };
+    if code != VC_OK { return Err(map_err(code)); }
+    Ok(Ed25519KeyPair::new(public_key, secret_key))
+}
+
+pub fn ed25519_sign(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    if secret_key.len() != 64 { return Err(VoiceCryptoError::InvalidArgument); }
+    let mut signature: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 64 { signature.push(0u8); i += 1; }
+    let code = unsafe { discord_voice_ed25519_sign(secret_key.as_ptr(), message.as_ptr(), message.len(), signature.as_mut_ptr()) };
+    if code != VC_OK { return Err(map_err(code)); }
+    Ok(signature)
+}
+
+pub fn ed25519_verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), VoiceCryptoError> {
+    if public_key.len() != 32 || signature.len() != 64 { return Err(VoiceCryptoError::InvalidArgument); }
+    let code = unsafe { discord_voice_ed25519_verify(public_key.as_ptr(), message.as_ptr(), message.len(), signature.as_ptr()) };
+    if code != VC_OK { return Err(map_err(code)); }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mls_primitive_tests {
+    use super::{aes128_gcm_decrypt, aes128_gcm_encrypt, ed25519_keypair, ed25519_sign, ed25519_verify, hkdf_expand, hkdf_extract, sha256, x25519_keypair, x25519_shared};
+
+    fn bytes_from(list: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for i in 0..list.len() {
+            out.push(list[i]);
+        }
+        out
+    }
+
+    #[test]
+    fn sha256_abc_vector() {
+        let digest = sha256(b"abc").unwrap();
+        let expected = bytes_from(&[186u8, 120u8, 22u8, 191u8, 143u8, 1u8, 207u8, 234u8, 65u8, 65u8, 64u8, 222u8, 93u8, 174u8, 34u8, 35u8, 176u8, 3u8, 97u8, 163u8, 150u8, 23u8, 122u8, 156u8, 180u8, 16u8, 255u8, 97u8, 242u8, 0u8, 21u8, 173u8]);
+        assert_eq!(digest.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn hkdf_rfc5869_case1() {
+        let ikm = bytes_from(&[11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8]);
+        let salt = bytes_from(&[0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]);
+        let info = bytes_from(&[240u8, 241u8, 242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8]);
+        let prk = hkdf_extract(salt.as_slice(), ikm.as_slice()).unwrap();
+        let expected_prk = bytes_from(&[7u8, 119u8, 9u8, 54u8, 44u8, 46u8, 50u8, 223u8, 13u8, 220u8, 63u8, 13u8, 196u8, 123u8, 186u8, 57u8, 144u8, 182u8, 199u8, 59u8, 176u8, 111u8, 156u8, 49u8, 34u8, 236u8, 132u8, 74u8, 215u8, 194u8, 179u8, 229u8]);
+        assert_eq!(prk.as_slice(), expected_prk.as_slice());
+        let okm = hkdf_expand(prk.as_slice(), info.as_slice(), 42).unwrap();
+        assert_eq!(okm.len(), 42);
+        assert_eq!(okm[0], 60u8);
+        assert_eq!(okm[1], 178u8);
+        assert_eq!(okm[2], 95u8);
+        assert_eq!(okm[3], 37u8);
+        assert_eq!(okm[41], 101u8);
+    }
+
+    #[test]
+    fn aes128_gcm_zero_and_hello_vectors() {
+        let key0 = bytes_from(&[0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]);
+        let nonce0 = bytes_from(&[0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]);
+        let pt0 = bytes_from(&[0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]);
+        let out0 = aes128_gcm_encrypt(key0.as_slice(), nonce0.as_slice(), &[], pt0.as_slice()).unwrap();
+        assert_eq!(out0.len(), 32);
+        assert_eq!(out0[0], 0x03u8);
+        assert_eq!(out0[1], 0x88u8);
+        assert_eq!(out0[15], 0x78u8);
+        assert_eq!(out0[16], 0xabu8);
+        assert_eq!(out0[31], 0xdfu8);
+        let key1 = bytes_from(&[0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]);
+        let nonce1 = bytes_from(&[0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8]);
+        let out1 = aes128_gcm_encrypt(key1.as_slice(), nonce1.as_slice(), &[], b"hello dave").unwrap();
+        assert_eq!(out1.len(), 26);
+        assert_eq!(out1[0], 0xfbu8);
+        assert_eq!(out1[1], 0x09u8);
+        assert_eq!(out1[9], 0xb7u8);
+        let plain = aes128_gcm_decrypt(key1.as_slice(), nonce1.as_slice(), &[], &out1[0..10], &out1[10..26]).unwrap();
+        assert_eq!(plain.as_slice(), b"hello dave");
+        let truncated = aes128_gcm_decrypt(key1.as_slice(), nonce1.as_slice(), &[], &out1[0..10], &out1[10..18]).unwrap();
+        assert_eq!(truncated.as_slice(), b"hello dave");
+    }
+
+    #[test]
+    fn x25519_and_ed25519_round_trips() {
+        let alice = x25519_keypair().unwrap();
+        let bob = x25519_keypair().unwrap();
+        assert_eq!(alice.public_key().len(), 32);
+        let shared_a = x25519_shared(alice.secret_key(), bob.public_key()).unwrap();
+        let shared_b = x25519_shared(bob.secret_key(), alice.public_key()).unwrap();
+        assert_eq!(shared_a.as_slice(), shared_b.as_slice());
+        let signing = ed25519_keypair().unwrap();
+        assert_eq!(signing.public_key().len(), 32);
+        assert_eq!(signing.secret_key().len(), 64);
+        let signature = ed25519_sign(signing.secret_key(), b"mls-base").unwrap();
+        assert_eq!(signature.len(), 64);
+        assert!(ed25519_verify(signing.public_key(), b"mls-base", signature.as_slice()).is_ok());
+        assert!(ed25519_verify(signing.public_key(), b"tampered", signature.as_slice()).is_err());
+    }
 }

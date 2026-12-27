@@ -10,7 +10,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - REST: 224 métodos raw públicos + 39 helpers tipados (`*_typed`).
 - Modelos/decoders: 628 funciones/métodos públicos en `model.rt`.
 - Gateway: parser de payloads, dispatch/session/state, constantes de eventos, WS.
-- Voice: gateway voice, UDP, RTP, crypto/modos, sesión media; DAVE protocolo/sesión (MLS runtime real pendiente).
+- Voice: gateway voice, UDP, RTP, crypto/modos, sesión media; DAVE protocolo/sesión + key schedule/ratchet/E2EE frame crypto (MLS group protocol completo pendiente).
 
 ## REST por recurso
 
@@ -306,7 +306,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 
 ## DAVE / MLS (E2EE Voice)
 - [hecho/parcial] Protocolo DAVE: opcodes oficiales 21-31 corregidos, framing ULEB128 (`encode/decode_uleb128`, frames de transición), sesión de transiciones con `SendTransitionReady`, prepare epoch y downgrade (`dave.rt`, `voice_gateway.rt`) con tests.
-- [falta] Runtime MLS real (RFC 9420), key schedule/ratchet, epoch handling real, integración criptográfica E2EE completa y pruebas de vectores oficiales.
+- [parcial] Runtime MLS/DAVE (RFC 9420): primitivas reales (SHA-256, HKDF-SHA256, X25519, AES-128-GCM, Ed25519) en `ffi/voice_crypto.c`+`voice_crypto.rt` con vectores (SHA-256 abc, HKDF RFC 5869 case 1, AES-128-GCM OpenSSL); key schedule por época (`expand_with_label`/`derive_secret`, secretos confirm/membership/init/exporter/external/resumption, `epoch_secret_from_commit`), exporter DAVE (`Discord Secure Frames v0`, user id LE64, 16 bytes) y ratchet de sender keys con cache por generación + frames E2EE (ciphertext||tag8||ULEB128 nonce||supplemental_size||0xFAFA) en `dave.rt`. Falta protocolo de grupo MLS completo (árbol de ratchet, propuestas/commit/welcome, HPKE, procesamiento real de opcodes 25-31).
 
 ## Pendientes principales (siguiente trabajo)
 - Completar modelos/request/response tipados para endpoints marcados [parcial] (sin typed helper) por recurso completo.

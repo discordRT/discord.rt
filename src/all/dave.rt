@@ -3,6 +3,7 @@
 //! Discord voice DAVE protocol surface (opcodes 21-31). MLS crypto is
 //! provided by an external MLS implementation; this module handles protocol state.
 
+use crate::voice_crypto::{aes128_gcm_decrypt, aes128_gcm_encrypt, hkdf_expand, sha256, VoiceCryptoError};
 use std::string::String;
 use std::vec::Vec;
 
@@ -346,4 +347,286 @@ pub fn apply_opcode_with_version(session: &mut DaveSession, opcode: u16, transit
         }
     }
     DaveAction::None
+}
+
+
+// ---- MLS key schedule primitives (RFC 9420) and DAVE sender-key ratchet ----
+
+/// RFC 9420 ExpandWithLabel: HKDF-Expand(secret, info, len) where
+/// info = BE32(len) || BE8(len("MLS 1.0 " + label)) || "MLS 1.0 " + label || BE8(len(context)) || context.
+pub fn expand_with_label(secret: &[u8], label: &str, context: &[u8], len: usize) -> Result<Vec<u8>, VoiceCryptoError> {
+    if len == 0 || len > 65535 || label.len() > 247 || context.len() > 255 {
+        return Err(VoiceCryptoError::InvalidArgument);
+    }
+    let mut full_label = String::from("MLS 1.0 ");
+    full_label.push_str(label);
+    let mut info: Vec<u8> = Vec::new();
+    info.push(((len >> 24) & 0xff) as u8);
+    info.push(((len >> 16) & 0xff) as u8);
+    info.push(((len >> 8) & 0xff) as u8);
+    info.push((len & 0xff) as u8);
+    info.push(full_label.len() as u8);
+    let label_bytes = full_label.as_bytes();
+    let mut i: usize = 0;
+    while i < label_bytes.len() {
+        info.push(label_bytes[i]);
+        i += 1;
+    }
+    info.push(context.len() as u8);
+    let mut j: usize = 0;
+    while j < context.len() {
+        info.push(context[j]);
+        j += 1;
+    }
+    hkdf_expand(secret, info.as_slice(), len)
+}
+
+/// RFC 9420 DeriveSecret: ExpandWithLabel(secret, label, "", Nh).
+pub fn derive_secret(secret: &[u8], label: &str) -> Result<Vec<u8>, VoiceCryptoError> {
+    expand_with_label(secret, label, &[], 32)
+}
+
+/// Epoch secrets derived from one epoch secret (RFC 9420 key schedule outputs).
+#[derive(Drop)]
+pub struct MlsEpochSecrets {
+    epoch: u64,
+    epoch_secret: Vec<u8>,
+    confirmation_key: Vec<u8>,
+    membership_key: Vec<u8>,
+    init_secret: Vec<u8>,
+    exporter_secret: Vec<u8>,
+    external_secret: Vec<u8>,
+    resumption_secret: Vec<u8>,
+}
+impl MlsEpochSecrets {
+    pub fn from_epoch_secret(epoch: u64, epoch_secret: &[u8]) -> Result<MlsEpochSecrets, VoiceCryptoError> {
+        let confirmation_key = derive_secret(epoch_secret, "confirm")?;
+        let membership_key = derive_secret(epoch_secret, "membership")?;
+        let init_secret = derive_secret(epoch_secret, "init")?;
+        let exporter_secret = derive_secret(epoch_secret, "exporter")?;
+        let external_secret = derive_secret(epoch_secret, "external")?;
+        let resumption_secret = derive_secret(epoch_secret, "resumption")?;
+        let mut owned: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < epoch_secret.len() {
+            owned.push(epoch_secret[i]);
+            i += 1;
+        }
+        Ok(MlsEpochSecrets { epoch, epoch_secret: owned, confirmation_key, membership_key, init_secret, exporter_secret, external_secret, resumption_secret })
+    }
+
+    /// Advances the schedule: epoch_secret = DeriveSecret(commit_secret, "Epoch").
+    pub fn epoch_secret_from_commit(commit_secret: &[u8], epoch: u64) -> Result<MlsEpochSecrets, VoiceCryptoError> {
+        let epoch_secret = derive_secret(commit_secret, "Epoch")?;
+        MlsEpochSecrets::from_epoch_secret(epoch, epoch_secret.as_slice())
+    }
+
+    pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn epoch_secret(&self) -> &[u8] { self.epoch_secret.as_slice() }
+    pub fn exporter_secret(&self) -> &[u8] { self.exporter_secret.as_slice() }
+    pub fn membership_key(&self) -> &[u8] { self.membership_key.as_slice() }
+
+    /// RFC 9420 MLS-Exporter: ExpandWithLabel(DeriveSecret(exporter_secret, label), "exported", Hash(context), length).
+    pub fn mls_exporter(&self, label: &str, context: &[u8], len: usize) -> Result<Vec<u8>, VoiceCryptoError> {
+        let derived = derive_secret(self.exporter_secret.as_slice(), label)?;
+        let hashed = sha256(context)?;
+        expand_with_label(derived.as_slice(), "exported", hashed.as_slice(), len)
+    }
+
+    /// DAVE per-sender ratchet base secret: MLS-Exporter("Discord Secure Frames v0", LE64(user id), 16).
+    pub fn sender_base_secret(&self, sender_user_id: u64) -> Result<Vec<u8>, VoiceCryptoError> {
+        let mut context: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < 8 {
+            context.push(((sender_user_id >> (8 * i)) & 0xff) as u8);
+            i += 1;
+        }
+        self.mls_exporter("Discord Secure Frames v0", context.as_slice(), 16)
+    }
+}
+
+fn clone_u8_vec(input: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < input.len() {
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+/// DAVE per-sender key ratchet (derived like the RFC 9420 sender ratchet for AEAD).
+/// Keys are cached per generation; the secret advances with ExpandLabel "secret".
+#[derive(Drop)]
+pub struct SenderKeyRatchet {
+    secret: Vec<u8>,
+    generation: u32,
+    cache_keys: Vec<Vec<u8>>,
+}
+impl SenderKeyRatchet {
+    pub fn new(base_secret: Vec<u8>) -> SenderKeyRatchet {
+        SenderKeyRatchet { secret: base_secret, generation: 0, cache_keys: Vec::new() }
+    }
+    pub fn generation(&self) -> u32 { self.generation }
+    pub fn cached_generations(&self) -> usize { self.cache_keys.len() }
+
+    fn derive_key(secret: &[u8], generation: u32) -> Result<Vec<u8>, VoiceCryptoError> {
+        let mut context: Vec<u8> = Vec::new();
+        context.push(((generation >> 24) & 0xff) as u8);
+        context.push(((generation >> 16) & 0xff) as u8);
+        context.push(((generation >> 8) & 0xff) as u8);
+        context.push((generation & 0xff) as u8);
+        expand_with_label(secret, "key", context.as_slice(), 16)
+    }
+
+    fn advance(&mut self) -> Result<(), VoiceCryptoError> {
+        let next = expand_with_label(self.secret.as_slice(), "secret", &[], 32)?;
+        self.secret = next;
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// Returns the AES-128 key for a generation, ratcheting forward and caching as needed.
+    pub fn key_for_generation(&mut self, generation: u32) -> Result<Vec<u8>, VoiceCryptoError> {
+        while (self.cache_keys.len() as u32) <= generation {
+            let key = Self::derive_key(self.secret.as_slice(), self.generation)?;
+            self.cache_keys.push(key);
+            self.advance()?;
+        }
+        Ok(clone_u8_vec(self.cache_keys[generation as usize].as_slice()))
+    }
+
+    fn expanded_nonce(sync_nonce: u32) -> Vec<u8> {
+        let mut nonce: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < 8 {
+            nonce.push(0);
+            i += 1;
+        }
+        nonce.push(((sync_nonce >> 24) & 0xff) as u8);
+        nonce.push(((sync_nonce >> 16) & 0xff) as u8);
+        nonce.push(((sync_nonce >> 8) & 0xff) as u8);
+        nonce.push((sync_nonce & 0xff) as u8);
+        nonce
+    }
+
+    /// Encrypts an OPUS frame into a DAVE E2EE frame:
+    /// ciphertext || tag(8) || ULEB128(sync_nonce) || supplemental_size || 0xFAFA.
+    pub fn encrypt_frame(&mut self, sync_nonce: u32, plaintext: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+        let generation = sync_nonce >> 24;
+        let key = self.key_for_generation(generation)?;
+        let nonce = Self::expanded_nonce(sync_nonce);
+        let encrypted = aes128_gcm_encrypt(key.as_slice(), nonce.as_slice(), &[], plaintext)?;
+        let ct_len = encrypted.len() - 16;
+        let mut frame: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < ct_len {
+            frame.push(encrypted[i]);
+            i += 1;
+        }
+        let mut t: usize = 0;
+        while t < 8 {
+            frame.push(encrypted[ct_len + t]);
+            t += 1;
+        }
+        let nonce_enc = encode_uleb128(sync_nonce);
+        let mut ni: usize = 0;
+        while ni < nonce_enc.len() {
+            frame.push(nonce_enc[ni]);
+            ni += 1;
+        }
+        let supplemental_size = (8 + nonce_enc.len() + 1 + 2) as u8;
+        frame.push(supplemental_size);
+        frame.push(0xFA);
+        frame.push(0xFA);
+        Ok(frame)
+    }
+
+    /// Decrypts a DAVE E2EE frame produced by encrypt_frame (OPUS: empty unencrypted ranges).
+    pub fn decrypt_frame(&mut self, frame: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+        if frame.len() < 12 {
+            return Err(VoiceCryptoError::InvalidArgument);
+        }
+        let n = frame.len();
+        if frame[n - 2] != 0xFA || frame[n - 1] != 0xFA {
+            return Err(VoiceCryptoError::InvalidArgument);
+        }
+        let supplemental_size = frame[n - 3] as usize;
+        if supplemental_size < 11 || supplemental_size > n {
+            return Err(VoiceCryptoError::InvalidArgument);
+        }
+        let supp_start = n - supplemental_size;
+        let tag = &frame[supp_start..supp_start + 8];
+        let nonce_region = &frame[supp_start + 8..n - 3];
+        let (sync_nonce, _consumed) = match decode_uleb128(nonce_region) {
+            Some(v) => v,
+            None => return Err(VoiceCryptoError::InvalidArgument),
+        };
+        let generation = sync_nonce >> 24;
+        let key = self.key_for_generation(generation)?;
+        let nonce = Self::expanded_nonce(sync_nonce);
+        aes128_gcm_decrypt(key.as_slice(), nonce.as_slice(), &[], &frame[..supp_start], tag)
+    }
+}
+
+#[cfg(test)]
+mod mls_key_schedule_tests {
+    use super::{derive_secret, expand_with_label, MlsEpochSecrets, SenderKeyRatchet};
+
+    fn filled(byte: u8, len: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < len {
+            out.push(byte);
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn expand_label_is_deterministic_and_label_bound() {
+        let secret = filled(1, 32);
+        let a = expand_with_label(secret.as_slice(), "key", &[0u8, 0u8, 0u8, 7u8], 16).unwrap();
+        let b = expand_with_label(secret.as_slice(), "key", &[0u8, 0u8, 0u8, 7u8], 16).unwrap();
+        assert_eq!(a.as_slice(), b.as_slice());
+        assert_eq!(a.len(), 16);
+        let c = expand_with_label(secret.as_slice(), "other", &[0u8, 0u8, 0u8, 7u8], 16).unwrap();
+        assert!(a.as_slice() != c.as_slice());
+        let derived = derive_secret(secret.as_slice(), "Epoch").unwrap();
+        assert_eq!(derived.len(), 32);
+    }
+
+    #[test]
+    fn epoch_secrets_and_dave_exporter() {
+        let secrets = MlsEpochSecrets::from_epoch_secret(1, filled(9, 32).as_slice()).unwrap();
+        assert_eq!(secrets.epoch(), 1);
+        assert_eq!(secrets.exporter_secret().len(), 32);
+        assert_eq!(secrets.membership_key().len(), 32);
+        let base_a = secrets.sender_base_secret(12345).unwrap();
+        let base_b = secrets.sender_base_secret(12345).unwrap();
+        let base_c = secrets.sender_base_secret(67890).unwrap();
+        assert_eq!(base_a.len(), 16);
+        assert_eq!(base_a.as_slice(), base_b.as_slice());
+        assert!(base_a.as_slice() != base_c.as_slice());
+        let advanced = MlsEpochSecrets::epoch_secret_from_commit(filled(9, 32).as_slice(), 2).unwrap();
+        assert_eq!(advanced.epoch(), 2);
+        assert!(advanced.exporter_secret() != secrets.exporter_secret());
+    }
+
+    #[test]
+    fn dave_frame_round_trip_with_generation_cache() {
+        let mut sender = SenderKeyRatchet::new(filled(7, 16));
+        let frame = sender.encrypt_frame((3 << 24) | 42, b"opus-data").unwrap();
+        assert_eq!(frame[frame.len() - 1], 0xFAu8);
+        assert_eq!(frame[frame.len() - 2], 0xFAu8);
+        let mut receiver = SenderKeyRatchet::new(filled(7, 16));
+        let plain = receiver.decrypt_frame(frame.as_slice()).unwrap();
+        assert_eq!(plain.as_slice(), b"opus-data");
+        let later = sender.encrypt_frame((5 << 24) | 43, b"opus-data").unwrap();
+        let cached = receiver.decrypt_frame(frame.as_slice()).unwrap();
+        assert_eq!(cached.as_slice(), b"opus-data");
+        let plain_later = receiver.decrypt_frame(later.as_slice()).unwrap();
+        assert_eq!(plain_later.as_slice(), b"opus-data");
+        assert!(receiver.cached_generations() >= 6);
+    }
 }
