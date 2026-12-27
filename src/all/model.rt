@@ -2280,6 +2280,27 @@ impl CreateGuildScheduledEventRequest {
     }
 }
 
+/// Request body for PATCH /stage-instances/{channel.id}.
+#[derive(Drop)]
+pub struct ModifyStageInstanceRequest {
+    topic: Option<String>,
+    privacy_level: Option<u8>,
+}
+impl ModifyStageInstanceRequest {
+    pub fn new() -> ModifyStageInstanceRequest { ModifyStageInstanceRequest { topic: None, privacy_level: None } }
+    pub fn set_topic(&mut self, topic: &str) { self.topic = Some(String::from(topic)); }
+    pub fn set_privacy_level(&mut self, privacy_level: u8) { self.privacy_level = Some(privacy_level); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match &self.topic { Some(v) => { members.push((String::from("topic"), JsonValue::String(v.clone()))); } None => {} }
+        match self.privacy_level { Some(v) => { members.push((String::from("privacy_level"), JsonValue::Number(v.to_string()))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for POST /stage-instances.
 #[derive(Drop)]
 pub struct CreateStageInstanceRequest {
@@ -4137,6 +4158,16 @@ mod tests {
         assert!(json.contains("false"));
         assert!(json.contains("include_roles"));
         assert!(json.contains("1"));
+    }
+
+    #[test]
+    fn builds_modify_stage_instance_request() {
+        let mut req = super::ModifyStageInstanceRequest::new();
+        req.set_topic("Town Hall");
+        req.set_privacy_level(2);
+        let json = req.to_json();
+        assert!(json.contains("\"topic\":\"Town Hall\""));
+        assert!(json.contains("\"privacy_level\":2"));
     }
 
     #[test]
