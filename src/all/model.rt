@@ -2280,6 +2280,67 @@ impl CreateGuildScheduledEventRequest {
     }
 }
 
+/// Request body for PUT /users/@me/applications/{application.id}/role-connection.
+#[derive(Drop)]
+pub struct UpdateCurrentUserApplicationRoleConnectionRequest {
+    platform_name: Option<String>,
+    platform_username: Option<String>,
+}
+impl UpdateCurrentUserApplicationRoleConnectionRequest {
+    pub fn new() -> UpdateCurrentUserApplicationRoleConnectionRequest {
+        UpdateCurrentUserApplicationRoleConnectionRequest { platform_name: None, platform_username: None }
+    }
+    pub fn set_platform_name(&mut self, v: &str) { self.platform_name = Some(String::from(v)); }
+    pub fn set_platform_username(&mut self, v: &str) { self.platform_username = Some(String::from(v)); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match &self.platform_name { Some(v) => { members.push((String::from("platform_name"), JsonValue::String(v.clone()))); } None => {} }
+        match &self.platform_username { Some(v) => { members.push((String::from("platform_username"), JsonValue::String(v.clone()))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
+/// Request body for PATCH /applications/@me.
+#[derive(Drop)]
+pub struct EditCurrentApplicationRequest {
+    custom_install_url: Option<String>,
+    description: Option<String>,
+    role_connections_verification_url: Option<String>,
+    interactions_endpoint_url: Option<String>,
+    flags: Option<u32>,
+    icon: Option<String>,
+    cover_image: Option<String>,
+}
+impl EditCurrentApplicationRequest {
+    pub fn new() -> EditCurrentApplicationRequest {
+        EditCurrentApplicationRequest { custom_install_url: None, description: None, role_connections_verification_url: None, interactions_endpoint_url: None, flags: None, icon: None, cover_image: None }
+    }
+    pub fn set_custom_install_url(&mut self, v: &str) { self.custom_install_url = Some(String::from(v)); }
+    pub fn set_description(&mut self, v: &str) { self.description = Some(String::from(v)); }
+    pub fn set_role_connections_verification_url(&mut self, v: &str) { self.role_connections_verification_url = Some(String::from(v)); }
+    pub fn set_interactions_endpoint_url(&mut self, v: &str) { self.interactions_endpoint_url = Some(String::from(v)); }
+    pub fn set_flags(&mut self, v: u32) { self.flags = Some(v); }
+    pub fn set_icon(&mut self, v: &str) { self.icon = Some(String::from(v)); }
+    pub fn set_cover_image(&mut self, v: &str) { self.cover_image = Some(String::from(v)); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match &self.custom_install_url { Some(v) => { members.push((String::from("custom_install_url"), JsonValue::String(v.clone()))); } None => {} }
+        match &self.description { Some(v) => { members.push((String::from("description"), JsonValue::String(v.clone()))); } None => {} }
+        match &self.role_connections_verification_url { Some(v) => { members.push((String::from("role_connections_verification_url"), JsonValue::String(v.clone()))); } None => {} }
+        match &self.interactions_endpoint_url { Some(v) => { members.push((String::from("interactions_endpoint_url"), JsonValue::String(v.clone()))); } None => {} }
+        match self.flags { Some(v) => { members.push((String::from("flags"), JsonValue::Number(v.to_string()))); } None => {} }
+        match &self.icon { Some(v) => { members.push((String::from("icon"), JsonValue::String(v.clone()))); } None => {} }
+        match &self.cover_image { Some(v) => { members.push((String::from("cover_image"), JsonValue::String(v.clone()))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for POST /applications/{application.id}/entitlements.
 #[derive(Drop)]
 pub struct CreateTestEntitlementRequest {
@@ -4539,6 +4600,26 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"topic\":\"Town Hall\""));
         assert!(json.contains("\"privacy_level\":2"));
+    }
+
+    #[test]
+    fn builds_update_current_user_application_role_connection_request() {
+        let mut req = super::UpdateCurrentUserApplicationRoleConnectionRequest::new();
+        req.set_platform_name("MyGame");
+        req.set_platform_username("player1");
+        let json = req.to_json();
+        assert!(json.contains("\"platform_name\":\"MyGame\""));
+        assert!(json.contains("\"platform_username\":\"player1\""));
+    }
+
+    #[test]
+    fn builds_edit_current_application_request() {
+        let mut req = super::EditCurrentApplicationRequest::new();
+        req.set_description("hello");
+        req.set_flags(0);
+        let json = req.to_json();
+        assert!(json.contains("\"description\":\"hello\""));
+        assert!(json.contains("\"flags\":0"));
     }
 
     #[test]
