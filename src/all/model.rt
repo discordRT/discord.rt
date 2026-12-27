@@ -1957,14 +1957,20 @@ pub struct OnboardingPromptOptionRequest {
     role_ids: Vec<Snowflake>,
     title: String,
     description: Option<String>,
+    emoji_id: Option<Snowflake>,
+    emoji_name: Option<String>,
+    emoji_animated: Option<bool>,
 }
 impl OnboardingPromptOptionRequest {
     pub fn new(id: Snowflake, title: &str) -> OnboardingPromptOptionRequest {
-        OnboardingPromptOptionRequest { id: id, channel_ids: Vec::new(), role_ids: Vec::new(), title: String::from(title), description: None }
+        OnboardingPromptOptionRequest { id: id, channel_ids: Vec::new(), role_ids: Vec::new(), title: String::from(title), description: None, emoji_id: None, emoji_name: None, emoji_animated: None }
     }
     pub fn set_channel_ids(&mut self, ids: Vec<Snowflake>) { self.channel_ids = ids; }
     pub fn set_role_ids(&mut self, ids: Vec<Snowflake>) { self.role_ids = ids; }
     pub fn set_description(&mut self, description: &str) { self.description = Some(String::from(description)); }
+    pub fn set_emoji_id(&mut self, emoji_id: Snowflake) { self.emoji_id = Some(emoji_id); }
+    pub fn set_emoji_name(&mut self, emoji_name: &str) { self.emoji_name = Some(String::from(emoji_name)); }
+    pub fn set_emoji_animated(&mut self, emoji_animated: bool) { self.emoji_animated = Some(emoji_animated); }
     pub fn to_json_value(&self) -> JsonValue {
         let mut members: Vec<(String, JsonValue)> = Vec::new();
         members.push((String::from("id"), JsonValue::String(self.id.to_string())));
@@ -1978,6 +1984,9 @@ impl OnboardingPromptOptionRequest {
         members.push((String::from("role_ids"), JsonValue::Array(role_values)));
         members.push((String::from("title"), JsonValue::String(self.title.clone())));
         match &self.description { Some(v) => { members.push((String::from("description"), JsonValue::String(v.clone()))); } None => {} }
+        match &self.emoji_id { Some(v) => { members.push((String::from("emoji_id"), JsonValue::String(v.to_string()))); } None => {} }
+        match &self.emoji_name { Some(v) => { members.push((String::from("emoji_name"), JsonValue::String(v.clone()))); } None => {} }
+        match &self.emoji_animated { Some(v) => { members.push((String::from("emoji_animated"), JsonValue::Bool(*v))); } None => {} }
         JsonValue::Object(members)
     }
     pub fn to_json(&self) -> String {
@@ -3949,6 +3958,18 @@ mod tests {
         assert!(json.contains("What do you want?"));
         assert!(json.contains("Chat"));
         assert!(json.contains("channel_ids"));
+    }
+
+    #[test]
+    fn builds_onboarding_prompt_option_request_with_emoji() {
+        let mut option = super::OnboardingPromptOptionRequest::new(crate::snowflake::Snowflake::new(4), "Chat");
+        option.set_emoji_id(crate::snowflake::Snowflake::new(11));
+        option.set_emoji_name("smile");
+        option.set_emoji_animated(true);
+        let json = option.to_json();
+        assert!(json.contains("emoji_id"));
+        assert!(json.contains("emoji_name"));
+        assert!(json.contains("emoji_animated"));
     }
 
     #[test]
