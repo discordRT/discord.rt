@@ -31,6 +31,21 @@ impl DiscordRest {
         }
     }
 
+    /// GET /invites/{code} - gets an invite with optional query params.
+    pub fn get_invite_with_params(&self, code: &str, with_counts: Option<bool>, guild_scheduled_event_id: Option<Snowflake>, with_expiration: Option<bool>) -> Result<Invite, ApiFailure> {
+        let mut query = String::new();
+        match with_counts { Some(v) => { if query.len() > 0 { query.push_str("&"); } query.push_str("with_counts="); if v { query.push_str("true"); } else { query.push_str("false"); } } None => {} }
+        match guild_scheduled_event_id { Some(v) => { if query.len() > 0 { query.push_str("&"); } query.push_str("guild_scheduled_event_id="); query.push_str(v.to_string().as_str()); } None => {} }
+        match with_expiration { Some(v) => { if query.len() > 0 { query.push_str("&"); } query.push_str("with_expiration="); if v { query.push_str("true"); } else { query.push_str("false"); } } None => {} }
+        let mut route = Routes::invite(code);
+        if query.len() > 0 { route.push_str("?"); route.push_str(query.as_str()); }
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match Invite::from_json(&value) {
+            Ok(invite) => Ok(invite),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
     /// DELETE /invites/{code} — deletes an invite.
     pub fn delete_invite(&self, code: &str) -> Result<Invite, ApiFailure> {
         let value = self.request_json("DELETE", Routes::invite(code).as_str(), None)?;

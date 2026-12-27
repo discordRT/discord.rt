@@ -187,11 +187,11 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 ### Invite
 - Total métodos: 7
 - [hecho] `create_channel_invite` (+ typed helper)
-- [parcial] `delete_invite`
-- [parcial] `get_invite`
+- [hecho] `delete_invite`
+- [hecho] `get_invite` (con query params)
 - [parcial] `get_invite_target_users_job_status`
-- [parcial] `list_channel_invites`
-- [parcial] `list_guild_invites`
+- [hecho] `list_channel_invites`
+- [hecho] `list_guild_invites`
 - [parcial] `modify_invite_target_users`
 
 ### Soundboard
