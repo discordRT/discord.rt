@@ -4603,6 +4603,44 @@ mod tests {
     }
 
     #[test]
+    fn builds_bulk_guild_ban_request() {
+        let mut req = super::BulkGuildBanRequest::new();
+        req.add_user_id(crate::snowflake::Snowflake::new(1));
+        req.add_user_id(crate::snowflake::Snowflake::new(2));
+        req.set_delete_message_seconds(3600);
+        let json = req.to_json();
+        assert!(json.contains("\"user_ids\""));
+        assert!(json.contains("\"1\""));
+        assert!(json.contains("\"delete_message_seconds\":3600"));
+    }
+
+    #[test]
+    fn builds_modify_current_member_request() {
+        let mut req = super::ModifyCurrentMemberRequest::new();
+        req.set_nick("newnick");
+        let json = req.to_json();
+        assert!(json.contains("\"nick\":\"newnick\""));
+    }
+
+    #[test]
+    fn builds_update_voice_channel_status_request() {
+        let mut req = super::UpdateVoiceChannelStatusRequest::new();
+        req.set_status("chilling");
+        let json = req.to_json();
+        assert!(json.contains("\"status\":\"chilling\""));
+    }
+
+    #[test]
+    fn builds_bulk_delete_messages_request() {
+        let mut req = super::BulkDeleteMessagesRequest::new();
+        req.add_message(crate::snowflake::Snowflake::new(10));
+        req.add_message(crate::snowflake::Snowflake::new(11));
+        let json = req.to_json();
+        assert!(json.contains("\"messages\""));
+        assert!(json.contains("\"10\""));
+    }
+
+    #[test]
     fn builds_update_current_user_application_role_connection_request() {
         let mut req = super::UpdateCurrentUserApplicationRoleConnectionRequest::new();
         req.set_platform_name("MyGame");
