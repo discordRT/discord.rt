@@ -83,7 +83,7 @@ impl AllowedMentions {
             for id in self.users.as_slice() {
                 if !first_item { out.push(','); }
                 first_item = false;
-                json::string(&mut out, id.as_str());
+                json::string(&mut out, id.to_string().as_str());
             }
             out.push(']');
         }
