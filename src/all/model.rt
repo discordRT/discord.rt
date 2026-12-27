@@ -3000,6 +3000,36 @@ impl ModifyWebhookRequest {
     }
 }
 
+/// Request body for POST /guilds/{guild.id}/soundboard-sounds.
+#[derive(Drop)]
+pub struct CreateGuildSoundboardSoundRequest {
+    name: String,
+    sound: String,
+    volume: Option<String>,
+    emoji_id: Option<Snowflake>,
+    emoji_name: Option<String>,
+}
+impl CreateGuildSoundboardSoundRequest {
+    pub fn new(name: &str, sound: &str) -> CreateGuildSoundboardSoundRequest {
+        CreateGuildSoundboardSoundRequest { name: String::from(name), sound: String::from(sound), volume: None, emoji_id: None, emoji_name: None }
+    }
+    pub fn set_volume(&mut self, volume: &str) { self.volume = Some(String::from(volume)); }
+    pub fn set_emoji_id(&mut self, emoji_id: Snowflake) { self.emoji_id = Some(emoji_id); }
+    pub fn set_emoji_name(&mut self, emoji_name: &str) { self.emoji_name = Some(String::from(emoji_name)); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("name"), JsonValue::String(self.name.clone())));
+        members.push((String::from("sound"), JsonValue::String(self.sound.clone())));
+        match &self.volume { Some(v) => { members.push((String::from("volume"), JsonValue::Number(v.clone()))); } None => {} }
+        match self.emoji_id { Some(v) => { members.push((String::from("emoji_id"), JsonValue::String(v.to_string()))); } None => {} }
+        match &self.emoji_name { Some(v) => { members.push((String::from("emoji_name"), JsonValue::String(v.clone()))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for POST /channels/{channel.id}/send-soundboard-sound.
 #[derive(Drop)]
 pub struct SendSoundboardSoundRequest {
@@ -4223,6 +4253,18 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"topic\":\"Town Hall\""));
         assert!(json.contains("\"privacy_level\":2"));
+    }
+
+    #[test]
+    fn builds_create_guild_soundboard_sound_request() {
+        let mut req = super::CreateGuildSoundboardSoundRequest::new("boop", "data:audio/ogg;base64,AAAA");
+        req.set_volume("0.5");
+        req.set_emoji_name("🔔");
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"boop\""));
+        assert!(json.contains("\"sound\":\"data:audio/ogg;base64,AAAA\""));
+        assert!(json.contains("\"volume\":0.5"));
+        assert!(json.contains("\"emoji_name\":\"🔔\""));
     }
 
     #[test]
