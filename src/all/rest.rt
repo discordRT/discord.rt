@@ -68,6 +68,7 @@ unsafe extern "C" {
         max_header_bytes: usize,
         max_header_count: usize,
         allow_http: i32,
+        reason: &[u8],
     ) -> *mut c_void;
 
     fn discord_rest_result_error(result: *mut c_void) -> i32;
@@ -360,6 +361,26 @@ impl RestClient {
         self.perform("DELETE", route, "")
     }
 
+    /// Performs a POST request with a pre-serialized JSON body and X-Audit-Log-Reason.
+    pub fn post_json_with_reason(&self, route: &str, body: &str, reason: &str) -> Result<RestResponse, RestError> {
+        self.perform_with_reason("POST", route, body, reason)
+    }
+
+    /// Performs a PATCH request with a pre-serialized JSON body and X-Audit-Log-Reason.
+    pub fn patch_json_with_reason(&self, route: &str, body: &str, reason: &str) -> Result<RestResponse, RestError> {
+        self.perform_with_reason("PATCH", route, body, reason)
+    }
+
+    /// Performs a PUT request with a pre-serialized JSON body and X-Audit-Log-Reason.
+    pub fn put_json_with_reason(&self, route: &str, body: &str, reason: &str) -> Result<RestResponse, RestError> {
+        self.perform_with_reason("PUT", route, body, reason)
+    }
+
+    /// Performs a DELETE request with X-Audit-Log-Reason.
+    pub fn delete_with_reason(&self, route: &str, reason: &str) -> Result<RestResponse, RestError> {
+        self.perform_with_reason("DELETE", route, "", reason)
+    }
+
     /// Posts a validated message payload to '/channels/{channel_id}/messages'.
     pub fn create_message(
         &self,
@@ -372,6 +393,10 @@ impl RestClient {
     }
 
     fn perform(&self, method: &str, route: &str, body: &str) -> Result<RestResponse, RestError> {
+        self.perform_with_reason(method, route, body, "")
+    }
+
+    fn perform_with_reason(&self, method: &str, route: &str, body: &str, reason: &str) -> Result<RestResponse, RestError> {
         validate_route(route)?;
         let mut retries: u32 = 0;
         loop {
@@ -381,7 +406,7 @@ impl RestClient {
                 continue;
             }
 
-            let response = self.perform_once(method, route, body)?;
+            let response = self.perform_once(method, route, body, reason)?;
             let status = response.status();
             self.update_rate_limit_state(method, route, &response);
 
@@ -640,12 +665,14 @@ impl RestClient {
         method: &str,
         route: &str,
         body: &str,
+        reason: &str,
     ) -> Result<RestResponse, RestError> {
         let mut url = String::with_capacity(self.base_url.len() + route.len());
         url.push_str(self.base_url.as_str());
         url.push_str(route);
 
         let allow_http = if self.allow_http { 1 } else { 0 };
+        let reason_bytes: &[u8] = reason.as_bytes();
         let result = unsafe {
             discord_rest_perform(
                 method.as_bytes(),
@@ -658,6 +685,7 @@ impl RestClient {
                 self.max_header_bytes,
                 self.max_header_count,
                 allow_http,
+                reason_bytes,
             )
         };
         if result.is_null() {

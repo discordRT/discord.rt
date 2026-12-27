@@ -373,7 +373,9 @@ void *discord_rest_perform(
     size_t max_response_bytes,
     size_t max_header_bytes,
     size_t max_header_count,
-    int32_t allow_http
+    int32_t allow_http,
+    const uint8_t *reason,
+    size_t reason_len
 ) {
     DiscordRestResult *result = (DiscordRestResult *)calloc(1, sizeof(DiscordRestResult));
     if (result == NULL) {
@@ -437,6 +439,16 @@ void *discord_rest_perform(
         !append_header(&headers, "Accept: application/json")) {
         error = DISCORD_REST_ERR_OUT_OF_MEMORY;
         goto cleanup;
+    }
+    if (reason_len > 0) {
+        if (reason == NULL || !valid_header_value(reason, reason_len)) {
+            error = DISCORD_REST_ERR_INVALID_ARGUMENT;
+            goto cleanup;
+        }
+        if (!add_value_header(&headers, "X-Audit-Log-Reason: ", reason, reason_len)) {
+            error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+            goto cleanup;
+        }
     }
     if (has_body) {
         if (!append_header(&headers, "Content-Type: application/json") ||
