@@ -4002,8 +4002,8 @@ mod tests {
         let mut req = super::ModifyGuildRolePositionRequest::new(crate::snowflake::Snowflake::new(10));
         req.set_position(2);
         let json = req.to_json();
-        assert!(json.contains(""id":"10""));
-        assert!(json.contains(""position":2"));
+        assert!(json.contains("\"id\":\"10\""));
+        assert!(json.contains("\"position\":2"));
     }
 
     #[test]
