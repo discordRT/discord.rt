@@ -311,7 +311,9 @@ int32_t discord_voice_aes128_gcm_encrypt(
 ) {
     if (key == NULL || key_len != 16) return VC_ERR_INVALID_ARGUMENT;
     if (nonce == NULL || nonce_len != 12) return VC_ERR_INVALID_ARGUMENT;
-    if (!valid_slice(aad, aad_len) || !valid_slice(plaintext, plaintext_len) || out == NULL || out_len == NULL) return VC_ERR_INVALID_ARGUMENT;
+    if (out == NULL || out_len == NULL) return VC_ERR_INVALID_ARGUMENT;
+    if (aad_len > 0 && aad == NULL) return VC_ERR_INVALID_ARGUMENT;
+    if (plaintext_len > 0 && plaintext == NULL) return VC_ERR_INVALID_ARGUMENT;
     if (out_cap < plaintext_len + 16) return VC_ERR_BUFFER_TOO_SMALL;
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     if (ctx == NULL) return VC_ERR_ENCRYPT;
@@ -343,7 +345,9 @@ int32_t discord_voice_aes128_gcm_decrypt(
     if (key == NULL || key_len != 16) return VC_ERR_INVALID_ARGUMENT;
     if (nonce == NULL || nonce_len != 12) return VC_ERR_INVALID_ARGUMENT;
     if (tag == NULL || tag_len < 4 || tag_len > 16) return VC_ERR_INVALID_ARGUMENT;
-    if (!valid_slice(aad, aad_len) || !valid_slice(ciphertext, ciphertext_len) || out == NULL || out_len == NULL) return VC_ERR_INVALID_ARGUMENT;
+    if (out == NULL || out_len == NULL) return VC_ERR_INVALID_ARGUMENT;
+    if (aad_len > 0 && aad == NULL) return VC_ERR_INVALID_ARGUMENT;
+    if (ciphertext_len > 0 && ciphertext == NULL) return VC_ERR_INVALID_ARGUMENT;
     if (out_cap < ciphertext_len) return VC_ERR_BUFFER_TOO_SMALL;
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     if (ctx == NULL) return VC_ERR_DECRYPT;

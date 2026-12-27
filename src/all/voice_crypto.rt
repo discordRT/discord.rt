@@ -506,24 +506,101 @@ pub fn sha256(data: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
     Ok(out)
 }
 
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    let mut block_key: Vec<u8> = Vec::new();
+    if key.len() > 64 {
+        block_key = sha256(key)?;
+    } else {
+        let mut i: usize = 0;
+        while i < key.len() {
+            block_key.push(key[i]);
+            i += 1;
+        }
+    }
+    while block_key.len() < 64 {
+        block_key.push(0u8);
+    }
+    let mut ipad: Vec<u8> = Vec::new();
+    let mut opad: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 64 {
+        ipad.push(block_key[i] ^ 0x36u8);
+        opad.push(block_key[i] ^ 0x5cu8);
+        i += 1;
+    }
+    let mut inner_msg: Vec<u8> = Vec::new();
+    let mut j: usize = 0;
+    while j < ipad.len() {
+        inner_msg.push(ipad[j]);
+        j += 1;
+    }
+    let mut k: usize = 0;
+    while k < data.len() {
+        inner_msg.push(data[k]);
+        k += 1;
+    }
+    let inner = sha256(inner_msg.as_slice())?;
+    let mut outer_msg: Vec<u8> = Vec::new();
+    let mut m: usize = 0;
+    while m < opad.len() {
+        outer_msg.push(opad[m]);
+        m += 1;
+    }
+    let mut n: usize = 0;
+    while n < inner.len() {
+        outer_msg.push(inner[n]);
+        n += 1;
+    }
+    sha256(outer_msg.as_slice())
+}
+
 /// HKDF-SHA256 extract (empty salt means 32 zero bytes, per RFC 5869).
 pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut i: usize = 0;
-    while i < 32 { out.push(0u8); i += 1; }
-    let code = unsafe { discord_voice_hkdf_extract(salt.as_ptr(), salt.len(), ikm.as_ptr(), ikm.len(), out.as_mut_ptr()) };
-    if code != VC_OK { return Err(map_err(code)); }
-    Ok(out)
+    let mut actual_salt: Vec<u8> = Vec::new();
+    if salt.is_empty() {
+        let mut i: usize = 0;
+        while i < 32 {
+            actual_salt.push(0u8);
+            i += 1;
+        }
+    } else {
+        let mut i: usize = 0;
+        while i < salt.len() {
+            actual_salt.push(salt[i]);
+            i += 1;
+        }
+    }
+    hmac_sha256(actual_salt.as_slice(), ikm)
 }
 
 /// HKDF-SHA256 expand.
 pub fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Result<Vec<u8>, VoiceCryptoError> {
     if prk.is_empty() || len == 0 { return Err(VoiceCryptoError::InvalidArgument); }
     let mut out: Vec<u8> = Vec::new();
-    let mut i: usize = 0;
-    while i < len { out.push(0u8); i += 1; }
-    let code = unsafe { discord_voice_hkdf_expand(prk.as_ptr(), prk.len(), info.as_ptr(), info.len(), out.as_mut_ptr(), out.len()) };
-    if code != VC_OK { return Err(map_err(code)); }
+    let mut prev: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while out.len() < len {
+        let mut msg: Vec<u8> = Vec::new();
+        let mut p: usize = 0;
+        while p < prev.len() {
+            msg.push(prev[p]);
+            p += 1;
+        }
+        let mut q: usize = 0;
+        while q < info.len() {
+            msg.push(info[q]);
+            q += 1;
+        }
+        msg.push(counter);
+        let block = hmac_sha256(prk, msg.as_slice())?;
+        let mut b: usize = 0;
+        while b < block.len() && out.len() < len {
+            out.push(block[b]);
+            b += 1;
+        }
+        prev = block;
+        counter += 1;
+    }
     Ok(out)
 }
 
@@ -569,12 +646,14 @@ pub fn aes128_gcm_encrypt(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]
     let cap = plaintext.len() + 16;
     while i < cap { out.push(0u8); i += 1; }
     let mut out_len: usize = 0;
+    let aad_ptr = if aad.is_empty() { (0 as *const u8) } else { aad.as_ptr() };
+    let pt_ptr = if plaintext.is_empty() { (0 as *const u8) } else { plaintext.as_ptr() };
     let code = unsafe {
         discord_voice_aes128_gcm_encrypt(
             key.as_ptr(), key.len(),
             nonce.as_ptr(), nonce.len(),
-            aad.as_ptr(), aad.len(),
-            plaintext.as_ptr(), plaintext.len(),
+            aad_ptr, aad.len(),
+            pt_ptr, plaintext.len(),
             out.as_mut_ptr(), out.len(), &mut out_len as *mut usize,
         )
     };
@@ -590,12 +669,14 @@ pub fn aes128_gcm_decrypt(key: &[u8], nonce: &[u8], aad: &[u8], ciphertext: &[u8
     let mut i: usize = 0;
     while i < ciphertext.len() { out.push(0u8); i += 1; }
     let mut out_len: usize = 0;
+    let aad_ptr = if aad.is_empty() { (0 as *const u8) } else { aad.as_ptr() };
+    let ct_ptr = if ciphertext.is_empty() { (0 as *const u8) } else { ciphertext.as_ptr() };
     let code = unsafe {
         discord_voice_aes128_gcm_decrypt(
             key.as_ptr(), key.len(),
             nonce.as_ptr(), nonce.len(),
-            aad.as_ptr(), aad.len(),
-            ciphertext.as_ptr(), ciphertext.len(),
+            aad_ptr, aad.len(),
+            ct_ptr, ciphertext.len(),
             tag.as_ptr(), tag.len(),
             out.as_mut_ptr(), out.len(), &mut out_len as *mut usize,
         )
