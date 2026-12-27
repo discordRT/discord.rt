@@ -2280,6 +2280,85 @@ impl CreateGuildScheduledEventRequest {
     }
 }
 
+/// Request body for POST /applications/{application.id}/entitlements.
+#[derive(Drop)]
+pub struct CreateTestEntitlementRequest {
+    sku_id: Snowflake,
+    owner_id: Snowflake,
+    owner_type: u8,
+}
+impl CreateTestEntitlementRequest {
+    pub fn new(sku_id: Snowflake, owner_id: Snowflake, owner_type: u8) -> CreateTestEntitlementRequest {
+        CreateTestEntitlementRequest { sku_id, owner_id, owner_type }
+    }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("sku_id"), JsonValue::String(self.sku_id.to_string())));
+        members.push((String::from("owner_id"), JsonValue::String(self.owner_id.to_string())));
+        members.push((String::from("owner_type"), JsonValue::Number(self.owner_type.to_string())));
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
+/// Request body for POST /webhooks/{webhook.id}/{webhook.token}.
+#[derive(Drop)]
+pub struct ExecuteWebhookRequest {
+    content: Option<String>,
+    username: Option<String>,
+    avatar_url: Option<String>,
+    tts: Option<bool>,
+    flags: Option<u32>,
+    thread_name: Option<String>,
+}
+impl ExecuteWebhookRequest {
+    pub fn new() -> ExecuteWebhookRequest {
+        ExecuteWebhookRequest { content: None, username: None, avatar_url: None, tts: None, flags: None, thread_name: None }
+    }
+    pub fn set_content(&mut self, content: &str) { self.content = Some(String::from(content)); }
+    pub fn set_username(&mut self, username: &str) { self.username = Some(String::from(username)); }
+    pub fn set_avatar_url(&mut self, avatar_url: &str) { self.avatar_url = Some(String::from(avatar_url)); }
+    pub fn set_tts(&mut self, tts: bool) { self.tts = Some(tts); }
+    pub fn set_flags(&mut self, flags: u32) { self.flags = Some(flags); }
+    pub fn set_thread_name(&mut self, thread_name: &str) { self.thread_name = Some(String::from(thread_name)); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match &self.content { Some(v) => { members.push((String::from("content"), JsonValue::String(v.clone()))); } None => {} }
+        match &self.username { Some(v) => { members.push((String::from("username"), JsonValue::String(v.clone()))); } None => {} }
+        match &self.avatar_url { Some(v) => { members.push((String::from("avatar_url"), JsonValue::String(v.clone()))); } None => {} }
+        match self.tts { Some(v) => { members.push((String::from("tts"), JsonValue::Bool(v))); } None => {} }
+        match self.flags { Some(v) => { members.push((String::from("flags"), JsonValue::Number(v.to_string()))); } None => {} }
+        match &self.thread_name { Some(v) => { members.push((String::from("thread_name"), JsonValue::String(v.clone()))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
+/// Request body for PATCH /webhooks/{webhook.id}/{webhook.token}/messages/{message.id}.
+#[derive(Drop)]
+pub struct EditWebhookMessageRequest {
+    content: Option<String>,
+    flags: Option<u32>,
+}
+impl EditWebhookMessageRequest {
+    pub fn new() -> EditWebhookMessageRequest { EditWebhookMessageRequest { content: None, flags: None } }
+    pub fn set_content(&mut self, content: &str) { self.content = Some(String::from(content)); }
+    pub fn set_flags(&mut self, flags: u32) { self.flags = Some(flags); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match &self.content { Some(v) => { members.push((String::from("content"), JsonValue::String(v.clone()))); } None => {} }
+        match self.flags { Some(v) => { members.push((String::from("flags"), JsonValue::Number(v.to_string()))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request metadata for an auto moderation action.
 #[derive(Drop)]
 pub struct AutoModerationActionMetadataRequest {
@@ -4460,6 +4539,35 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"topic\":\"Town Hall\""));
         assert!(json.contains("\"privacy_level\":2"));
+    }
+
+    #[test]
+    fn builds_create_test_entitlement_request() {
+        let req = super::CreateTestEntitlementRequest::new(crate::snowflake::Snowflake::new(10), crate::snowflake::Snowflake::new(20), 1);
+        let json = req.to_json();
+        assert!(json.contains("\"sku_id\":\"10\""));
+        assert!(json.contains("\"owner_id\":\"20\""));
+        assert!(json.contains("\"owner_type\":1"));
+    }
+
+    #[test]
+    fn builds_execute_webhook_request() {
+        let mut req = super::ExecuteWebhookRequest::new();
+        req.set_content("hello");
+        req.set_username("bot");
+        req.set_tts(false);
+        let json = req.to_json();
+        assert!(json.contains("\"content\":\"hello\""));
+        assert!(json.contains("\"username\":\"bot\""));
+        assert!(json.contains("\"tts\":false"));
+    }
+
+    #[test]
+    fn builds_edit_webhook_message_request() {
+        let mut req = super::EditWebhookMessageRequest::new();
+        req.set_content("edited");
+        let json = req.to_json();
+        assert!(json.contains("\"content\":\"edited\""));
     }
 
     #[test]

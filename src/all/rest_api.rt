@@ -505,6 +505,12 @@ impl DiscordRest {
         ensure_success(&response)
     }
 
+    /// POST /webhooks/{webhook.id}/{webhook.token} - executes a webhook with a typed request body.
+    pub fn execute_webhook_typed(&self, webhook_id: Snowflake, token: &str, req: &crate::model::ExecuteWebhookRequest) -> Result<(), ApiFailure> {
+        let body = req.to_json();
+        self.execute_webhook(webhook_id, token, body.as_str())
+    }
+
     /// GET /webhooks/{webhook.id}/{webhook.token}/messages/{message.id} — fetches a webhook message.
     pub fn get_webhook_message(
         &self,
@@ -542,6 +548,12 @@ impl DiscordRest {
             Ok(message) => Ok(message),
             Err(error) => Err(ApiFailure::InvalidModel(error)),
         }
+    }
+
+    /// PATCH /webhooks/{webhook.id}/{webhook.token}/messages/{message.id} - edits a webhook message with a typed request body.
+    pub fn edit_webhook_message_typed(&self, webhook_id: Snowflake, token: &str, message_id: Option<Snowflake>, req: &crate::model::EditWebhookMessageRequest) -> Result<Message, ApiFailure> {
+        let body = req.to_json();
+        self.edit_webhook_message(webhook_id, token, message_id, body.as_str())
     }
 
     /// DELETE /webhooks/{webhook.id}/{webhook.token}/messages/{message.id} — deletes a webhook message.
