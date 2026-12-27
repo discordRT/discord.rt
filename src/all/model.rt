@@ -2938,6 +2938,25 @@ impl ModifyWebhookRequest {
     }
 }
 
+/// Request body for POST /channels/{channel.id}/followers.
+#[derive(Drop)]
+pub struct FollowAnnouncementChannelRequest {
+    webhook_channel_id: Snowflake,
+}
+impl FollowAnnouncementChannelRequest {
+    pub fn new(webhook_channel_id: Snowflake) -> FollowAnnouncementChannelRequest {
+        FollowAnnouncementChannelRequest { webhook_channel_id }
+    }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("webhook_channel_id"), JsonValue::String(self.webhook_channel_id.to_string())));
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for PUT /channels/{channel.id}/recipients/{user.id} (Group DM add recipient).
 #[derive(Drop)]
 pub struct AddGroupDmRecipientRequest {
@@ -4096,6 +4115,13 @@ mod tests {
         assert!(json.contains("false"));
         assert!(json.contains("include_roles"));
         assert!(json.contains("1"));
+    }
+
+    #[test]
+    fn builds_follow_announcement_channel_request() {
+        let req = super::FollowAnnouncementChannelRequest::new(crate::snowflake::Snowflake::new(77));
+        let json = req.to_json();
+        assert!(json.contains("\"webhook_channel_id\":\"77\""));
     }
 
     #[test]

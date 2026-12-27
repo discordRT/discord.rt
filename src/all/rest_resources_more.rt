@@ -176,6 +176,12 @@ impl DiscordRest {
         match FollowedChannel::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
+    /// POST /channels/{channel.id}/followers - follows an announcement channel with a typed request body.
+    pub fn follow_announcement_channel_typed(&self, channel_id: Snowflake, req: &crate::model::FollowAnnouncementChannelRequest) -> Result<FollowedChannel, ApiFailure> {
+        let body = req.to_json();
+        self.follow_announcement_channel(channel_id, body.as_str())
+    }
+
     /// PUT /channels/{channel.id}/recipients/{user.id} — adds a group DM recipient.
     pub fn add_group_dm_recipient(&self, channel_id: Snowflake, user_id: Snowflake, body: &str) -> Result<(), ApiFailure> {
         self.request_empty("PUT", Routes::channel_recipient(channel_id, user_id).as_str(), Some(body))
