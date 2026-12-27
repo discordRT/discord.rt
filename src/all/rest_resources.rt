@@ -255,6 +255,20 @@ impl DiscordRest {
         match AuditLog::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
+    /// GET /guilds/{guild.id}/audit-logs - returns the typed audit log object with optional query filters.
+    pub fn get_audit_log_query(&self, guild_id: Snowflake, user_id: Option<Snowflake>, action_type: Option<u32>, before: Option<Snowflake>, after: Option<Snowflake>, limit: Option<u32>) -> Result<AuditLog, ApiFailure> {
+        let mut query = String::new();
+        match user_id { Some(v) => { if query.len() > 0 { query.push_str("&"); } query.push_str("user_id="); query.push_str(v.to_string().as_str()); } None => {} }
+        match action_type { Some(v) => { if query.len() > 0 { query.push_str("&"); } query.push_str("action_type="); query.push_str(v.to_string().as_str()); } None => {} }
+        match before { Some(v) => { if query.len() > 0 { query.push_str("&"); } query.push_str("before="); query.push_str(v.to_string().as_str()); } None => {} }
+        match after { Some(v) => { if query.len() > 0 { query.push_str("&"); } query.push_str("after="); query.push_str(v.to_string().as_str()); } None => {} }
+        match limit { Some(v) => { if query.len() > 0 { query.push_str("&"); } query.push_str("limit="); query.push_str(v.to_string().as_str()); } None => {} }
+        let mut route = Routes::guild_audit_log(guild_id);
+        if query.len() > 0 { route.push_str("?"); route.push_str(query.as_str()); }
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match AuditLog::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
+
     /// GET /guilds/{guild.id}/audit-logs?limit={limit} — returns the typed audit log object with a limit.
     pub fn get_audit_log_limit(&self, guild_id: Snowflake, limit: u32) -> Result<AuditLog, ApiFailure> {
         let route = format!("{}?limit={}", Routes::guild_audit_log(guild_id).as_str(), limit);
