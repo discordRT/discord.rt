@@ -7,11 +7,12 @@
 
 use crate::{
     gateway::{
-        heartbeat_json, is_resumable_close, GatewayAction, GatewayDispatch, GatewayError,
-        GatewayPayload, GatewayState,
+        heartbeat_json, is_resumable_close, presence_update_json, request_guild_members_json, voice_state_update_json,
+        GatewayAction, GatewayDispatch, GatewayError, GatewayPayload, GatewayState,
     },
+    gateway_events::GuildMembersChunkEvent,
     gateway_ws::{GatewaySocket, GatewaySocketError},
-    Intents,
+    Intents, Snowflake,
 };
 use std::string::String;
 use std::vec::Vec;
@@ -167,6 +168,94 @@ impl GatewaySession {
     }
 }
 
+impl GatewaySession {
+    fn send_built(&mut self, socket: &mut GatewaySocket, payload: Result<String, GatewayError>) -> Result<(), SessionError> {
+        match payload {
+            Ok(text) => match socket.send_text(text.as_str(), self.timeout_ms) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(SessionError::SendFailed),
+            },
+            Err(error) => Err(SessionError::Protocol(error)),
+        }
+    }
+
+    /// Sends an OP 3 Presence Update with no activities.
+    pub fn send_presence(&mut self, socket: &mut GatewaySocket, status: &str, since_ms: Option<u64>, afk: bool) -> Result<(), SessionError> {
+        let payload = presence_update_json(status, since_ms, None, afk);
+        self.send_built(socket, payload)
+    }
+
+    /// Sends an OP 4 Voice State Update for a guild voice channel.
+    pub fn update_voice_state(&mut self, socket: &mut GatewaySocket, guild_id: Snowflake, channel_id: Option<Snowflake>, self_mute: bool, self_deaf: bool) -> Result<(), SessionError> {
+        let payload = voice_state_update_json(guild_id, channel_id, self_mute, self_deaf);
+        self.send_built(socket, payload)
+    }
+
+    /// Sends an OP 8 Request Guild Members chunking request.
+    pub fn request_guild_members(&mut self, socket: &mut GatewaySocket, guild_id: Snowflake, query: Option<&str>, user_ids: Option<&Vec<Snowflake>>, limit: Option<u32>, presences: bool, nonce: Option<&str>) -> Result<(), SessionError> {
+        let payload = request_guild_members_json(guild_id, query, user_ids, limit, presences, nonce);
+        self.send_built(socket, payload)
+    }
+}
+
+/// Tracks GUILD_MEMBERS_CHUNK completion for one chunking request.
+#[derive(Drop)]
+pub struct GuildMembersChunkTracker {
+    guild_id: String,
+    nonce: Option<String>,
+    seen: Vec<u32>,
+    expected: Option<u32>,
+}
+impl GuildMembersChunkTracker {
+    pub fn new(guild_id: &str, nonce: Option<&str>) -> GuildMembersChunkTracker {
+        GuildMembersChunkTracker {
+            guild_id: String::from(guild_id),
+            nonce: match nonce { Some(v) => Some(String::from(v)), None => None },
+            seen: Vec::new(),
+            expected: None,
+        }
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn nonce(&self) -> Option<&str> { match &self.nonce { Some(v) => Some(v.as_str()), None => None } }
+    pub fn received(&self) -> u32 { self.seen.len() as u32 }
+    pub fn expected(&self) -> Option<u32> { self.expected }
+    pub fn is_complete(&self) -> bool {
+        match self.expected {
+            Some(0) => true,
+            Some(total) => (self.seen.len() as u32) >= total,
+            None => false,
+        }
+    }
+    /// Records one chunk; returns true when the request is now complete.
+    /// Chunks for other guilds or nonces are ignored.
+    pub fn record(&mut self, chunk: &GuildMembersChunkEvent) -> bool {
+        if chunk.guild_id() != self.guild_id.as_str() {
+            return self.is_complete();
+        }
+        match (&self.nonce, chunk.nonce()) {
+            (Some(expected), Some(actual)) => {
+                if expected.as_str() != actual {
+                    return self.is_complete();
+                }
+            }
+            (Some(_), None) => return self.is_complete(),
+            (None, _) => {}
+        }
+        self.expected = Some(chunk.chunk_count());
+        let index = chunk.chunk_index();
+        let mut already = false;
+        for i in 0..self.seen.len() {
+            if self.seen[i] == index {
+                already = true;
+            }
+        }
+        if !already {
+            self.seen.push(index);
+        }
+        self.is_complete()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -234,6 +323,26 @@ mod tests {
 
         match close_code_action(4004) { SessionOutcome::FatalClose(4004) => {} _ => panic!("expected fatal close") }
         match close_code_action(4000) { SessionOutcome::Reconnect(true) => {} _ => panic!("expected resumable close") }
+    }
+
+    #[test]
+    fn tracks_guild_members_chunks() {
+        use super::GuildMembersChunkTracker;
+        use crate::gateway::GatewayDispatch;
+        use crate::gateway_events::GuildMembersChunkEvent;
+        let mut tracker = GuildMembersChunkTracker::new("7", Some("n1"));
+        let d0 = GatewayDispatch::new("GUILD_MEMBERS_CHUNK", 10, "{\"guild_id\":\"7\",\"members\":[],\"chunk_index\":0,\"chunk_count\":2,\"nonce\":\"n1\"}");
+        let c0 = GuildMembersChunkEvent::from_dispatch(&d0).unwrap();
+        assert!(!tracker.record(&c0));
+        assert_eq!(tracker.received(), 1);
+        assert_eq!(tracker.expected(), Some(2));
+        assert!(!tracker.record(&c0));
+        assert_eq!(tracker.received(), 1);
+        let d1 = GatewayDispatch::new("GUILD_MEMBERS_CHUNK", 11, "{\"guild_id\":\"7\",\"members\":[],\"chunk_index\":1,\"chunk_count\":2,\"nonce\":\"n1\"}");
+        let c1 = GuildMembersChunkEvent::from_dispatch(&d1).unwrap();
+        assert!(tracker.record(&c1));
+        assert!(tracker.is_complete());
+        assert_eq!(tracker.nonce(), Some("n1"));
     }
 
     #[test]

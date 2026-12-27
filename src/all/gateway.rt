@@ -5,7 +5,7 @@
 //! READY resume metadata, Reconnect, Invalid Session, and close-code
 //! resumability. Payload and serialization limits follow developers/events/gateway.
 
-use crate::{json::{parse, JsonError, JsonValue}, Intents};
+use crate::{json::{parse, JsonError, JsonValue}, snowflake::Snowflake, Intents};
 use std::string::String;
 
 /// Maximum size of an outbound Gateway payload in bytes.
@@ -22,6 +22,8 @@ pub const OP_REQUEST_GUILD_MEMBERS: u8 = 8;
 pub const OP_INVALID_SESSION: u8 = 9;
 pub const OP_HELLO: u8 = 10;
 pub const OP_HEARTBEAT_ACK: u8 = 11;
+pub const OP_REQUEST_SOUNDBOARD_SOUNDS: u8 = 31;
+pub const OP_REQUEST_CHANNEL_INFO: u8 = 43;
 
 /// Why a Gateway payload could not be processed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,7 +306,7 @@ impl GatewayState {
 
     /// Produces a Heartbeat payload when the official interval has elapsed.
     /// A connection without a recent HEARTBEAT_ACK is treated as zombie.
-    pub fn heartbeat_due(&self, now_ms: u64) -> Result<GatewayAction, GatewayError> {
+    pub fn heartbeat_due(&mut self, now_ms: u64) -> Result<GatewayAction, GatewayError> {
         let interval = match self.heartbeat_interval_ms {
             Some(interval) => interval,
             None => return Err(GatewayError::NoHeartbeatInterval),
@@ -319,6 +321,7 @@ impl GatewayState {
         if self.last_ack_ms.is_none() || self.last_ack_ms.unwrap() < last {
             return Ok(GatewayAction::Reconnect(true));
         }
+        self.last_heartbeat_ms = Some(now_ms);
         Ok(GatewayAction::Send(heartbeat_json(self.sequence)))
     }
 
@@ -368,6 +371,7 @@ impl GatewayState {
                 Ok(GatewayAction::None)
             }
             OP_HEARTBEAT => {
+                self.last_heartbeat_ms = Some(now_ms);
                 Ok(GatewayAction::Send(heartbeat_json(self.sequence)))
             }
             OP_DISPATCH => {
@@ -434,16 +438,145 @@ pub fn is_resumable_close(code: u16) -> bool {
     }
 }
 
-/// Builds an OP 2 Identify payload with the official properties object.
-pub fn identify_json(token: &str, intents: Intents) -> Result<String, GatewayError> {
+/// Optional Identify fields beyond token/intents/properties defaults.
+#[derive(Drop)]
+pub struct IdentifyOptions {
+    os: String,
+    browser: String,
+    device: String,
+    capabilities: Option<u64>,
+    compress: Option<bool>,
+    large_threshold: Option<u32>,
+    shard: Option<(u32, u32)>,
+    presence_json: Option<String>,
+}
+impl IdentifyOptions {
+    pub fn new() -> IdentifyOptions {
+        IdentifyOptions { os: String::from("linux"), browser: String::from("discord.rt"), device: String::from("discord.rt"), capabilities: None, compress: None, large_threshold: None, shard: None, presence_json: None }
+    }
+    pub fn set_os(&mut self, v: &str) { self.os = String::from(v); }
+    pub fn set_browser(&mut self, v: &str) { self.browser = String::from(v); }
+    pub fn set_device(&mut self, v: &str) { self.device = String::from(v); }
+    pub fn set_capabilities(&mut self, v: u64) { self.capabilities = Some(v); }
+    pub fn set_compress(&mut self, v: bool) { self.compress = Some(v); }
+    pub fn set_large_threshold(&mut self, v: u32) { self.large_threshold = Some(v); }
+    pub fn set_shard(&mut self, shard_id: u32, shard_count: u32) { self.shard = Some((shard_id, shard_count)); }
+    pub fn set_presence_json(&mut self, v: &str) { self.presence_json = Some(String::from(v)); }
+    pub fn shard(&self) -> Option<(u32, u32)> { self.shard }
+}
+
+/// Builds an OP 2 Identify payload with optional official fields.
+pub fn identify_json_ex(token: &str, intents: Intents, options: &IdentifyOptions) -> Result<String, GatewayError> {
     let mut body = String::new();
     body.push_str("{\"op\":2,\"d\":{\"token\":");
     crate::json::string(&mut body, token);
+    match options.capabilities { Some(v) => { body.push_str(",\"capabilities\":"); body.push_str(v.to_string().as_str()); } None => {} }
+    body.push_str(",\"properties\":{\"os\":");
+    crate::json::string(&mut body, options.os.as_str());
+    body.push_str(",\"browser\":");
+    crate::json::string(&mut body, options.browser.as_str());
+    body.push_str(",\"device\":");
+    crate::json::string(&mut body, options.device.as_str());
+    body.push_str("}");
+    match &options.presence_json { Some(v) => { body.push_str(",\"presence\":"); body.push_str(v.as_str()); } None => {} }
+    match options.compress { Some(v) => { body.push_str(",\"compress\":"); if v { body.push_str("true"); } else { body.push_str("false"); } } None => {} }
+    match options.large_threshold { Some(v) => { body.push_str(",\"large_threshold\":"); body.push_str(v.to_string().as_str()); } None => {} }
+    match options.shard { Some((id, count)) => { body.push_str(",\"shard\":["); body.push_str(id.to_string().as_str()); body.push_str(","); body.push_str(count.to_string().as_str()); body.push_str("]"); } None => {} }
     body.push_str(",\"intents\":");
     body.push_str(intents.bits().to_string().as_str());
-    body.push_str(",\"properties\":{\"os\":\"linux\",\"browser\":\"discord.rt\",\"device\":\"discord.rt\"}}}");
+    body.push_str("}}");
     check_payload_size(&body)?;
     Ok(body)
+}
+
+/// Builds an OP 3 Presence Update payload. activities_json is a raw JSON array or None.
+pub fn presence_update_json(status: &str, since_ms: Option<u64>, activities_json: Option<&str>, afk: bool) -> Result<String, GatewayError> {
+    let mut body = String::new();
+    body.push_str("{\"op\":3,\"d\":{\"since\":");
+    match since_ms { Some(v) => { body.push_str(v.to_string().as_str()); } None => { body.push_str("null"); } }
+    body.push_str(",\"activities\":");
+    match activities_json { Some(v) => { body.push_str(v); } None => { body.push_str("[]"); } }
+    body.push_str(",\"status\":");
+    crate::json::string(&mut body, status);
+    body.push_str(",\"afk\":");
+    if afk { body.push_str("true"); } else { body.push_str("false"); }
+    body.push_str("}}");
+    check_payload_size(&body)?;
+    Ok(body)
+}
+
+/// Builds an OP 4 Voice State Update payload.
+pub fn voice_state_update_json(guild_id: Snowflake, channel_id: Option<Snowflake>, self_mute: bool, self_deaf: bool) -> Result<String, GatewayError> {
+    let mut body = String::new();
+    body.push_str("{\"op\":4,\"d\":{\"guild_id\":");
+    crate::json::string(&mut body, guild_id.to_string().as_str());
+    body.push_str(",\"channel_id\":");
+    match channel_id { Some(v) => { crate::json::string(&mut body, v.to_string().as_str()); } None => { body.push_str("null"); } }
+    body.push_str(",\"self_mute\":");
+    if self_mute { body.push_str("true"); } else { body.push_str("false"); }
+    body.push_str(",\"self_deaf\":");
+    if self_deaf { body.push_str("true"); } else { body.push_str("false"); }
+    body.push_str("}}");
+    check_payload_size(&body)?;
+    Ok(body)
+}
+
+/// Builds an OP 8 Request Guild Members payload (official chunking request).
+pub fn request_guild_members_json(guild_id: Snowflake, query: Option<&str>, user_ids: Option<&Vec<Snowflake>>, limit: Option<u32>, presences: bool, nonce: Option<&str>) -> Result<String, GatewayError> {
+    let mut body = String::new();
+    body.push_str("{\"op\":8,\"d\":{\"guild_id\":");
+    crate::json::string(&mut body, guild_id.to_string().as_str());
+    match query { Some(v) => { body.push_str(",\"query\":"); crate::json::string(&mut body, v); } None => {} }
+    match limit { Some(v) => { body.push_str(",\"limit\":"); body.push_str(v.to_string().as_str()); } None => {} }
+    if presences { body.push_str(",\"presences\":true"); }
+    match user_ids {
+        Some(ids) => {
+            body.push_str(",\"user_ids\":[");
+            for i in 0..ids.len() {
+                if i > 0 { body.push_str(","); }
+                crate::json::string(&mut body, ids[i].to_string().as_str());
+            }
+            body.push_str("]");
+        }
+        None => {}
+    }
+    match nonce { Some(v) => { body.push_str(",\"nonce\":"); crate::json::string(&mut body, v); } None => {} }
+    body.push_str("}}");
+    check_payload_size(&body)?;
+    Ok(body)
+}
+
+/// Builds an OP 31 Request Soundboard Sounds payload.
+pub fn request_soundboard_sounds_json(guild_ids: &Vec<Snowflake>) -> Result<String, GatewayError> {
+    let mut body = String::new();
+    body.push_str("{\"op\":31,\"d\":{\"guild_ids\":[");
+    for i in 0..guild_ids.len() {
+        if i > 0 { body.push_str(","); }
+        crate::json::string(&mut body, guild_ids[i].to_string().as_str());
+    }
+    body.push_str("]}}");
+    check_payload_size(&body)?;
+    Ok(body)
+}
+
+/// Builds an OP 43 Request Channel Info payload.
+pub fn request_channel_info_json(guild_id: Snowflake, fields: &Vec<String>) -> Result<String, GatewayError> {
+    let mut body = String::new();
+    body.push_str("{\"op\":43,\"d\":{\"guild_id\":");
+    crate::json::string(&mut body, guild_id.to_string().as_str());
+    body.push_str(",\"fields\":[");
+    for i in 0..fields.len() {
+        if i > 0 { body.push_str(","); }
+        crate::json::string(&mut body, fields[i].as_str());
+    }
+    body.push_str("]}}");
+    check_payload_size(&body)?;
+    Ok(body)
+}
+
+/// Builds an OP 2 Identify payload with the official properties object.
+pub fn identify_json(token: &str, intents: Intents) -> Result<String, GatewayError> {
+    identify_json_ex(token, intents, &IdentifyOptions::new())
 }
 
 /// Builds an OP 6 Resume payload.
@@ -650,5 +783,187 @@ mod tests {
         assert!(resume.contains("\"seq\":42"));
         let identify = identify_json("tok", Intents::default()).unwrap();
         assert!(identify.as_bytes().len() <= 4096);
+    }
+}
+
+#[cfg(test)]
+mod session_builders_tests {
+    use super::{identify_json_ex, presence_update_json, request_channel_info_json, request_guild_members_json, request_soundboard_sounds_json, voice_state_update_json, GatewayAction, GatewayPayload, GatewayState, IdentifyOptions, OP_REQUEST_CHANNEL_INFO, OP_REQUEST_SOUNDBOARD_SOUNDS};
+    use crate::{snowflake::Snowflake, Intents};
+
+    #[test]
+    fn identify_ex_defaults_and_options() {
+        let plain = identify_json_ex("tok", Intents::default(), &IdentifyOptions::new()).unwrap();
+        assert!(plain.starts_with("{\"op\":2,\"d\":{\"token\":\"tok\""));
+        assert!(plain.contains("\"browser\":\"discord.rt\""));
+        let mut options = IdentifyOptions::new();
+        options.set_shard(2, 4);
+        options.set_compress(true);
+        options.set_large_threshold(250);
+        let rich = identify_json_ex("tok", Intents::default(), &options).unwrap();
+        assert!(rich.contains("\"shard\":[2,4]"));
+        assert!(rich.contains("\"compress\":true"));
+        assert!(rich.contains("\"large_threshold\":250"));
+        assert_eq!(options.shard(), Some((2, 4)));
+    }
+
+    #[test]
+    fn presence_and_voice_state_builders() {
+        let presence = presence_update_json("idle", None, None, true).unwrap();
+        assert!(presence.contains("\"op\":3"));
+        assert!(presence.contains("\"since\":null"));
+        assert!(presence.contains("\"activities\":[]"));
+        assert!(presence.contains("\"status\":\"idle\""));
+        assert!(presence.contains("\"afk\":true"));
+        let voice = voice_state_update_json(Snowflake::new(7), None, true, false).unwrap();
+        assert!(voice.contains("\"op\":4"));
+        assert!(voice.contains("\"guild_id\":\"7\""));
+        assert!(voice.contains("\"channel_id\":null"));
+        assert!(voice.contains("\"self_mute\":true"));
+        assert!(voice.contains("\"self_deaf\":false"));
+    }
+
+    #[test]
+    fn chunking_and_info_request_builders() {
+        let mut ids: Vec<Snowflake> = Vec::new();
+        ids.push(Snowflake::new(1));
+        ids.push(Snowflake::new(2));
+        let members = request_guild_members_json(Snowflake::new(7), Some(""), Some(&ids), Some(0), true, Some("n1")).unwrap();
+        assert!(members.contains("\"op\":8"));
+        assert!(members.contains("\"guild_id\":\"7\""));
+        assert!(members.contains("\"user_ids\":[\"1\",\"2\"]"));
+        assert!(members.contains("\"presences\":true"));
+        assert!(members.contains("\"nonce\":\"n1\""));
+        let sounds = request_soundboard_sounds_json(&ids).unwrap();
+        assert!(sounds.contains("\"op\":31"));
+        assert!(sounds.contains("\"guild_ids\":[\"1\",\"2\"]"));
+        assert_eq!(OP_REQUEST_SOUNDBOARD_SOUNDS, 31);
+        let mut fields: Vec<String> = Vec::new();
+        fields.push(String::from("status"));
+        let info = request_channel_info_json(Snowflake::new(7), &fields).unwrap();
+        assert!(info.contains("\"op\":43"));
+        assert!(info.contains("\"fields\":[\"status\"]"));
+        assert_eq!(OP_REQUEST_CHANNEL_INFO, 43);
+    }
+
+    #[test]
+    fn heartbeat_zombie_reconnects_after_missed_ack() {
+        let mut state = GatewayState::new("bot-token", Intents::default());
+        let hello = GatewayPayload::parse("{\"op\":10,\"d\":{\"heartbeat_interval\":1000}}").unwrap();
+        let _ = state.handle(&hello, 0).unwrap();
+        match state.heartbeat_due(1000).unwrap() {
+            GatewayAction::Send(_) => {}
+            _ => panic!("expected heartbeat send"),
+        }
+        match state.heartbeat_due(2000).unwrap() {
+            GatewayAction::Reconnect(true) => {}
+            _ => panic!("expected zombie reconnect"),
+        }
+    }
+
+    #[test]
+    fn invalid_session_false_clears_resume_state() {
+        let mut state = GatewayState::new("bot-token", Intents::default());
+        let hello = GatewayPayload::parse("{\"op\":10,\"d\":{\"heartbeat_interval\":1000}}").unwrap();
+        let _ = state.handle(&hello, 0).unwrap();
+        let ready = GatewayPayload::parse("{\"t\":\"READY\",\"s\":1,\"op\":0,\"d\":{\"session_id\":\"abc\",\"resume_gateway_url\":\"wss://x\"}}").unwrap();
+        let _ = state.handle(&ready, 1).unwrap();
+        assert_eq!(state.session_id(), Some("abc"));
+        let invalid = GatewayPayload::parse("{\"op\":9,\"d\":false}").unwrap();
+        match state.handle(&invalid, 2).unwrap() {
+            GatewayAction::Reconnect(false) => {}
+            _ => panic!("expected non-resumable reconnect"),
+        }
+        assert_eq!(state.session_id(), None);
+        assert_eq!(state.sequence(), None);
+    }
+}
+
+/// Hello (OP 10) data: heartbeat interval offered by the Gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HelloEvent {
+    heartbeat_interval_ms: u64,
+}
+impl HelloEvent {
+    pub fn from_data_json(text: &str) -> Result<HelloEvent, GatewayError> {
+        let value = match parse(text) { Ok(v) => v, Err(e) => return Err(GatewayError::InvalidJson(e)) };
+        let heartbeat_interval_ms = match value.get("heartbeat_interval") {
+            Some(JsonValue::Number(number)) => match parse_u64(number.as_str()) {
+                Some(value) if value > 0 => value,
+                _ => return Err(GatewayError::InvalidHeartbeatInterval),
+            },
+            _ => return Err(GatewayError::InvalidHeartbeatInterval),
+        };
+        Ok(HelloEvent { heartbeat_interval_ms })
+    }
+    pub fn heartbeat_interval_ms(&self) -> u64 { self.heartbeat_interval_ms }
+}
+
+fn limit_num_u32(value: &JsonValue, name: &str) -> Result<u32, GatewayError> {
+    match value.get(name) {
+        Some(JsonValue::Number(number)) => match parse_u32(number.as_str()) {
+            Some(v) => Ok(v),
+            None => Err(GatewayError::InvalidPayload),
+        },
+        _ => Err(GatewayError::InvalidPayload),
+    }
+}
+
+fn limit_num_u64(value: &JsonValue, name: &str) -> Result<u64, GatewayError> {
+    match value.get(name) {
+        Some(JsonValue::Number(number)) => match parse_u64(number.as_str()) {
+            Some(v) => Ok(v),
+            None => Err(GatewayError::InvalidPayload),
+        },
+        _ => Err(GatewayError::InvalidPayload),
+    }
+}
+
+/// Session start limit from GET /gateway/bot (identify pacing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionStartLimit {
+    total: u32,
+    remaining: u32,
+    max_concurrency: u32,
+    reset_after_ms: u64,
+}
+impl SessionStartLimit {
+    pub fn from_json(value: &JsonValue) -> Result<SessionStartLimit, GatewayError> {
+        let total = limit_num_u32(value, "total")?;
+        let remaining = limit_num_u32(value, "remaining")?;
+        let max_concurrency = limit_num_u32(value, "max_concurrency")?;
+        let reset_after_ms = limit_num_u64(value, "reset_after")?;
+        Ok(SessionStartLimit { total, remaining, max_concurrency, reset_after_ms })
+    }
+    pub fn from_data_json(text: &str) -> Result<SessionStartLimit, GatewayError> {
+        match parse(text) {
+            Ok(v) => SessionStartLimit::from_json(&v),
+            Err(e) => Err(GatewayError::InvalidJson(e)),
+        }
+    }
+    pub fn total(&self) -> u32 { self.total }
+    pub fn remaining(&self) -> u32 { self.remaining }
+    pub fn max_concurrency(&self) -> u32 { self.max_concurrency }
+    pub fn reset_after_ms(&self) -> u64 { self.reset_after_ms }
+}
+
+#[cfg(test)]
+mod gateway_receive_tests {
+    use super::{HelloEvent, SessionStartLimit};
+
+    #[test]
+    fn parses_hello_interval() {
+        let hello = HelloEvent::from_data_json("{\"heartbeat_interval\":41250}").unwrap();
+        assert_eq!(hello.heartbeat_interval_ms(), 41250);
+        assert!(HelloEvent::from_data_json("{}").is_err());
+    }
+
+    #[test]
+    fn parses_session_start_limit() {
+        let limit = SessionStartLimit::from_data_json("{\"total\":1000,\"remaining\":999,\"reset_after\":86400000,\"max_concurrency\":16}").unwrap();
+        assert_eq!(limit.total(), 1000);
+        assert_eq!(limit.remaining(), 999);
+        assert_eq!(limit.max_concurrency(), 16);
+        assert_eq!(limit.reset_after_ms(), 86400000);
     }
 }

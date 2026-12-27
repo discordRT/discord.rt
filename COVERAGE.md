@@ -291,7 +291,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 
 ## Gateway
 - [hecho] Payload base (op/d/t/s) y helpers de parseo (`gateway.rt`).
-- [hecho] Sesión/estado/reconnect/heartbeat/identify/resume (`gateway_session.rt`).
+- [hecho] Sesión completa: identify (`IdentifyOptions`/`identify_json_ex`), resume, heartbeat con detección zombie, reconnect, Invalid Session, builders OP 3/4/8/31/43 (presence, voice state, chunking, soundboard, channel info) y envíos desde `GatewaySession` (`gateway_session.rt`, `gateway.rt`) con tests.
 - [hecho] WS cliente (`gateway_ws.rt`, `ffi/gateway_ws.c`).
 - [hecho] Dispatch tipado exhaustivo: `TypedDispatch::parse_typed` (79 eventos oficiales) + constantes `EVENT_*` completas (`gateway.rt`, `gateway_events.rt`) con tests.
 - [hecho/parcial] Modelos de payload por dispatch cubiertos (completos y parciales); intents en `intents.rt`.
