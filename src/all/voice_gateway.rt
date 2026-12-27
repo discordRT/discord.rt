@@ -214,8 +214,8 @@ impl VoiceDaveMessage {
                         match value.get("protocol_version") {
                             Some(crate::JsonValue::Number(n)) => {
                                 match n.as_str().parse::<u16>() {
-                                    Some(v) => protocol_version = v,
-                                    None => {}
+                                    Ok(v) => protocol_version = v,
+                                    Err(_) => {}
                                 }
                             }
                             _ => {}
