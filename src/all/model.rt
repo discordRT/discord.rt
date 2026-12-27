@@ -2938,6 +2938,28 @@ impl ModifyWebhookRequest {
     }
 }
 
+/// Request body for PUT /channels/{channel.id}/recipients/{user.id} (Group DM add recipient).
+#[derive(Drop)]
+pub struct AddGroupDmRecipientRequest {
+    access_token: String,
+    nick: Option<String>,
+}
+impl AddGroupDmRecipientRequest {
+    pub fn new(access_token: &str) -> AddGroupDmRecipientRequest {
+        AddGroupDmRecipientRequest { access_token: String::from(access_token), nick: None }
+    }
+    pub fn set_nick(&mut self, nick: &str) { self.nick = Some(String::from(nick)); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("access_token"), JsonValue::String(self.access_token.clone())));
+        match &self.nick { Some(v) => { members.push((String::from("nick"), JsonValue::String(v.clone()))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for POST /users/@me/channels (DM).
 #[derive(Drop)]
 pub struct CreateDmRequest {
@@ -4074,6 +4096,15 @@ mod tests {
         assert!(json.contains("false"));
         assert!(json.contains("include_roles"));
         assert!(json.contains("1"));
+    }
+
+    #[test]
+    fn builds_add_group_dm_recipient_request() {
+        let mut req = super::AddGroupDmRecipientRequest::new("token");
+        req.set_nick("Sam");
+        let json = req.to_json();
+        assert!(json.contains("\"access_token\":\"token\""));
+        assert!(json.contains("\"nick\":\"Sam\""));
     }
 
     #[test]
