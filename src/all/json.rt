@@ -31,7 +31,7 @@ pub enum JsonError {
 }
 
 /// A JSON value, with exact number text and ordered object members.
-#[derive(Drop, PartialEq, Eq)]
+#[derive(Drop, Clone, PartialEq, Eq)]
 pub enum JsonValue {
     Null,
     Bool(bool),
