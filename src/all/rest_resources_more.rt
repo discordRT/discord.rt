@@ -761,10 +761,22 @@ impl DiscordRest {
         match Emoji::from_json(&value) { Ok(e) => Ok(e), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
+    /// POST /applications/{application.id}/emojis - creates an application emoji with a typed request body.
+    pub fn create_application_emoji_typed(&self, application_id: Snowflake, req: &crate::model::CreateApplicationEmojiRequest) -> Result<Emoji, ApiFailure> {
+        let body = req.to_json();
+        self.create_application_emoji(application_id, body.as_str())
+    }
+
     /// PATCH /applications/{application.id}/emojis/{emoji.id} — modifies an application emoji.
     pub fn modify_application_emoji(&self, application_id: Snowflake, emoji_id: Snowflake, body: &str) -> Result<Emoji, ApiFailure> {
         let value = self.request_json("PATCH", Routes::application_emoji(application_id, emoji_id).as_str(), Some(body))?;
         match Emoji::from_json(&value) { Ok(e) => Ok(e), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
+
+    /// PATCH /applications/{application.id}/emojis/{emoji.id} - modifies an application emoji with a typed request body.
+    pub fn modify_application_emoji_typed(&self, application_id: Snowflake, emoji_id: Snowflake, req: &crate::model::ModifyApplicationEmojiRequest) -> Result<Emoji, ApiFailure> {
+        let body = req.to_json();
+        self.modify_application_emoji(application_id, emoji_id, body.as_str())
     }
 
     /// DELETE /applications/{application.id}/emojis/{emoji.id} — deletes an application emoji.

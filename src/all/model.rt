@@ -3521,6 +3521,44 @@ impl CreateInviteRequest {
     }
 }
 
+/// Request body for POST /applications/{application.id}/emojis.
+#[derive(Drop)]
+pub struct CreateApplicationEmojiRequest {
+    name: String,
+    image: String,
+}
+impl CreateApplicationEmojiRequest {
+    pub fn new(name: &str, image: &str) -> CreateApplicationEmojiRequest {
+        CreateApplicationEmojiRequest { name: String::from(name), image: String::from(image) }
+    }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("name"), JsonValue::String(self.name.clone())));
+        members.push((String::from("image"), JsonValue::String(self.image.clone())));
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
+/// Request body for PATCH /applications/{application.id}/emojis/{emoji.id}.
+#[derive(Drop)]
+pub struct ModifyApplicationEmojiRequest {
+    name: String,
+}
+impl ModifyApplicationEmojiRequest {
+    pub fn new(name: &str) -> ModifyApplicationEmojiRequest { ModifyApplicationEmojiRequest { name: String::from(name) } }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("name"), JsonValue::String(self.name.clone())));
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/bulk-ban.
 #[derive(Drop)]
 pub struct BulkBanRequest {
@@ -4600,6 +4638,21 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"topic\":\"Town Hall\""));
         assert!(json.contains("\"privacy_level\":2"));
+    }
+
+    #[test]
+    fn builds_create_application_emoji_request() {
+        let req = super::CreateApplicationEmojiRequest::new("wave", "data:image/png;base64,AAAA");
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"wave\""));
+        assert!(json.contains("\"image\":\"data:image/png;base64,AAAA\""));
+    }
+
+    #[test]
+    fn builds_modify_application_emoji_request() {
+        let req = super::ModifyApplicationEmojiRequest::new("hello");
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"hello\""));
     }
 
     #[test]
