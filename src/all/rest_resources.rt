@@ -613,6 +613,12 @@ impl DiscordRest {
         match PruneCount::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
+    /// POST /guilds/{guild.id}/prune - begins a prune with a typed request body.
+    pub fn begin_guild_prune_typed(&self, guild_id: Snowflake, req: &crate::model::BeginGuildPruneRequest) -> Result<PruneCount, ApiFailure> {
+        let body = req.to_json();
+        self.begin_guild_prune(guild_id, body.as_str())
+    }
+
     /// PATCH /guilds/{guild.id}/members/@me/nick — changes the bot's nickname.
     pub fn modify_current_member_nickname(&self, guild_id: Snowflake, body: &str) -> Result<String, ApiFailure> {
         let value = self.request_json("PATCH", Routes::guild_current_member_nickname(guild_id).as_str(), Some(body))?;

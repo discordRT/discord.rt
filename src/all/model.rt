@@ -2584,6 +2584,41 @@ impl WelcomeScreenChannelRequest {
     }
 }
 
+/// Request body for POST /guilds/{guild.id}/prune.
+#[derive(Drop)]
+pub struct BeginGuildPruneRequest {
+    days: Option<u32>,
+    compute_prune_count: Option<bool>,
+    include_roles: Option<Vec<Snowflake>>,
+    reason: Option<String>,
+}
+impl BeginGuildPruneRequest {
+    pub fn new() -> BeginGuildPruneRequest { BeginGuildPruneRequest { days: None, compute_prune_count: None, include_roles: None, reason: None } }
+    pub fn set_days(&mut self, days: u32) { self.days = Some(days); }
+    pub fn set_compute_prune_count(&mut self, compute_prune_count: bool) { self.compute_prune_count = Some(compute_prune_count); }
+    pub fn set_include_roles(&mut self, include_roles: Vec<Snowflake>) { self.include_roles = Some(include_roles); }
+    pub fn set_reason(&mut self, reason: &str) { self.reason = Some(String::from(reason)); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match self.days { Some(v) => { members.push((String::from("days"), JsonValue::Number(v.to_string()))); } None => {} }
+        match self.compute_prune_count { Some(v) => { members.push((String::from("compute_prune_count"), JsonValue::Bool(v))); } None => {} }
+        match &self.include_roles {
+            Some(v) => {
+                let mut ids: Vec<JsonValue> = Vec::new();
+                let mut i: usize = 0;
+                while i < v.len() { ids.push(JsonValue::String(v[i].to_string())); i += 1; }
+                members.push((String::from("include_roles"), JsonValue::Array(ids)));
+            }
+            None => {}
+        }
+        match &self.reason { Some(v) => { members.push((String::from("reason"), JsonValue::String(v.clone()))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for PATCH /guilds/{guild.id}/welcome-screen.
 #[derive(Drop)]
 pub struct ModifyGuildWelcomeScreenRequest {
@@ -3924,6 +3959,20 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"invites_disabled_until\":\"2027-01-01T00:00:00Z\""));
         assert!(json.contains("\"dms_disabled_until\":\"2027-01-02T00:00:00Z\""));
+    }
+
+    #[test]
+    fn builds_begin_guild_prune_request() {
+        let mut req = super::BeginGuildPruneRequest::new();
+        req.set_days(7);
+        req.set_compute_prune_count(false);
+        req.set_include_roles(vec![crate::snowflake::Snowflake::new(1), crate::snowflake::Snowflake::new(2)]);
+        let json = req.to_json();
+        assert!(json.contains("days"));
+        assert!(json.contains("compute_prune_count"));
+        assert!(json.contains("false"));
+        assert!(json.contains("include_roles"));
+        assert!(json.contains("1"));
     }
 
     #[test]
