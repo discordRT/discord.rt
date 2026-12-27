@@ -4387,7 +4387,7 @@ impl GetPollAnswerVotersQuery {
 }
 
 /// Response for GET poll answer voters.
-#[derive(Drop, PartialEq, Eq)]
+#[derive(Drop)]
 pub struct PollAnswerVotersResponse {
     users: Vec<User>,
 }
@@ -4470,7 +4470,7 @@ impl MessageReaction {
 }
 
 /// A pinned message item (GET /channels/{channel.id}/messages/pins).
-#[derive(Drop, PartialEq, Eq)]
+#[derive(Drop)]
 pub struct PinnedMessageItem {
     pinned_at: String,
     message: Message,
@@ -4490,7 +4490,7 @@ impl PinnedMessageItem {
 }
 
 /// Response for GET /channels/{channel.id}/messages/pins.
-#[derive(Drop, PartialEq, Eq)]
+#[derive(Drop)]
 pub struct PinnedMessagesResponse {
     items: Vec<PinnedMessageItem>,
     has_more: bool,
