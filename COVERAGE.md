@@ -54,11 +54,11 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 
 ### Auto Moderation
 - Total métodos: 5
-- [parcial] `create_auto_moderation_rule`
-- [parcial] `delete_auto_moderation_rule`
-- [parcial] `get_auto_moderation_rule`
-- [parcial] `list_auto_moderation_rules`
-- [parcial] `modify_auto_moderation_rule`
+- [hecho] `create_auto_moderation_rule` (+ typed helper)
+- [hecho] `delete_auto_moderation_rule`
+- [hecho] `get_auto_moderation_rule`
+- [hecho] `list_auto_moderation_rules`
+- [hecho] `modify_auto_moderation_rule` (+ typed helper)
 
 ### Channel / Messages / Threads / Invites / Pins / Reactions / Polls
 - Total métodos: 36

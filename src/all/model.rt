@@ -2280,6 +2280,184 @@ impl CreateGuildScheduledEventRequest {
     }
 }
 
+/// Request metadata for an auto moderation action.
+#[derive(Drop)]
+pub struct AutoModerationActionMetadataRequest {
+    channel_id: Option<Snowflake>,
+    duration_seconds: Option<u32>,
+    custom_message: Option<String>,
+}
+impl AutoModerationActionMetadataRequest {
+    pub fn new() -> AutoModerationActionMetadataRequest {
+        AutoModerationActionMetadataRequest { channel_id: None, duration_seconds: None, custom_message: None }
+    }
+    pub fn set_channel_id(&mut self, channel_id: Snowflake) { self.channel_id = Some(channel_id); }
+    pub fn set_duration_seconds(&mut self, duration_seconds: u32) { self.duration_seconds = Some(duration_seconds); }
+    pub fn set_custom_message(&mut self, custom_message: &str) { self.custom_message = Some(String::from(custom_message)); }
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match self.channel_id { Some(v) => { members.push((String::from("channel_id"), JsonValue::String(v.to_string()))); } None => {} }
+        match self.duration_seconds { Some(v) => { members.push((String::from("duration_seconds"), JsonValue::Number(v.to_string()))); } None => {} }
+        match &self.custom_message { Some(v) => { members.push((String::from("custom_message"), JsonValue::String(v.clone()))); } None => {} }
+        JsonValue::Object(members)
+    }
+}
+
+/// Request body element for an auto moderation action.
+#[derive(Drop)]
+pub struct AutoModerationActionRequest {
+    type_: u8,
+    metadata: Option<AutoModerationActionMetadataRequest>,
+}
+impl AutoModerationActionRequest {
+    pub fn new(type_: u8) -> AutoModerationActionRequest {
+        AutoModerationActionRequest { type_, metadata: None }
+    }
+    pub fn set_metadata(&mut self, metadata: AutoModerationActionMetadataRequest) { self.metadata = Some(metadata); }
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("type"), JsonValue::Number(self.type_.to_string())));
+        match &self.metadata { Some(v) => { members.push((String::from("metadata"), v.to_json_value())); } None => {} }
+        JsonValue::Object(members)
+    }
+}
+
+/// Request trigger metadata for an auto moderation rule.
+#[derive(Drop)]
+pub struct AutoModerationTriggerMetadataRequest {
+    keyword_filter: Option<Vec<String>>,
+    regex_patterns: Option<Vec<String>>,
+    allow_list: Option<Vec<String>>,
+    mention_total_limit: Option<u32>,
+}
+impl AutoModerationTriggerMetadataRequest {
+    pub fn new() -> AutoModerationTriggerMetadataRequest {
+        AutoModerationTriggerMetadataRequest { keyword_filter: None, regex_patterns: None, allow_list: None, mention_total_limit: None }
+    }
+    pub fn set_keyword_filter(&mut self, values: Vec<String>) { self.keyword_filter = Some(values); }
+    pub fn set_regex_patterns(&mut self, values: Vec<String>) { self.regex_patterns = Some(values); }
+    pub fn set_allow_list(&mut self, values: Vec<String>) { self.allow_list = Some(values); }
+    pub fn set_mention_total_limit(&mut self, value: u32) { self.mention_total_limit = Some(value); }
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match &self.keyword_filter { Some(values) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..values.len() { arr.push(JsonValue::String(values[i].clone())); }
+            members.push((String::from("keyword_filter"), JsonValue::Array(arr)));
+        } None => {} }
+        match &self.regex_patterns { Some(values) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..values.len() { arr.push(JsonValue::String(values[i].clone())); }
+            members.push((String::from("regex_patterns"), JsonValue::Array(arr)));
+        } None => {} }
+        match &self.allow_list { Some(values) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..values.len() { arr.push(JsonValue::String(values[i].clone())); }
+            members.push((String::from("allow_list"), JsonValue::Array(arr)));
+        } None => {} }
+        match self.mention_total_limit { Some(v) => { members.push((String::from("mention_total_limit"), JsonValue::Number(v.to_string()))); } None => {} }
+        JsonValue::Object(members)
+    }
+}
+
+/// Request body for POST /guilds/{guild.id}/auto-moderation/rules.
+#[derive(Drop)]
+pub struct CreateAutoModerationRuleRequest {
+    name: String,
+    event_type: u8,
+    trigger_type: u8,
+    trigger_metadata: Option<AutoModerationTriggerMetadataRequest>,
+    actions: Vec<AutoModerationActionRequest>,
+    enabled: Option<bool>,
+    exempt_roles: Option<Vec<Snowflake>>,
+    exempt_channels: Option<Vec<Snowflake>>,
+}
+impl CreateAutoModerationRuleRequest {
+    pub fn new(name: &str, event_type: u8, trigger_type: u8) -> CreateAutoModerationRuleRequest {
+        CreateAutoModerationRuleRequest { name: String::from(name), event_type, trigger_type, trigger_metadata: None, actions: Vec::new(), enabled: None, exempt_roles: None, exempt_channels: None }
+    }
+    pub fn set_trigger_metadata(&mut self, value: AutoModerationTriggerMetadataRequest) { self.trigger_metadata = Some(value); }
+    pub fn add_action(&mut self, value: AutoModerationActionRequest) { self.actions.push(value); }
+    pub fn set_enabled(&mut self, enabled: bool) { self.enabled = Some(enabled); }
+    pub fn set_exempt_roles(&mut self, values: Vec<Snowflake>) { self.exempt_roles = Some(values); }
+    pub fn set_exempt_channels(&mut self, values: Vec<Snowflake>) { self.exempt_channels = Some(values); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("name"), JsonValue::String(self.name.clone())));
+        members.push((String::from("event_type"), JsonValue::Number(self.event_type.to_string())));
+        members.push((String::from("trigger_type"), JsonValue::Number(self.trigger_type.to_string())));
+        match &self.trigger_metadata { Some(v) => { members.push((String::from("trigger_metadata"), v.to_json_value())); } None => {} }
+        let mut acts: Vec<JsonValue> = Vec::new();
+        for i in 0..self.actions.len() { acts.push(self.actions[i].to_json_value()); }
+        members.push((String::from("actions"), JsonValue::Array(acts)));
+        match self.enabled { Some(v) => { members.push((String::from("enabled"), JsonValue::Bool(v))); } None => {} }
+        match &self.exempt_roles { Some(values) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..values.len() { arr.push(JsonValue::String(values[i].to_string())); }
+            members.push((String::from("exempt_roles"), JsonValue::Array(arr)));
+        } None => {} }
+        match &self.exempt_channels { Some(values) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..values.len() { arr.push(JsonValue::String(values[i].to_string())); }
+            members.push((String::from("exempt_channels"), JsonValue::Array(arr)));
+        } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
+/// Request body for PATCH /guilds/{guild.id}/auto-moderation/rules/{auto_moderation_rule.id}.
+#[derive(Drop)]
+pub struct ModifyAutoModerationRuleRequest {
+    name: Option<String>,
+    event_type: Option<u8>,
+    trigger_metadata: Option<AutoModerationTriggerMetadataRequest>,
+    actions: Option<Vec<AutoModerationActionRequest>>,
+    enabled: Option<bool>,
+    exempt_roles: Option<Vec<Snowflake>>,
+    exempt_channels: Option<Vec<Snowflake>>,
+}
+impl ModifyAutoModerationRuleRequest {
+    pub fn new() -> ModifyAutoModerationRuleRequest {
+        ModifyAutoModerationRuleRequest { name: None, event_type: None, trigger_metadata: None, actions: None, enabled: None, exempt_roles: None, exempt_channels: None }
+    }
+    pub fn set_name(&mut self, name: &str) { self.name = Some(String::from(name)); }
+    pub fn set_event_type(&mut self, event_type: u8) { self.event_type = Some(event_type); }
+    pub fn set_trigger_metadata(&mut self, value: AutoModerationTriggerMetadataRequest) { self.trigger_metadata = Some(value); }
+    pub fn set_actions(&mut self, values: Vec<AutoModerationActionRequest>) { self.actions = Some(values); }
+    pub fn set_enabled(&mut self, enabled: bool) { self.enabled = Some(enabled); }
+    pub fn set_exempt_roles(&mut self, values: Vec<Snowflake>) { self.exempt_roles = Some(values); }
+    pub fn set_exempt_channels(&mut self, values: Vec<Snowflake>) { self.exempt_channels = Some(values); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match &self.name { Some(v) => { members.push((String::from("name"), JsonValue::String(v.clone()))); } None => {} }
+        match self.event_type { Some(v) => { members.push((String::from("event_type"), JsonValue::Number(v.to_string()))); } None => {} }
+        match &self.trigger_metadata { Some(v) => { members.push((String::from("trigger_metadata"), v.to_json_value())); } None => {} }
+        match &self.actions { Some(values) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..values.len() { arr.push(values[i].to_json_value()); }
+            members.push((String::from("actions"), JsonValue::Array(arr)));
+        } None => {} }
+        match self.enabled { Some(v) => { members.push((String::from("enabled"), JsonValue::Bool(v))); } None => {} }
+        match &self.exempt_roles { Some(values) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..values.len() { arr.push(JsonValue::String(values[i].to_string())); }
+            members.push((String::from("exempt_roles"), JsonValue::Array(arr)));
+        } None => {} }
+        match &self.exempt_channels { Some(values) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..values.len() { arr.push(JsonValue::String(values[i].to_string())); }
+            members.push((String::from("exempt_channels"), JsonValue::Array(arr)));
+        } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for PATCH /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}.
 #[derive(Drop)]
 pub struct ModifyGuildScheduledEventRequest {
@@ -4282,6 +4460,40 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"topic\":\"Town Hall\""));
         assert!(json.contains("\"privacy_level\":2"));
+    }
+
+    #[test]
+    fn builds_create_auto_moderation_rule_request() {
+        let mut req = super::CreateAutoModerationRuleRequest::new("no bad words", 1, 1);
+        let mut meta = super::AutoModerationTriggerMetadataRequest::new();
+        let mut keywords: Vec<String> = Vec::new();
+        keywords.push(String::from("bad"));
+        meta.set_keyword_filter(keywords);
+        req.set_trigger_metadata(meta);
+        let mut action = super::AutoModerationActionRequest::new(1);
+        let mut action_meta = super::AutoModerationActionMetadataRequest::new();
+        action_meta.set_channel_id(crate::snowflake::Snowflake::new(99));
+        action.set_metadata(action_meta);
+        req.add_action(action);
+        req.set_enabled(true);
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"no bad words\""));
+        assert!(json.contains("\"event_type\":1"));
+        assert!(json.contains("\"trigger_type\":1"));
+        assert!(json.contains("\"keyword_filter\""));
+        assert!(json.contains("\"actions\""));
+        assert!(json.contains("\"channel_id\":\"99\""));
+        assert!(json.contains("\"enabled\":true"));
+    }
+
+    #[test]
+    fn builds_modify_auto_moderation_rule_request() {
+        let mut req = super::ModifyAutoModerationRuleRequest::new();
+        req.set_name("renamed");
+        req.set_enabled(false);
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"renamed\""));
+        assert!(json.contains("\"enabled\":false"));
     }
 
     #[test]

@@ -682,10 +682,22 @@ impl DiscordRest {
         AutoModerationRule::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
+    /// POST /guilds/{guild.id}/auto-moderation/rules - creates an auto moderation rule with a typed request body.
+    pub fn create_auto_moderation_rule_typed(&self, guild_id: Snowflake, req: &crate::model::CreateAutoModerationRuleRequest) -> Result<AutoModerationRule, ApiFailure> {
+        let body = req.to_json();
+        self.create_auto_moderation_rule(guild_id, body.as_str())
+    }
+
     /// PATCH /guilds/{guild.id}/auto-moderation/rules/{rule.id} — modifies a rule.
     pub fn modify_auto_moderation_rule(&self, guild_id: Snowflake, rule_id: Snowflake, body: &str) -> Result<AutoModerationRule, ApiFailure> {
         let value = self.request_json("PATCH", Routes::guild_auto_moderation_rule(guild_id, rule_id).as_str(), Some(body))?;
         AutoModerationRule::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
+    }
+
+    /// PATCH /guilds/{guild.id}/auto-moderation/rules/{auto_moderation_rule.id} - modifies an auto moderation rule with a typed request body.
+    pub fn modify_auto_moderation_rule_typed(&self, guild_id: Snowflake, rule_id: Snowflake, req: &crate::model::ModifyAutoModerationRuleRequest) -> Result<AutoModerationRule, ApiFailure> {
+        let body = req.to_json();
+        self.modify_auto_moderation_rule(guild_id, rule_id, body.as_str())
     }
 
     /// DELETE /guilds/{guild.id}/auto-moderation/rules/{rule.id} — deletes a rule.
