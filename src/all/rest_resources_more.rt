@@ -916,6 +916,63 @@ pub fn edit_guild_command(&self, application_id: Snowflake, guild_id: Snowflake,
     pub fn trigger_typing_typed(&self, channel_id: Snowflake) -> Result<(), ApiFailure> {
         self.request_empty("POST", Routes::channel_typing(channel_id).as_str(), None)
     }
+
+    // ---- Channel / Threads typed helpers ----
+
+    /// DELETE /channels/{channel.id}/permissions/{overwrite.id}
+    pub fn delete_channel_permission_typed(&self, channel_id: Snowflake, overwrite_id: Snowflake) -> Result<(), ApiFailure> {
+        self.request_empty("DELETE", Routes::channel_permission(channel_id, overwrite_id).as_str(), None)
+    }
+
+    /// GET /channels/{channel.id}/messages/{message.id} (typed alias)
+    pub fn get_channel_message_typed(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<Message, ApiFailure> {
+        self.get_message(channel_id, message_id)
+    }
+
+    /// GET /channels/{channel.id}/thread-members
+    pub fn list_thread_members_typed(&self, thread_id: Snowflake, query: &crate::model::ListThreadMembersQuery) -> Result<Vec<crate::model::ThreadMember>, ApiFailure> {
+        let mut route = Routes::thread_members(thread_id, None).as_str().to_string();
+        route.push_str(query.to_query_string().as_str());
+        let value = self.request_json("GET", route.as_str(), None)?;
+        decode_array(&value, "thread_members", |v| crate::model::ThreadMember::from_json(v))
+    }
+
+    /// GET /channels/{channel.id}/thread-members/{user.id}
+    pub fn get_thread_member_typed(&self, thread_id: Snowflake, user_id: Snowflake) -> Result<crate::model::ThreadMember, ApiFailure> {
+        let route = Routes::thread_members(thread_id, Some(crate::ThreadMemberTarget::User(user_id))).as_str().to_string();
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match crate::model::ThreadMember::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
+
+    /// GET /channels/{channel.id}/threads/archived/public
+    pub fn list_public_archived_threads_typed(&self, channel_id: Snowflake, query: &crate::model::ListArchivedThreadsQuery) -> Result<crate::model::ThreadList, ApiFailure> {
+        let mut route = Routes::channel_threads(channel_id, ArchivedThreadType::Public).as_str().to_string();
+        route.push_str(query.to_query_string().as_str());
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match crate::model::ThreadList::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
+
+    /// GET /channels/{channel.id}/threads/archived/private
+    pub fn list_private_archived_threads_typed(&self, channel_id: Snowflake, query: &crate::model::ListArchivedThreadsQuery) -> Result<crate::model::ThreadList, ApiFailure> {
+        let mut route = Routes::channel_threads(channel_id, ArchivedThreadType::Private).as_str().to_string();
+        route.push_str(query.to_query_string().as_str());
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match crate::model::ThreadList::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
+
+    /// GET /channels/{channel.id}/users/@me/threads/archived/private
+    pub fn list_joined_private_archived_threads_typed(&self, channel_id: Snowflake, query: &crate::model::ListArchivedThreadsQuery) -> Result<crate::model::ThreadList, ApiFailure> {
+        let mut route = Routes::channel_joined_archived_threads(channel_id).as_str().to_string();
+        route.push_str(query.to_query_string().as_str());
+        let value = self.request_json("GET", route.as_str(), None)?;
+        match crate::model::ThreadList::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
+
+    /// GET /guilds/{guild.id}/threads/active
+    pub fn list_active_guild_threads_typed(&self, guild_id: Snowflake) -> Result<crate::model::ThreadList, ApiFailure> {
+        let value = self.request_json("GET", Routes::guild_active_threads(guild_id).as_str(), None)?;
+        match crate::model::ThreadList::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
+    }
 }
 
 #[cfg(test)]
@@ -1116,5 +1173,50 @@ mod tests_more {
         let (port, handle) = spawn_server(http_response("204 No Content", ""));
         test_api(port).trigger_typing_typed(Snowflake::new(10)).unwrap();
         assert!(handle.join().unwrap().starts_with("POST /channels/10/typing HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn threads_and_channel_permission_typed() {
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        test_api(port).delete_channel_permission_typed(Snowflake::new(10), Snowflake::new(99)).unwrap();
+        assert!(handle.join().unwrap().starts_with("DELETE /channels/10/permissions/99 HTTP/1.1\r\n"));
+
+        let members = r#"[{"id":"10","user_id":"7","join_timestamp":"2026-01-01T00:00:00Z","flags":0}]"#;
+        let (port, handle) = spawn_server(http_response("200 OK", members));
+        let mut q = crate::model::ListThreadMembersQuery::new();
+        q.set_with_member(true);
+        q.set_limit(5);
+        let got = test_api(port).list_thread_members_typed(Snowflake::new(10), &q).unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(handle.join().unwrap().starts_with("GET /channels/10/thread-members?with_member=true&limit=5 HTTP/1.1\r\n"));
+
+        let member = r#"{"id":"10","user_id":"7","join_timestamp":"2026-01-01T00:00:00Z","flags":0}"#;
+        let (port, handle) = spawn_server(http_response("200 OK", member));
+        let got = test_api(port).get_thread_member_typed(Snowflake::new(10), Snowflake::new(7)).unwrap();
+        assert_eq!(got.user_id().unwrap().to_string(), "7");
+        assert!(handle.join().unwrap().starts_with("GET /channels/10/thread-members/7 HTTP/1.1\r\n"));
+
+        let threads = r#"{"threads":[{"id":"55","type":11,"guild_id":"1","name":"t"}],"members":[{"id":"55","user_id":"7","join_timestamp":"2026-01-01T00:00:00Z","flags":0}]}"#;
+        let (port, handle) = spawn_server(http_response("200 OK", threads));
+        let mut aq = crate::model::ListArchivedThreadsQuery::new();
+        aq.set_limit(2);
+        let got = test_api(port).list_public_archived_threads_typed(Snowflake::new(10), &aq).unwrap();
+        assert_eq!(got.threads().len(), 1);
+        assert!(handle.join().unwrap().starts_with("GET /channels/10/threads/archived/public?limit=2 HTTP/1.1\r\n"));
+
+        let (port, handle) = spawn_server(http_response("200 OK", threads));
+        let got = test_api(port).list_private_archived_threads_typed(Snowflake::new(10), &crate::model::ListArchivedThreadsQuery::new()).unwrap();
+        assert_eq!(got.members().len(), 1);
+        assert!(handle.join().unwrap().starts_with("GET /channels/10/threads/archived/private HTTP/1.1\r\n"));
+
+        let (port, handle) = spawn_server(http_response("200 OK", threads));
+        let got = test_api(port).list_joined_private_archived_threads_typed(Snowflake::new(10), &crate::model::ListArchivedThreadsQuery::new()).unwrap();
+        assert_eq!(got.threads().len(), 1);
+        assert!(handle.join().unwrap().starts_with("GET /channels/10/users/@me/threads/archived/private HTTP/1.1\r\n"));
+
+        let (port, handle) = spawn_server(http_response("200 OK", threads));
+        let got = test_api(port).list_active_guild_threads_typed(Snowflake::new(1)).unwrap();
+        assert_eq!(got.threads().len(), 1);
+        assert!(handle.join().unwrap().starts_with("GET /guilds/1/threads/active HTTP/1.1\r\n"));
     }
 }

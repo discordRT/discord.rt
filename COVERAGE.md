@@ -65,32 +65,32 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - [hecho] `bulk_delete_messages` (+ typed body/helper)
 - [parcial] `create_message`
 - [hecho] `create_own_reaction` (typed helper)
-- [parcial] `crosspost_message`
+- [hecho] `crosspost_message` (typed)
 - [hecho] `delete_all_reactions` (typed helper)
-- [parcial] `delete_channel`
-- [parcial] `delete_channel_permission`
-- [parcial] `delete_message`
+- [hecho] `delete_channel` (typed helper)
+- [hecho] `delete_channel_permission` (typed helper)
+- [hecho] `delete_message` (typed)
 - [hecho] `delete_own_reaction` (typed helper)
 - [hecho] `edit_channel_permissions` (+ typed helper)
 - [hecho] `edit_message` (+ typed helper)
 - [hecho] `expire_poll` (+ typed helper)
 - [hecho] `follow_announcement_channel` (+ typed helper)
 - [parcial] `get_channel`
-- [parcial] `get_channel_message`
+- [hecho] `get_channel_message` (typed alias)
 - [parcial] `get_message`
 - [hecho] `get_poll_answer_voters` (+ typed query/helper)
 - [hecho] `get_reactions` (+ typed query/helper)
 - [hecho] `get_reactions` limit/query cubierto por `GetReactionsQuery`
-- [parcial] `join_thread`
-- [parcial] `leave_thread`
-- [parcial] `list_active_threads`
+- [hecho] `join_thread` (typed)
+- [hecho] `leave_thread` (typed)
+- [hecho] `list_active_threads` (typed helper)
 - [hecho] `list_channel_message_pins` (+ typed query/helper)
 - [parcial] `list_channel_messages`
 - [parcial] `list_channel_messages_limit`
-- [parcial] `list_joined_private_archived_threads`
+- [hecho] `list_joined_private_archived_threads` (+ typed query/helper)
 - [hecho] `list_pinned_messages`/pins nuevos (typed response)
-- [parcial] `list_private_archived_threads`
-- [parcial] `list_public_archived_threads`
+- [hecho] `list_private_archived_threads` (+ typed query/helper)
+- [hecho] `list_public_archived_threads` (+ typed query/helper)
 - [hecho] `modify_channel` (+ typed helper)
 - [hecho] `pin_channel_message`/`pin_message` (typed helper)
 - [hecho] `pin_message` (typed helper, endpoint nuevo)
@@ -114,7 +114,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - Total métodos: 62
 - [hecho] `add_guild_member` (+ typed helper)
 - [parcial] `add_guild_member_role`
-- [parcial] `add_thread_member`
+- [hecho] `add_thread_member` (typed)
 - [hecho] `begin_guild_prune` (+ typed helper)
 - [parcial] `bulk_ban`
 - [parcial] `create_guild`
@@ -151,7 +151,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - [parcial] `list_guild_members_limit`
 - [parcial] `list_guild_roles`
 - [parcial] `list_guild_templates`
-- [parcial] `list_thread_members`
+- [hecho] `list_thread_members` (+ typed query/helper)
 - [parcial] `modify_current_member_nickname`
 - [parcial] `modify_guild`
 - [hecho] `modify_guild_channel_positions` (+ typed helper)
@@ -168,7 +168,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - [parcial] `remove_guild_ban`
 - [parcial] `remove_guild_member`
 - [parcial] `remove_guild_member_role`
-- [parcial] `remove_thread_member`
+- [hecho] `remove_thread_member` (typed)
 - [parcial] `search_guild_members`
 - [parcial] `search_guild_members_query`
 - [parcial] `search_guild_messages`
