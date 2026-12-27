@@ -2280,6 +2280,80 @@ impl CreateGuildScheduledEventRequest {
     }
 }
 
+/// Application command option choice.
+#[derive(Drop, Clone)]
+pub struct ApplicationCommandOptionChoice {
+    name: String,
+    value_string: Option<String>,
+    value_int: Option<i64>,
+    value_number: Option<f64>,
+}
+impl ApplicationCommandOptionChoice {
+    pub fn new_string(name: &str, value: &str) -> ApplicationCommandOptionChoice {
+        ApplicationCommandOptionChoice { name: String::from(name), value_string: Some(String::from(value)), value_int: None, value_number: None }
+    }
+    pub fn new_int(name: &str, value: i64) -> ApplicationCommandOptionChoice {
+        ApplicationCommandOptionChoice { name: String::from(name), value_string: None, value_int: Some(value), value_number: None }
+    }
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("name"), JsonValue::String(self.name.clone())));
+        match &self.value_string { Some(v) => { members.push((String::from("value"), JsonValue::String(v.clone()))); } None => {} }
+        match self.value_int { Some(v) => { members.push((String::from("value"), JsonValue::Number(v.to_string()))); } None => {} }
+        match self.value_number { Some(v) => { members.push((String::from("value"), JsonValue::Number(v.to_string()))); } None => {} }
+        JsonValue::Object(members)
+    }
+}
+
+/// Application command option (recursive for subcommands/groups).
+#[derive(Drop, Clone)]
+pub struct ApplicationCommandOption {
+    type_: u8,
+    name: String,
+    description: String,
+    required: Option<bool>,
+    choices: Option<Vec<ApplicationCommandOptionChoice>>,
+    options: Option<Vec<ApplicationCommandOption>>,
+    channel_types: Option<Vec<u8>>,
+    min_value: Option<i64>,
+    max_value: Option<i64>,
+    min_length: Option<u16>,
+    max_length: Option<u16>,
+    autocomplete: Option<bool>,
+}
+impl ApplicationCommandOption {
+    pub fn new(type_: u8, name: &str, description: &str) -> ApplicationCommandOption {
+        ApplicationCommandOption { type_: type_, name: String::from(name), description: String::from(description), required: None, choices: None, options: None, channel_types: None, min_value: None, max_value: None, min_length: None, max_length: None, autocomplete: None }
+    }
+    pub fn set_required(&mut self, v: bool) { self.required = Some(v); }
+    pub fn set_autocomplete(&mut self, v: bool) { self.autocomplete = Some(v); }
+    pub fn add_choice(&mut self, choice: ApplicationCommandOptionChoice) {
+        match &mut self.choices { Some(v) => { v.push(choice); } None => { let mut v: Vec<ApplicationCommandOptionChoice> = Vec::new(); v.push(choice); self.choices = Some(v); } }
+    }
+    pub fn add_option(&mut self, option: ApplicationCommandOption) {
+        match &mut self.options { Some(v) => { v.push(option); } None => { let mut v: Vec<ApplicationCommandOption> = Vec::new(); v.push(option); self.options = Some(v); } }
+    }
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("type"), JsonValue::Number(self.type_.to_string())));
+        members.push((String::from("name"), JsonValue::String(self.name.clone())));
+        members.push((String::from("description"), JsonValue::String(self.description.clone())));
+        match self.required { Some(v) => { members.push((String::from("required"), JsonValue::Bool(v))); } None => {} }
+        match self.autocomplete { Some(v) => { members.push((String::from("autocomplete"), JsonValue::Bool(v))); } None => {} }
+        match &self.choices { Some(v) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..v.len() { arr.push(v[i].to_json_value()); }
+            members.push((String::from("choices"), JsonValue::Array(arr)));
+        } None => {} }
+        match &self.options { Some(v) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..v.len() { arr.push(v[i].to_json_value()); }
+            members.push((String::from("options"), JsonValue::Array(arr)));
+        } None => {} }
+        JsonValue::Object(members)
+    }
+}
+
 /// Request body for application command create/edit endpoints.
 #[derive(Drop)]
 pub struct ApplicationCommandRequest {
@@ -4830,6 +4904,19 @@ mod tests {
         let json = req.to_json();
         assert!(json.contains("\"description\":\"hello\""));
         assert!(json.contains("\"flags\":0"));
+    }
+
+    #[test]
+    fn builds_application_command_option() {
+        let mut opt = super::ApplicationCommandOption::new(3, "name", "The name");
+        opt.set_required(true);
+        opt.add_choice(super::ApplicationCommandOptionChoice::new_string("A", "a"));
+        let v = opt.to_json_value();
+        let mut out = String::new();
+        v.to_json(&mut out);
+        assert!(out.contains(""name":"name""));
+        assert!(out.contains(""required":true"));
+        assert!(out.contains(""choices""));
     }
 
     #[test]
