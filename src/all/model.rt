@@ -5595,7 +5595,7 @@ mod pins_reactions_polls_tests {
     #[test]
     fn builds_bulk_delete_and_queries() {
         let req = BulkDeleteMessagesRequest::new(vec![Snowflake::new(1), Snowflake::new(2), Snowflake::new(3)]);
-        assert_eq!(req.to_json(), "{"messages":["1","2","3"]}");
+        assert_eq!(req.to_json(), r#"{"messages":["1","2","3"]}"#);
 
         let mut q = GetReactionsQuery::new();
         q.set_type(1);
