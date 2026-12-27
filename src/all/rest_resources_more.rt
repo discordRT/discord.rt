@@ -39,12 +39,6 @@ where
 impl DiscordRest {
     // ---- Voice ----
 
-    /// GET /voice/regions - lists available voice regions.
-    pub fn list_voice_regions(&self) -> Result<Vec<VoiceRegion>, ApiFailure> {
-        let value = self.request_json("GET", Routes::voice_regions().as_str(), None)?;
-        decode_array(&value, "voice_regions", |v| VoiceRegion::from_json(v))
-    }
-
     // ---- Gateway ----
 
     /// GET /gateway — returns a Gateway URL payload.
@@ -695,16 +689,6 @@ impl DiscordRest {
     pub fn get_sticker_pack(&self, pack_id: Snowflake) -> Result<StickerPack, ApiFailure> {
         let value = self.request_json("GET", Routes::sticker_pack(pack_id).as_str(), None)?;
         match StickerPack::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
-    }
-
-    /// GET /sticker-packs - lists available sticker packs.
-    pub fn list_sticker_packs(&self) -> Result<Vec<StickerPack>, ApiFailure> {
-        let value = self.request_json("GET", Routes::sticker_packs().as_str(), None)?;
-        let items = match value.get("sticker_packs") {
-            Some(v) => v,
-            None => &value,
-        };
-        decode_array(items, "sticker_packs", |v| StickerPack::from_json(v))
     }
 
     /// GET /sticker-packs — lists nitro sticker packs (legacy route name).
