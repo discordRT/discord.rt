@@ -564,6 +564,12 @@ impl DiscordRest {
         decode_array(&value, "application_role_connection_metadata", |v| ApplicationRoleConnectionMetadata::from_json(v))
     }
 
+    /// GET /applications/{application.id}/role-connections/metadata - gets application role connection metadata records.
+    pub fn get_application_role_connection_metadata_records(&self, application_id: Snowflake) -> Result<Vec<ApplicationRoleConnectionMetadata>, ApiFailure> {
+        let value = self.request_json("GET", Routes::application_role_connection_metadata(application_id).as_str(), None)?;
+        decode_array(&value, "application_role_connection_metadata", |v| ApplicationRoleConnectionMetadata::from_json(v))
+    }
+
     /// PUT /applications/{application.id}/role-connections/metadata — updates application role connection metadata.
     pub fn update_application_role_connection_metadata(&self, application_id: Snowflake, body: &str) -> Result<Vec<ApplicationRoleConnectionMetadata>, ApiFailure> {
         let value = self.request_json("PUT", Routes::application_role_connection_metadata(application_id).as_str(), Some(body))?;
