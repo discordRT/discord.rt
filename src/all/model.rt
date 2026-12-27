@@ -2280,6 +2280,64 @@ impl CreateGuildScheduledEventRequest {
     }
 }
 
+/// Request body for application command create/edit endpoints.
+#[derive(Drop)]
+pub struct ApplicationCommandRequest {
+    name: String,
+    name_localizations_json: Option<JsonValue>,
+    description: Option<String>,
+    description_localizations_json: Option<JsonValue>,
+    options: Option<Vec<JsonValue>>,
+    default_member_permissions: Option<String>,
+    dm_permission: Option<bool>,
+    type_: Option<u8>,
+    nsfw: Option<bool>,
+}
+impl ApplicationCommandRequest {
+    pub fn new(name: &str) -> ApplicationCommandRequest {
+        ApplicationCommandRequest { name: String::from(name), name_localizations_json: None, description: None, description_localizations_json: None, options: None, default_member_permissions: None, dm_permission: None, type_: None, nsfw: None }
+    }
+    pub fn set_description(&mut self, v: &str) { self.description = Some(String::from(v)); }
+    pub fn set_type(&mut self, v: u8) { self.type_ = Some(v); }
+    pub fn set_options(&mut self, v: Vec<JsonValue>) { self.options = Some(v); }
+    pub fn set_default_member_permissions(&mut self, v: &str) { self.default_member_permissions = Some(String::from(v)); }
+    pub fn set_dm_permission(&mut self, v: bool) { self.dm_permission = Some(v); }
+    pub fn set_nsfw(&mut self, v: bool) { self.nsfw = Some(v); }
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("name"), JsonValue::String(self.name.clone())));
+        match &self.description { Some(v) => { members.push((String::from("description"), JsonValue::String(v.clone()))); } None => {} }
+        match self.type_ { Some(v) => { members.push((String::from("type"), JsonValue::Number(v.to_string()))); } None => {} }
+        match &self.options { Some(v) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..v.len() { arr.push(v[i].clone()); }
+            members.push((String::from("options"), JsonValue::Array(arr)));
+        } None => {} }
+        match &self.default_member_permissions { Some(v) => { members.push((String::from("default_member_permissions"), JsonValue::String(v.clone()))); } None => {} }
+        match self.dm_permission { Some(v) => { members.push((String::from("dm_permission"), JsonValue::Bool(v))); } None => {} }
+        match self.nsfw { Some(v) => { members.push((String::from("nsfw"), JsonValue::Bool(v))); } None => {} }
+        JsonValue::Object(members)
+    }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("name"), JsonValue::String(self.name.clone())));
+        match &self.description { Some(v) => { members.push((String::from("description"), JsonValue::String(v.clone()))); } None => {} }
+        match self.type_ { Some(v) => { members.push((String::from("type"), JsonValue::Number(v.to_string()))); } None => {} }
+        match &self.options { Some(v) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..v.len() { arr.push(v[i].clone()); }
+            members.push((String::from("options"), JsonValue::Array(arr)));
+        } None => {} }
+        match &self.default_member_permissions { Some(v) => { members.push((String::from("default_member_permissions"), JsonValue::String(v.clone()))); } None => {} }
+        match self.dm_permission { Some(v) => { members.push((String::from("dm_permission"), JsonValue::Bool(v))); } None => {} }
+        match self.nsfw { Some(v) => { members.push((String::from("nsfw"), JsonValue::Bool(v))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body for POST /guilds/{guild.id}/bulk-ban.
 #[derive(Drop)]
 pub struct BulkGuildBanRequest {

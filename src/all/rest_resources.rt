@@ -338,6 +338,16 @@ impl DiscordRest {
         Ok(out)
     }
 
+    /// PUT /applications/{application.id}/commands - bulk overwrites global commands with typed request bodies.
+    pub fn bulk_overwrite_global_commands_typed(&self, application_id: Snowflake, commands: &Vec<crate::model::ApplicationCommandRequest>) -> Result<Vec<ApplicationCommand>, ApiFailure> {
+        let mut arr: Vec<crate::json::JsonValue> = Vec::new();
+        for i in 0..commands.len() { arr.push(commands[i].to_json_value()); }
+        let value = crate::json::JsonValue::Array(arr);
+        let mut body = String::new();
+        value.to_json(&mut body);
+        self.bulk_overwrite_global_commands(application_id, body.as_str())
+    }
+
     /// GET /applications/{application.id}/commands/{command.id} — fetches one global command.
     pub fn get_global_command(&self, application_id: Snowflake, command_id: Snowflake) -> Result<ApplicationCommand, ApiFailure> {
         let value = self.request_json("GET", Routes::application_command(application_id, command_id).as_str(), None)?;
@@ -350,10 +360,22 @@ impl DiscordRest {
         ApplicationCommand::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
     }
 
+    /// POST /applications/{application.id}/commands - creates a global command with a typed request body.
+    pub fn create_global_command_typed(&self, application_id: Snowflake, req: &crate::model::ApplicationCommandRequest) -> Result<ApplicationCommand, ApiFailure> {
+        let body = req.to_json();
+        self.create_global_command(application_id, body.as_str())
+    }
+
     /// PATCH /applications/{application.id}/commands/{command.id} — edits a global command.
     pub fn edit_global_command(&self, application_id: Snowflake, command_id: Snowflake, body: &str) -> Result<ApplicationCommand, ApiFailure> {
         let value = self.request_json("PATCH", Routes::application_command(application_id, command_id).as_str(), Some(body))?;
         ApplicationCommand::from_json(&value).map_err(|e| ApiFailure::InvalidModel(e))
+    }
+
+    /// PATCH /applications/{application.id}/commands/{command.id} - edits a global command with a typed request body.
+    pub fn edit_global_command_typed(&self, application_id: Snowflake, command_id: Snowflake, req: &crate::model::ApplicationCommandRequest) -> Result<ApplicationCommand, ApiFailure> {
+        let body = req.to_json();
+        self.edit_global_command(application_id, command_id, body.as_str())
     }
 
     /// DELETE /applications/{application.id}/commands/{command.id} — deletes a global command.
@@ -385,6 +407,16 @@ impl DiscordRest {
             index += 1;
         }
         Ok(out)
+    }
+
+    /// PUT /applications/{application.id}/guilds/{guild.id}/commands - bulk overwrites guild commands with typed request bodies.
+    pub fn bulk_overwrite_guild_commands_typed(&self, application_id: Snowflake, guild_id: Snowflake, commands: &Vec<crate::model::ApplicationCommandRequest>) -> Result<Vec<ApplicationCommand>, ApiFailure> {
+        let mut arr: Vec<crate::json::JsonValue> = Vec::new();
+        for i in 0..commands.len() { arr.push(commands[i].to_json_value()); }
+        let value = crate::json::JsonValue::Array(arr);
+        let mut body = String::new();
+        value.to_json(&mut body);
+        self.bulk_overwrite_guild_commands(application_id, guild_id, body.as_str())
     }
 
     /// POST /interactions/{interaction.id}/{interaction.token}/callback — creates an interaction response.
