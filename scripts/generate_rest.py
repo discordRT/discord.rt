@@ -354,8 +354,8 @@ def gen_models(gen):
                 out.append("    entries: Vec<(String, JsonValue)>,")
                 out.append("}")
                 out.append("impl " + gn + " {")
-                out.append("    pub fn from_json(value: &JsonValue) -> Result<" + gn + ", ModelError> {")
-                out.append("        let entries = d_map(value, \"entries\")?;")
+                out.append("    pub fn from_json(root: &JsonValue) -> Result<" + gn + ", ModelError> {")
+                out.append("        let entries = d_map(root, \"entries\")?;")
                 out.append("        Ok(" + gn + " { entries })")
                 out.append("    }")
                 out.append("    pub fn entries(&self) -> &[(String, JsonValue)] { self.entries.as_slice() }")
@@ -365,8 +365,8 @@ def gen_models(gen):
                 out.append("    raw: JsonValue,")
                 out.append("}")
                 out.append("impl " + gn + " {")
-                out.append("    pub fn from_json(value: &JsonValue) -> Result<" + gn + ", ModelError> {")
-                out.append("        let raw = value.clone();")
+                out.append("    pub fn from_json(root: &JsonValue) -> Result<" + gn + ", ModelError> {")
+                out.append("        let raw = root.clone();")
                 out.append("        Ok(" + gn + " { raw })")
                 out.append("    }")
                 out.append("    pub fn raw(&self) -> &JsonValue { &self.raw }")
@@ -395,12 +395,12 @@ def gen_models(gen):
             out.append("    " + fname + ": " + ft + ",")
         out.append("}")
         out.append("impl " + gn + " {")
-        out.append("    pub fn from_json(value: &JsonValue) -> Result<" + gn + ", ModelError> {")
+        out.append("    pub fn from_json(root: &JsonValue) -> Result<" + gn + ", ModelError> {")
         for prop, fname, rust_type, dec, optional in fields:
             lit = '"' + prop.replace("\\", "\\\\").replace('"', "\\\"") + '"'
             expr = gen.decode_expr(dec, "v", lit)
             fn_name = "opt_decode" if optional else "req_decode"
-            out.append("        let " + fname + " = " + fn_name + "(value, " + lit + ", |v| " + expr + ")?;")
+            out.append("        let " + fname + " = " + fn_name + "(root, " + lit + ", |v| " + expr + ")?;")
         out.append("        Ok(" + gn + " {")
         for prop, fname, rust_type, dec, optional in fields:
             out.append("            " + fname + ",")
