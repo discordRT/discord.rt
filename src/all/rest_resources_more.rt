@@ -588,6 +588,12 @@ pub fn edit_guild_command(&self, application_id: Snowflake, guild_id: Snowflake,
         match ApplicationCommandPermissions::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
+    /// PUT /applications/{application.id}/guilds/{guild.id}/commands/{command.id}/permissions - edits command permissions with a typed request body.
+    pub fn edit_application_command_permissions_typed(&self, application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake, req: &crate::model::EditApplicationCommandPermissionsRequest) -> Result<ApplicationCommandPermissions, ApiFailure> {
+        let body = req.to_json();
+        self.edit_application_command_permissions(application_id, guild_id, command_id, body.as_str())
+    }
+
     /// GET /applications/{application.id}/role-connections/metadata — gets application role connection metadata.
     pub fn list_application_role_connection_metadata(&self, application_id: Snowflake) -> Result<Vec<ApplicationRoleConnectionMetadata>, ApiFailure> {
         let value = self.request_json("GET", Routes::application_role_connection_metadata(application_id).as_str(), None)?;

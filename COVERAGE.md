@@ -273,21 +273,21 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 
 ### Application Commands / Interactions
 - Total métodos: 15
-- [parcial] `bulk_overwrite_global_commands`
-- [parcial] `bulk_overwrite_guild_commands`
-- [parcial] `create_global_command`
+- [hecho] `bulk_overwrite_global_commands` (+ typed helper)
+- [hecho] `bulk_overwrite_guild_commands` (+ typed helper)
+- [hecho] `create_global_command` (+ typed helper)
 - [parcial] `create_interaction_response`
-- [parcial] `delete_global_command`
-- [parcial] `delete_guild_command`
+- [hecho] `delete_global_command`
+- [hecho] `delete_guild_command`
 - [parcial] `delete_original_interaction_response`
-- [parcial] `edit_global_command`
-- [parcial] `edit_guild_command`
+- [hecho] `edit_global_command` (+ typed helper)
+- [hecho] `edit_guild_command` (+ typed helper)
 - [parcial] `edit_original_interaction_response`
-- [parcial] `get_global_command`
-- [parcial] `get_guild_command`
+- [hecho] `get_global_command`
+- [hecho] `get_guild_command`
 - [parcial] `get_original_interaction_response`
-- [parcial] `list_global_commands`
-- [parcial] `list_guild_commands`
+- [hecho] `list_global_commands` (con `with_localizations`)
+- [hecho] `list_guild_commands` (con `with_localizations`)
 
 ## Gateway
 - [hecho] Payload base (op/d/t/s) y helpers de parseo (`gateway.rt`).
@@ -313,3 +313,8 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - Completar eventos Gateway v10 faltantes y payloads tipados.
 - Completar Voice E2EE/DAVE MLS runtime real con pruebas.
 - Añadir tests por cada recurso completado.
+
+## Capa generada desde OpenAPI (discord-api-spec)
+- [hecho] `api_*` en `src/all/rest_generated.rt`: 250 operaciones generadas desde `openapi.json` (rutas v10, params tipados, query/body opcionales, respuesta `JsonValue` decodificada o vacía) — lote commands+generated.
+- [hecho] `model_generated.rt`: decodificadores `from_json` para schemas objeto no cubiertos a mano en `model.rt` (regenerar con `scripts/generate_rest.py`).
+- Los helpers tipados a mano (`*_typed`) siguen siendo la vía principal por dominio; la capa generada garantiza cobertura completa de la spec.

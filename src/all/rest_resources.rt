@@ -325,6 +325,21 @@ impl DiscordRest {
         Ok(out)
     }
 
+    /// GET /applications/{application.id}/commands?with_localizations={v} - lists global commands with localization option.
+    pub fn list_global_commands_with_localizations(&self, application_id: Snowflake, with_localizations: Option<bool>) -> Result<Vec<ApplicationCommand>, ApiFailure> {
+        let mut route = Routes::application_commands(application_id);
+        match with_localizations { Some(true) => { route.push_str("?with_localizations=true"); } Some(false) => { route.push_str("?with_localizations=false"); } None => {} }
+        let value = self.request_json("GET", route.as_str(), None)?;
+        let items = array_items(&value, "commands")?;
+        let mut out: Vec<ApplicationCommand> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            out.push(ApplicationCommand::from_json(&items[index]).map_err(|e| ApiFailure::InvalidModel(e))?);
+            index += 1;
+        }
+        Ok(out)
+    }
+
     /// PUT /applications/{application.id}/commands — bulk overwrites global commands.
     pub fn bulk_overwrite_global_commands(&self, application_id: Snowflake, body: &str) -> Result<Vec<ApplicationCommand>, ApiFailure> {
         let value = self.request_json("PUT", Routes::application_commands(application_id).as_str(), Some(body))?;
@@ -386,6 +401,21 @@ impl DiscordRest {
     /// GET /applications/{application.id}/guilds/{guild.id}/commands — lists guild commands.
     pub fn list_guild_commands(&self, application_id: Snowflake, guild_id: Snowflake) -> Result<Vec<ApplicationCommand>, ApiFailure> {
         let value = self.request_json("GET", Routes::application_guild_commands(application_id, guild_id).as_str(), None)?;
+        let items = array_items(&value, "commands")?;
+        let mut out: Vec<ApplicationCommand> = Vec::new();
+        let mut index = 0;
+        while index < items.len() {
+            out.push(ApplicationCommand::from_json(&items[index]).map_err(|e| ApiFailure::InvalidModel(e))?);
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    /// GET /applications/{application.id}/guilds/{guild.id}/commands?with_localizations={v} - lists guild commands with localization option.
+    pub fn list_guild_commands_with_localizations(&self, application_id: Snowflake, guild_id: Snowflake, with_localizations: Option<bool>) -> Result<Vec<ApplicationCommand>, ApiFailure> {
+        let mut route = Routes::application_guild_commands(application_id, guild_id);
+        match with_localizations { Some(true) => { route.push_str("?with_localizations=true"); } Some(false) => { route.push_str("?with_localizations=false"); } None => {} }
+        let value = self.request_json("GET", route.as_str(), None)?;
         let items = array_items(&value, "commands")?;
         let mut out: Vec<ApplicationCommand> = Vec::new();
         let mut index = 0;

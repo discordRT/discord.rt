@@ -2284,23 +2284,29 @@ impl CreateGuildScheduledEventRequest {
 #[derive(Drop, Clone)]
 pub struct ApplicationCommandOptionChoice {
     name: String,
+    name_localizations_json: Option<JsonValue>,
     value_string: Option<String>,
     value_int: Option<i64>,
-    value_number: Option<f64>,
+    value_number: Option<String>,
 }
 impl ApplicationCommandOptionChoice {
     pub fn new_string(name: &str, value: &str) -> ApplicationCommandOptionChoice {
-        ApplicationCommandOptionChoice { name: String::from(name), value_string: Some(String::from(value)), value_int: None, value_number: None }
+        ApplicationCommandOptionChoice { name: String::from(name), name_localizations_json: None, value_string: Some(String::from(value)), value_int: None, value_number: None }
     }
     pub fn new_int(name: &str, value: i64) -> ApplicationCommandOptionChoice {
-        ApplicationCommandOptionChoice { name: String::from(name), value_string: None, value_int: Some(value), value_number: None }
+        ApplicationCommandOptionChoice { name: String::from(name), name_localizations_json: None, value_string: None, value_int: Some(value), value_number: None }
     }
+    pub fn new_number(name: &str, value: &str) -> ApplicationCommandOptionChoice {
+        ApplicationCommandOptionChoice { name: String::from(name), name_localizations_json: None, value_string: None, value_int: None, value_number: Some(String::from(value)) }
+    }
+    pub fn set_name_localizations(&mut self, v: JsonValue) { self.name_localizations_json = Some(v); }
     pub fn to_json_value(&self) -> JsonValue {
         let mut members: Vec<(String, JsonValue)> = Vec::new();
         members.push((String::from("name"), JsonValue::String(self.name.clone())));
+        match &self.name_localizations_json { Some(v) => { members.push((String::from("name_localizations"), v.clone())); } None => {} }
         match &self.value_string { Some(v) => { members.push((String::from("value"), JsonValue::String(v.clone()))); } None => {} }
         match self.value_int { Some(v) => { members.push((String::from("value"), JsonValue::Number(v.to_string()))); } None => {} }
-        match self.value_number { Some(v) => { members.push((String::from("value"), JsonValue::Number(v.to_string()))); } None => {} }
+        match &self.value_number { Some(v) => { members.push((String::from("value"), JsonValue::Number(v.clone()))); } None => {} }
         JsonValue::Object(members)
     }
 }
@@ -2310,21 +2316,25 @@ impl ApplicationCommandOptionChoice {
 pub struct ApplicationCommandOption {
     type_: u8,
     name: String,
+    name_localizations_json: Option<JsonValue>,
     description: String,
+    description_localizations_json: Option<JsonValue>,
     required: Option<bool>,
     choices: Option<Vec<ApplicationCommandOptionChoice>>,
     options: Option<Vec<ApplicationCommandOption>>,
     channel_types: Option<Vec<u8>>,
-    min_value: Option<i64>,
-    max_value: Option<i64>,
+    min_value: Option<JsonValue>,
+    max_value: Option<JsonValue>,
     min_length: Option<u16>,
     max_length: Option<u16>,
     autocomplete: Option<bool>,
 }
 impl ApplicationCommandOption {
     pub fn new(type_: u8, name: &str, description: &str) -> ApplicationCommandOption {
-        ApplicationCommandOption { type_: type_, name: String::from(name), description: String::from(description), required: None, choices: None, options: None, channel_types: None, min_value: None, max_value: None, min_length: None, max_length: None, autocomplete: None }
+        ApplicationCommandOption { type_: type_, name: String::from(name), name_localizations_json: None, description: String::from(description), description_localizations_json: None, required: None, choices: None, options: None, channel_types: None, min_value: None, max_value: None, min_length: None, max_length: None, autocomplete: None }
     }
+    pub fn set_name_localizations(&mut self, v: JsonValue) { self.name_localizations_json = Some(v); }
+    pub fn set_description_localizations(&mut self, v: JsonValue) { self.description_localizations_json = Some(v); }
     pub fn set_required(&mut self, v: bool) { self.required = Some(v); }
     pub fn set_autocomplete(&mut self, v: bool) { self.autocomplete = Some(v); }
     pub fn add_choice(&mut self, choice: ApplicationCommandOptionChoice) {
@@ -2333,11 +2343,22 @@ impl ApplicationCommandOption {
     pub fn add_option(&mut self, option: ApplicationCommandOption) {
         match &mut self.options { Some(v) => { v.push(option); } None => { let mut v: Vec<ApplicationCommandOption> = Vec::new(); v.push(option); self.options = Some(v); } }
     }
+    pub fn add_channel_type(&mut self, v: u8) {
+        match &mut self.channel_types { Some(arr) => { arr.push(v); } None => { let mut arr: Vec<u8> = Vec::new(); arr.push(v); self.channel_types = Some(arr); } }
+    }
+    pub fn set_min_value_int(&mut self, v: i64) { self.min_value = Some(JsonValue::Number(v.to_string())); }
+    pub fn set_max_value_int(&mut self, v: i64) { self.max_value = Some(JsonValue::Number(v.to_string())); }
+    pub fn set_min_value_number(&mut self, v: &str) { self.min_value = Some(JsonValue::Number(String::from(v))); }
+    pub fn set_max_value_number(&mut self, v: &str) { self.max_value = Some(JsonValue::Number(String::from(v))); }
+    pub fn set_min_length(&mut self, v: u16) { self.min_length = Some(v); }
+    pub fn set_max_length(&mut self, v: u16) { self.max_length = Some(v); }
     pub fn to_json_value(&self) -> JsonValue {
         let mut members: Vec<(String, JsonValue)> = Vec::new();
         members.push((String::from("type"), JsonValue::Number(self.type_.to_string())));
         members.push((String::from("name"), JsonValue::String(self.name.clone())));
+        match &self.name_localizations_json { Some(v) => { members.push((String::from("name_localizations"), v.clone())); } None => {} }
         members.push((String::from("description"), JsonValue::String(self.description.clone())));
+        match &self.description_localizations_json { Some(v) => { members.push((String::from("description_localizations"), v.clone())); } None => {} }
         match self.required { Some(v) => { members.push((String::from("required"), JsonValue::Bool(v))); } None => {} }
         match self.autocomplete { Some(v) => { members.push((String::from("autocomplete"), JsonValue::Bool(v))); } None => {} }
         match &self.choices { Some(v) => {
@@ -2350,6 +2371,15 @@ impl ApplicationCommandOption {
             for i in 0..v.len() { arr.push(v[i].to_json_value()); }
             members.push((String::from("options"), JsonValue::Array(arr)));
         } None => {} }
+        match &self.channel_types { Some(v) => {
+            let mut arr: Vec<JsonValue> = Vec::new();
+            for i in 0..v.len() { arr.push(JsonValue::Number(v[i].to_string())); }
+            members.push((String::from("channel_types"), JsonValue::Array(arr)));
+        } None => {} }
+        match &self.min_value { Some(v) => { members.push((String::from("min_value"), v.clone())); } None => {} }
+        match &self.max_value { Some(v) => { members.push((String::from("max_value"), v.clone())); } None => {} }
+        match self.min_length { Some(v) => { members.push((String::from("min_length"), JsonValue::Number(v.to_string()))); } None => {} }
+        match self.max_length { Some(v) => { members.push((String::from("max_length"), JsonValue::Number(v.to_string()))); } None => {} }
         JsonValue::Object(members)
     }
 }
@@ -2374,13 +2404,22 @@ impl ApplicationCommandRequest {
     pub fn set_description(&mut self, v: &str) { self.description = Some(String::from(v)); }
     pub fn set_type(&mut self, v: u8) { self.type_ = Some(v); }
     pub fn set_options(&mut self, v: Vec<JsonValue>) { self.options = Some(v); }
+    pub fn set_options_typed(&mut self, v: Vec<ApplicationCommandOption>) {
+        let mut arr: Vec<JsonValue> = Vec::new();
+        for i in 0..v.len() { arr.push(v[i].to_json_value()); }
+        self.options = Some(arr);
+    }
+    pub fn set_name_localizations(&mut self, v: JsonValue) { self.name_localizations_json = Some(v); }
+    pub fn set_description_localizations(&mut self, v: JsonValue) { self.description_localizations_json = Some(v); }
     pub fn set_default_member_permissions(&mut self, v: &str) { self.default_member_permissions = Some(String::from(v)); }
     pub fn set_dm_permission(&mut self, v: bool) { self.dm_permission = Some(v); }
     pub fn set_nsfw(&mut self, v: bool) { self.nsfw = Some(v); }
     pub fn to_json_value(&self) -> JsonValue {
         let mut members: Vec<(String, JsonValue)> = Vec::new();
         members.push((String::from("name"), JsonValue::String(self.name.clone())));
+        match &self.name_localizations_json { Some(v) => { members.push((String::from("name_localizations"), v.clone())); } None => {} }
         match &self.description { Some(v) => { members.push((String::from("description"), JsonValue::String(v.clone()))); } None => {} }
+        match &self.description_localizations_json { Some(v) => { members.push((String::from("description_localizations"), v.clone())); } None => {} }
         match self.type_ { Some(v) => { members.push((String::from("type"), JsonValue::Number(v.to_string()))); } None => {} }
         match &self.options { Some(v) => {
             let mut arr: Vec<JsonValue> = Vec::new();
@@ -4021,6 +4060,46 @@ impl MessagePinList {
     pub fn has_more(&self) -> bool { self.has_more }
 }
 
+/// Application command permission overwrite (request element).
+#[derive(Drop, Clone)]
+pub struct ApplicationCommandPermissionOverwriteRequest {
+    id: Snowflake,
+    type_: u8,
+    permission: bool,
+}
+impl ApplicationCommandPermissionOverwriteRequest {
+    pub fn new(id: Snowflake, type_: u8, permission: bool) -> ApplicationCommandPermissionOverwriteRequest {
+        ApplicationCommandPermissionOverwriteRequest { id, type_, permission }
+    }
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("id"), JsonValue::String(self.id.to_string())));
+        members.push((String::from("type"), JsonValue::Number(self.type_.to_string())));
+        members.push((String::from("permission"), JsonValue::Bool(self.permission)));
+        JsonValue::Object(members)
+    }
+}
+
+/// Request body for PUT /applications/{application.id}/guilds/{guild.id}/commands/{command.id}/permissions.
+#[derive(Drop)]
+pub struct EditApplicationCommandPermissionsRequest {
+    permissions: Vec<ApplicationCommandPermissionOverwriteRequest>,
+}
+impl EditApplicationCommandPermissionsRequest {
+    pub fn new() -> EditApplicationCommandPermissionsRequest { EditApplicationCommandPermissionsRequest { permissions: Vec::new() } }
+    pub fn add_permission(&mut self, p: ApplicationCommandPermissionOverwriteRequest) { self.permissions.push(p); }
+    pub fn to_json(&self) -> String {
+        let mut arr: Vec<JsonValue> = Vec::new();
+        for i in 0..self.permissions.len() { arr.push(self.permissions[i].to_json_value()); }
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("permissions"), JsonValue::Array(arr)));
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Guild Application Command Permissions (core fields).
 #[derive(Drop, PartialEq, Eq)]
 pub struct ApplicationCommandPermissions {
@@ -4907,7 +4986,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn builds_application_command_option() {
         let mut opt = super::ApplicationCommandOption::new(3, "name", "The name");
         opt.set_required(true);
@@ -4915,9 +4993,9 @@ mod tests {
         let v = opt.to_json_value();
         let mut out = String::new();
         v.to_json(&mut out);
-        assert!(out.contains(""name":"name""));
-        assert!(out.contains(""required":true"));
-        assert!(out.contains(""choices""));
+        assert!(out.contains("\"name\":\"name\""));
+        assert!(out.contains("\"required\":true"));
+        assert!(out.contains("\"choices\""));
     }
 
     #[test]
@@ -4931,6 +5009,68 @@ mod tests {
         assert!(json.contains("\"type\":1"));
     }
 
+    #[test]
+    fn builds_application_command_request_with_options() {
+        let mut req = super::ApplicationCommandRequest::new("greet");
+        req.set_description("Greet someone");
+        let mut opt = super::ApplicationCommandOption::new(6, "user", "The user");
+        opt.set_required(true);
+        let mut opts: Vec<super::ApplicationCommandOption> = Vec::new();
+        opts.push(opt);
+        req.set_options_typed(opts);
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"greet\""));
+        assert!(json.contains("\"options\""));
+        assert!(json.contains("\"required\":true"));
+    }
+
+    #[test]
+    fn builds_edit_application_command_permissions_request() {
+        let mut req = super::EditApplicationCommandPermissionsRequest::new();
+        req.add_permission(super::ApplicationCommandPermissionOverwriteRequest::new(crate::snowflake::Snowflake::new(42), 1, true));
+        req.add_permission(super::ApplicationCommandPermissionOverwriteRequest::new(crate::snowflake::Snowflake::new(43), 2, false));
+        let json = req.to_json();
+        assert!(json.contains("\"permissions\""));
+        assert!(json.contains("\"id\":\"42\""));
+        assert!(json.contains("\"type\":1"));
+        assert!(json.contains("\"permission\":true"));
+        assert!(json.contains("\"permission\":false"));
+    }
+
+    #[test]
+    fn builds_application_command_option_full_fields() {
+        let mut opt = super::ApplicationCommandOption::new(3, "query", "The query");
+        opt.set_min_length(1);
+        opt.set_max_length(100);
+        opt.add_channel_type(0);
+        opt.add_choice(super::ApplicationCommandOptionChoice::new_number("One", "1.5"));
+        let v = opt.to_json_value();
+        let mut out = String::new();
+        v.to_json(&mut out);
+        assert!(out.contains("\"min_length\":1"));
+        assert!(out.contains("\"max_length\":100"));
+        assert!(out.contains("\"channel_types\""));
+        assert!(out.contains("\"value\":1.5"));
+    }
+
+    #[test]
+    fn builds_bulk_overwrite_global_commands_body() {
+        let mut a = super::ApplicationCommandRequest::new("ping");
+        a.set_description("Ping");
+        let mut b = super::ApplicationCommandRequest::new("pong");
+        b.set_description("Pong");
+        let mut cmds: Vec<super::ApplicationCommandRequest> = Vec::new();
+        cmds.push(a);
+        cmds.push(b);
+        let mut arr: Vec<super::JsonValue> = Vec::new();
+        for i in 0..cmds.len() { arr.push(cmds[i].to_json_value()); }
+        let value = super::JsonValue::Array(arr);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        assert!(out.contains("\"name\":\"ping\""));
+        assert!(out.contains("\"name\":\"pong\""));
+        assert!(out.starts_with("["));
+    }
     #[test]
     fn builds_create_test_entitlement_request() {
         let req = super::CreateTestEntitlementRequest::new(crate::snowflake::Snowflake::new(10), crate::snowflake::Snowflake::new(20), 1);
