@@ -11020,25 +11020,6 @@ impl PinnedMessageResponse {
     pub fn message(&self) -> &MessageResponse { &self.message }
 }
 
-/// Generated from OpenAPI schema PinnedMessagesResponse.
-#[derive(Drop)]
-pub struct PinnedMessagesResponse {
-    items: Vec<PinnedMessageResponse>,
-    has_more: bool,
-}
-impl PinnedMessagesResponse {
-    pub fn from_json(root: &JsonValue) -> Result<PinnedMessagesResponse, ModelError> {
-        let items = req_decode(root, "items", |v| d_arr(v, "items", |item| PinnedMessageResponse::from_json(item)))?;
-        let has_more = req_decode(root, "has_more", |v| d_bool(v, "has_more"))?;
-        Ok(PinnedMessagesResponse {
-            items,
-            has_more,
-        })
-    }
-    pub fn items(&self) -> &[PinnedMessageResponse] { self.items.as_slice() }
-    pub fn has_more(&self) -> bool { self.has_more }
-}
-
 /// Generated from OpenAPI schema PollAnswerCreateRequest.
 #[derive(Drop)]
 pub struct PollAnswerCreateRequest {

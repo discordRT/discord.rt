@@ -2,11 +2,14 @@
 """Generate the REST/OpenAPI layer of discord.rt from the official Discord spec.
 
 Reads discord/discord-api-spec specs/openapi.json and emits:
-  - src/all/rest_generated.rs: one api_* method per OpenAPI operation
+  - src/all/rest_generated.rt: one api_* method per OpenAPI operation
     (path params typed, optional query string, optional JSON body,
      decoded JsonValue or empty response).
-  - src/all/model_generated.rs: from_json decoders for object schemas that
-    are not already hand-written (and decodable) in src/all/model.rs.
+  - src/all/model_generated.rt: from_json decoders for object schemas that
+    are not already hand-written (and decodable) in src/all/model.rt.
+  - src/all/typed_generated.rt: typed request body structs with setters and
+    to_json serializers, typed query builders with URL encoding, and one
+    api_*_typed helper per operation returning decoded typed responses.
 
 Hand-written typed models/helpers remain the primary API; this generated
 layer guarantees whole-spec coverage from the official OpenAPI only.
@@ -494,6 +497,891 @@ def gen_rest(spec):
     out.append("}")
     return "\n".join(out), count
 
+
+def pascal_name(name):
+    parts = re.split(r"[^A-Za-z0-9]+", name)
+    out = ""
+    for p in parts:
+        if not p:
+            continue
+        out += p[0].upper() + p[1:]
+    if not out:
+        out = "Op"
+    if out[0].isdigit():
+        out = "Op" + out
+    if out in KEYWORDS:
+        out += "_"
+    return out
+
+def json_literal(name):
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+QUERY_HELPERS = '''
+fn query_separator(out: &mut String) {
+    if out.len() > 0 {
+        out.push('&');
+    }
+}
+
+fn query_hex(n: u8) -> char {
+    if n < 10 {
+        (b'0' + n) as char
+    } else {
+        (b'A' + (n - 10)) as char
+    }
+}
+
+fn query_encode(out: &mut String, value: &str) {
+    let bytes = value.as_bytes();
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let b = bytes[index];
+        let unreserved = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' || b == b'.' || b == b'~';
+        if unreserved {
+            out.push(core::char::from_u32(b as u32).unwrap());
+        } else {
+            out.push('%');
+            out.push(query_hex(b >> 4));
+            out.push(query_hex(b & 15));
+        }
+        index += 1;
+    }
+}
+
+fn query_append_str(out: &mut String, key: &str, value: &Option<String>) {
+    match value {
+        Some(v) => {
+            query_separator(out);
+            query_encode(out, key);
+            out.push('=');
+            query_encode(out, v.as_str());
+        }
+        None => {}
+    }
+}
+
+fn query_append_snow(out: &mut String, key: &str, value: &Option<Snowflake>) {
+    match value {
+        Some(v) => {
+            query_separator(out);
+            query_encode(out, key);
+            out.push('=');
+            out.push_str(v.to_string().as_str());
+        }
+        None => {}
+    }
+}
+
+fn query_append_i64(out: &mut String, key: &str, value: &Option<i64>) {
+    match value {
+        Some(v) => {
+            query_separator(out);
+            query_encode(out, key);
+            out.push('=');
+            out.push_str(v.to_string().as_str());
+        }
+        None => {}
+    }
+}
+
+fn query_append_bool(out: &mut String, key: &str, value: &Option<bool>) {
+    match value {
+        Some(v) => {
+            query_separator(out);
+            query_encode(out, key);
+            out.push('=');
+            if *v {
+                out.push_str("true");
+            } else {
+                out.push_str("false");
+            }
+        }
+        None => {}
+    }
+}
+
+fn query_append_str_list(out: &mut String, key: &str, value: &Option<Vec<String>>) {
+    match value {
+        Some(items) => {
+            let mut index: usize = 0;
+            while index < items.len() {
+                query_separator(out);
+                query_encode(out, key);
+                out.push('=');
+                query_encode(out, items[index].as_str());
+                index += 1;
+            }
+        }
+        None => {}
+    }
+}
+
+fn query_append_i64_list(out: &mut String, key: &str, value: &Option<Vec<i64>>) {
+    match value {
+        Some(items) => {
+            let mut index: usize = 0;
+            while index < items.len() {
+                query_separator(out);
+                query_encode(out, key);
+                out.push('=');
+                out.push_str(items[index].to_string().as_str());
+                index += 1;
+            }
+        }
+        None => {}
+    }
+}
+
+fn decode_vec<T, F>(value: &JsonValue, f: F) -> Result<Vec<T>, ApiFailure>
+where
+    F: Fn(&JsonValue) -> Result<T, ModelError>,
+{
+    match value {
+        JsonValue::Array(items) => {
+            let mut out: Vec<T> = Vec::new();
+            let mut index: usize = 0;
+            while index < items.len() {
+                out.push(f(&items[index]).map_err(|e| ApiFailure::InvalidModel(e))?);
+                index += 1;
+            }
+            Ok(out)
+        }
+        _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from("array")))),
+    }
+}
+'''
+
+def is_struct_schema(sch):
+    return isinstance(sch, dict) and (sch.get("type") == "object" or "properties" in sch) and isinstance(sch.get("properties"), dict) and len(sch.get("properties")) > 0
+
+class TypedGen:
+    def __init__(self, base, spec):
+        self.base = base
+        self.spec = spec
+        self.schemas = base.schemas
+        self.req_names = {}
+        self.used_types = set()
+        self.inline_keys = {}
+        self.structs = []
+        self.ops = []
+        self.used_query = set()
+        self.prepare()
+
+    def walk_refs(self, x, out):
+        if isinstance(x, dict):
+            r = x.get("$ref")
+            if isinstance(r, str):
+                out.add(r.split("/")[-1])
+            for v in x.values():
+                self.walk_refs(v, out)
+        elif isinstance(x, list):
+            for i in x:
+                self.walk_refs(i, out)
+
+    def is_inline_body(self, sch):
+        return isinstance(sch, dict) and "$ref" not in sch and is_struct_schema(sch) and "oneOf" not in sch and "anyOf" not in sch and "allOf" not in sch
+
+    def unique_type(self, base_name):
+        t = base_name
+        n = 2
+        while t in self.used_types:
+            t = base_name + str(n)
+            n += 1
+        self.used_types.add(t)
+        return t
+
+    def prepare(self):
+        used = set()
+        for path, item in self.spec.get("paths", {}).items():
+            path_params = re.findall(r"\{([^}]+)\}", path)
+            shared = item.get("parameters") or []
+            for method in ("get", "post", "put", "patch", "delete"):
+                if method not in item:
+                    continue
+                op = item[method]
+                raw = op.get("operationId") or (method + "_" + re.sub(r"[^A-Za-z0-9]+", "_", path).strip("_"))
+                mname = "api_" + sanitize_field(raw)
+                bname = mname
+                n = 2
+                while mname in used:
+                    mname = bname + "_" + str(n)
+                    n += 1
+                used.add(mname)
+                params = {}
+                order = []
+                for p in list(shared) + list(op.get("parameters") or []):
+                    key = (p.get("name"), p.get("in"))
+                    if key not in params:
+                        order.append(key)
+                    params[key] = p
+                merged = [params[k] for k in order]
+                qparams = [p for p in merged if p.get("in") == "query"]
+                body_schema = None
+                rb = op.get("requestBody")
+                if rb is not None:
+                    content = rb.get("content") or {}
+                    for ct in ("application/json", "multipart/form-data", "application/x-www-form-urlencoded"):
+                        if ct in content and content[ct].get("schema") is not None:
+                            body_schema = content[ct]["schema"]
+                            break
+                    if body_schema is None:
+                        for ct, c in content.items():
+                            if isinstance(c, dict) and c.get("schema") is not None:
+                                body_schema = c["schema"]
+                                break
+                entry = {
+                    "path": path, "method": method, "raw": raw, "mname": mname,
+                    "path_params": path_params, "query": qparams, "body": body_schema,
+                    "op": op,
+                }
+                if body_schema is not None and self.is_inline_body(body_schema):
+                    tname = self.unique_type("Req" + pascal_name(raw) + "Body")
+                    key = "__inline__" + mname
+                    self.req_names[key] = tname
+                    self.inline_keys[key] = (tname, body_schema)
+                    entry["inline_key"] = key
+                self.ops.append(entry)
+        refs = set()
+        for o in self.ops:
+            if o["body"] is not None:
+                self.walk_refs(o["body"], refs)
+        for k, (_, s) in self.inline_keys.items():
+            self.walk_refs(s, refs)
+        seen = set()
+        stack = list(refs)
+        while stack:
+            n = stack.pop()
+            if n in seen or n not in self.schemas:
+                continue
+            seen.add(n)
+            out = set()
+            self.walk_refs(self.schemas[n], out)
+            stack.extend(out)
+        for name in sorted(seen):
+            if is_struct_schema(self.schemas[name]):
+                self.req_names[name] = self.unique_type("Req" + sanitize_type(name))
+        for name in sorted(seen):
+            if is_struct_schema(self.schemas[name]):
+                self.structs.append((self.req_names[name], self.schemas[name], name))
+        for key, (tname, sch) in self.inline_keys.items():
+            self.structs.append((tname, sch, key))
+
+    def prim(self, k):
+        t = {"str": "String", "snow": "Snowflake", "bool": "bool", "i64": "i64", "num": "String", "json": "JsonValue"}[k]
+        return {"k": k, "t": t}
+
+    def resolve(self, sch, prop, struct_key, seen):
+        if not isinstance(sch, dict):
+            return self.prim("json")
+        ref = sch.get("$ref")
+        if isinstance(ref, str):
+            return self.resolve_ref(ref.split("/")[-1], prop, struct_key, seen)
+        for key in ("oneOf", "anyOf"):
+            if sch.get(key):
+                branches = [b for b in sch[key] if not is_null_branch(b)]
+                if len(branches) == 1:
+                    return self.resolve(branches[0], prop, struct_key, seen)
+                if branches and all(isinstance(b, dict) and "const" in b for b in branches):
+                    v0 = branches[0]["const"]
+                    if isinstance(v0, bool):
+                        return self.prim("bool")
+                    if isinstance(v0, int):
+                        return self.prim("i64")
+                    if isinstance(v0, str):
+                        return self.prim("str")
+                if branches and all(isinstance(b, dict) and b.get("type") == "string" for b in branches):
+                    return self.prim("str")
+                if branches and all(isinstance(b, dict) and b.get("type") == "integer" for b in branches):
+                    return self.prim("i64")
+                return self.prim("json")
+        if sch.get("allOf"):
+            branches = [b for b in sch["allOf"] if not is_null_branch(b)]
+            if len(branches) == 1:
+                return self.resolve(branches[0], prop, struct_key, seen)
+            return self.prim("json")
+        t = sch.get("type")
+        if isinstance(t, list):
+            nn = [x for x in t if x != "null"]
+            if len(nn) == 1:
+                s2 = dict(sch)
+                s2["type"] = nn[0]
+                return self.resolve(s2, prop, struct_key, seen)
+            return self.prim("json")
+        if t == "string":
+            if sch.get("format") == "snowflake" or snow_hint(prop):
+                return self.prim("snow")
+            return self.prim("str")
+        if t == "integer":
+            return self.prim("i64")
+        if t == "number":
+            return self.prim("num")
+        if t == "boolean":
+            return self.prim("bool")
+        if t == "array":
+            elem = self.resolve(sch.get("items") or {}, prop, struct_key, seen)
+            if elem["k"] in ("arr", "map"):
+                elem = self.prim("json")
+            return {"k": "arr", "t": "Vec<" + elem["t"] + ">", "elem": elem}
+        if t == "object" or "properties" in sch:
+            ap = sch.get("additionalProperties")
+            if isinstance(ap, dict) and ap:
+                val = self.resolve(ap, prop, struct_key, seen)
+                if val["k"] in ("arr", "map", "ref"):
+                    val = self.prim("json")
+                return {"k": "map", "t": "Vec<(String, " + val["t"] + ")>", "val": val}
+            if ap is True:
+                val = self.prim("json")
+                return {"k": "map", "t": "Vec<(String, JsonValue)>", "val": val}
+            return self.prim("json")
+        return self.prim("json")
+
+    def resolve_ref(self, refname, prop, struct_key, seen):
+        if refname == struct_key or refname in seen:
+            return self.prim("json")
+        target = self.schemas.get(refname)
+        if target is None:
+            return self.prim("json")
+        if refname == "SnowflakeType" or (target.get("format") == "snowflake" and not is_struct_schema(target)):
+            return self.prim("snow")
+        if is_struct_schema(target):
+            if refname in self.req_names:
+                tname = self.req_names[refname]
+                return {"k": "ref", "t": tname, "name": tname}
+            return self.prim("json")
+        return self.resolve(target, prop, struct_key, seen | {refname})
+
+    def setter_info(self, desc):
+        k = desc["k"]
+        if k == "str" or k == "num":
+            return "&str", "String::from(value)"
+        if k == "snow":
+            return "Snowflake", "value"
+        if k == "i64":
+            return "i64", "value"
+        if k == "bool":
+            return "bool", "value"
+        return desc["t"], "value"
+
+    def emit_elem(self, desc, var, out_var):
+        k = desc["k"]
+        if k == "str":
+            return ["super::json::string(&mut " + out_var + ", " + var + ".as_str());"]
+        if k == "num":
+            return [out_var + ".push_str(" + var + ".as_str());"]
+        if k == "snow":
+            return ["super::json::string(&mut " + out_var + ", " + var + ".to_string().as_str());"]
+        if k == "i64":
+            return [out_var + ".push_str(" + var + ".to_string().as_str());"]
+        if k == "bool":
+            return ["if *" + var + " {", "    " + out_var + ".push_str(\"true\");", "} else {", "    " + out_var + ".push_str(\"false\");", "}"]
+        if k == "json":
+            return [var + ".to_json(&mut " + out_var + ");"]
+        if k == "ref":
+            return [out_var + ".push_str(" + var + ".to_json().as_str());"]
+        return [var + ".to_json(&mut " + out_var + ");"]
+
+    def emit_value(self, desc, out_var, v, pad="    "):
+        k = desc["k"]
+        if k == "str":
+            return ["super::json::string(&mut " + out_var + ", " + v + ".as_str());"]
+        if k == "num":
+            return [out_var + ".push_str(" + v + ".as_str());"]
+        if k == "snow":
+            return ["super::json::string(&mut " + out_var + ", " + v + ".to_string().as_str());"]
+        if k == "i64":
+            return [out_var + ".push_str(" + v + ".to_string().as_str());"]
+        if k == "bool":
+            return ["if *" + v + " {", pad + out_var + ".push_str(\"true\");", "} else {", pad + out_var + ".push_str(\"false\");", "}"]
+        if k == "json":
+            return [v + ".to_json(&mut " + out_var + ");"]
+        if k == "ref":
+            return [out_var + ".push_str(" + v + ".to_json().as_str());"]
+        if k == "arr":
+            elem_lines = self.emit_elem(desc["elem"], "item", out_var)
+            lines = [
+                out_var + ".push('[');",
+                "let mut first_item = true;",
+                "for item in " + v + ".as_slice() {",
+                pad + "if !first_item { " + out_var + ".push(','); }",
+                pad + "first_item = false;",
+            ]
+            for l in elem_lines:
+                lines.append(pad + l)
+            lines += ["}", out_var + ".push(']');"]
+            return lines
+        if k == "map":
+            val = desc["val"]
+            vk = val["k"]
+            if vk == "str":
+                val_lines = ["super::json::string(&mut " + out_var + ", entry.1.as_str());"]
+            elif vk == "num":
+                val_lines = [out_var + ".push_str(entry.1.as_str());"]
+            elif vk == "snow":
+                val_lines = ["super::json::string(&mut " + out_var + ", entry.1.to_string().as_str());"]
+            elif vk == "i64":
+                val_lines = [out_var + ".push_str(entry.1.to_string().as_str());"]
+            elif vk == "bool":
+                val_lines = ["if *entry.1 {", pad + out_var + ".push_str(\"true\");", "} else {", pad + out_var + ".push_str(\"false\");", "}"]
+            else:
+                val_lines = ["entry.1.to_json(&mut " + out_var + ");"]
+            lines = [
+                out_var + ".push('{');",
+                "let mut first_entry = true;",
+                "for entry in " + v + ".as_slice() {",
+                pad + "if !first_entry { " + out_var + ".push(','); }",
+                pad + "first_entry = false;",
+                pad + "super::json::string(&mut " + out_var + ", entry.0.as_str());",
+                pad + out_var + ".push(':');",
+            ]
+            for l in val_lines:
+                lines.append(pad + l)
+            lines += ["}", out_var + ".push('}');"]
+            return lines
+        return []
+
+    def emit_struct(self, tname, schema, key):
+        out = []
+        props = schema.get("properties") or {}
+        fields = []
+        used = set()
+        for prop, ps in props.items():
+            fname = sanitize_field(prop)
+            if not fname:
+                continue
+            b = fname
+            n = 2
+            while fname in used:
+                fname = b + "_" + str(n)
+                n += 1
+            used.add(fname)
+            desc = self.resolve(ps, prop, key, frozenset())
+            fields.append((prop, fname, desc))
+        out.append("#[derive(Drop)]")
+        out.append("pub struct " + tname + " {")
+        for prop, fname, desc in fields:
+            out.append("    " + fname + ": Option<" + desc["t"] + ">,")
+        out.append("}")
+        out.append("impl " + tname + " {")
+        out.append("    pub fn new() -> " + tname + " {")
+        out.append("        " + tname + " {")
+        for prop, fname, desc in fields:
+            out.append("            " + fname + ": None,")
+        out.append("        }")
+        out.append("    }")
+        for prop, fname, desc in fields:
+            arg_type, conv = self.setter_info(desc)
+            k = desc["k"]
+            out.append("    pub fn set_" + fname + "(&mut self, value: " + arg_type + ") { self." + fname + " = Some(" + conv + "); }")
+            if k == "str" or k == "num":
+                out.append("    pub fn " + fname + "(&self) -> Option<&str> { match &self." + fname + " { Some(v) => Some(v.as_str()), None => None } }")
+            elif k == "snow" or k == "i64" or k == "bool":
+                out.append("    pub fn " + fname + "(&self) -> Option<" + desc["t"] + "> { match &self." + fname + " { Some(v) => Some(*v), None => None } }")
+            else:
+                out.append("    pub fn " + fname + "(&self) -> Option<&" + desc["t"] + "> { match &self." + fname + " { Some(v) => Some(v), None => None } }")
+        out.append("    pub fn to_json(&self) -> String {")
+        out.append("        let mut out = String::from(\"{\");")
+        out.append("        let mut first = true;")
+        for prop, fname, desc in fields:
+            lit = json_literal(prop)
+            out.append("        match &self." + fname + " {")
+            out.append("            Some(v) => {")
+            out.append("                super::json::key(&mut out, " + lit + ", &mut first);")
+            for line in self.emit_value(desc, "out", "v", "                "):
+                out.append("                " + line)
+            out.append("            }")
+            out.append("            None => {}")
+            out.append("        }")
+        out.append("        out.push('}');")
+        out.append("        out")
+        out.append("    }")
+        out.append("}")
+        out.append("")
+        return out
+
+    def query_kind(self, sch, pname):
+        if not isinstance(sch, dict):
+            return "str"
+        ref = sch.get("$ref")
+        if isinstance(ref, str):
+            rn = ref.split("/")[-1]
+            if rn == "SnowflakeType":
+                return "snow"
+            target = self.schemas.get(rn)
+            if target is None:
+                return "str"
+            return self.query_kind(target, pname)
+        t = sch.get("type")
+        if isinstance(t, list):
+            nn = [x for x in t if x != "null"]
+            if len(nn) == 1:
+                s2 = dict(sch)
+                s2["type"] = nn[0]
+                return self.query_kind(s2, pname)
+            return "str"
+        if t == "array":
+            inner = self.query_kind(sch.get("items") or {}, pname)
+            if inner == "i64":
+                return "i64_list"
+            return "str_list"
+        if t == "integer":
+            return "i64"
+        if t == "boolean":
+            return "bool"
+        if t == "string":
+            if sch.get("format") == "snowflake" or snow_hint(pname):
+                return "snow"
+            return "str"
+        return "str"
+
+    def unique_query_name(self, base_name):
+        t = base_name
+        n = 2
+        while t in self.used_query:
+            t = base_name + str(n)
+            n += 1
+        self.used_query.add(t)
+        return t
+
+    def emit_query_struct(self, op):
+        out = []
+        fields = []
+        used = set()
+        for p in op["query"]:
+            pname = p.get("name") or ""
+            fname = sanitize_field(pname)
+            if not fname:
+                continue
+            b = fname
+            n = 2
+            while fname in used:
+                fname = b + "_" + str(n)
+                n += 1
+            used.add(fname)
+            kind = self.query_kind(p.get("schema") or {}, pname)
+            fields.append((pname, fname, kind))
+        if not fields:
+            return None, []
+        qname = self.unique_query_name(pascal_name(op["raw"]) + "Query")
+        out.append("#[derive(Drop)]")
+        out.append("pub struct " + qname + " {")
+        for pname, fname, kind in fields:
+            t = {"str": "String", "snow": "Snowflake", "i64": "i64", "bool": "bool", "str_list": "Vec<String>", "i64_list": "Vec<i64>"}[kind]
+            out.append("    " + fname + ": Option<" + t + ">,")
+        out.append("}")
+        out.append("impl " + qname + " {")
+        out.append("    pub fn new() -> " + qname + " {")
+        out.append("        " + qname + " {")
+        for pname, fname, kind in fields:
+            out.append("            " + fname + ": None,")
+        out.append("        }")
+        out.append("    }")
+        for pname, fname, kind in fields:
+            if kind == "str":
+                arg = "&str"
+                conv = "String::from(value)"
+                getter = "    pub fn " + fname + "(&self) -> Option<&str> { match &self." + fname + " { Some(v) => Some(v.as_str()), None => None } }"
+                helper = "query_append_str"
+            elif kind == "num":
+                arg = "&str"
+                conv = "String::from(value)"
+                getter = "    pub fn " + fname + "(&self) -> Option<&str> { match &self." + fname + " { Some(v) => Some(v.as_str()), None => None } }"
+                helper = "query_append_str"
+            elif kind == "snow":
+                arg = "Snowflake"
+                conv = "value"
+                getter = "    pub fn " + fname + "(&self) -> Option<Snowflake> { match &self." + fname + " { Some(v) => Some(*v), None => None } }"
+                helper = "query_append_snow"
+            elif kind == "i64":
+                arg = "i64"
+                conv = "value"
+                getter = "    pub fn " + fname + "(&self) -> Option<i64> { match &self." + fname + " { Some(v) => Some(*v), None => None } }"
+                helper = "query_append_i64"
+            elif kind == "bool":
+                arg = "bool"
+                conv = "value"
+                getter = "    pub fn " + fname + "(&self) -> Option<bool> { match &self." + fname + " { Some(v) => Some(*v), None => None } }"
+                helper = "query_append_bool"
+            elif kind == "str_list":
+                arg = "Vec<String>"
+                conv = "value"
+                getter = "    pub fn " + fname + "(&self) -> Option<&Vec<String>> { match &self." + fname + " { Some(v) => Some(v), None => None } }"
+                helper = "query_append_str_list"
+            else:
+                arg = "Vec<i64>"
+                conv = "value"
+                getter = "    pub fn " + fname + "(&self) -> Option<&Vec<i64>> { match &self." + fname + " { Some(v) => Some(v), None => None } }"
+                helper = "query_append_i64_list"
+            out.append("    pub fn set_" + fname + "(&mut self, value: " + arg + ") { self." + fname + " = Some(" + conv + "); }")
+            out.append(getter)
+        out.append("    pub fn to_query(&self) -> String {")
+        out.append("        let mut out = String::new();")
+        for pname, fname, kind in fields:
+            helper = {
+                "str": "query_append_str", "num": "query_append_str", "snow": "query_append_snow",
+                "i64": "query_append_i64", "bool": "query_append_bool",
+                "str_list": "query_append_str_list", "i64_list": "query_append_i64_list",
+            }[kind]
+            out.append("        " + helper + "(&mut out, " + json_literal(pname) + ", &self." + fname + ");")
+        out.append("        out")
+        out.append("    }")
+        out.append("}")
+        out.append("")
+        return qname, out
+
+    def resolve_body(self, op):
+        if op["body"] is None:
+            return None
+        if op.get("inline_key") is not None:
+            tname = self.req_names[op["inline_key"]]
+            return {"k": "ref", "t": tname, "name": tname}
+        return self.resolve(op["body"], "body", "", frozenset())
+
+    def body_param_type(self, desc):
+        k = desc["k"]
+        if k == "str" or k == "num":
+            return "&str"
+        if k == "snow":
+            return "Snowflake"
+        if k == "i64":
+            return "i64"
+        if k == "bool":
+            return "bool"
+        if k == "json":
+            return "&JsonValue"
+        if k == "ref":
+            return "&" + desc["t"]
+        if k == "arr":
+            return "&" + desc["t"]
+        if k == "map":
+            return "&" + desc["t"]
+        return "&JsonValue"
+
+    def body_serialize(self, desc):
+        k = desc["k"]
+        out = []
+        if k == "ref":
+            out.append("        let body_text = body.to_json();")
+        elif k == "json":
+            out.append("        let mut body_text = String::new();")
+            out.append("        body.to_json(&mut body_text);")
+        elif k == "str":
+            out.append("        let mut body_text = String::new();")
+            out.append("        JsonValue::String(String::from(body)).to_json(&mut body_text);")
+        elif k == "num":
+            out.append("        let mut body_text = String::new();")
+            out.append("        JsonValue::Number(String::from(body)).to_json(&mut body_text);")
+        elif k == "i64":
+            out.append("        let body_text = body.to_string();")
+        elif k == "bool":
+            out.append("        let body_text = if body { String::from(\"true\") } else { String::from(\"false\") };")
+        elif k == "snow":
+            out.append("        let mut body_text = String::new();")
+            out.append("        JsonValue::String(body.to_string()).to_json(&mut body_text);")
+        elif k == "arr":
+            elem = desc["elem"]
+            out.append("        let mut body_text = String::from(\"[\");")
+            out.append("        let mut first_item = true;")
+            out.append("        for item in body.as_slice() {")
+            out.append("            if !first_item { body_text.push(','); }")
+            out.append("            first_item = false;")
+            ek = elem["k"]
+            if ek == "ref":
+                out.append("            body_text.push_str(item.to_json().as_str());")
+            elif ek == "json":
+                out.append("            item.to_json(&mut body_text);")
+            elif ek == "str":
+                out.append("            JsonValue::String(item.clone()).to_json(&mut body_text);")
+            elif ek == "num":
+                out.append("            body_text.push_str(item.as_str());")
+            elif ek == "snow":
+                out.append("            JsonValue::String(item.to_string()).to_json(&mut body_text);")
+            elif ek == "i64":
+                out.append("            body_text.push_str(item.to_string().as_str());")
+            elif ek == "bool":
+                out.append("            if *item { body_text.push_str(\"true\"); } else { body_text.push_str(\"false\"); }")
+            out.append("        }")
+            out.append("        body_text.push(']');")
+        elif k == "map":
+            out.append("        let mut body_text = String::from(\"{\");")
+            out.append("        let mut first_entry = true;")
+            out.append("        for entry in body.as_slice() {")
+            out.append("            if !first_entry { body_text.push(','); }")
+            out.append("            first_entry = false;")
+            out.append("            JsonValue::String(entry.0.clone()).to_json(&mut body_text);")
+            out.append("            body_text.push(':');")
+            vk = desc["val"]["k"]
+            if vk == "str":
+                out.append("            JsonValue::String(entry.1.clone()).to_json(&mut body_text);")
+            elif vk == "num":
+                out.append("            body_text.push_str(entry.1.as_str());")
+            elif vk == "snow":
+                out.append("            JsonValue::String(entry.1.to_string()).to_json(&mut body_text);")
+            elif vk == "i64":
+                out.append("            body_text.push_str(entry.1.to_string().as_str());")
+            elif vk == "bool":
+                out.append("            if *entry.1 { body_text.push_str(\"true\"); } else { body_text.push_str(\"false\"); }")
+            else:
+                out.append("            entry.1.to_json(&mut body_text);")
+            out.append("        }")
+            out.append("        body_text.push('}');")
+        return out
+
+    def resolve_response(self, op):
+        responses = op["op"].get("responses") or {}
+        codes = sorted([c for c in responses.keys() if c.startswith("2")], key=lambda c: (len(c), c))
+        schema = None
+        for c in codes:
+            r = responses[c] or {}
+            content = r.get("content") or {}
+            if not content:
+                continue
+            if "application/json" in content and content["application/json"].get("schema") is not None:
+                schema = content["application/json"]["schema"]
+                break
+            for ct, cc in content.items():
+                if isinstance(cc, dict) and cc.get("schema") is not None:
+                    schema = cc["schema"]
+                    break
+            if schema is not None:
+                break
+        if schema is None:
+            return {"kind": "unit"}
+        return self.resolve_resp(schema, frozenset())
+
+    def resolve_resp(self, sch, seen):
+        if not isinstance(sch, dict):
+            return {"kind": "json"}
+        ref = sch.get("$ref")
+        if isinstance(ref, str):
+            rn = ref.split("/")[-1]
+            if rn in seen:
+                return {"kind": "json"}
+            target = self.schemas.get(rn)
+            if target is None:
+                return {"kind": "json"}
+            if self.base.is_object_schema(target):
+                if rn in self.base.existing_decodable:
+                    return {"kind": "model", "t": "crate::model::" + rn, "name": rn}
+                gn = self.base.name_map.get(rn)
+                if gn is not None and not gn.startswith("crate::"):
+                    return {"kind": "gen", "t": "crate::model_generated::" + gn, "name": gn}
+                return {"kind": "json"}
+            return self.resolve_resp(target, seen | {rn})
+        for k in ("oneOf", "anyOf"):
+            if sch.get(k):
+                br = [b for b in sch[k] if not is_null_branch(b)]
+                if len(br) == 1:
+                    return self.resolve_resp(br[0], seen)
+                return {"kind": "json"}
+        if sch.get("allOf"):
+            br = [b for b in sch["allOf"] if not is_null_branch(b)]
+            if len(br) == 1:
+                return self.resolve_resp(br[0], seen)
+            return {"kind": "json"}
+        t = sch.get("type")
+        if isinstance(t, list):
+            nn = [x for x in t if x != "null"]
+            if len(nn) == 1:
+                s2 = dict(sch)
+                s2["type"] = nn[0]
+                return self.resolve_resp(s2, seen)
+            return {"kind": "json"}
+        if t == "array":
+            inner = self.resolve_resp(sch.get("items") or {}, seen)
+            if inner["kind"] in ("model", "gen"):
+                return {"kind": "arr", "t": "Vec<" + inner["t"] + ">", "elem": inner}
+            return {"kind": "json"}
+        return {"kind": "json"}
+
+    def emit_typed_method(self, op, qname):
+        out = []
+        m = op["mname"]
+        sig = ["&self"]
+        call_args = []
+        for pname in op["path_params"]:
+            rn = sanitize_field(pname)
+            sig.append(rn + ": " + param_type(pname))
+            call_args.append(rn)
+        if qname is not None:
+            sig.append("query: Option<&" + qname + ">")
+            call_args.append("query_text.as_str()")
+        body_desc = self.resolve_body(op)
+        if body_desc is not None:
+            sig.append("body: " + self.body_param_type(body_desc))
+            call_args.append("Some(body_text.as_str())")
+        resp = self.resolve_response(op)
+        if resp["kind"] == "unit":
+            ret = "()"
+        elif resp["kind"] == "json":
+            ret = "JsonValue"
+        else:
+            ret = resp["t"]
+        out.append("    pub fn " + m + "_typed(" + ", ".join(sig) + ") -> Result<" + ret + ", ApiFailure> {")
+        if qname is not None:
+            out.append("        let query_text = match query {")
+            out.append("            Some(value) => value.to_query(),")
+            out.append("            None => String::from(\"\"),")
+            out.append("        };")
+        if body_desc is not None:
+            out.extend(self.body_serialize(body_desc))
+        call = "self." + m + "(" + ", ".join(call_args) + ")?"
+        if resp["kind"] == "unit":
+            out.append("        let _ = " + call + ";")
+            out.append("        Ok(())")
+        elif resp["kind"] == "json":
+            out.append("        let value = " + call + ";")
+            out.append("        Ok(value)")
+        elif resp["kind"] in ("model", "gen"):
+            out.append("        let value = " + call + ";")
+            out.append("        match " + resp["t"] + "::from_json(&value) {")
+            out.append("            Ok(v) => Ok(v),")
+            out.append("            Err(e) => Err(ApiFailure::InvalidModel(e)),")
+            out.append("        }")
+        else:
+            out.append("        let value = " + call + ";")
+            out.append("        decode_vec(&value, |item| " + resp["elem"]["t"] + "::from_json(item))")
+        out.append("    }")
+        out.append("")
+        return out
+
+def gen_typed(base, spec):
+    tg = TypedGen(base, spec)
+    out = []
+    out.append("//! Generated typed request models, query builders and api_*_typed helpers")
+    out.append("//! from the official Discord OpenAPI specification (discord/discord-api-spec).")
+    out.append("//! Do not edit by hand; regenerate with scripts/generate_rest.py.")
+    out.append("")
+    out.append("use super::json;")
+    out.append("use crate::json::JsonValue;")
+    out.append("use crate::model::ModelError;")
+    out.append("use crate::{ApiFailure, DiscordRest, Snowflake};")
+    out.append("use std::string::String;")
+    out.append("use std::vec::Vec;")
+    out.append("")
+    out.append(QUERY_HELPERS)
+    struct_count = 0
+    field_count = 0
+    query_count = 0
+    method_count = 0
+    for tname, schema, key in tg.structs:
+        out.extend(tg.emit_struct(tname, schema, key))
+        struct_count += 1
+        field_count += len(schema.get("properties") or {})
+    query_by_op = {}
+    for op in tg.ops:
+        qname, qlines = tg.emit_query_struct(op)
+        if qname is not None:
+            out.extend(qlines)
+            query_count += 1
+        query_by_op[op["mname"]] = qname
+    out.append("impl DiscordRest {")
+    for op in tg.ops:
+        out.extend(tg.emit_typed_method(op, query_by_op.get(op["mname"])))
+        method_count += 1
+    out.append("}")
+    return "\n".join(out), struct_count, field_count, query_count, method_count
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.dirname(here)
@@ -521,14 +1409,20 @@ def main():
     gen = Gen(spec, model_text)
     model_out, model_count = gen_models(gen)
     rest_out, op_count = gen_rest(spec)
+    typed_out, req_structs, req_fields, query_structs, typed_methods = gen_typed(gen, spec)
     with open(os.path.join(root, "src", "all", "model_generated.rt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(model_out)
     with open(os.path.join(root, "src", "all", "rest_generated.rt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(rest_out)
+    with open(os.path.join(root, "src", "all", "typed_generated.rt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(typed_out)
     print("spec:", spec_path)
     print("operations:", op_count)
     print("models:", model_count)
     print("existing decodable reused:", len(gen.existing_decodable))
+    print("typed request structs:", req_structs, "fields:", req_fields)
+    print("typed query structs:", query_structs)
+    print("typed helpers:", typed_methods)
     return 0
 
 if __name__ == "__main__":

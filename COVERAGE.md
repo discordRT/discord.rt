@@ -319,4 +319,5 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 ## Capa generada desde OpenAPI (discord-api-spec)
 - [hecho] `api_*` en `src/all/rest_generated.rt`: 250 operaciones generadas desde `openapi.json` (rutas v10, params tipados, query/body opcionales, respuesta `JsonValue` decodificada o vacía) — lote commands+generated.
 - [hecho] `model_generated.rt`: decodificadores `from_json` para schemas objeto no cubiertos a mano en `model.rt` (regenerar con `scripts/generate_rest.py`).
+- [hecho] `typed_generated.rt`: 230 structs de request tipados (setters, getters y `to_json`, 1149 propiedades del OpenAPI), 45 query builders con URL encoding y 250 helpers `api_*_typed` con respuesta decodificada tipada (`model.rt` o `model_generated.rt`) + tests en `typed_checks.rt`. Campos con uniones `oneOf` multi-rama del OpenAPI quedan como `JsonValue`.
 - Los helpers tipados a mano (`*_typed`) siguen siendo la vía principal por dominio; la capa generada garantiza cobertura completa de la spec.

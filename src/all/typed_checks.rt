@@ -1,0 +1,92 @@
+#[cfg(test)]
+mod tests {
+    use crate::typed_generated::{
+        ExecuteWebhookQuery, ReqApplicationCommandCreateRequest, ReqMessageAllowedMentionsRequest,
+        ReqMessageCreateRequest, ReqRichEmbed, ThreadSearchQuery,
+    };
+    use crate::Snowflake;
+
+    #[test]
+    fn serializes_generated_message_create_request() {
+        assert_eq!(ReqMessageCreateRequest::new().to_json(), "{}");
+        let mut parse: Vec<String> = Vec::new();
+        parse.push(String::from("users"));
+        let mut users: Vec<Snowflake> = Vec::new();
+        users.push(Snowflake::new(42));
+        let mut mentions = ReqMessageAllowedMentionsRequest::new();
+        mentions.set_parse(parse);
+        mentions.set_users(users);
+        mentions.set_replied_user(false);
+        assert_eq!(
+            mentions.to_json(),
+            r#"{"parse":["users"],"users":["42"],"replied_user":false}"#
+        );
+        assert_eq!(mentions.replied_user(), Some(false));
+        let mut embed = ReqRichEmbed::new();
+        embed.set_title("Hello");
+        embed.set_description("World");
+        assert_eq!(embed.to_json(), r#"{"title":"Hello","description":"World"}"#);
+        let mut embeds: Vec<ReqRichEmbed> = Vec::new();
+        embeds.push(embed);
+        let mut request = ReqMessageCreateRequest::new();
+        request.set_content("hi");
+        request.set_embeds(embeds);
+        request.set_allowed_mentions(mentions);
+        request.set_flags(4);
+        request.set_tts(true);
+        assert_eq!(
+            request.to_json(),
+            r#"{"content":"hi","embeds":[{"title":"Hello","description":"World"}],"allowed_mentions":{"parse":["users"],"users":["42"],"replied_user":false},"flags":4,"tts":true}"#
+        );
+        assert_eq!(request.content(), Some("hi"));
+        assert_eq!(request.flags(), Some(4));
+        assert_eq!(request.tts(), Some(true));
+    }
+
+    #[test]
+    fn serializes_generated_localization_maps_and_arrays() {
+        let mut request = ReqApplicationCommandCreateRequest::new();
+        request.set_name("ping");
+        let mut names: Vec<(String, String)> = Vec::new();
+        names.push((String::from("es-ES"), String::from("hola \"mundo\"")));
+        names.push((String::from("fr"), String::from("salut")));
+        request.set_name_localizations(names);
+        request.set_dm_permission(false);
+        let mut contexts: Vec<i64> = Vec::new();
+        contexts.push(0);
+        contexts.push(2);
+        request.set_contexts(contexts);
+        assert_eq!(
+            request.to_json(),
+            r#"{"name":"ping","name_localizations":{"es-ES":"hola \"mundo\"","fr":"salut"},"dm_permission":false,"contexts":[0,2]}"#
+        );
+        assert_eq!(request.name(), Some("ping"));
+        assert_eq!(request.dm_permission(), Some(false));
+    }
+
+    #[test]
+    fn builds_encoded_generated_query_strings() {
+        let mut query = ThreadSearchQuery::new();
+        assert_eq!(query.to_query(), "");
+        assert_eq!(query.name(), None);
+        query.set_name("hello world&x=1");
+        query.set_min_id(Snowflake::new(1000));
+        query.set_archived(true);
+        query.set_limit(25);
+        assert_eq!(
+            query.to_query(),
+            "name=hello%20world%26x%3D1&min_id=1000&archived=true&limit=25"
+        );
+        assert_eq!(query.name(), Some("hello world&x=1"));
+        assert_eq!(query.min_id(), Some(Snowflake::new(1000)));
+        assert_eq!(query.archived(), Some(true));
+        assert_eq!(query.limit(), Some(25));
+
+        let mut webhook = ExecuteWebhookQuery::new();
+        webhook.set_wait(true);
+        webhook.set_thread_id(Snowflake::new(77));
+        assert_eq!(webhook.to_query(), "wait=true&thread_id=77");
+        assert_eq!(webhook.wait(), Some(true));
+        assert_eq!(webhook.thread_id(), Some(Snowflake::new(77)));
+    }
+}
