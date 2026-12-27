@@ -7,17 +7,17 @@ use std::string::String;
 use std::vec::Vec;
 
 /// DAVE protocol opcodes (voice gateway).
-pub const DAVE_OP_MLS_EXTERNAL_SENDER: u16 = 21;
-pub const DAVE_OP_MLS_KEY_PACKAGE: u16 = 22;
-pub const DAVE_OP_MLS_PROPOSALS: u16 = 23;
-pub const DAVE_OP_MLS_COMMIT_WELCOME: u16 = 24;
-pub const DAVE_OP_MLS_ANNOUNCE_COMMIT_TRANSITION: u16 = 25;
-pub const DAVE_OP_MLS_WELCOME: u16 = 26;
-pub const DAVE_OP_MLS_INVALID_COMMIT_WELCOME: u16 = 27;
-pub const DAVE_OP_DAVE_MLS_EXTERNAL_SENDER_PACKAGE: u16 = 28;
-pub const DAVE_OP_DAVE_MLS_PROPOSALS: u16 = 29;
-pub const DAVE_OP_DAVE_MLS_PREPARE_TRANSITION: u16 = 30;
-pub const DAVE_OP_DAVE_EXECUTE_TRANSITION: u16 = 31;
+pub const DAVE_OP_PREPARE_TRANSITION: u16 = 21;
+pub const DAVE_OP_EXECUTE_TRANSITION: u16 = 22;
+pub const DAVE_OP_TRANSITION_READY: u16 = 23;
+pub const DAVE_OP_PREPARE_EPOCH: u16 = 24;
+pub const DAVE_OP_MLS_EXTERNAL_SENDER: u16 = 25;
+pub const DAVE_OP_MLS_KEY_PACKAGE: u16 = 26;
+pub const DAVE_OP_MLS_PROPOSALS: u16 = 27;
+pub const DAVE_OP_MLS_COMMIT_WELCOME: u16 = 28;
+pub const DAVE_OP_MLS_ANNOUNCE_COMMIT_TRANSITION: u16 = 29;
+pub const DAVE_OP_MLS_WELCOME: u16 = 30;
+pub const DAVE_OP_MLS_INVALID_COMMIT_WELCOME: u16 = 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DaveState {
@@ -37,6 +37,7 @@ pub enum DaveAction {
     None,
     SendKeyPackage,
     SendCommitWelcome,
+    SendTransitionReady(u16),
     ExecuteTransition(u16),
     InvalidCommitWelcome { transition_id: u16 },
 }
@@ -81,7 +82,14 @@ impl DaveSession {
         self.pending_transition_id = Some(transition_id);
         self.protocol_version = protocol_version;
         self.state = DaveState::PendingTransition;
-        DaveAction::None
+        DaveAction::SendTransitionReady(transition_id)
+    }
+
+    pub fn on_prepare_epoch(&mut self, transition_id: u16, protocol_version: u16) -> DaveAction {
+        self.pending_transition_id = Some(transition_id);
+        self.protocol_version = protocol_version;
+        self.state = DaveState::PendingTransition;
+        DaveAction::SendTransitionReady(transition_id)
     }
 
     pub fn on_execute_transition(&mut self, transition_id: u16) -> DaveAction {
@@ -97,7 +105,7 @@ impl DaveSession {
     pub fn on_announce_commit_transition(&mut self, transition_id: u16) -> DaveAction {
         self.pending_transition_id = Some(transition_id);
         self.state = DaveState::PendingTransition;
-        DaveAction::None
+        DaveAction::SendTransitionReady(transition_id)
     }
 
     pub fn on_invalid_commit_welcome(&mut self, transition_id: u16) -> DaveAction {
@@ -108,7 +116,7 @@ impl DaveSession {
     pub fn on_commit_welcome(&mut self, transition_id: u16) -> DaveAction {
         self.pending_transition_id = Some(transition_id);
         self.state = DaveState::PendingTransition;
-        DaveAction::None
+        DaveAction::SendTransitionReady(transition_id)
     }
 
     pub fn reset(&mut self) {
@@ -165,9 +173,9 @@ mod tests {
         let mut s = DaveSession::new();
         let _ = s.on_prepare_transition(7, 1);
         let action = super::apply_opcode(&mut s, super::DAVE_OP_MLS_COMMIT_WELCOME, Some(7));
-        assert_eq!(action, DaveAction::None);
+        assert_eq!(action, DaveAction::SendTransitionReady(7));
         assert_eq!(s.state(), DaveState::PendingTransition);
-        let exec = super::apply_opcode(&mut s, super::DAVE_OP_DAVE_EXECUTE_TRANSITION, Some(7));
+        let exec = super::apply_opcode(&mut s, super::DAVE_OP_EXECUTE_TRANSITION, Some(7));
         assert_eq!(exec, DaveAction::ExecuteTransition(7));
     }
 
@@ -179,28 +187,107 @@ mod tests {
         assert_eq!(action, DaveAction::InvalidCommitWelcome { transition_id: 3 });
         assert_eq!(s.pending_transition_id(), None);
     }
+    #[test]
+    fn uleb128_round_trips_multibyte() {
+        let encoded = super::encode_uleb128(300);
+        assert_eq!(encoded.len(), 2);
+        assert_eq!(encoded[0], 0xac);
+        assert_eq!(encoded[1], 0x02);
+        assert_eq!(super::decode_uleb128(&[0xac, 0x02, 0xff]), Some((300, 2)));
+        let frame = super::build_transition_frame(300, &[9u8, 8u8]);
+        let (id, payload) = super::parse_transition_frame(frame.as_slice()).unwrap();
+        assert_eq!(id, 300);
+        assert_eq!(payload.as_slice(), &[9u8, 8u8]);
+    }
+
+    #[test]
+    fn prepare_epoch_requests_transition_ready() {
+        let mut s = DaveSession::new();
+        let ready = s.on_prepare_epoch(11, 1);
+        assert_eq!(ready, DaveAction::SendTransitionReady(11));
+        assert_eq!(s.state(), DaveState::PendingTransition);
+        let exec = s.on_execute_transition(11);
+        assert_eq!(exec, DaveAction::ExecuteTransition(11));
+        assert_eq!(s.state(), DaveState::Active);
+    }
+
+    #[test]
+    fn downgrade_execute_goes_inactive() {
+        let mut s = DaveSession::new();
+        let _ = s.on_prepare_transition(4, 1);
+        let _ = s.on_execute_transition(4);
+        assert_eq!(s.state(), DaveState::Active);
+        let _ = s.on_prepare_transition(5, 0);
+        let exec = s.on_execute_transition(5);
+        assert_eq!(exec, DaveAction::ExecuteTransition(5));
+        assert_eq!(s.state(), DaveState::Inactive);
+    }
+
 }
 
 
-/// Parses a DAVE binary frame with a 2-byte transition_id prefix.
+/// Encodes a u32 as unsigned LEB128 (official DAVE binary framing).
+pub fn encode_uleb128(mut value: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+    out
+}
+
+/// Decodes unsigned LEB128, returning (value, bytes_consumed).
+pub fn decode_uleb128(data: &[u8]) -> Option<(u32, usize)> {
+    let mut value: u32 = 0;
+    let mut shift: u32 = 0;
+    let mut i: usize = 0;
+    loop {
+        if i >= data.len() {
+            return None;
+        }
+        let byte = data[i];
+        i += 1;
+        value |= ((byte & 0x7f) as u32) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+    Some((value, i))
+}
+
+/// Parses a DAVE binary frame: ULEB128 transition_id followed by payload bytes.
 /// Returns (transition_id, payload_bytes).
 pub fn parse_transition_frame(data: &[u8]) -> Option<(u16, Vec<u8>)> {
-    if data.len() < 2 { return None; }
-    let transition_id = ((data[0] as u16) << 8) | (data[1] as u16);
+    let (value, consumed) = match decode_uleb128(data) {
+        Some(v) => v,
+        None => return None,
+    };
+    if value > u16::MAX as u32 {
+        return None;
+    }
     let mut payload: Vec<u8> = Vec::new();
-    let mut i: usize = 2;
+    let mut i: usize = consumed;
     while i < data.len() {
         payload.push(data[i]);
         i += 1;
     }
-    Some((transition_id, payload))
+    Some((value as u16, payload))
 }
 
-/// Builds a DAVE binary frame with a 2-byte transition_id prefix.
+/// Builds a DAVE binary frame: ULEB128 transition_id prefix plus payload bytes.
 pub fn build_transition_frame(transition_id: u16, payload: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    out.push(((transition_id >> 8) & 0xff) as u8);
-    out.push((transition_id & 0xff) as u8);
+    let mut out = encode_uleb128(transition_id as u32);
     let mut i: usize = 0;
     while i < payload.len() {
         out.push(payload[i]);
@@ -210,15 +297,33 @@ pub fn build_transition_frame(transition_id: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 
-/// Applies a DAVE voice gateway opcode to the session state.
+/// Applies a DAVE voice gateway opcode (official opcodes 21-31) to the session.
 /// For transition-carrying opcodes, transition_id should be parsed from the binary payload.
 pub fn apply_opcode(session: &mut DaveSession, opcode: u16, transition_id: Option<u16>) -> DaveAction {
-    if opcode == DAVE_OP_DAVE_MLS_EXTERNAL_SENDER_PACKAGE || opcode == DAVE_OP_MLS_EXTERNAL_SENDER {
+    apply_opcode_with_version(session, opcode, transition_id, 1)
+}
+
+/// Applies a DAVE voice gateway opcode with an explicit protocol version
+/// for Prepare Transition (21, downgrade) and Prepare Epoch (24).
+pub fn apply_opcode_with_version(session: &mut DaveSession, opcode: u16, transition_id: Option<u16>, protocol_version: u16) -> DaveAction {
+    if opcode == DAVE_OP_MLS_EXTERNAL_SENDER {
         return DaveAction::SendKeyPackage;
     }
-    if opcode == DAVE_OP_DAVE_MLS_PREPARE_TRANSITION || opcode == DAVE_OP_MLS_ANNOUNCE_COMMIT_TRANSITION {
+    if opcode == DAVE_OP_PREPARE_TRANSITION {
         match transition_id {
-            Some(id) => return session.on_prepare_transition(id, 1),
+            Some(id) => return session.on_prepare_transition(id, protocol_version),
+            None => return DaveAction::None,
+        }
+    }
+    if opcode == DAVE_OP_PREPARE_EPOCH {
+        match transition_id {
+            Some(id) => return session.on_prepare_epoch(id, protocol_version),
+            None => return DaveAction::None,
+        }
+    }
+    if opcode == DAVE_OP_MLS_ANNOUNCE_COMMIT_TRANSITION {
+        match transition_id {
+            Some(id) => return session.on_announce_commit_transition(id),
             None => return DaveAction::None,
         }
     }
@@ -228,7 +333,7 @@ pub fn apply_opcode(session: &mut DaveSession, opcode: u16, transition_id: Optio
             None => return DaveAction::None,
         }
     }
-    if opcode == DAVE_OP_DAVE_EXECUTE_TRANSITION {
+    if opcode == DAVE_OP_EXECUTE_TRANSITION {
         match transition_id {
             Some(id) => return session.on_execute_transition(id),
             None => return DaveAction::None,

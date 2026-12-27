@@ -6,6 +6,7 @@
 //! Speaking, Resumed and close-code resumability. Payload sizes are bounded.
 
 use crate::json::{parse, string, JsonError, JsonValue};
+use crate::voice_udp::{ip_discovery_request, parse_ip_discovery_response};
 use std::string::String;
 
 /// Maximum size of an outbound Voice Gateway payload in bytes.
@@ -117,6 +118,36 @@ impl VoiceReady {
     pub fn ip(&self) -> &str { self.ip.as_str() }
     pub fn port(&self) -> u16 { self.port }
     pub fn modes_json(&self) -> &str { self.modes_json.as_str() }
+    pub fn modes(&self) -> Vec<String> {
+        match parse(self.modes_json.as_str()) {
+            Ok(JsonValue::Array(items)) => {
+                let mut out: Vec<String> = Vec::new();
+                for i in 0..items.len() {
+                    match &items[i] {
+                        JsonValue::String(s) => out.push(String::from(s.as_str())),
+                        _ => {}
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+    /// Official preference: AES-256-GCM RTPSIZE preferred, XChaCha20 RTPSIZE required fallback.
+    pub fn preferred_mode(&self) -> Option<String> {
+        let modes = self.modes();
+        let mut index = 0;
+        while index < 2 {
+            let preferred = if index == 0 { "aead_aes256_gcm_rtpsize" } else { "aead_xchacha20_poly1305_rtpsize" };
+            for i in 0..modes.len() {
+                if modes[i].as_str() == preferred {
+                    return Some(String::from(preferred));
+                }
+            }
+            index += 1;
+        }
+        None
+    }
 }
 
 /// Session Description event data (Opcode 4).
@@ -130,6 +161,28 @@ pub struct VoiceSessionDescription {
 impl VoiceSessionDescription {
     pub fn mode(&self) -> &str { self.mode.as_str() }
     pub fn secret_key_json(&self) -> &str { self.secret_key_json.as_str() }
+    pub fn secret_key(&self) -> Result<Vec<u8>, VoiceGatewayError> {
+        let value = match parse(self.secret_key_json.as_str()) {
+            Ok(v) => v,
+            Err(e) => return Err(VoiceGatewayError::InvalidJson(e)),
+        };
+        match value {
+            JsonValue::Array(items) => {
+                let mut out: Vec<u8> = Vec::new();
+                for i in 0..items.len() {
+                    match &items[i] {
+                        JsonValue::Number(n) => match n.as_str().parse::<u32>() {
+                            Ok(byte) if byte <= 255 => out.push(byte as u8),
+                            _ => return Err(VoiceGatewayError::InvalidPayload),
+                        },
+                        _ => return Err(VoiceGatewayError::InvalidPayload),
+                    }
+                }
+                Ok(out)
+            }
+            _ => Err(VoiceGatewayError::InvalidPayload),
+        }
+    }
     pub fn dave_protocol_version(&self) -> Option<u16> { self.dave_protocol_version }
 }
 
@@ -196,6 +249,11 @@ pub struct VoiceGatewayState {
     last_ack_ms: Option<u64>,
     last_seq_ack: Option<u32>,
     identified: bool,
+    ready_ssrc: Option<u32>,
+    ready_ip: Option<String>,
+    ready_port: Option<u16>,
+    ready_modes: Vec<String>,
+    protocol_selected: bool,
 }
 
 impl VoiceGatewayState {
@@ -211,6 +269,11 @@ impl VoiceGatewayState {
             last_ack_ms: None,
             last_seq_ack: None,
             identified: false,
+            ready_ssrc: None,
+            ready_ip: None,
+            ready_port: None,
+            ready_modes: Vec::new(),
+            protocol_selected: false,
         }
     }
 
@@ -219,7 +282,7 @@ impl VoiceGatewayState {
     pub fn is_identified(&self) -> bool { self.identified }
 
     /// Produces a Heartbeat payload when the official interval has elapsed.
-    pub fn heartbeat_due(&self, now_ms: u64) -> Result<VoiceGatewayAction, VoiceGatewayError> {
+    pub fn heartbeat_due(&mut self, now_ms: u64) -> Result<VoiceGatewayAction, VoiceGatewayError> {
         let interval = match self.heartbeat_interval_ms {
             Some(interval) => interval,
             None => return Err(VoiceGatewayError::NoHeartbeatInterval),
@@ -234,7 +297,57 @@ impl VoiceGatewayState {
         if self.last_ack_ms.is_none() || self.last_ack_ms.unwrap() < last {
             return Ok(VoiceGatewayAction::Reconnect(true));
         }
+        self.last_heartbeat_ms = Some(now_ms);
         Ok(VoiceGatewayAction::Send(heartbeat_json(now_ms, self.last_seq_ack)))
+    }
+
+    pub fn ready_ssrc(&self) -> Option<u32> { self.ready_ssrc }
+    pub fn ready_port(&self) -> Option<u16> { self.ready_port }
+    pub fn protocol_selected(&self) -> bool { self.protocol_selected }
+
+    pub fn preferred_mode(&self) -> Option<String> {
+        let mut index = 0;
+        while index < 2 {
+            let preferred = if index == 0 { "aead_aes256_gcm_rtpsize" } else { "aead_xchacha20_poly1305_rtpsize" };
+            for i in 0..self.ready_modes.len() {
+                if self.ready_modes[i].as_str() == preferred {
+                    return Some(String::from(preferred));
+                }
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// Builds the IP discovery packet for the Ready SSRC when available.
+    pub fn udp_discovery_packet(&self) -> Option<Vec<u8>> {
+        match self.ready_ssrc {
+            Some(ssrc) => Some(ip_discovery_request(ssrc)),
+            None => None,
+        }
+    }
+
+    /// Parses an IP discovery response and builds the one-time Select Protocol payload.
+    pub fn on_ip_discovery_response(&mut self, packet: &[u8]) -> Result<String, VoiceGatewayError> {
+        let result = match parse_ip_discovery_response(packet) {
+            Ok(v) => v,
+            Err(_) => return Err(VoiceGatewayError::InvalidPayload),
+        };
+        let mode = match self.preferred_mode() {
+            Some(m) => m,
+            None => return Err(VoiceGatewayError::InvalidPayload),
+        };
+        self.select_protocol(result.address(), result.port(), mode.as_str())
+    }
+
+    /// Builds Select Protocol exactly once per session (resending closes with 4006).
+    pub fn select_protocol(&mut self, address: &str, port: u16, mode: &str) -> Result<String, VoiceGatewayError> {
+        if self.protocol_selected {
+            return Err(VoiceGatewayError::InvalidPayload);
+        }
+        let payload = select_protocol_json(address, port, mode)?;
+        self.protocol_selected = true;
+        Ok(payload)
     }
 
     /// Processes one inbound Voice Gateway payload and returns the next action.
@@ -283,7 +396,10 @@ impl VoiceGatewayState {
                 self.last_ack_ms = Some(now_ms);
                 Ok(VoiceGatewayAction::None)
             }
-            OP_HEARTBEAT => Ok(VoiceGatewayAction::Send(heartbeat_json(now_ms, self.last_seq_ack))),
+            OP_HEARTBEAT => {
+                self.last_heartbeat_ms = Some(now_ms);
+                Ok(VoiceGatewayAction::Send(heartbeat_json(now_ms, self.last_seq_ack)))
+            }
             OP_READY => {
                 let text = match payload.data_json { Some(ref t) => t.as_str(), None => return Err(VoiceGatewayError::InvalidPayload) };
                 let data = match parse(text) { Ok(v) => v, Err(e) => return Err(VoiceGatewayError::InvalidJson(e)) };
@@ -294,6 +410,22 @@ impl VoiceGatewayState {
                     Some(modes) => { let mut s = String::new(); modes.to_json(&mut s); s }
                     None => return Err(VoiceGatewayError::InvalidPayload),
                 };
+                self.ready_ssrc = Some(ssrc);
+                self.ready_ip = Some(String::from(ip.as_str()));
+                self.ready_port = Some(port);
+                match data.get("modes") {
+                    Some(JsonValue::Array(items)) => {
+                        let mut collected: Vec<String> = Vec::new();
+                        for i in 0..items.len() {
+                            match &items[i] {
+                                JsonValue::String(s) => collected.push(String::from(s.as_str())),
+                                _ => {}
+                            }
+                        }
+                        self.ready_modes = collected;
+                    }
+                    _ => {}
+                }
                 self.identified = true;
                 Ok(VoiceGatewayAction::Ready(VoiceReady { ssrc, ip, port, modes_json }))
             }
@@ -616,6 +748,93 @@ mod tests {
                 assert_eq!(action, crate::dave::DaveAction::SendKeyPackage);
             }
             _ => panic!("expected dave message"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod voice_handshake_tests {
+    use super::{VoiceGatewayAction, VoiceGatewayPayload, VoiceGatewayState};
+
+    fn ready_state() -> VoiceGatewayState {
+        let mut state = VoiceGatewayState::new("guild1", "user1", "session1", "token1");
+        let hello = VoiceGatewayPayload::parse("{\"op\":8,\"d\":{\"heartbeat_interval\":1000}}").unwrap();
+        let _ = state.handle(&hello, 0).unwrap();
+        let ready = VoiceGatewayPayload::parse("{\"op\":2,\"d\":{\"ssrc\":42,\"ip\":\"127.0.0.1\",\"port\":1337,\"modes\":[\"aead_xchacha20_poly1305_rtpsize\",\"aead_aes256_gcm_rtpsize\"]}}").unwrap();
+        match state.handle(&ready, 1).unwrap() {
+            VoiceGatewayAction::Ready(info) => {
+                assert_eq!(info.ssrc(), 42);
+                assert_eq!(info.modes().len(), 2);
+                assert_eq!(info.preferred_mode(), Some(String::from("aead_aes256_gcm_rtpsize")));
+            }
+            _ => panic!("expected ready"),
+        }
+        state
+    }
+
+    #[test]
+    fn discovery_selects_preferred_protocol_once() {
+        let mut state = ready_state();
+        assert_eq!(state.ready_ssrc(), Some(42));
+        assert_eq!(state.ready_port(), Some(1337));
+        let packet = state.udp_discovery_packet().unwrap();
+        assert_eq!(packet.len(), 74);
+        let mut response: Vec<u8> = Vec::new();
+        response.push(0);
+        response.push(2);
+        response.push(0);
+        response.push(70);
+        response.push(0);
+        response.push(0);
+        response.push(0);
+        response.push(42);
+        let addr = b"127.0.0.1";
+        let mut i = 0;
+        while i < 64 {
+            if i < addr.len() {
+                response.push(addr[i]);
+            } else {
+                response.push(0);
+            }
+            i += 1;
+        }
+        response.push(5);
+        response.push(57);
+        let payload = state.on_ip_discovery_response(response.as_slice()).unwrap();
+        assert!(payload.contains("\"op\":1"));
+        assert!(payload.contains("\"mode\":\"aead_aes256_gcm_rtpsize\""));
+        assert!(state.protocol_selected());
+        assert!(state.on_ip_discovery_response(response.as_slice()).is_err());
+    }
+
+    #[test]
+    fn session_description_secret_key_decodes() {
+        let mut state = VoiceGatewayState::new("guild1", "user1", "session1", "token1");
+        let payload = VoiceGatewayPayload::parse("{\"op\":4,\"d\":{\"mode\":\"aead_aes256_gcm_rtpsize\",\"secret_key\":[1,2,255]}}").unwrap();
+        match state.handle(&payload, 0).unwrap() {
+            VoiceGatewayAction::SessionDescription(desc) => {
+                let key = desc.secret_key().unwrap();
+                assert_eq!(key.len(), 3);
+                assert_eq!(key[0], 1);
+                assert_eq!(key[1], 2);
+                assert_eq!(key[2], 255);
+            }
+            _ => panic!("expected session description"),
+        }
+    }
+
+    #[test]
+    fn voice_heartbeat_zombie_reconnects() {
+        let mut state = VoiceGatewayState::new("guild1", "user1", "session1", "token1");
+        let hello = VoiceGatewayPayload::parse("{\"op\":8,\"d\":{\"heartbeat_interval\":1000}}").unwrap();
+        let _ = state.handle(&hello, 0).unwrap();
+        match state.heartbeat_due(1000).unwrap() {
+            VoiceGatewayAction::Send(_) => {}
+            _ => panic!("expected heartbeat send"),
+        }
+        match state.heartbeat_due(2000).unwrap() {
+            VoiceGatewayAction::Reconnect(true) => {}
+            _ => panic!("expected zombie reconnect"),
         }
     }
 }

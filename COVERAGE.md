@@ -297,15 +297,15 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - [hecho/parcial] Modelos de payload por dispatch cubiertos (completos y parciales); intents en `intents.rt`.
 
 ## Voice
-- [hecho/parcial] Voice gateway payloads/session (`voice_gateway.rt`).
+- [hecho] Voice gateway handshake completo: Hello/Identify/Ready (modos negociados), discovery UDP, Select Protocol una sola vez, Session Description con `secret_key()` tipada, Speaking, Heartbeat con detección zombie y Resume (`voice_gateway.rt`) con tests.
 - [hecho/parcial] UDP discovery/send/recv (`voice_udp.rt`).
 - [hecho/parcial] RTP packet build/parse (`voice_rtp.rt`).
 - [hecho/parcial] Cifrado/modos: xsalsa20_poly1305, xsalsa20_poly1305_suffix, xsalsa20_poly1305_lite_rtpsize, aead_aes256_gcm_rtpsize, aead_xchacha20_poly1305_rtpsize (`voice_crypto.rt`, `ffi/voice_crypto.c`).
-- [hecho/parcial] Voice media session (`voice_media.rt`).
-- [falta/parcial] Flujo completo de conexión voz extremo a extremo con selección de modo y manejo de todos los opcodes/casos reales.
+- [hecho] Voice media session: construcción desde Session Description y renegociación con reset de contadores (`voice_media.rt`) con tests.
+- [hecho/parcial] Flujo extremo a extremo (sin socket en tests) Hello→Identify→Ready→discovery→Select Protocol→Session Description→media; socket UDP/WS real vía `voice_udp`/`gateway_ws`. Falta runtime MLS (abajo).
 
 ## DAVE / MLS (E2EE Voice)
-- [hecho/parcial] Superficie de protocolo/sesión/transiciones/opcodes/identificadores (`dave.rt`).
+- [hecho/parcial] Protocolo DAVE: opcodes oficiales 21-31 corregidos, framing ULEB128 (`encode/decode_uleb128`, frames de transición), sesión de transiciones con `SendTransitionReady`, prepare epoch y downgrade (`dave.rt`, `voice_gateway.rt`) con tests.
 - [falta] Runtime MLS real (RFC 9420), key schedule/ratchet, epoch handling real, integración criptográfica E2EE completa y pruebas de vectores oficiales.
 
 ## Pendientes principales (siguiente trabajo)

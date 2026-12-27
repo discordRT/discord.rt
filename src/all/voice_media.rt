@@ -3,6 +3,7 @@
 
 use crate::{
     voice_crypto::{decrypt_voice_packet, encrypt_voice_packet, VoiceCryptoError},
+    voice_gateway::VoiceSessionDescription,
     voice_rtp::{build_rtp_header, parse_rtp_header, RtpHeader, RTP_HEADER_BYTES},
 };
 use std::string::String;
@@ -76,6 +77,24 @@ impl VoiceMediaSession {
         }
     }
 
+    /// Builds a media session from a Session Description (mode + secret key) and Ready SSRC.
+    pub fn from_session_description(description: &VoiceSessionDescription, ssrc: u32) -> Result<VoiceMediaSession, VoiceCryptoError> {
+        let key = match description.secret_key() {
+            Ok(v) => v,
+            Err(_) => return Err(VoiceCryptoError::InvalidArgument),
+        };
+        Ok(VoiceMediaSession::new(description.mode(), key, ssrc))
+    }
+
+    /// Renegotiation: installs a new mode/key and resets sequence, timestamp and nonce.
+    pub fn reset_for_new_key(&mut self, mode: &str, key: Vec<u8>) {
+        self.mode = String::from(mode);
+        self.key = key;
+        self.sequence = 0;
+        self.timestamp = 0;
+        self.nonce = 0;
+    }
+
     pub fn mode(&self) -> &str { self.mode.as_str() }
     pub fn ssrc(&self) -> u32 { self.ssrc }
     pub fn sequence(&self) -> u16 { self.sequence }
@@ -96,5 +115,37 @@ impl VoiceMediaSession {
     /// Decrypts a received voice packet.
     pub fn decrypt_packet(&self, packet: &[u8]) -> Result<(RtpHeader, Vec<u8>), VoiceCryptoError> {
         open_voice_packet(self.mode.as_str(), self.key.as_slice(), packet)
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::VoiceMediaSession;
+    use crate::voice_gateway::{VoiceGatewayAction, VoiceGatewayPayload, VoiceGatewayState};
+
+    #[test]
+    fn builds_media_session_from_description_and_resets() {
+        let mut state = VoiceGatewayState::new("guild1", "user1", "session1", "token1");
+        let payload = VoiceGatewayPayload::parse("{\"op\":4,\"d\":{\"mode\":\"aead_aes256_gcm_rtpsize\",\"secret_key\":[5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5]}}").unwrap();
+        match state.handle(&payload, 0).unwrap() {
+            VoiceGatewayAction::SessionDescription(desc) => {
+                let mut session = VoiceMediaSession::from_session_description(&desc, 42).unwrap();
+                assert_eq!(session.mode(), "aead_aes256_gcm_rtpsize");
+                assert_eq!(session.ssrc(), 42);
+                let _packet = session.encrypt_opus_frame(b"opus", 960).unwrap();
+                assert_eq!(session.sequence(), 1);
+                let mut key: Vec<u8> = Vec::new();
+                let mut i = 0;
+                while i < 32 {
+                    key.push(9);
+                    i += 1;
+                }
+                session.reset_for_new_key("aead_aes256_gcm_rtpsize", key);
+                assert_eq!(session.sequence(), 0);
+                assert_eq!(session.next_nonce(), 0);
+                assert_eq!(session.timestamp(), 0);
+            }
+            _ => panic!("expected session description"),
+        }
     }
 }
