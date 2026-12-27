@@ -116,6 +116,10 @@ impl GatewayDispatch {
     pub fn is_event(&self, name: &str) -> bool { self.name.as_str() == name }
 
     /// Creates an owned copy of this dispatch event.
+    pub fn new(name: &str, sequence: u32, data_json: &str) -> GatewayDispatch {
+        GatewayDispatch { name: String::from(name), sequence, data_json: String::from(data_json) }
+    }
+
     pub fn clone_event(&self) -> GatewayDispatch {
         GatewayDispatch {
             name: String::from(self.name.as_str()),
@@ -211,6 +215,18 @@ pub const EVENT_AUTO_MODERATION_ACTION_EXECUTION: &str = "AUTO_MODERATION_ACTION
 pub const EVENT_INTEGRATION_CREATE: &str = "INTEGRATION_CREATE";
 pub const EVENT_INTEGRATION_UPDATE: &str = "INTEGRATION_UPDATE";
 pub const EVENT_INTEGRATION_DELETE: &str = "INTEGRATION_DELETE";
+pub const EVENT_GUILD_MEMBERS_CHUNK: &str = "GUILD_MEMBERS_CHUNK";
+pub const EVENT_CHANNEL_INFO: &str = "CHANNEL_INFO";
+pub const EVENT_APPLICATION_COMMAND_PERMISSIONS_UPDATE: &str = "APPLICATION_COMMAND_PERMISSIONS_UPDATE";
+pub const EVENT_THREAD_LIST_SYNC: &str = "THREAD_LIST_SYNC";
+pub const EVENT_THREAD_MEMBER_UPDATE: &str = "THREAD_MEMBER_UPDATE";
+pub const EVENT_GUILD_SOUNDBOARD_SOUNDS_UPDATE: &str = "GUILD_SOUNDBOARD_SOUNDS_UPDATE";
+pub const EVENT_PRESENCE_UPDATE: &str = "PRESENCE_UPDATE";
+pub const EVENT_USER_UPDATE: &str = "USER_UPDATE";
+pub const EVENT_VOICE_CHANNEL_EFFECT_SEND: &str = "VOICE_CHANNEL_EFFECT_SEND";
+pub const EVENT_VOICE_CHANNEL_START_TIME_UPDATE: &str = "VOICE_CHANNEL_START_TIME_UPDATE";
+pub const EVENT_VOICE_CHANNEL_STATUS_UPDATE: &str = "VOICE_CHANNEL_STATUS_UPDATE";
+pub const EVENT_RATE_LIMITED: &str = "RATE_LIMITED";
 
 
 /// Parsed READY dispatch data (official Gateway READY event fields used by session setup).

@@ -1,7 +1,7 @@
 //! Typed Gateway dispatch event payload helpers.
 //! Decodes official Gateway dispatch `d` payloads into typed models.
 
-use crate::{gateway::{GatewayDispatch, GatewayError, ReadyEvent}, json::parse, model::{AuditLogEntry, Channel, Guild, GuildMember, GuildScheduledEvent, Interaction, Message, ModelError, StageInstance, User, VoiceState}, JsonValue};
+use crate::{gateway::{GatewayDispatch, GatewayError, ReadyEvent, EVENT_READY, EVENT_RESUMED, EVENT_MESSAGE_CREATE, EVENT_MESSAGE_UPDATE, EVENT_MESSAGE_DELETE, EVENT_MESSAGE_DELETE_BULK, EVENT_INTERACTION_CREATE, EVENT_GUILD_CREATE, EVENT_GUILD_UPDATE, EVENT_GUILD_DELETE, EVENT_CHANNEL_CREATE, EVENT_CHANNEL_UPDATE, EVENT_CHANNEL_DELETE, EVENT_TYPING_START, EVENT_GUILD_BAN_ADD, EVENT_GUILD_BAN_REMOVE, EVENT_GUILD_MEMBER_ADD, EVENT_GUILD_MEMBER_UPDATE, EVENT_GUILD_MEMBER_REMOVE, EVENT_GUILD_ROLE_CREATE, EVENT_GUILD_ROLE_UPDATE, EVENT_GUILD_ROLE_DELETE, EVENT_THREAD_CREATE, EVENT_THREAD_UPDATE, EVENT_THREAD_DELETE, EVENT_THREAD_LIST_SYNC, EVENT_THREAD_MEMBER_UPDATE, EVENT_THREAD_MEMBERS_UPDATE, EVENT_VOICE_STATE_UPDATE, EVENT_VOICE_SERVER_UPDATE, EVENT_INVITE_CREATE, EVENT_INVITE_DELETE, EVENT_MESSAGE_REACTION_ADD, EVENT_MESSAGE_REACTION_REMOVE, EVENT_MESSAGE_REACTION_REMOVE_EMOJI, EVENT_MESSAGE_REACTION_REMOVE_ALL, EVENT_CHANNEL_PINS_UPDATE, EVENT_WEBHOOKS_UPDATE, EVENT_GUILD_AUDIT_LOG_ENTRY_CREATE, EVENT_GUILD_EMOJIS_UPDATE, EVENT_GUILD_STICKERS_UPDATE, EVENT_GUILD_INTEGRATIONS_UPDATE, EVENT_MESSAGE_POLL_VOTE_ADD, EVENT_MESSAGE_POLL_VOTE_REMOVE, EVENT_ENTITLEMENT_CREATE, EVENT_ENTITLEMENT_UPDATE, EVENT_ENTITLEMENT_DELETE, EVENT_SUBSCRIPTION_CREATE, EVENT_SUBSCRIPTION_UPDATE, EVENT_SUBSCRIPTION_DELETE, EVENT_GUILD_SOUNDBOARD_SOUND_CREATE, EVENT_GUILD_SOUNDBOARD_SOUND_UPDATE, EVENT_GUILD_SOUNDBOARD_SOUND_DELETE, EVENT_GUILD_SOUNDBOARD_SOUNDS_UPDATE, EVENT_SOUNDBOARD_SOUNDS, EVENT_STAGE_INSTANCE_CREATE, EVENT_STAGE_INSTANCE_UPDATE, EVENT_STAGE_INSTANCE_DELETE, EVENT_GUILD_SCHEDULED_EVENT_CREATE, EVENT_GUILD_SCHEDULED_EVENT_UPDATE, EVENT_GUILD_SCHEDULED_EVENT_DELETE, EVENT_GUILD_SCHEDULED_EVENT_USER_ADD, EVENT_GUILD_SCHEDULED_EVENT_USER_REMOVE, EVENT_AUTO_MODERATION_RULE_CREATE, EVENT_AUTO_MODERATION_RULE_UPDATE, EVENT_AUTO_MODERATION_RULE_DELETE, EVENT_AUTO_MODERATION_ACTION_EXECUTION, EVENT_INTEGRATION_CREATE, EVENT_INTEGRATION_UPDATE, EVENT_INTEGRATION_DELETE, EVENT_APPLICATION_COMMAND_PERMISSIONS_UPDATE, EVENT_PRESENCE_UPDATE, EVENT_USER_UPDATE, EVENT_GUILD_MEMBERS_CHUNK, EVENT_CHANNEL_INFO, EVENT_VOICE_CHANNEL_EFFECT_SEND, EVENT_VOICE_CHANNEL_START_TIME_UPDATE, EVENT_VOICE_CHANNEL_STATUS_UPDATE, EVENT_RATE_LIMITED}, json::parse, model::{ApplicationCommandPermissions, AuditLogEntry, AutoModerationRule, Channel, Emoji, Entitlement, Guild, GuildMember, GuildScheduledEvent, Integration, Interaction, Message, ModelError, Role, SoundboardSound, StageInstance, Sticker, Subscription, ThreadMember, User, VoiceState}, JsonValue};
 
 /// Decodes a MESSAGE_CREATE dispatch into a Message.
 pub fn message_create(dispatch: &GatewayDispatch) -> Result<Message, ModelError> {
@@ -550,33 +550,53 @@ impl GuildIntegrationsUpdateEvent {
 
 
 /// GUILD_EMOJIS_UPDATE event (core fields).
-#[derive(Drop, PartialEq, Eq)]
+#[derive(Drop)]
 pub struct GuildEmojisUpdateEvent {
     guild_id: String,
+    emojis: Vec<Emoji>,
 }
 
 impl GuildEmojisUpdateEvent {
     pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildEmojisUpdateEvent, ModelError> {
         let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
         let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
-        Ok(GuildEmojisUpdateEvent { guild_id })
+        let emojis = match value.get("emojis") {
+            Some(JsonValue::Array(items)) => {
+                let mut out: Vec<Emoji> = Vec::new();
+                for i in 0..items.len() { out.push(Emoji::from_json(&items[i])?); }
+                out
+            }
+            _ => return Err(ModelError::MissingField(String::from("emojis"))),
+        };
+        Ok(GuildEmojisUpdateEvent { guild_id, emojis })
     }
     pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn emojis(&self) -> &[Emoji] { self.emojis.as_slice() }
 }
 
 /// GUILD_STICKERS_UPDATE event (core fields).
-#[derive(Drop, PartialEq, Eq)]
+#[derive(Drop)]
 pub struct GuildStickersUpdateEvent {
     guild_id: String,
+    stickers: Vec<Sticker>,
 }
 
 impl GuildStickersUpdateEvent {
     pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildStickersUpdateEvent, ModelError> {
         let value = parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))?;
         let guild_id = match value.get("guild_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(ModelError::MissingField(String::from("guild_id"))) };
-        Ok(GuildStickersUpdateEvent { guild_id })
+        let stickers = match value.get("stickers") {
+            Some(JsonValue::Array(items)) => {
+                let mut out: Vec<Sticker> = Vec::new();
+                for i in 0..items.len() { out.push(Sticker::from_json(&items[i])?); }
+                out
+            }
+            _ => return Err(ModelError::MissingField(String::from("stickers"))),
+        };
+        Ok(GuildStickersUpdateEvent { guild_id, stickers })
     }
     pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn stickers(&self) -> &[Sticker] { self.stickers.as_slice() }
 }
 
 
@@ -605,4 +625,764 @@ impl MessagePollVoteEvent {
     pub fn message_id(&self) -> &str { self.message_id.as_str() }
     pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(s) => Some(s.as_str()), None => None } }
     pub fn answer_id(&self) -> u32 { self.answer_id }
+}
+
+// ---- Exhaustive typed Gateway v10 dispatch (official gateway-events docs) ----
+
+fn data_value(dispatch: &GatewayDispatch) -> Result<JsonValue, ModelError> {
+    parse(dispatch.data_json()).map_err(|e| ModelError::InvalidJson(e))
+}
+
+fn req_str(value: &JsonValue, name: &str) -> Result<String, ModelError> {
+    match value.get(name) {
+        Some(JsonValue::String(s)) => Ok(String::from(s.as_str())),
+        _ => Err(ModelError::MissingField(String::from(name))),
+    }
+}
+
+fn opt_str(value: &JsonValue, name: &str) -> Option<String> {
+    match value.get(name) {
+        Some(JsonValue::String(s)) => Some(String::from(s.as_str())),
+        _ => None,
+    }
+}
+
+fn req_obj_arr<T, F>(value: &JsonValue, name: &str, f: F) -> Result<Vec<T>, ModelError>
+where
+    F: Fn(&JsonValue) -> Result<T, ModelError>,
+{
+    match value.get(name) {
+        Some(JsonValue::Array(items)) => {
+            let mut out: Vec<T> = Vec::new();
+            for i in 0..items.len() {
+                out.push(f(&items[i])?);
+            }
+            Ok(out)
+        }
+        _ => Err(ModelError::MissingField(String::from(name))),
+    }
+}
+
+fn opt_obj_arr<T, F>(value: &JsonValue, name: &str, f: F) -> Result<Vec<T>, ModelError>
+where
+    F: Fn(&JsonValue) -> Result<T, ModelError>,
+{
+    match value.get(name) {
+        Some(JsonValue::Array(items)) => {
+            let mut out: Vec<T> = Vec::new();
+            for i in 0..items.len() {
+                out.push(f(&items[i])?);
+            }
+            Ok(out)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn req_str_arr(value: &JsonValue, name: &str) -> Result<Vec<String>, ModelError> {
+    req_obj_arr(value, name, |v| match v {
+        JsonValue::String(s) => Ok(String::from(s.as_str())),
+        _ => Err(ModelError::WrongType(String::from(name))),
+    })
+}
+
+fn opt_str_arr(value: &JsonValue, name: &str) -> Result<Vec<String>, ModelError> {
+    opt_obj_arr(value, name, |v| match v {
+        JsonValue::String(s) => Ok(String::from(s.as_str())),
+        _ => Err(ModelError::WrongType(String::from(name))),
+    })
+}
+
+fn opt_num(value: &JsonValue, name: &str) -> Option<String> {
+    match value.get(name) {
+        Some(JsonValue::Number(n)) => Some(String::from(n.as_str())),
+        _ => None,
+    }
+}
+
+fn lookup_obj<'a>(value: &'a JsonValue, name: &str) -> Result<&'a JsonValue, ModelError> {
+    match value.get(name) {
+        Some(v) => Ok(v),
+        None => Err(ModelError::MissingField(String::from(name))),
+    }
+}
+
+/// GUILD_DELETE event.
+#[derive(Drop)]
+pub struct GuildDeleteEvent {
+    id: String,
+    unavailable: Option<bool>,
+}
+impl GuildDeleteEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildDeleteEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let id = req_str(&value, "id")?;
+        let unavailable = match value.get("unavailable") { Some(JsonValue::Bool(b)) => Some(*b), _ => None };
+        Ok(GuildDeleteEvent { id, unavailable })
+    }
+    pub fn id(&self) -> &str { self.id.as_str() }
+    pub fn unavailable(&self) -> Option<bool> { self.unavailable }
+}
+
+/// Client status object inside PRESENCE_UPDATE.
+#[derive(Drop)]
+pub struct PresenceClientStatus {
+    desktop: Option<String>,
+    mobile: Option<String>,
+    web: Option<String>,
+}
+impl PresenceClientStatus {
+    pub fn from_json(value: &JsonValue) -> Result<PresenceClientStatus, ModelError> {
+        let desktop = opt_str(value, "desktop");
+        let mobile = opt_str(value, "mobile");
+        let web = opt_str(value, "web");
+        Ok(PresenceClientStatus { desktop, mobile, web })
+    }
+    pub fn desktop(&self) -> Option<&str> { match &self.desktop { Some(v) => Some(v.as_str()), None => None } }
+    pub fn mobile(&self) -> Option<&str> { match &self.mobile { Some(v) => Some(v.as_str()), None => None } }
+    pub fn web(&self) -> Option<&str> { match &self.web { Some(v) => Some(v.as_str()), None => None } }
+}
+
+/// PRESENCE_UPDATE event.
+#[derive(Drop)]
+pub struct PresenceUpdateEvent {
+    user: User,
+    guild_id: String,
+    status: String,
+    activities: Vec<JsonValue>,
+    client_status: PresenceClientStatus,
+}
+impl PresenceUpdateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<PresenceUpdateEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let user = User::from_json(lookup_obj(&value, "user")?)?;
+        let guild_id = req_str(&value, "guild_id")?;
+        let status = req_str(&value, "status")?;
+        let activities = req_obj_arr(&value, "activities", |v| Ok(v.clone()))?;
+        let client_status = PresenceClientStatus::from_json(lookup_obj(&value, "client_status")?)?;
+        Ok(PresenceUpdateEvent { user, guild_id, status, activities, client_status })
+    }
+    pub fn user(&self) -> &User { &self.user }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn status(&self) -> &str { self.status.as_str() }
+    pub fn activities(&self) -> &[JsonValue] { self.activities.as_slice() }
+    pub fn client_status(&self) -> &PresenceClientStatus { &self.client_status }
+}
+
+/// GUILD_MEMBER_UPDATE event (partial member fields).
+#[derive(Drop)]
+pub struct GuildMemberUpdateEvent {
+    guild_id: String,
+    roles: Vec<String>,
+    user: User,
+    nick: Option<String>,
+    avatar: Option<String>,
+    premium_since: Option<String>,
+    communications_disabled_until: Option<String>,
+    deaf: Option<bool>,
+    mute: Option<bool>,
+    pending: Option<bool>,
+}
+impl GuildMemberUpdateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildMemberUpdateEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let guild_id = req_str(&value, "guild_id")?;
+        let roles = req_str_arr(&value, "roles")?;
+        let user = User::from_json(lookup_obj(&value, "user")?)?;
+        let nick = opt_str(&value, "nick");
+        let avatar = opt_str(&value, "avatar");
+        let premium_since = opt_str(&value, "premium_since");
+        let communications_disabled_until = opt_str(&value, "communications_disabled_until");
+        let deaf = match value.get("deaf") { Some(JsonValue::Bool(b)) => Some(*b), _ => None };
+        let mute = match value.get("mute") { Some(JsonValue::Bool(b)) => Some(*b), _ => None };
+        let pending = match value.get("pending") { Some(JsonValue::Bool(b)) => Some(*b), _ => None };
+        Ok(GuildMemberUpdateEvent { guild_id, roles, user, nick, avatar, premium_since, communications_disabled_until, deaf, mute, pending })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn roles(&self) -> &[String] { self.roles.as_slice() }
+    pub fn user(&self) -> &User { &self.user }
+    pub fn nick(&self) -> Option<&str> { match &self.nick { Some(v) => Some(v.as_str()), None => None } }
+    pub fn avatar(&self) -> Option<&str> { match &self.avatar { Some(v) => Some(v.as_str()), None => None } }
+    pub fn premium_since(&self) -> Option<&str> { match &self.premium_since { Some(v) => Some(v.as_str()), None => None } }
+    pub fn communications_disabled_until(&self) -> Option<&str> { match &self.communications_disabled_until { Some(v) => Some(v.as_str()), None => None } }
+    pub fn deaf(&self) -> Option<bool> { self.deaf }
+    pub fn mute(&self) -> Option<bool> { self.mute }
+    pub fn pending(&self) -> Option<bool> { self.pending }
+}
+
+/// GUILD_MEMBERS_CHUNK event.
+#[derive(Drop)]
+pub struct GuildMembersChunkEvent {
+    guild_id: String,
+    members: Vec<GuildMember>,
+    presences: Vec<JsonValue>,
+    chunk_index: u32,
+    chunk_count: u32,
+    nonce: Option<String>,
+    not_found: Vec<String>,
+}
+impl GuildMembersChunkEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildMembersChunkEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let guild_id = req_str(&value, "guild_id")?;
+        let members = req_obj_arr(&value, "members", |v| GuildMember::from_json(v))?;
+        let presences = opt_obj_arr(&value, "presences", |v| Ok(v.clone()))?;
+        let chunk_index = match value.get("chunk_index") { Some(JsonValue::Number(n)) => n.as_str().parse::<u32>().unwrap_or(0), _ => 0 };
+        let chunk_count = match value.get("chunk_count") { Some(JsonValue::Number(n)) => n.as_str().parse::<u32>().unwrap_or(0), _ => 0 };
+        let nonce = opt_str(&value, "nonce");
+        let not_found = opt_str_arr(&value, "not_found")?;
+        Ok(GuildMembersChunkEvent { guild_id, members, presences, chunk_index, chunk_count, nonce, not_found })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn members(&self) -> &[GuildMember] { self.members.as_slice() }
+    pub fn presences(&self) -> &[JsonValue] { self.presences.as_slice() }
+    pub fn chunk_index(&self) -> u32 { self.chunk_index }
+    pub fn chunk_count(&self) -> u32 { self.chunk_count }
+    pub fn nonce(&self) -> Option<&str> { match &self.nonce { Some(v) => Some(v.as_str()), None => None } }
+    pub fn not_found(&self) -> &[String] { self.not_found.as_slice() }
+}
+
+/// THREAD_LIST_SYNC event.
+#[derive(Drop)]
+pub struct ThreadListSyncEvent {
+    guild_id: String,
+    channel_ids: Vec<String>,
+    threads: Vec<Channel>,
+    members: Vec<ThreadMember>,
+}
+impl ThreadListSyncEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<ThreadListSyncEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let guild_id = req_str(&value, "guild_id")?;
+        let channel_ids = opt_str_arr(&value, "channel_ids")?;
+        let threads = req_obj_arr(&value, "threads", |v| Channel::from_json(v))?;
+        let members = req_obj_arr(&value, "members", |v| ThreadMember::from_json(v))?;
+        Ok(ThreadListSyncEvent { guild_id, channel_ids, threads, members })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn channel_ids(&self) -> &[String] { self.channel_ids.as_slice() }
+    pub fn threads(&self) -> &[Channel] { self.threads.as_slice() }
+    pub fn members(&self) -> &[ThreadMember] { self.members.as_slice() }
+}
+
+/// THREAD_MEMBER_UPDATE event.
+#[derive(Drop)]
+pub struct ThreadMemberUpdateEvent {
+    id: String,
+    guild_id: Option<String>,
+    member_count: u32,
+    member: Option<ThreadMember>,
+}
+impl ThreadMemberUpdateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<ThreadMemberUpdateEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let id = req_str(&value, "id")?;
+        let guild_id = opt_str(&value, "guild_id");
+        let member_count = match value.get("member_count") { Some(JsonValue::Number(n)) => n.as_str().parse::<u32>().unwrap_or(0), _ => 0 };
+        let member = match value.get("member") { Some(v) => Some(ThreadMember::from_json(v)?), None => None };
+        Ok(ThreadMemberUpdateEvent { id, guild_id, member_count, member })
+    }
+    pub fn id(&self) -> &str { self.id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(v) => Some(v.as_str()), None => None } }
+    pub fn member_count(&self) -> u32 { self.member_count }
+    pub fn member(&self) -> Option<&ThreadMember> { match &self.member { Some(v) => Some(v), None => None } }
+}
+
+/// GUILD_ROLE_CREATE / GUILD_ROLE_UPDATE event.
+#[derive(Drop)]
+pub struct GuildRoleUpsertEvent {
+    guild_id: String,
+    role: Role,
+}
+impl GuildRoleUpsertEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildRoleUpsertEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let guild_id = req_str(&value, "guild_id")?;
+        let role = Role::from_json(lookup_obj(&value, "role")?)?;
+        Ok(GuildRoleUpsertEvent { guild_id, role })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn role(&self) -> &Role { &self.role }
+}
+
+/// MESSAGE_REACTION_REMOVE_EMOJI event.
+#[derive(Drop)]
+pub struct MessageReactionRemoveEmojiEvent {
+    channel_id: String,
+    message_id: String,
+    guild_id: Option<String>,
+    emoji_name: Option<String>,
+    emoji_id: Option<String>,
+}
+impl MessageReactionRemoveEmojiEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<MessageReactionRemoveEmojiEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let channel_id = req_str(&value, "channel_id")?;
+        let message_id = req_str(&value, "message_id")?;
+        let guild_id = opt_str(&value, "guild_id");
+        let mut emoji_name: Option<String> = None;
+        let mut emoji_id: Option<String> = None;
+        match value.get("emoji") {
+            Some(JsonValue::Object(_)) => {
+                let emoji_value = lookup_obj(&value, "emoji")?;
+                emoji_name = opt_str(emoji_value, "name");
+                emoji_id = opt_str(emoji_value, "id");
+            }
+            _ => {}
+        }
+        Ok(MessageReactionRemoveEmojiEvent { channel_id, message_id, guild_id, emoji_name, emoji_id })
+    }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+    pub fn message_id(&self) -> &str { self.message_id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(v) => Some(v.as_str()), None => None } }
+    pub fn emoji_name(&self) -> Option<&str> { match &self.emoji_name { Some(v) => Some(v.as_str()), None => None } }
+    pub fn emoji_id(&self) -> Option<&str> { match &self.emoji_id { Some(v) => Some(v.as_str()), None => None } }
+}
+
+/// INTEGRATION_DELETE event.
+#[derive(Drop)]
+pub struct IntegrationDeleteEvent {
+    id: String,
+    guild_id: String,
+    application_id: Option<String>,
+}
+impl IntegrationDeleteEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<IntegrationDeleteEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let id = req_str(&value, "id")?;
+        let guild_id = req_str(&value, "guild_id")?;
+        let application_id = opt_str(&value, "application_id");
+        Ok(IntegrationDeleteEvent { id, guild_id, application_id })
+    }
+    pub fn id(&self) -> &str { self.id.as_str() }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn application_id(&self) -> Option<&str> { match &self.application_id { Some(v) => Some(v.as_str()), None => None } }
+}
+
+/// SOUNDBOARD_SOUNDS / GUILD_SOUNDBOARD_SOUNDS_UPDATE event.
+#[derive(Drop)]
+pub struct SoundboardSoundsEvent {
+    guild_id: String,
+    soundboard_sounds: Vec<SoundboardSound>,
+}
+impl SoundboardSoundsEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<SoundboardSoundsEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let guild_id = req_str(&value, "guild_id")?;
+        let soundboard_sounds = req_obj_arr(&value, "soundboard_sounds", |v| SoundboardSound::from_json(v))?;
+        Ok(SoundboardSoundsEvent { guild_id, soundboard_sounds })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn soundboard_sounds(&self) -> &[SoundboardSound] { self.soundboard_sounds.as_slice() }
+}
+
+/// GUILD_SOUNDBOARD_SOUND_CREATE / UPDATE event.
+#[derive(Drop)]
+pub struct GuildSoundboardSoundEvent {
+    guild_id: String,
+    soundboard_sound: Option<SoundboardSound>,
+}
+impl GuildSoundboardSoundEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildSoundboardSoundEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let guild_id = req_str(&value, "guild_id")?;
+        let soundboard_sound = match value.get("soundboard_sound") { Some(v) => Some(SoundboardSound::from_json(v)?), None => None };
+        Ok(GuildSoundboardSoundEvent { guild_id, soundboard_sound })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn soundboard_sound(&self) -> Option<&SoundboardSound> { match &self.soundboard_sound { Some(v) => Some(v), None => None } }
+}
+
+/// GUILD_SOUNDBOARD_SOUND_DELETE event.
+#[derive(Drop)]
+pub struct GuildSoundboardSoundDeleteEvent {
+    guild_id: String,
+    sound_id: String,
+}
+impl GuildSoundboardSoundDeleteEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<GuildSoundboardSoundDeleteEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let guild_id = req_str(&value, "guild_id")?;
+        let sound_id = req_str(&value, "sound_id")?;
+        Ok(GuildSoundboardSoundDeleteEvent { guild_id, sound_id })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn sound_id(&self) -> &str { self.sound_id.as_str() }
+}
+
+/// VOICE_CHANNEL_EFFECT_SEND event.
+#[derive(Drop)]
+pub struct VoiceChannelEffectSendEvent {
+    channel_id: String,
+    guild_id: Option<String>,
+    user_id: String,
+    emoji_id: Option<String>,
+    emoji_name: Option<String>,
+    animation_type: u32,
+    animation_id: Option<String>,
+    sound_id: Option<String>,
+    sound_volume: Option<String>,
+}
+impl VoiceChannelEffectSendEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<VoiceChannelEffectSendEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let channel_id = req_str(&value, "channel_id")?;
+        let guild_id = opt_str(&value, "guild_id");
+        let user_id = req_str(&value, "user_id")?;
+        let mut emoji_id: Option<String> = None;
+        let mut emoji_name: Option<String> = None;
+        match value.get("emoji") {
+            Some(JsonValue::Object(_)) => {
+                let emoji_value = lookup_obj(&value, "emoji")?;
+                emoji_id = opt_str(emoji_value, "id");
+                emoji_name = opt_str(emoji_value, "name");
+            }
+            _ => {}
+        }
+        let animation_type = match value.get("animation_type") { Some(JsonValue::Number(n)) => n.as_str().parse::<u32>().unwrap_or(0), _ => 0 };
+        let animation_id = opt_str(&value, "animation_id");
+        let sound_id = opt_str(&value, "sound_id");
+        let sound_volume = opt_num(&value, "sound_volume");
+        Ok(VoiceChannelEffectSendEvent { channel_id, guild_id, user_id, emoji_id, emoji_name, animation_type, animation_id, sound_id, sound_volume })
+    }
+    pub fn channel_id(&self) -> &str { self.channel_id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(v) => Some(v.as_str()), None => None } }
+    pub fn user_id(&self) -> &str { self.user_id.as_str() }
+    pub fn emoji_id(&self) -> Option<&str> { match &self.emoji_id { Some(v) => Some(v.as_str()), None => None } }
+    pub fn emoji_name(&self) -> Option<&str> { match &self.emoji_name { Some(v) => Some(v.as_str()), None => None } }
+    pub fn animation_type(&self) -> u32 { self.animation_type }
+    pub fn animation_id(&self) -> Option<&str> { match &self.animation_id { Some(v) => Some(v.as_str()), None => None } }
+    pub fn sound_id(&self) -> Option<&str> { match &self.sound_id { Some(v) => Some(v.as_str()), None => None } }
+    pub fn sound_volume(&self) -> Option<&str> { match &self.sound_volume { Some(v) => Some(v.as_str()), None => None } }
+}
+
+/// VOICE_CHANNEL_START_TIME_UPDATE event.
+#[derive(Drop)]
+pub struct VoiceChannelStartTimeUpdateEvent {
+    id: String,
+    guild_id: Option<String>,
+    start_time: Option<String>,
+}
+impl VoiceChannelStartTimeUpdateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<VoiceChannelStartTimeUpdateEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let id = req_str(&value, "id")?;
+        let guild_id = opt_str(&value, "guild_id");
+        let start_time = opt_str(&value, "start_time");
+        Ok(VoiceChannelStartTimeUpdateEvent { id, guild_id, start_time })
+    }
+    pub fn id(&self) -> &str { self.id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(v) => Some(v.as_str()), None => None } }
+    pub fn start_time(&self) -> Option<&str> { match &self.start_time { Some(v) => Some(v.as_str()), None => None } }
+}
+
+/// VOICE_CHANNEL_STATUS_UPDATE event.
+#[derive(Drop)]
+pub struct VoiceChannelStatusUpdateEvent {
+    id: String,
+    guild_id: Option<String>,
+    status: Option<String>,
+}
+impl VoiceChannelStatusUpdateEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<VoiceChannelStatusUpdateEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let id = req_str(&value, "id")?;
+        let guild_id = opt_str(&value, "guild_id");
+        let status = opt_str(&value, "status");
+        Ok(VoiceChannelStatusUpdateEvent { id, guild_id, status })
+    }
+    pub fn id(&self) -> &str { self.id.as_str() }
+    pub fn guild_id(&self) -> Option<&str> { match &self.guild_id { Some(v) => Some(v.as_str()), None => None } }
+    pub fn status(&self) -> Option<&str> { match &self.status { Some(v) => Some(v.as_str()), None => None } }
+}
+
+/// RATE_LIMITED event.
+#[derive(Drop)]
+pub struct RateLimitedEvent {
+    opcode: Option<u32>,
+    retry_after: Option<String>,
+    meta_json: Option<String>,
+}
+impl RateLimitedEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<RateLimitedEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let opcode = match value.get("opcode") { Some(JsonValue::Number(n)) => n.as_str().parse::<u32>().ok(), _ => None };
+        let retry_after = opt_num(&value, "retry_after");
+        let meta_json = match value.get("meta") {
+            Some(v) => { let mut out = String::new(); v.to_json(&mut out); Some(out) }
+            None => None,
+        };
+        Ok(RateLimitedEvent { opcode, retry_after, meta_json })
+    }
+    pub fn opcode(&self) -> Option<u32> { self.opcode }
+    pub fn retry_after(&self) -> Option<&str> { match &self.retry_after { Some(v) => Some(v.as_str()), None => None } }
+    pub fn meta_json(&self) -> Option<&str> { match &self.meta_json { Some(v) => Some(v.as_str()), None => None } }
+}
+
+/// CHANNEL_INFO event (response to Request Channel Info).
+#[derive(Drop)]
+pub struct ChannelInfoEvent {
+    guild_id: String,
+    channels: Vec<Channel>,
+}
+impl ChannelInfoEvent {
+    pub fn from_dispatch(dispatch: &GatewayDispatch) -> Result<ChannelInfoEvent, ModelError> {
+        let value = data_value(dispatch)?;
+        let guild_id = req_str(&value, "guild_id")?;
+        let channels = req_obj_arr(&value, "channels", |v| Channel::from_json(v))?;
+        Ok(ChannelInfoEvent { guild_id, channels })
+    }
+    pub fn guild_id(&self) -> &str { self.guild_id.as_str() }
+    pub fn channels(&self) -> &[Channel] { self.channels.as_slice() }
+}
+
+fn ready_err(error: GatewayError) -> ModelError {
+    match error {
+        GatewayError::InvalidJson(e) => ModelError::InvalidJson(e),
+        _ => ModelError::WrongType(String::from("ready")),
+    }
+}
+
+/// Exhaustive typed Gateway v10 dispatch: one variant per official receive event.
+#[derive(Drop)]
+pub enum TypedDispatch {
+    Ready(ReadyEvent),
+    Resumed,
+    MessageCreate(Message),
+    MessageUpdate(Message),
+    MessageDelete(MessageDeleteEvent),
+    MessageDeleteBulk(MessageDeleteBulkEvent),
+    InteractionCreate(Interaction),
+    GuildCreate(Guild),
+    GuildUpdate(Guild),
+    GuildDelete(GuildDeleteEvent),
+    ChannelCreate(Channel),
+    ChannelUpdate(Channel),
+    ChannelDelete(Channel),
+    TypingStart(TypingStartEvent),
+    GuildBanAdd(GuildBanEvent),
+    GuildBanRemove(GuildBanEvent),
+    GuildMemberAdd(GuildMember),
+    GuildMemberUpdate(GuildMemberUpdateEvent),
+    GuildMemberRemove(GuildMemberRemoveEvent),
+    GuildRoleCreate(GuildRoleUpsertEvent),
+    GuildRoleUpdate(GuildRoleUpsertEvent),
+    GuildRoleDelete(GuildRoleDeleteEvent),
+    ThreadCreate(Channel),
+    ThreadUpdate(Channel),
+    ThreadDelete(Channel),
+    ThreadListSync(ThreadListSyncEvent),
+    ThreadMemberUpdate(ThreadMemberUpdateEvent),
+    ThreadMembersUpdate(ThreadMembersUpdateEvent),
+    VoiceStateUpdate(VoiceState),
+    VoiceServerUpdate(VoiceServerUpdate),
+    InviteCreate(InviteCreateEvent),
+    InviteDelete(InviteDeleteEvent),
+    MessageReactionAdd(MessageReactionEvent),
+    MessageReactionRemove(MessageReactionEvent),
+    MessageReactionRemoveEmoji(MessageReactionRemoveEmojiEvent),
+    MessageReactionRemoveAll(MessageReactionRemoveAllEvent),
+    ChannelPinsUpdate(ChannelPinsUpdateEvent),
+    WebhooksUpdate(WebhooksUpdateEvent),
+    GuildAuditLogEntryCreate(GuildAuditLogEntryCreateEvent),
+    GuildEmojisUpdate(GuildEmojisUpdateEvent),
+    GuildStickersUpdate(GuildStickersUpdateEvent),
+    GuildIntegrationsUpdate(GuildIntegrationsUpdateEvent),
+    MessagePollVoteAdd(MessagePollVoteEvent),
+    MessagePollVoteRemove(MessagePollVoteEvent),
+    EntitlementCreate(Entitlement),
+    EntitlementUpdate(Entitlement),
+    EntitlementDelete(Entitlement),
+    SubscriptionCreate(Subscription),
+    SubscriptionUpdate(Subscription),
+    SubscriptionDelete(Subscription),
+    GuildSoundboardSoundCreate(GuildSoundboardSoundEvent),
+    GuildSoundboardSoundUpdate(GuildSoundboardSoundEvent),
+    GuildSoundboardSoundDelete(GuildSoundboardSoundDeleteEvent),
+    GuildSoundboardSoundsUpdate(SoundboardSoundsEvent),
+    SoundboardSounds(SoundboardSoundsEvent),
+    StageInstanceCreate(StageInstance),
+    StageInstanceUpdate(StageInstance),
+    StageInstanceDelete(StageInstance),
+    GuildScheduledEventCreate(GuildScheduledEvent),
+    GuildScheduledEventUpdate(GuildScheduledEvent),
+    GuildScheduledEventDelete(GuildScheduledEvent),
+    GuildScheduledEventUserAdd(GuildScheduledEventUserEvent),
+    GuildScheduledEventUserRemove(GuildScheduledEventUserEvent),
+    AutoModerationRuleCreate(AutoModerationRule),
+    AutoModerationRuleUpdate(AutoModerationRule),
+    AutoModerationRuleDelete(AutoModerationRule),
+    AutoModerationActionExecution(AutoModerationActionExecutionEvent),
+    IntegrationCreate(Integration),
+    IntegrationUpdate(Integration),
+    IntegrationDelete(IntegrationDeleteEvent),
+    ApplicationCommandPermissionsUpdate(ApplicationCommandPermissions),
+    PresenceUpdate(PresenceUpdateEvent),
+    UserUpdate(User),
+    GuildMembersChunk(GuildMembersChunkEvent),
+    ChannelInfo(ChannelInfoEvent),
+    VoiceChannelEffectSend(VoiceChannelEffectSendEvent),
+    VoiceChannelStartTimeUpdate(VoiceChannelStartTimeUpdateEvent),
+    VoiceChannelStatusUpdate(VoiceChannelStatusUpdateEvent),
+    RateLimited(RateLimitedEvent),
+    Unknown { name: String, data: JsonValue },
+}
+
+impl TypedDispatch {
+    /// Decodes a raw dispatch into its typed event variant by event name.
+    pub fn parse_typed(dispatch: &GatewayDispatch) -> Result<TypedDispatch, ModelError> {
+        let name = dispatch.name();
+        if name == EVENT_READY { return Ok(TypedDispatch::Ready(ReadyEvent::from_data_json(dispatch.data_json()).map_err(ready_err)?)); }
+        if name == EVENT_RESUMED { return Ok(TypedDispatch::Resumed); }
+        if name == EVENT_MESSAGE_CREATE { return Ok(TypedDispatch::MessageCreate(Message::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_MESSAGE_UPDATE { return Ok(TypedDispatch::MessageUpdate(Message::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_MESSAGE_DELETE { return Ok(TypedDispatch::MessageDelete(MessageDeleteEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_MESSAGE_DELETE_BULK { return Ok(TypedDispatch::MessageDeleteBulk(MessageDeleteBulkEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_INTERACTION_CREATE { return Ok(TypedDispatch::InteractionCreate(Interaction::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_GUILD_CREATE { return Ok(TypedDispatch::GuildCreate(Guild::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_GUILD_UPDATE { return Ok(TypedDispatch::GuildUpdate(Guild::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_GUILD_DELETE { return Ok(TypedDispatch::GuildDelete(GuildDeleteEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_CHANNEL_CREATE { return Ok(TypedDispatch::ChannelCreate(Channel::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_CHANNEL_UPDATE { return Ok(TypedDispatch::ChannelUpdate(Channel::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_CHANNEL_DELETE { return Ok(TypedDispatch::ChannelDelete(Channel::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_TYPING_START { return Ok(TypedDispatch::TypingStart(TypingStartEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_BAN_ADD { return Ok(TypedDispatch::GuildBanAdd(GuildBanEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_BAN_REMOVE { return Ok(TypedDispatch::GuildBanRemove(GuildBanEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_MEMBER_ADD { return Ok(TypedDispatch::GuildMemberAdd(GuildMember::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_GUILD_MEMBER_UPDATE { return Ok(TypedDispatch::GuildMemberUpdate(GuildMemberUpdateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_MEMBER_REMOVE { return Ok(TypedDispatch::GuildMemberRemove(GuildMemberRemoveEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_ROLE_CREATE { return Ok(TypedDispatch::GuildRoleCreate(GuildRoleUpsertEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_ROLE_UPDATE { return Ok(TypedDispatch::GuildRoleUpdate(GuildRoleUpsertEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_ROLE_DELETE { return Ok(TypedDispatch::GuildRoleDelete(GuildRoleDeleteEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_THREAD_CREATE { return Ok(TypedDispatch::ThreadCreate(Channel::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_THREAD_UPDATE { return Ok(TypedDispatch::ThreadUpdate(Channel::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_THREAD_DELETE { return Ok(TypedDispatch::ThreadDelete(Channel::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_THREAD_LIST_SYNC { return Ok(TypedDispatch::ThreadListSync(ThreadListSyncEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_THREAD_MEMBER_UPDATE { return Ok(TypedDispatch::ThreadMemberUpdate(ThreadMemberUpdateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_THREAD_MEMBERS_UPDATE { return Ok(TypedDispatch::ThreadMembersUpdate(ThreadMembersUpdateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_VOICE_STATE_UPDATE { return Ok(TypedDispatch::VoiceStateUpdate(VoiceState::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_VOICE_SERVER_UPDATE { return Ok(TypedDispatch::VoiceServerUpdate(VoiceServerUpdate::from_dispatch(dispatch)?)); }
+        if name == EVENT_INVITE_CREATE { return Ok(TypedDispatch::InviteCreate(InviteCreateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_INVITE_DELETE { return Ok(TypedDispatch::InviteDelete(InviteDeleteEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_MESSAGE_REACTION_ADD { return Ok(TypedDispatch::MessageReactionAdd(MessageReactionEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_MESSAGE_REACTION_REMOVE { return Ok(TypedDispatch::MessageReactionRemove(MessageReactionEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_MESSAGE_REACTION_REMOVE_EMOJI { return Ok(TypedDispatch::MessageReactionRemoveEmoji(MessageReactionRemoveEmojiEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_MESSAGE_REACTION_REMOVE_ALL { return Ok(TypedDispatch::MessageReactionRemoveAll(MessageReactionRemoveAllEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_CHANNEL_PINS_UPDATE { return Ok(TypedDispatch::ChannelPinsUpdate(ChannelPinsUpdateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_WEBHOOKS_UPDATE { return Ok(TypedDispatch::WebhooksUpdate(WebhooksUpdateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_AUDIT_LOG_ENTRY_CREATE { return Ok(TypedDispatch::GuildAuditLogEntryCreate(GuildAuditLogEntryCreateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_EMOJIS_UPDATE { return Ok(TypedDispatch::GuildEmojisUpdate(GuildEmojisUpdateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_STICKERS_UPDATE { return Ok(TypedDispatch::GuildStickersUpdate(GuildStickersUpdateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_INTEGRATIONS_UPDATE { return Ok(TypedDispatch::GuildIntegrationsUpdate(GuildIntegrationsUpdateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_MESSAGE_POLL_VOTE_ADD { return Ok(TypedDispatch::MessagePollVoteAdd(MessagePollVoteEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_MESSAGE_POLL_VOTE_REMOVE { return Ok(TypedDispatch::MessagePollVoteRemove(MessagePollVoteEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_ENTITLEMENT_CREATE { return Ok(TypedDispatch::EntitlementCreate(Entitlement::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_ENTITLEMENT_UPDATE { return Ok(TypedDispatch::EntitlementUpdate(Entitlement::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_ENTITLEMENT_DELETE { return Ok(TypedDispatch::EntitlementDelete(Entitlement::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_SUBSCRIPTION_CREATE { return Ok(TypedDispatch::SubscriptionCreate(Subscription::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_SUBSCRIPTION_UPDATE { return Ok(TypedDispatch::SubscriptionUpdate(Subscription::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_SUBSCRIPTION_DELETE { return Ok(TypedDispatch::SubscriptionDelete(Subscription::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_GUILD_SOUNDBOARD_SOUND_CREATE { return Ok(TypedDispatch::GuildSoundboardSoundCreate(GuildSoundboardSoundEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_SOUNDBOARD_SOUND_UPDATE { return Ok(TypedDispatch::GuildSoundboardSoundUpdate(GuildSoundboardSoundEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_SOUNDBOARD_SOUND_DELETE { return Ok(TypedDispatch::GuildSoundboardSoundDelete(GuildSoundboardSoundDeleteEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_SOUNDBOARD_SOUNDS_UPDATE { return Ok(TypedDispatch::GuildSoundboardSoundsUpdate(SoundboardSoundsEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_SOUNDBOARD_SOUNDS { return Ok(TypedDispatch::SoundboardSounds(SoundboardSoundsEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_STAGE_INSTANCE_CREATE { return Ok(TypedDispatch::StageInstanceCreate(StageInstance::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_STAGE_INSTANCE_UPDATE { return Ok(TypedDispatch::StageInstanceUpdate(StageInstance::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_STAGE_INSTANCE_DELETE { return Ok(TypedDispatch::StageInstanceDelete(StageInstance::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_GUILD_SCHEDULED_EVENT_CREATE { return Ok(TypedDispatch::GuildScheduledEventCreate(GuildScheduledEvent::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_GUILD_SCHEDULED_EVENT_UPDATE { return Ok(TypedDispatch::GuildScheduledEventUpdate(GuildScheduledEvent::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_GUILD_SCHEDULED_EVENT_DELETE { return Ok(TypedDispatch::GuildScheduledEventDelete(GuildScheduledEvent::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_GUILD_SCHEDULED_EVENT_USER_ADD { return Ok(TypedDispatch::GuildScheduledEventUserAdd(GuildScheduledEventUserEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_GUILD_SCHEDULED_EVENT_USER_REMOVE { return Ok(TypedDispatch::GuildScheduledEventUserRemove(GuildScheduledEventUserEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_AUTO_MODERATION_RULE_CREATE { return Ok(TypedDispatch::AutoModerationRuleCreate(AutoModerationRule::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_AUTO_MODERATION_RULE_UPDATE { return Ok(TypedDispatch::AutoModerationRuleUpdate(AutoModerationRule::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_AUTO_MODERATION_RULE_DELETE { return Ok(TypedDispatch::AutoModerationRuleDelete(AutoModerationRule::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_AUTO_MODERATION_ACTION_EXECUTION { return Ok(TypedDispatch::AutoModerationActionExecution(AutoModerationActionExecutionEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_INTEGRATION_CREATE { return Ok(TypedDispatch::IntegrationCreate(Integration::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_INTEGRATION_UPDATE { return Ok(TypedDispatch::IntegrationUpdate(Integration::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_INTEGRATION_DELETE { return Ok(TypedDispatch::IntegrationDelete(IntegrationDeleteEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_APPLICATION_COMMAND_PERMISSIONS_UPDATE { return Ok(TypedDispatch::ApplicationCommandPermissionsUpdate(ApplicationCommandPermissions::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_PRESENCE_UPDATE { return Ok(TypedDispatch::PresenceUpdate(PresenceUpdateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_USER_UPDATE { return Ok(TypedDispatch::UserUpdate(User::from_json(&data_value(dispatch)?)?)); }
+        if name == EVENT_GUILD_MEMBERS_CHUNK { return Ok(TypedDispatch::GuildMembersChunk(GuildMembersChunkEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_CHANNEL_INFO { return Ok(TypedDispatch::ChannelInfo(ChannelInfoEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_VOICE_CHANNEL_EFFECT_SEND { return Ok(TypedDispatch::VoiceChannelEffectSend(VoiceChannelEffectSendEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_VOICE_CHANNEL_START_TIME_UPDATE { return Ok(TypedDispatch::VoiceChannelStartTimeUpdate(VoiceChannelStartTimeUpdateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_VOICE_CHANNEL_STATUS_UPDATE { return Ok(TypedDispatch::VoiceChannelStatusUpdate(VoiceChannelStatusUpdateEvent::from_dispatch(dispatch)?)); }
+        if name == EVENT_RATE_LIMITED { return Ok(TypedDispatch::RateLimited(RateLimitedEvent::from_dispatch(dispatch)?)); }
+        let data = match parse(dispatch.data_json()) { Ok(v) => v, Err(_) => JsonValue::Null };
+        Ok(TypedDispatch::Unknown { name: String::from(name), data })
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        match self {
+            TypedDispatch::Unknown { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod typed_dispatch_tests {
+    use super::{parse_typed, TypedDispatch};
+    use crate::gateway::GatewayDispatch;
+
+    #[test]
+    fn parses_message_delete_typed() {
+        let d = GatewayDispatch::new("MESSAGE_DELETE", 2, "{\"id\":\"1\",\"channel_id\":\"2\"}");
+        match parse_typed(&d).unwrap() {
+            TypedDispatch::MessageDelete(e) => {
+                assert_eq!(e.id(), "1");
+                assert_eq!(e.channel_id(), "2");
+            }
+            _ => panic!("expected MessageDelete"),
+        }
+    }
+
+    #[test]
+    fn parses_presence_update_typed() {
+        let d = GatewayDispatch::new("PRESENCE_UPDATE", 3, "{\"user\":{\"id\":\"9\",\"username\":\"u\",\"discriminator\":\"0001\"},\"guild_id\":\"7\",\"status\":\"online\",\"activities\":[],\"client_status\":{\"desktop\":\"online\"}}");
+        match parse_typed(&d).unwrap() {
+            TypedDispatch::PresenceUpdate(e) => {
+                assert_eq!(e.status(), "online");
+                assert_eq!(e.guild_id(), "7");
+                assert_eq!(e.activities().len(), 0);
+            }
+            _ => panic!("expected PresenceUpdate"),
+        }
+    }
+
+    #[test]
+    fn parses_guild_members_chunk_typed() {
+        let d = GatewayDispatch::new("GUILD_MEMBERS_CHUNK", 4, "{\"guild_id\":\"7\",\"members\":[],\"chunk_index\":0,\"chunk_count\":1}");
+        match parse_typed(&d).unwrap() {
+            TypedDispatch::GuildMembersChunk(e) => {
+                assert_eq!(e.guild_id(), "7");
+                assert_eq!(e.chunk_index(), 0);
+                assert_eq!(e.chunk_count(), 1);
+                assert_eq!(e.members().len(), 0);
+            }
+            _ => panic!("expected GuildMembersChunk"),
+        }
+    }
+
+    #[test]
+    fn parses_voice_channel_status_typed() {
+        let d = GatewayDispatch::new("VOICE_CHANNEL_STATUS_UPDATE", 5, "{\"id\":\"11\",\"guild_id\":\"7\",\"status\":\"chilling\"}");
+        match parse_typed(&d).unwrap() {
+            TypedDispatch::VoiceChannelStatusUpdate(e) => {
+                assert_eq!(e.id(), "11");
+                assert_eq!(e.status(), Some("chilling"));
+            }
+            _ => panic!("expected VoiceChannelStatusUpdate"),
+        }
+    }
+
+    #[test]
+    fn parses_unknown_event_typed() {
+        let d = GatewayDispatch::new("SOME_FUTURE_EVENT", 6, "{\"x\":1}");
+        let parsed = parse_typed(&d).unwrap();
+        assert!(parsed.is_unknown());
+    }
 }

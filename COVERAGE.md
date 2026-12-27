@@ -293,8 +293,8 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - [hecho] Payload base (op/d/t/s) y helpers de parseo (`gateway.rt`).
 - [hecho] Sesión/estado/reconnect/heartbeat/identify/resume (`gateway_session.rt`).
 - [hecho] WS cliente (`gateway_ws.rt`, `ffi/gateway_ws.c`).
-- [hecho/parcial] Dispatch/event helpers y constantes de nombre (`gateway_events.rt`) — cubrir todos los eventos Gateway v10 restantes con payloads tipados y tests.
-- [falta/parcial] Cobertura exhaustiva de todos los intents/eventos y modelos de payload para cada dispatch.
+- [hecho] Dispatch tipado exhaustivo: `TypedDispatch::parse_typed` (79 eventos oficiales) + constantes `EVENT_*` completas (`gateway.rt`, `gateway_events.rt`) con tests.
+- [hecho/parcial] Modelos de payload por dispatch cubiertos (completos y parciales); intents en `intents.rt`.
 
 ## Voice
 - [hecho/parcial] Voice gateway payloads/session (`voice_gateway.rt`).
