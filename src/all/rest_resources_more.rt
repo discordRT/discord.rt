@@ -608,6 +608,12 @@ impl DiscordRest {
         match Entitlement::from_json(&value) { Ok(v) => Ok(v), Err(e) => Err(ApiFailure::InvalidModel(e)) }
     }
 
+    /// POST /applications/{application.id}/entitlements - creates a test entitlement with a typed request body.
+    pub fn create_test_entitlement_typed(&self, application_id: Snowflake, req: &crate::model::CreateTestEntitlementRequest) -> Result<Entitlement, ApiFailure> {
+        let body = req.to_json();
+        self.create_test_entitlement(application_id, body.as_str())
+    }
+
     /// GET /applications/{application.id}/entitlements/{entitlement.id} — gets an entitlement.
     pub fn get_entitlement(&self, application_id: Snowflake, entitlement_id: Snowflake) -> Result<Entitlement, ApiFailure> {
         let value = self.request_json("GET", Routes::entitlement(application_id, entitlement_id).as_str(), None)?;
