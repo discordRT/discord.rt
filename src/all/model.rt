@@ -2367,6 +2367,36 @@ impl CreateGuildRoleRequest {
     }
 }
 
+/// Request body item for PATCH /guilds/{guild.id}/channels (channel positions).
+#[derive(Drop)]
+pub struct ModifyGuildChannelPositionRequest {
+    id: Snowflake,
+    position: Option<i64>,
+    lock_permissions: Option<bool>,
+    parent_id: Option<Snowflake>,
+}
+impl ModifyGuildChannelPositionRequest {
+    pub fn new(id: Snowflake) -> ModifyGuildChannelPositionRequest {
+        ModifyGuildChannelPositionRequest { id, position: None, lock_permissions: None, parent_id: None }
+    }
+    pub fn set_position(&mut self, position: i64) { self.position = Some(position); }
+    pub fn set_lock_permissions(&mut self, lock_permissions: bool) { self.lock_permissions = Some(lock_permissions); }
+    pub fn set_parent_id(&mut self, parent_id: Snowflake) { self.parent_id = Some(parent_id); }
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        members.push((String::from("id"), JsonValue::String(self.id.to_string())));
+        match self.position { Some(v) => { members.push((String::from("position"), JsonValue::Number(v.to_string()))); } None => {} }
+        match self.lock_permissions { Some(v) => { members.push((String::from("lock_permissions"), JsonValue::Bool(v))); } None => {} }
+        match self.parent_id { Some(v) => { members.push((String::from("parent_id"), JsonValue::String(v.to_string()))); } None => {} }
+        JsonValue::Object(members)
+    }
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.to_json_value().to_json(&mut out);
+        out
+    }
+}
+
 /// Request body item for PATCH /guilds/{guild.id}/roles (role positions).
 #[derive(Drop)]
 pub struct ModifyGuildRolePositionRequest {
@@ -3995,6 +4025,19 @@ mod tests {
         assert!(json.contains("false"));
         assert!(json.contains("include_roles"));
         assert!(json.contains("1"));
+    }
+
+    #[test]
+    fn builds_modify_guild_channel_position_request() {
+        let mut req = super::ModifyGuildChannelPositionRequest::new(crate::snowflake::Snowflake::new(10));
+        req.set_position(3);
+        req.set_lock_permissions(true);
+        req.set_parent_id(crate::snowflake::Snowflake::new(20));
+        let json = req.to_json();
+        assert!(json.contains("\"id\":\"10\""));
+        assert!(json.contains("\"position\":3"));
+        assert!(json.contains("\"lock_permissions\":true"));
+        assert!(json.contains("\"parent_id\":\"20\""));
     }
 
     #[test]
