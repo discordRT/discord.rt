@@ -4833,6 +4833,17 @@ mod tests {
     }
 
     #[test]
+    fn builds_application_command_request() {
+        let mut req = super::ApplicationCommandRequest::new("ping");
+        req.set_description("Ping command");
+        req.set_type(1);
+        let json = req.to_json();
+        assert!(json.contains("\"name\":\"ping\""));
+        assert!(json.contains("\"description\":\"Ping command\""));
+        assert!(json.contains("\"type\":1"));
+    }
+
+    #[test]
     fn builds_create_test_entitlement_request() {
         let req = super::CreateTestEntitlementRequest::new(crate::snowflake::Snowflake::new(10), crate::snowflake::Snowflake::new(20), 1);
         let json = req.to_json();
