@@ -47,9 +47,9 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 
 ### Audit Log
 - Total métodos: 4
-- [parcial] `get_audit_log`
+- [hecho] `get_audit_log` (con filtros de query)
 - [parcial] `get_audit_log_limit`
-- [parcial] `list_audit_log_entries`
+- [hecho] `list_audit_log_entries`
 - [parcial] `list_audit_log_entries_limit`
 
 ### Auto Moderation
@@ -245,7 +245,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 ### Voice (REST)
 - Total métodos: 3
 - [parcial] `list_guild_voice_regions`
-- [parcial] `list_voice_regions`
+- [hecho] `list_voice_regions`
 - [parcial] `update_voice_channel_status`
 
 ### Webhook
