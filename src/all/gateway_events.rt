@@ -1325,13 +1325,13 @@ impl TypedDispatch {
 
 #[cfg(test)]
 mod typed_dispatch_tests {
-    use super::{parse_typed, TypedDispatch};
+    use super::TypedDispatch;
     use crate::gateway::GatewayDispatch;
 
     #[test]
     fn parses_message_delete_typed() {
         let d = GatewayDispatch::new("MESSAGE_DELETE", 2, "{\"id\":\"1\",\"channel_id\":\"2\"}");
-        match parse_typed(&d).unwrap() {
+        match TypedDispatch::parse_typed(&d).unwrap() {
             TypedDispatch::MessageDelete(e) => {
                 assert_eq!(e.id(), "1");
                 assert_eq!(e.channel_id(), "2");
@@ -1343,7 +1343,7 @@ mod typed_dispatch_tests {
     #[test]
     fn parses_presence_update_typed() {
         let d = GatewayDispatch::new("PRESENCE_UPDATE", 3, "{\"user\":{\"id\":\"9\",\"username\":\"u\",\"discriminator\":\"0001\"},\"guild_id\":\"7\",\"status\":\"online\",\"activities\":[],\"client_status\":{\"desktop\":\"online\"}}");
-        match parse_typed(&d).unwrap() {
+        match TypedDispatch::parse_typed(&d).unwrap() {
             TypedDispatch::PresenceUpdate(e) => {
                 assert_eq!(e.status(), "online");
                 assert_eq!(e.guild_id(), "7");
@@ -1356,7 +1356,7 @@ mod typed_dispatch_tests {
     #[test]
     fn parses_guild_members_chunk_typed() {
         let d = GatewayDispatch::new("GUILD_MEMBERS_CHUNK", 4, "{\"guild_id\":\"7\",\"members\":[],\"chunk_index\":0,\"chunk_count\":1}");
-        match parse_typed(&d).unwrap() {
+        match TypedDispatch::parse_typed(&d).unwrap() {
             TypedDispatch::GuildMembersChunk(e) => {
                 assert_eq!(e.guild_id(), "7");
                 assert_eq!(e.chunk_index(), 0);
@@ -1370,7 +1370,7 @@ mod typed_dispatch_tests {
     #[test]
     fn parses_voice_channel_status_typed() {
         let d = GatewayDispatch::new("VOICE_CHANNEL_STATUS_UPDATE", 5, "{\"id\":\"11\",\"guild_id\":\"7\",\"status\":\"chilling\"}");
-        match parse_typed(&d).unwrap() {
+        match TypedDispatch::parse_typed(&d).unwrap() {
             TypedDispatch::VoiceChannelStatusUpdate(e) => {
                 assert_eq!(e.id(), "11");
                 assert_eq!(e.status(), Some("chilling"));
@@ -1382,7 +1382,7 @@ mod typed_dispatch_tests {
     #[test]
     fn parses_unknown_event_typed() {
         let d = GatewayDispatch::new("SOME_FUTURE_EVENT", 6, "{\"x\":1}");
-        let parsed = parse_typed(&d).unwrap();
+        let parsed = TypedDispatch::parse_typed(&d).unwrap();
         assert!(parsed.is_unknown());
     }
 }
