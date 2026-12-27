@@ -373,6 +373,12 @@ impl DiscordRest {
         ensure_success(&response)
     }
 
+    /// PATCH /guilds/{guild.id}/voice-states/@me - updates current user voice state with a typed request body.
+    pub fn modify_current_user_voice_state_typed(&self, guild_id: Snowflake, req: &crate::model::ModifyCurrentUserVoiceStateRequest) -> Result<(), ApiFailure> {
+        let body = req.to_json();
+        self.modify_current_user_voice_state(guild_id, body.as_str())
+    }
+
     /// PATCH /guilds/{guild.id}/voice-states/{user.id} — updates another user's voice state.
     pub fn modify_user_voice_state(&self, guild_id: Snowflake, user_id: Snowflake, body: &str) -> Result<(), ApiFailure> {
         let route = Routes::guild_voice_state(guild_id, Some(user_id));

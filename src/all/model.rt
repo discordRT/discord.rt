@@ -2367,6 +2367,32 @@ impl CreateGuildRoleRequest {
     }
 }
 
+/// Request body for PATCH /guilds/{guild.id}/voice-states/@me.
+#[derive(Drop)]
+pub struct ModifyCurrentUserVoiceStateRequest {
+    channel_id: Option<Snowflake>,
+    suppress: Option<bool>,
+    request_to_speak_timestamp: Option<String>,
+}
+impl ModifyCurrentUserVoiceStateRequest {
+    pub fn new() -> ModifyCurrentUserVoiceStateRequest {
+        ModifyCurrentUserVoiceStateRequest { channel_id: None, suppress: None, request_to_speak_timestamp: None }
+    }
+    pub fn set_channel_id(&mut self, channel_id: Snowflake) { self.channel_id = Some(channel_id); }
+    pub fn set_suppress(&mut self, suppress: bool) { self.suppress = Some(suppress); }
+    pub fn set_request_to_speak_timestamp(&mut self, value: &str) { self.request_to_speak_timestamp = Some(String::from(value)); }
+    pub fn to_json(&self) -> String {
+        let mut members: Vec<(String, JsonValue)> = Vec::new();
+        match self.channel_id { Some(v) => { members.push((String::from("channel_id"), JsonValue::String(v.to_string()))); } None => {} }
+        match self.suppress { Some(v) => { members.push((String::from("suppress"), JsonValue::Bool(v))); } None => {} }
+        match &self.request_to_speak_timestamp { Some(v) => { members.push((String::from("request_to_speak_timestamp"), JsonValue::String(v.clone()))); } None => {} }
+        let value = JsonValue::Object(members);
+        let mut out = String::new();
+        value.to_json(&mut out);
+        out
+    }
+}
+
 /// Request body item for PATCH /guilds/{guild.id}/channels (channel positions).
 #[derive(Drop)]
 pub struct ModifyGuildChannelPositionRequest {
@@ -4025,6 +4051,18 @@ mod tests {
         assert!(json.contains("false"));
         assert!(json.contains("include_roles"));
         assert!(json.contains("1"));
+    }
+
+    #[test]
+    fn builds_modify_current_user_voice_state_request() {
+        let mut req = super::ModifyCurrentUserVoiceStateRequest::new();
+        req.set_channel_id(crate::snowflake::Snowflake::new(99));
+        req.set_suppress(false);
+        req.set_request_to_speak_timestamp("2026-12-27T00:00:00.000000+00:00");
+        let json = req.to_json();
+        assert!(json.contains("\"channel_id\":\"99\""));
+        assert!(json.contains("\"suppress\":false"));
+        assert!(json.contains("request_to_speak_timestamp"));
     }
 
     #[test]
