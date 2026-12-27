@@ -839,13 +839,7 @@ pub fn edit_guild_command(&self, application_id: Snowflake, guild_id: Snowflake,
     }
 
 
-    // ---- Reactions / Pins / Polls / Typing / Bulk delete (typed) ----
-
-    /// POST /channels/{channel.id}/messages/bulk-delete
-    pub fn bulk_delete_messages_typed(&self, channel_id: Snowflake, req: &crate::model::BulkDeleteMessagesRequest) -> Result<(), ApiFailure> {
-        let body = req.to_json();
-        self.request_empty("POST", Routes::channel_bulk_delete(channel_id).as_str(), Some(body.as_str()))
-    }
+    // ---- Reactions / Pins / Polls / Typing (typed) ----
 
     /// GET /channels/{channel.id}/messages/{message.id}/reactions/{emoji}
     pub fn list_message_reactions_typed(&self, channel_id: Snowflake, message_id: Snowflake, emoji: &str, query: &crate::model::GetReactionsQuery) -> Result<Vec<User>, ApiFailure> {
