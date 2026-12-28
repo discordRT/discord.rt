@@ -316,6 +316,17 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - [hecho] Componentes de modal (`modal_components.rt`): `ChoiceOption`, `RadioGroup` (21), `CheckboxGroup` (22), `Checkbox` (23), `FileUpload` (19) y `ColorPicker` (28) con builders, validación, `to_json` y tests; integrados en `Label`.
 - [hecho] Multipart real de adjuntos: `ffi/rest_curl.c` arma `multipart/form-data` con `curl_mime` (formulario incremental, hasta 64 partes, validación de nombre/filename/content-type, POST/PATCH/PUT, `X-Audit-Log-Reason`); `rest.rt` expone `MultipartForm`, `MultipartFile`, `post/patch/put_multipart[_with_reason]`, `create_message_files` y `edit_message_files`; `rest_api.rt` agrega `create_message_with_files` y `edit_message_with_files`; tests loopback (`payload_json` + `files[0]`, PATCH con reason, validaciones y límites).
 
+## Paridad de librería (capa de aplicación)
+- [hecho] `format.rt`: helpers de markdown escapado, code blocks, menciones, timestamps, truncado UTF-16 y `Paginator` con tests.
+- [hecho] `permissions_calc.rt`: permisos base (owner/admin/@everyone/roles) y overwrites de canal (rol/miembro) con tests.
+- [hecho] `collectors.rt`: collectors de mensajes, componentes y reacciones con filtros, límite y timeout, con tests.
+- [hecho] `framework.rt`: `Command`, `CommandOption`, `CommandRegistry` (JSON de registro y help), `CooldownTracker` y parseo de opciones de interacción, con tests.
+- [hecho] `interaction_http.rt`: verificación de firmas Ed25519 de interacciones HTTP (timestamp + body) y parseo, con tests.
+- [hecho] `client.rt`: `Client`, `ClientEvent` (decode de `MESSAGE_CREATE`/interacciones), `poll` con tick de heartbeat y helpers REST de mensajes; `GatewaySession::tick`.
+- [hecho] `voice_e2ee.rt`: puente de opcodes 21–31 entre gateway de voz, `DaveSession` y `DaveMlsRuntime`, con cifrado/descifrado de frames E2EE entre pares y tests.
+- [hecho] MLS endurecido contra vectores oficiales RFC 9420/9180 (cipher suite 1): `ExpandWithLabel`, `DeriveSecret`, `DeriveTreeSecret`, `RefHash`, `SignWithLabel`/`VerifyWithLabel`, `EncryptWithLabel`, key schedule y tree math verificados.
+- [hecho] `.gitattributes`: Rattle marcado como Rust para GitHub Linguist, generados marcados y Python oculto de estadísticas; docs `docs/PARITY.md` y `docs/ARCHITECTURE.md`.
+
 ## Pendientes principales (siguiente trabajo)
 - Completar modelos/request/response tipados para endpoints marcados [parcial] (sin typed helper) por recurso completo.
 - Completar eventos Gateway v10 faltantes y payloads tipados.

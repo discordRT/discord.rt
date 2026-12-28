@@ -26,7 +26,14 @@ pub mod message_create;
 pub mod model;
 pub mod model_generated;
 pub mod mls;
+pub mod client;
+pub mod collectors;
+pub mod format;
+pub mod framework;
+pub mod interaction_http;
 pub mod modal;
+pub mod permissions_calc;
+pub mod voice_e2ee;
 pub mod modal_components;
 pub mod rest_api;
 pub mod rest_resources;
@@ -109,7 +116,11 @@ pub use modal_components::{
     MAX_OPTION_TEXT_LENGTH, MIN_RADIO_OPTIONS,
 };
 pub use mls::{
-    decode_proposals, encode_proposals, hpke_derive_keypair, hpke_open_base, hpke_seal_base,
+    decode_proposals, derive_secret_exact, derive_tree_secret_exact, encrypt_context_bytes,
+    encrypt_with_label, decrypt_with_label, encode_proposals, expand_with_label_exact,
+    hpke_derive_keypair, hpke_open_base, hpke_seal_base, read_varint, read_vec_varint, ref_hash,
+    sign_with_label, tree_left_child, tree_level_of, tree_node_count, tree_parent_of,
+    tree_right_child, tree_root, tree_sibling_of, verify_with_label, write_varint, write_vec_varint,
     DaveMlsJoinResult, DaveMlsRuntime, HpkeCiphertext, HpkeContext, MlsCiphertext, MlsCommit,
     MlsCommitResult, MlsCredential, MlsEncryptedGroupSecret, MlsError, MlsGroup, MlsGroupContext,
     MlsKeyPackage, MlsKeyPackageBundle, MlsKeySchedule, MlsLeafNode, MlsParentNode, MlsProposal,
@@ -117,6 +128,39 @@ pub use mls::{
     MLS_LEAF_SOURCE_COMMIT, MLS_LEAF_SOURCE_KEY_PACKAGE, MLS_LEAF_SOURCE_UPDATE,
     MLS_MAX_TREE_LEAVES, MLS_PROTOCOL_VERSION, MLS_PROPOSAL_ADD, MLS_PROPOSAL_EXTERNAL_INIT,
     MLS_PROPOSAL_REMOVE, MLS_PROPOSAL_UPDATE,
+};
+pub use client::{Client, ClientError, ClientEvent};
+pub use collectors::{
+    CollectedComponent, CollectedMessage, CollectedReaction, ComponentCollector, ComponentFilter,
+    MessageCollector, MessageFilter, ReactionCollector, ReactionFilter,
+};
+pub use format::{
+    block_quote, bold, channel_mention, code_block, custom_emoji_mention, escape_markdown,
+    inline_code, italic, role_mention, slash_command_mention, spoiler, strikethrough, timestamp,
+    truncate_text, underline, user_mention, FormatError, Paginator, TIMESTAMP_STYLE_DEFAULT,
+    TIMESTAMP_STYLE_LONG_DATE, TIMESTAMP_STYLE_LONG_DATE_TIME, TIMESTAMP_STYLE_LONG_TIME,
+    TIMESTAMP_STYLE_RELATIVE, TIMESTAMP_STYLE_SHORT_DATE, TIMESTAMP_STYLE_SHORT_TIME,
+};
+pub use framework::{
+    attachment_option, boolean_option, channel_option, focused_option_name, integer_option,
+    mentionable_option, number_option, option_bool, option_integer, option_snowflake,
+    option_string, role_option, string_option, subcommand_option, user_option, Command,
+    CommandOption, CommandRegistry, CooldownTracker, FrameworkError, COMMAND_TYPE_CHAT_INPUT,
+    COMMAND_TYPE_MESSAGE, COMMAND_TYPE_USER, OPTION_ATTACHMENT, OPTION_BOOLEAN, OPTION_CHANNEL,
+    OPTION_INTEGER, OPTION_MENTIONABLE, OPTION_NUMBER, OPTION_ROLE, OPTION_STRING,
+    OPTION_SUB_COMMAND, OPTION_SUB_COMMAND_GROUP, OPTION_USER,
+};
+pub use interaction_http::{
+    decode_hex, encode_hex, verify_and_parse, verify_discord_signature, InteractionHttpError,
+};
+pub use permissions_calc::{
+    all_permissions, apply_channel_overwrites, channel_permissions, compute_base_permissions,
+    has_channel_permission, parse_permission_bits, role_permissions, PermissionError,
+    PermissionOverwrite, OVERWRITE_MEMBER, OVERWRITE_ROLE,
+};
+pub use voice_e2ee::{
+    decode_commit_welcome_payload, encode_commit_welcome_payload, encode_welcome_payload,
+    VoiceE2eeAction, VoiceE2eeBridge,
 };
 pub use modal::{
     Modal, ModalBuildError, ModalBuilder, MAX_MODAL_CUSTOM_ID_LENGTH,

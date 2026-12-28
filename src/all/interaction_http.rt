@@ -1,0 +1,142 @@
+use crate::json::{parse, JsonValue};
+use crate::voice_crypto::ed25519_verify;
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InteractionHttpError {
+    InvalidHex,
+    InvalidSignature,
+    InvalidJson,
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' { return Some(b - b'0'); }
+    if b >= b'a' && b <= b'f' { return Some(b - b'a' + 10); }
+    if b >= b'A' && b <= b'F' { return Some(b - b'A' + 10); }
+    None
+}
+
+pub fn decode_hex(text: &str) -> Result<Vec<u8>, InteractionHttpError> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err(InteractionHttpError::InvalidHex);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let high = match hex_nibble(bytes[i]) { Some(v) => v, None => return Err(InteractionHttpError::InvalidHex) };
+        let low = match hex_nibble(bytes[i + 1]) { Some(v) => v, None => return Err(InteractionHttpError::InvalidHex) };
+        out.push((high << 4) | low);
+        i += 2;
+    }
+    Ok(out)
+}
+
+pub fn encode_hex(data: &[u8]) -> String {
+    let mut out = String::new();
+    let table = b"0123456789abcdef";
+    let mut i: usize = 0;
+    while i < data.len() {
+        out.push(table[(data[i] >> 4) as usize] as char);
+        out.push(table[(data[i] & 15) as usize] as char);
+        i += 1;
+    }
+    out
+}
+
+pub fn verify_discord_signature(public_key_hex: &str, signature_hex: &str, timestamp: &str, body: &str) -> bool {
+    let public_key = match decode_hex(public_key_hex) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    if public_key.len() != 32 {
+        return false;
+    }
+    let signature = match decode_hex(signature_hex) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    if signature.len() != 64 {
+        return false;
+    }
+    let mut message: Vec<u8> = Vec::new();
+    let ts = timestamp.as_bytes();
+    let mut i: usize = 0;
+    while i < ts.len() {
+        message.push(ts[i]);
+        i += 1;
+    }
+    let payload = body.as_bytes();
+    let mut j: usize = 0;
+    while j < payload.len() {
+        message.push(payload[j]);
+        j += 1;
+    }
+    match ed25519_verify(public_key.as_slice(), message.as_slice(), signature.as_slice()) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn verify_and_parse(public_key_hex: &str, signature_hex: &str, timestamp: &str, body: &str) -> Result<JsonValue, InteractionHttpError> {
+    if !verify_discord_signature(public_key_hex, signature_hex, timestamp, body) {
+        return Err(InteractionHttpError::InvalidSignature);
+    }
+    match parse(body) {
+        Ok(value) => Ok(value),
+        Err(_) => Err(InteractionHttpError::InvalidJson),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        decode_hex, encode_hex, verify_and_parse, verify_discord_signature,
+        InteractionHttpError,
+    };
+    use crate::voice_crypto::{ed25519_keypair, ed25519_sign};
+
+    #[test]
+    fn verifies_discord_interaction_signatures() {
+        let keys = ed25519_keypair().unwrap();
+        let public_hex = encode_hex(keys.public_key());
+        let timestamp = "1700000000";
+        let body = r#"{"type":1,"id":"1"}"#;
+        let mut message: Vec<u8> = Vec::new();
+        let ts = timestamp.as_bytes();
+        let mut i: usize = 0;
+        while i < ts.len() { message.push(ts[i]); i += 1; }
+        let payload = body.as_bytes();
+        let mut j: usize = 0;
+        while j < payload.len() { message.push(payload[j]); j += 1; }
+        let signature = ed25519_sign(keys.secret_key(), message.as_slice()).unwrap();
+        let signature_hex = encode_hex(signature.as_slice());
+        assert!(verify_discord_signature(public_hex.as_str(), signature_hex.as_str(), timestamp, body));
+        assert!(!verify_discord_signature(public_hex.as_str(), signature_hex.as_str(), "1700000001", body));
+        assert!(!verify_discord_signature(public_hex.as_str(), signature_hex.as_str(), timestamp, "{\"type\":2}"));
+        assert!(!verify_discord_signature("zz", signature_hex.as_str(), timestamp, body));
+        assert!(!verify_discord_signature(public_hex.as_str(), "00", timestamp, body));
+        let parsed = verify_and_parse(public_hex.as_str(), signature_hex.as_str(), timestamp, body).unwrap();
+        assert_eq!(parsed.get("type").and_then(|v| v.as_number()), Some("1"));
+        let bad_body = "not json";
+        let mut bad_message: Vec<u8> = Vec::new();
+        let mut k: usize = 0;
+        while k < ts.len() { bad_message.push(ts[k]); k += 1; }
+        let bad_payload = bad_body.as_bytes();
+        let mut m: usize = 0;
+        while m < bad_payload.len() { bad_message.push(bad_payload[m]); m += 1; }
+        let bad_signature = encode_hex(ed25519_sign(keys.secret_key(), bad_message.as_slice()).unwrap().as_slice());
+        assert_eq!(
+            verify_and_parse(public_hex.as_str(), bad_signature.as_str(), timestamp, bad_body).err(),
+            Some(InteractionHttpError::InvalidJson)
+        );
+        assert_eq!(
+            verify_and_parse(public_hex.as_str(), signature_hex.as_str(), "0", body).err(),
+            Some(InteractionHttpError::InvalidSignature)
+        );
+        assert_eq!(decode_hex("0g").err(), Some(InteractionHttpError::InvalidHex));
+        assert_eq!(decode_hex("abc").err(), Some(InteractionHttpError::InvalidHex));
+        assert_eq!(encode_hex(&[0u8, 255u8]), "00ff");
+    }
+}

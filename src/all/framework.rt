@@ -1,0 +1,536 @@
+use super::json;
+use crate::json::JsonValue;
+use crate::Snowflake;
+use std::string::String;
+use std::vec::Vec;
+
+pub const OPTION_SUB_COMMAND: u8 = 1;
+pub const OPTION_SUB_COMMAND_GROUP: u8 = 2;
+pub const OPTION_STRING: u8 = 3;
+pub const OPTION_INTEGER: u8 = 4;
+pub const OPTION_BOOLEAN: u8 = 5;
+pub const OPTION_USER: u8 = 6;
+pub const OPTION_CHANNEL: u8 = 7;
+pub const OPTION_ROLE: u8 = 8;
+pub const OPTION_MENTIONABLE: u8 = 9;
+pub const OPTION_NUMBER: u8 = 10;
+pub const OPTION_ATTACHMENT: u8 = 11;
+
+pub const COMMAND_TYPE_CHAT_INPUT: u8 = 1;
+pub const COMMAND_TYPE_USER: u8 = 2;
+pub const COMMAND_TYPE_MESSAGE: u8 = 3;
+
+#[derive(Drop, Clone)]
+pub struct CommandOption {
+    kind: u8,
+    name: String,
+    description: String,
+    required: bool,
+    options: Vec<CommandOption>,
+    min_length: Option<u32>,
+    max_length: Option<u32>,
+    min_value: Option<i64>,
+    max_value: Option<i64>,
+    autocomplete: bool,
+}
+
+fn basic_option(kind: u8, name: &str, description: &str, required: bool) -> CommandOption {
+    CommandOption {
+        kind, name: String::from(name), description: String::from(description), required,
+        options: Vec::new(), min_length: None, max_length: None, min_value: None, max_value: None, autocomplete: false,
+    }
+}
+
+pub fn string_option(name: &str, description: &str, required: bool) -> CommandOption {
+    basic_option(OPTION_STRING, name, description, required)
+}
+pub fn integer_option(name: &str, description: &str, required: bool) -> CommandOption {
+    basic_option(OPTION_INTEGER, name, description, required)
+}
+pub fn boolean_option(name: &str, description: &str, required: bool) -> CommandOption {
+    basic_option(OPTION_BOOLEAN, name, description, required)
+}
+pub fn user_option(name: &str, description: &str, required: bool) -> CommandOption {
+    basic_option(OPTION_USER, name, description, required)
+}
+pub fn channel_option(name: &str, description: &str, required: bool) -> CommandOption {
+    basic_option(OPTION_CHANNEL, name, description, required)
+}
+pub fn role_option(name: &str, description: &str, required: bool) -> CommandOption {
+    basic_option(OPTION_ROLE, name, description, required)
+}
+pub fn mentionable_option(name: &str, description: &str, required: bool) -> CommandOption {
+    basic_option(OPTION_MENTIONABLE, name, description, required)
+}
+pub fn number_option(name: &str, description: &str, required: bool) -> CommandOption {
+    basic_option(OPTION_NUMBER, name, description, required)
+}
+pub fn attachment_option(name: &str, description: &str, required: bool) -> CommandOption {
+    basic_option(OPTION_ATTACHMENT, name, description, required)
+}
+pub fn subcommand_option(name: &str, description: &str) -> CommandOption {
+    basic_option(OPTION_SUB_COMMAND, name, description, true)
+}
+
+impl CommandOption {
+    pub fn with_length(mut self, min_length: u32, max_length: u32) -> CommandOption {
+        self.min_length = Some(min_length);
+        self.max_length = Some(max_length);
+        self
+    }
+    pub fn with_value_range(mut self, min_value: i64, max_value: i64) -> CommandOption {
+        self.min_value = Some(min_value);
+        self.max_value = Some(max_value);
+        self
+    }
+    pub fn autocomplete(mut self) -> CommandOption {
+        self.autocomplete = true;
+        self
+    }
+    pub fn add_option(mut self, option: CommandOption) -> CommandOption {
+        self.options.push(option);
+        self
+    }
+    pub fn kind(&self) -> u8 { self.kind }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn description(&self) -> &str { self.description.as_str() }
+    pub fn is_required(&self) -> bool { self.required }
+    pub fn sub_options(&self) -> &[CommandOption] { self.options.as_slice() }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        json::key(&mut out, "type", &mut first);
+        json::number(&mut out, self.kind as u64);
+        json::key(&mut out, "name", &mut first);
+        json::string(&mut out, self.name.as_str());
+        json::key(&mut out, "description", &mut first);
+        json::string(&mut out, self.description.as_str());
+        if self.kind != OPTION_SUB_COMMAND && self.kind != OPTION_SUB_COMMAND_GROUP {
+            json::key(&mut out, "required", &mut first);
+            json::boolean(&mut out, self.required);
+        }
+        match self.min_length {
+            Some(value) => { json::key(&mut out, "min_length", &mut first); json::number(&mut out, value as u64); }
+            None => {}
+        }
+        match self.max_length {
+            Some(value) => { json::key(&mut out, "max_length", &mut first); json::number(&mut out, value as u64); }
+            None => {}
+        }
+        match self.min_value {
+            Some(value) => { json::key(&mut out, "min_value", &mut first); out.push_str(value.to_string().as_str()); }
+            None => {}
+        }
+        match self.max_value {
+            Some(value) => { json::key(&mut out, "max_value", &mut first); out.push_str(value.to_string().as_str()); }
+            None => {}
+        }
+        if self.autocomplete {
+            json::key(&mut out, "autocomplete", &mut first);
+            json::boolean(&mut out, true);
+        }
+        if !self.options.is_empty() {
+            json::key(&mut out, "options", &mut first);
+            out.push('[');
+            let mut first_item = true;
+            for option in self.options.as_slice() {
+                if !first_item { out.push(','); }
+                first_item = false;
+                out.push_str(option.to_json().as_str());
+            }
+            out.push(']');
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct Command {
+    name: String,
+    description: String,
+    kind: u8,
+    options: Vec<CommandOption>,
+    default_member_permissions: Option<u64>,
+    guild_only: bool,
+    cooldown: u64,
+    nsfw: bool,
+}
+
+impl Command {
+    pub fn new(name: &str, description: &str) -> Command {
+        Command {
+            name: String::from(name), description: String::from(description), kind: COMMAND_TYPE_CHAT_INPUT,
+            options: Vec::new(), default_member_permissions: None, guild_only: false, cooldown: 0, nsfw: false,
+        }
+    }
+    pub fn kind(mut self, value: u8) -> Command { self.kind = value; self }
+    pub fn add_option(mut self, option: CommandOption) -> Command { self.options.push(option); self }
+    pub fn default_member_permissions(mut self, bits: u64) -> Command { self.default_member_permissions = Some(bits); self }
+    pub fn guild_only(mut self) -> Command { self.guild_only = true; self }
+    pub fn with_cooldown_ms(mut self, value: u64) -> Command { self.cooldown = value; self }
+    pub fn nsfw(mut self) -> Command { self.nsfw = true; self }
+
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn description(&self) -> &str { self.description.as_str() }
+    pub fn command_kind(&self) -> u8 { self.kind }
+    pub fn options(&self) -> &[CommandOption] { self.options.as_slice() }
+    pub fn cooldown_ms(&self) -> u64 { self.cooldown }
+    pub fn is_guild_only(&self) -> bool { self.guild_only }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        json::key(&mut out, "name", &mut first);
+        json::string(&mut out, self.name.as_str());
+        if self.kind == COMMAND_TYPE_CHAT_INPUT {
+            json::key(&mut out, "description", &mut first);
+            json::string(&mut out, self.description.as_str());
+        }
+        json::key(&mut out, "type", &mut first);
+        json::number(&mut out, self.kind as u64);
+        match self.default_member_permissions {
+            Some(bits) => {
+                json::key(&mut out, "default_member_permissions", &mut first);
+                let mut text = String::new();
+                text.push_str(bits.to_string().as_str());
+                json::string(&mut out, text.as_str());
+            }
+            None => {}
+        }
+        if self.guild_only {
+            json::key(&mut out, "dm_permission", &mut first);
+            json::boolean(&mut out, false);
+        }
+        if self.nsfw {
+            json::key(&mut out, "nsfw", &mut first);
+            json::boolean(&mut out, true);
+        }
+        if !self.options.is_empty() {
+            json::key(&mut out, "options", &mut first);
+            out.push('[');
+            let mut first_item = true;
+            for option in self.options.as_slice() {
+                if !first_item { out.push(','); }
+                first_item = false;
+                out.push_str(option.to_json().as_str());
+            }
+            out.push(']');
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct CommandRegistry {
+    commands: Vec<Command>,
+}
+
+impl CommandRegistry {
+    pub fn new() -> CommandRegistry {
+        CommandRegistry { commands: Vec::new() }
+    }
+
+    pub fn add(&mut self, command: Command) -> Result<(), FrameworkError> {
+        if command.name().len() == 0 || command.name().len() > 32 {
+            return Err(FrameworkError::InvalidCommandName);
+        }
+        if self.find(command.name()).is_some() {
+            return Err(FrameworkError::DuplicateCommand);
+        }
+        self.commands.push(command);
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize { self.commands.len() }
+    pub fn is_empty(&self) -> bool { self.commands.is_empty() }
+    pub fn commands(&self) -> &[Command] { self.commands.as_slice() }
+
+    pub fn find(&self, name: &str) -> Option<&Command> {
+        let mut i: usize = 0;
+        while i < self.commands.len() {
+            if self.commands[i].name() == name {
+                return Some(&self.commands[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("[");
+        let mut first = true;
+        for command in self.commands.as_slice() {
+            if !first { out.push(','); }
+            first = false;
+            out.push_str(command.to_json().as_str());
+        }
+        out.push(']');
+        out
+    }
+
+    pub fn help_text(&self, prefix: &str) -> String {
+        let mut out = String::new();
+        for command in self.commands.as_slice() {
+            out.push_str(prefix);
+            out.push_str(command.name());
+            let mut i: usize = 0;
+            while i < command.options().len() {
+                let option = &command.options()[i];
+                out.push(' ');
+                if !option.is_required() { out.push('['); } else { out.push('<'); }
+                out.push_str(option.name());
+                if !option.is_required() { out.push(']'); } else { out.push('>'); }
+                i += 1;
+            }
+            out.push_str(" - ");
+            out.push_str(command.description());
+            out.push('\n');
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameworkError {
+    InvalidCommandName,
+    DuplicateCommand,
+    InvalidOption,
+}
+
+#[derive(Drop)]
+struct CooldownEntry {
+    key: String,
+    expires_ms: u64,
+}
+
+#[derive(Drop)]
+pub struct CooldownTracker {
+    entries: Vec<CooldownEntry>,
+}
+
+fn cooldown_key(command: &str, user: Snowflake) -> String {
+    let mut key = String::from(command);
+    key.push(':');
+    key.push_str(user.to_string().as_str());
+    key
+}
+
+impl CooldownTracker {
+    pub fn new() -> CooldownTracker {
+        CooldownTracker { entries: Vec::new() }
+    }
+
+    fn prune(&mut self, now_ms: u64) {
+        let mut kept: Vec<CooldownEntry> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.entries.len() {
+            if self.entries[i].expires_ms > now_ms {
+                kept.push(CooldownEntry { key: String::from(self.entries[i].key.as_str()), expires_ms: self.entries[i].expires_ms });
+            }
+            i += 1;
+        }
+        self.entries = kept;
+    }
+
+    pub fn remaining_ms(&mut self, command: &str, user: Snowflake, now_ms: u64) -> Option<u64> {
+        self.prune(now_ms);
+        let key = cooldown_key(command, user);
+        let mut i: usize = 0;
+        while i < self.entries.len() {
+            if self.entries[i].key == key {
+                return Some(self.entries[i].expires_ms - now_ms);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn record(&mut self, command: &str, user: Snowflake, duration_ms: u64, now_ms: u64) {
+        if duration_ms == 0 {
+            return;
+        }
+        self.prune(now_ms);
+        let key = cooldown_key(command, user);
+        let expires = now_ms + duration_ms;
+        let mut i: usize = 0;
+        while i < self.entries.len() {
+            if self.entries[i].key == key {
+                self.entries[i].expires_ms = expires;
+                return;
+            }
+            i += 1;
+        }
+        self.entries.push(CooldownEntry { key, expires_ms: expires });
+    }
+
+    pub fn try_use(&mut self, command: &str, user: Snowflake, duration_ms: u64, now_ms: u64) -> Result<(), u64> {
+        match self.remaining_ms(command, user, now_ms) {
+            Some(remaining) => Err(remaining),
+            None => {
+                self.record(command, user, duration_ms, now_ms);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries = Vec::new();
+    }
+}
+
+fn option_entry(data: &JsonValue, name: &str) -> Option<JsonValue> {
+    let options = match data.get("options") {
+        Some(JsonValue::Array(items)) => items,
+        _ => return None,
+    };
+    let mut i: usize = 0;
+    while i < options.len() {
+        if let Some(JsonValue::String(option_name)) = options[i].get("name") {
+            if option_name.as_str() == name {
+                return options[i].get("value").cloned();
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn option_string(data: &JsonValue, name: &str) -> Option<String> {
+    match option_entry(data, name) {
+        Some(JsonValue::String(text)) => Some(String::from(text.as_str())),
+        _ => None,
+    }
+}
+
+pub fn option_integer(data: &JsonValue, name: &str) -> Option<i64> {
+    match option_entry(data, name) {
+        Some(JsonValue::Number(text)) => match text.as_str().parse::<i64>() {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn option_bool(data: &JsonValue, name: &str) -> Option<bool> {
+    match option_entry(data, name) {
+        Some(JsonValue::Bool(value)) => Some(value),
+        _ => None,
+    }
+}
+
+pub fn option_snowflake(data: &JsonValue, name: &str) -> Option<Snowflake> {
+    match option_string(data, name) {
+        Some(text) => match text.as_str().parse::<u64>() {
+            Ok(value) => Some(Snowflake::new(value)),
+            Err(_) => None,
+        },
+        None => None,
+    }
+}
+
+pub fn focused_option_name(data: &JsonValue) -> Option<String> {
+    let options = match data.get("options") {
+        Some(JsonValue::Array(items)) => items,
+        _ => return None,
+    };
+    let mut i: usize = 0;
+    while i < options.len() {
+        if let Some(JsonValue::Bool(true)) = options[i].get("focused") {
+            if let Some(JsonValue::String(name)) = options[i].get("name") {
+                return Some(String::from(name.as_str()));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        attachment_option, boolean_option, channel_option, focused_option_name, integer_option,
+        option_bool, option_integer, option_snowflake, option_string, string_option,
+        Command, CommandRegistry, CooldownTracker, FrameworkError, OPTION_ATTACHMENT,
+        OPTION_BOOLEAN, OPTION_CHANNEL, OPTION_INTEGER, OPTION_STRING,
+    };
+    use crate::json::parse;
+    use crate::Snowflake;
+
+    #[test]
+    fn serializes_commands_and_builds_help() {
+        let option = string_option("query", "What to search", true).with_length(1, 100);
+        assert_eq!(option.kind(), OPTION_STRING);
+        assert_eq!(option.name(), "query");
+        assert_eq!(option.description(), "What to search");
+        assert!(option.is_required());
+        assert_eq!(
+            option.to_json(),
+            "{\"type\":3,\"name\":\"query\",\"description\":\"What to search\",\"required\":true,\"min_length\":1,\"max_length\":100}"
+        );
+        assert_eq!(
+            integer_option("count", "How many", false).to_json(),
+            "{\"type\":4,\"name\":\"count\",\"description\":\"How many\",\"required\":false}"
+        );
+        assert_eq!(boolean_option("flag", "A flag", false).kind(), OPTION_BOOLEAN);
+        assert_eq!(channel_option("chan", "Channel", true).kind(), OPTION_CHANNEL);
+        assert_eq!(attachment_option("file", "File", false).kind(), OPTION_ATTACHMENT);
+        let command = Command::new("ping", "Ping the bot")
+            .add_option(string_option("text", "Text", false))
+            .guild_only()
+            .with_cooldown_ms(3000);
+        assert_eq!(command.name(), "ping");
+        assert_eq!(command.description(), "Ping the bot");
+        assert!(command.is_guild_only());
+        assert_eq!(command.cooldown_ms(), 3000);
+        assert_eq!(
+            command.to_json(),
+            "{\"name\":\"ping\",\"description\":\"Ping the bot\",\"type\":1,\"dm_permission\":false,\"options\":[{\"type\":3,\"name\":\"text\",\"description\":\"Text\",\"required\":false}]}"
+        );
+
+        let mut registry = CommandRegistry::new();
+        assert!(registry.is_empty());
+        registry.add(command.clone()).unwrap();
+        assert_eq!(registry.add(command).err(), Some(FrameworkError::DuplicateCommand));
+        assert_eq!(registry.add(Command::new("", "bad")).err(), Some(FrameworkError::InvalidCommandName));
+        assert_eq!(registry.len(), 1);
+        assert!(registry.find("ping").is_some());
+        assert!(registry.find("none").is_none());
+        assert_eq!(
+            registry.to_json(),
+            "[{\"name\":\"ping\",\"description\":\"Ping the bot\",\"type\":1,\"dm_permission\":false,\"options\":[{\"type\":3,\"name\":\"text\",\"description\":\"Text\",\"required\":false}]}]"
+        );
+        let help = registry.help_text("/");
+        assert!(help.contains("/ping [text] - Ping the bot"));
+    }
+
+    #[test]
+    fn enforces_cooldowns_per_command_and_user() {
+        let mut tracker = CooldownTracker::new();
+        let user = Snowflake::new(10);
+        assert_eq!(tracker.remaining_ms("ping", user, 0), None);
+        assert!(tracker.try_use("ping", user, 1000, 100).is_ok());
+        assert_eq!(tracker.remaining_ms("ping", user, 300), Some(800));
+        assert_eq!(tracker.try_use("ping", user, 1000, 300), Err(800));
+        assert!(tracker.try_use("ping", Snowflake::new(11), 1000, 300).is_ok());
+        assert!(tracker.try_use("other", user, 1000, 300).is_ok());
+        assert!(tracker.try_use("ping", user, 1000, 1100).is_ok());
+        tracker.clear();
+        assert_eq!(tracker.remaining_ms("ping", user, 1200), None);
+    }
+
+    #[test]
+    fn parses_interaction_option_values() {
+        let data = parse(r#"{"name":"search","options":[{"name":"query","type":3,"value":"hola"},{"name":"limit","type":4,"value":5},{"name":"ephemeral","type":5,"value":true},{"name":"channel_id","type":7,"value":"42"},{"name":"focused","type":3,"value":"x","focused":true}]}"#).unwrap();
+        assert_eq!(option_string(&data, "query"), Some(String::from("hola")));
+        assert_eq!(option_integer(&data, "limit"), Some(5));
+        assert_eq!(option_bool(&data, "ephemeral"), Some(true));
+        assert_eq!(option_snowflake(&data, "channel_id"), Some(Snowflake::new(42)));
+        assert_eq!(option_string(&data, "missing"), None);
+        assert_eq!(option_integer(&data, "query"), None);
+        assert_eq!(focused_option_name(&data), Some(String::from("focused")));
+    }
+}

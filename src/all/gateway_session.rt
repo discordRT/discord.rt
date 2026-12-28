@@ -179,6 +179,28 @@ impl GatewaySession {
         }
     }
 
+    pub fn tick(
+        &mut self,
+        socket: &mut GatewaySocket,
+        now_ms: u64,
+    ) -> Result<Option<SessionOutcome>, SessionError> {
+        let action = match self.state.heartbeat_due(now_ms) {
+            Ok(action) => action,
+            Err(crate::gateway::GatewayError::NoHeartbeatInterval) => return Ok(None),
+            Err(error) => return Err(SessionError::Protocol(error)),
+        };
+        match action {
+            GatewayAction::None => Ok(None),
+            GatewayAction::Send(text) => match socket.send_text(text.as_str(), self.timeout_ms) {
+                Ok(()) => Ok(Some(SessionOutcome::Sent(text))),
+                Err(_) => Err(SessionError::SendFailed),
+            },
+            GatewayAction::Reconnect(resumable) => Ok(Some(SessionOutcome::Reconnect(resumable))),
+            GatewayAction::FatalClose(code) => Ok(Some(SessionOutcome::FatalClose(code))),
+            GatewayAction::Dispatch(event) => Ok(Some(SessionOutcome::Dispatch(event))),
+        }
+    }
+
     /// Sends an OP 3 Presence Update with no activities.
     pub fn send_presence(&mut self, socket: &mut GatewaySocket, status: &str, since_ms: Option<u64>, afk: bool) -> Result<(), SessionError> {
         let payload = presence_update_json(status, since_ms, None, afk);

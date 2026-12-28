@@ -1,0 +1,18 @@
+# Arquitectura de discord.rt
+
+- `src/lib.rt`: punto de entrada de la librería; reexporta `all`.
+- `src/all.rt`: declara módulos y la API pública.
+- `src/all/rest.rt`: transporte REST bloqueante (rate limits, reintentos, multipart).
+- `src/all/rest_api.rt`, `rest_resources*.rt`: endpoints tipados escritos a mano.
+- `src/all/rest_generated.rt`, `model_generated.rt`, `typed_generated.rt`, `enums_generated.rt`: capa generada desde el OpenAPI oficial (no editar a mano).
+- `src/all/model.rt`: modelos de dominio con `from_json`.
+- `src/all/gateway*.rt`: protocolo Gateway v10, sesión, shards, WebSocket.
+- `src/all/client.rt`: cliente de alto nivel y eventos.
+- `src/all/cache.rt`: caché opcional alimentada por dispatches.
+- `src/all/framework.rt`, `interaction_http.rt`, `format.rt`, `collectors.rt`, `permissions_calc.rt`: capa de aplicación.
+- `src/all/components_v2.rt`, `modal_components.rt`, `embed.rt`, `action_row.rt`, `button.rt`, `string_select.rt`, `entity_select.rt`, `text_input.rt`, `modal.rt`: builders de componentes.
+- `src/all/dave.rt`, `mls.rt`, `voice_*.rt`: voz, cifrado y E2EE.
+- `src/all/voice_e2ee.rt`: puente entre opcodes de voz DAVE y el runtime MLS.
+- `ffi/`: transporte y primitivas nativas (objetivo a portar a Rattle puro).
+- `scripts/generate_rest.py`: generador OpenAPI (objetivo a portar a Rattle).
+- `COVERAGE.md`: inventario de cobertura; `docs/PARITY.md`: estado de paridad.

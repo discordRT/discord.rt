@@ -8,7 +8,7 @@ use std::string::String;
 use std::vec::Vec;
 
 pub const MLS_PROTOCOL_VERSION: u16 = 1;
-pub const MLS_CIPHER_SUITE: u16 = 2;
+pub const MLS_CIPHER_SUITE: u16 = 1;
 pub const MLS_HPKE_KEM_ID: u16 = 0x0020;
 pub const MLS_HPKE_KDF_ID: u16 = 1;
 pub const MLS_HPKE_AEAD_ID: u16 = 1;
@@ -82,7 +82,7 @@ fn write_u64(out: &mut Vec<u8>, value: u64) {
     }
 }
 
-fn write_vec16(out: &mut Vec<u8>, data: &[u8]) -> Result<(), MlsError> {
+pub fn write_vec16(out: &mut Vec<u8>, data: &[u8]) -> Result<(), MlsError> {
     if data.len() > 65535 {
         return Err(MlsError::InvalidArgument);
     }
@@ -132,7 +132,7 @@ fn read_u64(data: &[u8], pos: &mut usize) -> Result<u64, MlsError> {
     Ok(value)
 }
 
-fn read_vec16(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, MlsError> {
+pub fn read_vec16(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, MlsError> {
     let length = read_u16(data, pos)? as usize;
     read_exact(data, pos, length)
 }
@@ -140,6 +140,141 @@ fn read_vec16(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, MlsError> {
 fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8, MlsError> {
     let bytes = read_exact(data, pos, 1)?;
     Ok(bytes[0])
+}
+
+pub fn write_varint(out: &mut Vec<u8>, value: usize) {
+    if value < 64 {
+        out.push(value as u8);
+    } else if value < 16384 {
+        let v = (value as u32) | 0x4000;
+        out.push(((v >> 8) & 0xff) as u8);
+        out.push((v & 0xff) as u8);
+    } else if value < 1073741824 {
+        let v = (value as u32) | 0x80000000;
+        out.push(((v >> 24) & 0xff) as u8);
+        out.push(((v >> 16) & 0xff) as u8);
+        out.push(((v >> 8) & 0xff) as u8);
+        out.push((v & 0xff) as u8);
+    } else {
+        let v = (value as u64) | 0xC000000000000000;
+        let mut i: i32 = 7;
+        while i >= 0 {
+            out.push(((v >> (8 * i)) & 0xff) as u8);
+            i -= 1;
+        }
+    }
+}
+
+pub fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize, MlsError> {
+    let first = read_u8(data, pos)?;
+    let prefix = first >> 6;
+    if prefix == 0 {
+        return Ok(first as usize);
+    }
+    if prefix == 1 {
+        let second = read_u8(data, pos)?;
+        return Ok((((first as usize) & 0x3f) << 8) | (second as usize));
+    }
+    if prefix == 2 {
+        let rest = read_exact(data, pos, 3)?;
+        let mut value = ((first as usize) & 0x3f) << 24;
+        value |= (rest[0] as usize) << 16;
+        value |= (rest[1] as usize) << 8;
+        value |= rest[2] as usize;
+        return Ok(value);
+    }
+    let rest = read_exact(data, pos, 7)?;
+    let mut value: u64 = ((first as u64) & 0x3f) << 56;
+    let mut i: usize = 0;
+    while i < 7 {
+        value |= (rest[i] as u64) << (8 * (6 - i));
+        i += 1;
+    }
+    Ok(value as usize)
+}
+
+pub fn write_vec_varint(out: &mut Vec<u8>, data: &[u8]) {
+    write_varint(out, data.len());
+    push_bytes(out, data);
+}
+
+pub fn read_vec_varint(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, MlsError> {
+    let length = read_varint(data, pos)?;
+    read_exact(data, pos, length)
+}
+
+pub fn expand_with_label_exact(secret: &[u8], label: &str, context: &[u8], length: usize) -> Result<Vec<u8>, MlsError> {
+    if length == 0 || length > 65535 {
+        return Err(MlsError::InvalidArgument);
+    }
+    let mut full_label = String::from("MLS 1.0 ");
+    full_label.push_str(label);
+    let mut info: Vec<u8> = Vec::new();
+    write_u16(&mut info, length as u16);
+    write_vec_varint(&mut info, full_label.as_bytes());
+    write_vec_varint(&mut info, context);
+    hkdf_expand(secret, info.as_slice(), length).map_err(crypto)
+}
+
+pub fn derive_secret_exact(secret: &[u8], label: &str) -> Result<Vec<u8>, MlsError> {
+    expand_with_label_exact(secret, label, &[], 32)
+}
+
+pub fn derive_tree_secret_exact(secret: &[u8], label: &str, generation: u32, length: usize) -> Result<Vec<u8>, MlsError> {
+    let mut context: Vec<u8> = Vec::new();
+    context.push(((generation >> 24) & 0xff) as u8);
+    context.push(((generation >> 16) & 0xff) as u8);
+    context.push(((generation >> 8) & 0xff) as u8);
+    context.push((generation & 0xff) as u8);
+    expand_with_label_exact(secret, label, context.as_slice(), length)
+}
+
+pub fn ref_hash(label: &str, value: &[u8]) -> Result<Vec<u8>, MlsError> {
+    let mut input: Vec<u8> = Vec::new();
+    write_vec_varint(&mut input, label.as_bytes());
+    write_vec_varint(&mut input, value);
+    sha256(input.as_slice()).map_err(crypto)
+}
+
+fn sign_content_bytes(label: &str, content: &[u8]) -> Vec<u8> {
+    let mut full_label = String::from("MLS 1.0 ");
+    full_label.push_str(label);
+    let mut input: Vec<u8> = Vec::new();
+    write_vec_varint(&mut input, full_label.as_bytes());
+    write_vec_varint(&mut input, content);
+    input
+}
+
+pub fn sign_with_label(secret_key: &[u8], label: &str, content: &[u8]) -> Result<Vec<u8>, MlsError> {
+    let input = sign_content_bytes(label, content);
+    ed25519_sign(secret_key, input.as_slice()).map_err(crypto)
+}
+
+pub fn verify_with_label(public_key: &[u8], label: &str, content: &[u8], signature: &[u8]) -> bool {
+    let input = sign_content_bytes(label, content);
+    match ed25519_verify(public_key, input.as_slice(), signature) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn encrypt_context_bytes(label: &str, context: &[u8]) -> Vec<u8> {
+    let mut full_label = String::from("MLS 1.0 ");
+    full_label.push_str(label);
+    let mut out: Vec<u8> = Vec::new();
+    write_vec_varint(&mut out, full_label.as_bytes());
+    write_vec_varint(&mut out, context);
+    out
+}
+
+pub fn encrypt_with_label(public_key: &[u8], label: &str, context: &[u8], plaintext: &[u8]) -> Result<HpkeCiphertext, MlsError> {
+    let info = encrypt_context_bytes(label, context);
+    hpke_seal_base(public_key, info.as_slice(), &[], plaintext)
+}
+
+pub fn decrypt_with_label(enc: &[u8], secret_key: &[u8], label: &str, context: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, MlsError> {
+    let info = encrypt_context_bytes(label, context);
+    hpke_open_base(enc, secret_key, info.as_slice(), &[], ciphertext)
 }
 
 // ---- HPKE base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM ----
@@ -610,6 +745,48 @@ fn tree_children(p: u32) -> (u32, u32) {
     (p - half, p + half)
 }
 
+pub fn tree_node_count(n_leaves: usize) -> usize {
+    if n_leaves == 0 { 0 } else { 2 * n_leaves - 1 }
+}
+
+pub fn tree_root(n_leaves: usize) -> u32 {
+    (n_leaves as u32) - 1
+}
+
+pub fn tree_level_of(x: u32) -> u32 {
+    node_level(x)
+}
+
+pub fn tree_left_child(x: u32) -> Option<u32> {
+    if x % 2 == 0 { return None; }
+    let level = node_level(x);
+    if level == 0 { return None; }
+    Some(x - (1u32 << (level - 1)))
+}
+
+pub fn tree_right_child(x: u32) -> Option<u32> {
+    if x % 2 == 0 { return None; }
+    let level = node_level(x);
+    if level == 0 { return None; }
+    Some(x + (1u32 << (level - 1)))
+}
+
+pub fn tree_parent_of(x: u32, n_nodes: usize) -> Option<u32> {
+    let level = node_level(x);
+    let step = 1u32 << level;
+    let p = if is_right_child(x) { x - step } else { x + step };
+    if (p as usize) >= n_nodes { None } else { Some(p) }
+}
+
+pub fn tree_sibling_of(x: u32, n_nodes: usize) -> Option<u32> {
+    let p = match tree_parent_of(x, n_nodes) {
+        Some(value) => value,
+        None => return None,
+    };
+    let children = tree_children(p);
+    if children.0 == x { Some(children.1) } else { Some(children.0) }
+}
+
 impl MlsRatchetTree {
     pub fn new() -> MlsRatchetTree {
         MlsRatchetTree { size: 1, leaves: Vec::new(), parents: Vec::new() }
@@ -968,22 +1145,22 @@ impl MlsGroupContext {
         let mut out: Vec<u8> = Vec::new();
         write_u16(&mut out, self.version);
         write_u16(&mut out, self.cipher_suite);
-        let _ = write_vec16(&mut out, self.group_id.as_slice());
+        write_vec_varint(&mut out, self.group_id.as_slice());
         write_u64(&mut out, self.epoch);
-        let _ = write_vec16(&mut out, self.tree_hash.as_slice());
-        let _ = write_vec16(&mut out, self.confirmed_transcript_hash.as_slice());
-        let _ = write_vec16(&mut out, self.extensions.as_slice());
+        write_vec_varint(&mut out, self.tree_hash.as_slice());
+        write_vec_varint(&mut out, self.confirmed_transcript_hash.as_slice());
+        write_vec_varint(&mut out, self.extensions.as_slice());
         out
     }
     pub fn decode(data: &[u8]) -> Result<MlsGroupContext, MlsError> {
         let mut pos: usize = 0;
         let version = read_u16(data, &mut pos)?;
         let cipher_suite = read_u16(data, &mut pos)?;
-        let group_id = read_vec16(data, &mut pos)?;
+        let group_id = read_vec_varint(data, &mut pos)?;
         let epoch = read_u64(data, &mut pos)?;
-        let tree_hash = read_vec16(data, &mut pos)?;
-        let confirmed_transcript_hash = read_vec16(data, &mut pos)?;
-        let extensions = read_vec16(data, &mut pos)?;
+        let tree_hash = read_vec_varint(data, &mut pos)?;
+        let confirmed_transcript_hash = read_vec_varint(data, &mut pos)?;
+        let extensions = read_vec_varint(data, &mut pos)?;
         Ok(MlsGroupContext { version, cipher_suite, group_id, epoch, tree_hash, confirmed_transcript_hash, extensions })
     }
     pub fn group_id(&self) -> &[u8] { self.group_id.as_slice() }
@@ -997,6 +1174,7 @@ impl MlsGroupContext {
 #[derive(Drop)]
 pub struct MlsKeySchedule {
     epoch: u64,
+    psk_secret: Vec<u8>,
     init_secret: Vec<u8>,
     joiner_secret: Vec<u8>,
     welcome_secret: Vec<u8>,
@@ -1005,33 +1183,63 @@ pub struct MlsKeySchedule {
     encryption_secret: Vec<u8>,
     exporter_secret: Vec<u8>,
     external_secret: Vec<u8>,
+    external_pub: Vec<u8>,
     confirmation_key: Vec<u8>,
     membership_key: Vec<u8>,
     resumption_secret: Vec<u8>,
+    epoch_authenticator: Vec<u8>,
 }
 
 impl MlsKeySchedule {
     pub fn derive(init_secret: &[u8], commit_secret: &[u8], context: &MlsGroupContext) -> Result<MlsKeySchedule, MlsError> {
+        let zeros: Vec<u8> = clone_bytes(&[0u8; 32]);
+        MlsKeySchedule::derive_with_psk(init_secret, commit_secret, zeros.as_slice(), context)
+    }
+    pub fn derive_with_psk(init_secret: &[u8], commit_secret: &[u8], psk_secret: &[u8], context: &MlsGroupContext) -> Result<MlsKeySchedule, MlsError> {
         let extracted = hkdf_extract(init_secret, commit_secret).map_err(crypto)?;
         let context_bytes = context.encode();
-        let joiner_secret = expand_with_label(extracted.as_slice(), "joiner", context_bytes.as_slice(), 32).map_err(crypto)?;
-        let welcome_secret = derive_secret(joiner_secret.as_slice(), "welcome").map_err(crypto)?;
-        let epoch_secret = expand_with_label(joiner_secret.as_slice(), "epoch", context_bytes.as_slice(), 32).map_err(crypto)?;
-        let sender_data_secret = derive_secret(epoch_secret.as_slice(), "sender data").map_err(crypto)?;
-        let encryption_secret = derive_secret(epoch_secret.as_slice(), "encryption").map_err(crypto)?;
-        let exporter_secret = derive_secret(epoch_secret.as_slice(), "exporter").map_err(crypto)?;
-        let external_secret = derive_secret(epoch_secret.as_slice(), "external").map_err(crypto)?;
-        let confirmation_key = derive_secret(epoch_secret.as_slice(), "confirm").map_err(crypto)?;
-        let membership_key = derive_secret(epoch_secret.as_slice(), "membership").map_err(crypto)?;
-        let resumption_secret = derive_secret(epoch_secret.as_slice(), "resumption").map_err(crypto)?;
-        let next_init = derive_secret(epoch_secret.as_slice(), "init").map_err(crypto)?;
+        let joiner_secret = expand_with_label_exact(extracted.as_slice(), "joiner", context_bytes.as_slice(), 32)?;
+        MlsKeySchedule::from_joiner_and_psk(joiner_secret.as_slice(), psk_secret, context)
+    }
+    pub fn from_joiner_secret(joiner_secret: &[u8], context: &MlsGroupContext) -> Result<MlsKeySchedule, MlsError> {
+        let zeros: Vec<u8> = clone_bytes(&[0u8; 32]);
+        MlsKeySchedule::from_joiner_and_psk(joiner_secret, zeros.as_slice(), context)
+    }
+    fn from_joiner_and_psk(joiner_secret: &[u8], psk_secret: &[u8], context: &MlsGroupContext) -> Result<MlsKeySchedule, MlsError> {
+        let extracted = hkdf_extract(joiner_secret, psk_secret).map_err(crypto)?;
+        let context_bytes = context.encode();
+        let welcome_secret = derive_secret_exact(extracted.as_slice(), "welcome")?;
+        let epoch_secret = expand_with_label_exact(extracted.as_slice(), "epoch", context_bytes.as_slice(), 32)?;
+        let sender_data_secret = derive_secret_exact(epoch_secret.as_slice(), "sender data")?;
+        let encryption_secret = derive_secret_exact(epoch_secret.as_slice(), "encryption")?;
+        let exporter_secret = derive_secret_exact(epoch_secret.as_slice(), "exporter")?;
+        let external_secret = derive_secret_exact(epoch_secret.as_slice(), "external")?;
+        let confirmation_key = derive_secret_exact(epoch_secret.as_slice(), "confirm")?;
+        let membership_key = derive_secret_exact(epoch_secret.as_slice(), "membership")?;
+        let resumption_psk = derive_secret_exact(epoch_secret.as_slice(), "resumption")?;
+        let epoch_authenticator = derive_secret_exact(epoch_secret.as_slice(), "authentication")?;
+        let next_init = derive_secret_exact(epoch_secret.as_slice(), "init")?;
+        let external_pair = hpke_derive_keypair(external_secret.as_slice())?;
         Ok(MlsKeySchedule {
-            epoch: context.epoch(), init_secret: next_init, joiner_secret, welcome_secret,
-            epoch_secret, sender_data_secret, encryption_secret, exporter_secret, external_secret,
-            confirmation_key, membership_key, resumption_secret,
+            epoch: context.epoch(),
+            psk_secret: clone_bytes(psk_secret),
+            init_secret: next_init,
+            joiner_secret: clone_bytes(joiner_secret),
+            welcome_secret,
+            epoch_secret,
+            sender_data_secret,
+            encryption_secret,
+            exporter_secret,
+            external_secret,
+            external_pub: clone_bytes(external_pair.public_key()),
+            confirmation_key,
+            membership_key,
+            resumption_secret: resumption_psk,
+            epoch_authenticator,
         })
     }
     pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn psk_secret(&self) -> &[u8] { self.psk_secret.as_slice() }
     pub fn init_secret(&self) -> &[u8] { self.init_secret.as_slice() }
     pub fn joiner_secret(&self) -> &[u8] { self.joiner_secret.as_slice() }
     pub fn welcome_secret(&self) -> &[u8] { self.welcome_secret.as_slice() }
@@ -1040,13 +1248,16 @@ impl MlsKeySchedule {
     pub fn encryption_secret(&self) -> &[u8] { self.encryption_secret.as_slice() }
     pub fn exporter_secret(&self) -> &[u8] { self.exporter_secret.as_slice() }
     pub fn external_secret(&self) -> &[u8] { self.external_secret.as_slice() }
+    pub fn external_pub(&self) -> &[u8] { self.external_pub.as_slice() }
     pub fn confirmation_key(&self) -> &[u8] { self.confirmation_key.as_slice() }
     pub fn membership_key(&self) -> &[u8] { self.membership_key.as_slice() }
     pub fn resumption_secret(&self) -> &[u8] { self.resumption_secret.as_slice() }
+    pub fn resumption_psk(&self) -> &[u8] { self.resumption_secret.as_slice() }
+    pub fn epoch_authenticator(&self) -> &[u8] { self.epoch_authenticator.as_slice() }
     pub fn exporter(&self, label: &str, context: &[u8], len: usize) -> Result<Vec<u8>, MlsError> {
-        let derived = derive_secret(self.exporter_secret.as_slice(), label).map_err(crypto)?;
+        let derived = derive_secret_exact(self.exporter_secret.as_slice(), label)?;
         let hashed = sha256(context).map_err(crypto)?;
-        expand_with_label(derived.as_slice(), "exported", hashed.as_slice(), len).map_err(crypto)
+        expand_with_label_exact(derived.as_slice(), "exported", hashed.as_slice(), len)
     }
     pub fn confirmation_tag(&self, confirmed_transcript_hash: &[u8]) -> Result<Vec<u8>, MlsError> {
         hkdf_extract(self.confirmation_key.as_slice(), confirmed_transcript_hash).map_err(crypto)
@@ -2390,27 +2601,6 @@ impl DaveMlsRuntime {
 }
 
 
-impl MlsKeySchedule {
-    pub fn from_joiner_secret(joiner_secret: &[u8], context: &MlsGroupContext) -> Result<MlsKeySchedule, MlsError> {
-        let context_bytes = context.encode();
-        let welcome_secret = derive_secret(joiner_secret, "welcome").map_err(crypto)?;
-        let epoch_secret = expand_with_label(joiner_secret, "epoch", context_bytes.as_slice(), 32).map_err(crypto)?;
-        let sender_data_secret = derive_secret(epoch_secret.as_slice(), "sender data").map_err(crypto)?;
-        let encryption_secret = derive_secret(epoch_secret.as_slice(), "encryption").map_err(crypto)?;
-        let exporter_secret = derive_secret(epoch_secret.as_slice(), "exporter").map_err(crypto)?;
-        let external_secret = derive_secret(epoch_secret.as_slice(), "external").map_err(crypto)?;
-        let confirmation_key = derive_secret(epoch_secret.as_slice(), "confirm").map_err(crypto)?;
-        let membership_key = derive_secret(epoch_secret.as_slice(), "membership").map_err(crypto)?;
-        let resumption_secret = derive_secret(epoch_secret.as_slice(), "resumption").map_err(crypto)?;
-        let next_init = derive_secret(epoch_secret.as_slice(), "init").map_err(crypto)?;
-        Ok(MlsKeySchedule {
-            epoch: context.epoch(), init_secret: next_init, joiner_secret: clone_bytes(joiner_secret),
-            welcome_secret, epoch_secret, sender_data_secret, encryption_secret, exporter_secret,
-            external_secret, confirmation_key, membership_key, resumption_secret,
-        })
-    }
-}
-
 impl MlsRatchetTree {
     pub fn parent_mut(&mut self, node: u32) -> Option<&mut MlsParentNode> {
         if node % 2 == 0 {
@@ -2567,7 +2757,7 @@ mod tests {
         let wrong_suite = &[0u8, 1u8][..];
         assert!(MlsKeyPackage::decode(wrong_suite).is_err());
         assert_eq!(MLS_PROTOCOL_VERSION, 1);
-        assert_eq!(MLS_CIPHER_SUITE, 2);
+        assert_eq!(MLS_CIPHER_SUITE, 1);
     }
 
     #[test]
@@ -2745,4 +2935,160 @@ mod tests {
         let alice_msg = alice.group_mut().unwrap().encrypt_application(b"dave frame").unwrap();
         assert_eq!(bob.group().unwrap().decrypt_application(&alice_msg).unwrap().as_slice(), b"dave frame");
     }
+    fn hex_val(c: u8) -> u8 {
+        if c >= b'0' && c <= b'9' { return c - b'0'; }
+        if c >= b'a' && c <= b'f' { return c - b'a' + 10; }
+        if c >= b'A' && c <= b'F' { return c - b'A' + 10; }
+        0
+    }
+    fn hex_decode(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i + 1 < bytes.len() {
+            out.push((hex_val(bytes[i]) << 4) | hex_val(bytes[i + 1]));
+            i += 2;
+        }
+        out
+    }
+    fn hex_encode(bytes: &[u8]) -> String {
+        let digits = b"0123456789abcdef";
+        let mut out = String::new();
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            out.push(digits[(bytes[i] >> 4) as usize] as char);
+            out.push(digits[(bytes[i] & 15) as usize] as char);
+            i += 1;
+        }
+        out
+    }
+    fn assert_bytes_eq(actual: &[u8], expected_hex: &str) {
+        assert_eq!(hex_encode(actual), String::from(expected_hex));
+    }
+
+    #[test]
+    fn official_crypto_basics_vectors() {
+        let expanded = super::expand_with_label_exact(
+            hex_decode("1499360a561335f4ef51d0a1b0d586900dc8007ae405b1ab79bf4207bb3d67e4").as_slice(),
+            "ExpandWithLabel",
+            hex_decode("2ff8c1f9d9c1248f82e372ddb5791c771695e01882abca6a64097bd2f04c971f").as_slice(),
+            16,
+        ).unwrap();
+        assert_bytes_eq(expanded.as_slice(), "c1e8eb360391526c0c64039f13e0c5b1");
+        let derived = super::derive_secret_exact(
+            hex_decode("1a9ce178a53f8752d2513c27efe9c85133f6c0a97f7b35ac200695024a77228e").as_slice(),
+            "DeriveSecret",
+        ).unwrap();
+        assert_bytes_eq(derived.as_slice(), "3b08c195a246c4ad469c1d11c10e62890d8fa6b684494ff925409efdb1ff0464");
+        let tree = super::derive_tree_secret_exact(
+            hex_decode("5133c6f8bad297f5d3beacdf477f0c45ec51b02de659d305220c5f9385c6eb43").as_slice(),
+            "DeriveTreeSecret",
+            2694881440,
+            32,
+        ).unwrap();
+        assert_bytes_eq(tree.as_slice(), "8461f3ccc603eae52149a23a4134d29c880a1ad1ba70441e5d586e3521ec7b25");
+        let reference = super::ref_hash(
+            "RefHash",
+            hex_decode("40312db83f651883c05ab26fa12c6af61930015c81947cfd0f129e6d99210bb2").as_slice(),
+        ).unwrap();
+        assert_bytes_eq(reference.as_slice(), "e8027fffc5f9bb469f29172538dc0f3a78f14f323495bbd2217eba7a77fb242a");
+        let content = hex_decode("cd289cc7ba2869f64f3c32ffd133f500d17abace919a5ffe7faa974200d81932");
+        let public_key = hex_decode("85600e54e5c2919ccbd0742126e5d837cf7a2ba50d75a69b3f35dcfe4a50ffe2");
+        let signature = hex_decode("996bd223ddb4d55a2b57d85cb2944f21facc95696053ddf66d590060fdc719f4a26c6212ce605414e0d5e66a55921dd99d11122218c35bc23408b0076e8bc40b");
+        assert!(super::verify_with_label(public_key.as_slice(), "SignWithLabel", content.as_slice(), signature.as_slice()));
+        let mut bad_sig = signature.clone();
+        bad_sig[0] = bad_sig[0] ^ 0x01;
+        assert!(!super::verify_with_label(public_key.as_slice(), "SignWithLabel", content.as_slice(), bad_sig.as_slice()));
+
+        let decrypted = super::decrypt_with_label(
+            hex_decode("0a144e8fbf2d6dcf6fe9d2e2b8aeca5461ff5b0ea9c0ede1040c3dc7ed1dfd1c").as_slice(),
+            hex_decode("fb1ade7939987ff12a9d620772b1f9f7caeba26f8a3ecea9617d9402cd862444").as_slice(),
+            "EncryptWithLabel",
+            hex_decode("26347dd7f218d1de8673d6a66646ce06ac5fd3aa8d5c33f65d86aeefdcf4a31e").as_slice(),
+            hex_decode("15c80ea2bc37db221baa530ef5aea88650f0ce0f262803d6f78f3a1392f7ccd960eff94ca081ee54efa4c3acfa0eb591").as_slice(),
+        ).unwrap();
+        assert_bytes_eq(decrypted.as_slice(), "8f55dd30f03d64335c22b53ea7670bb1becf49b04021f706368fe93eeb358f46");
+    }
+
+    #[test]
+    fn official_key_schedule_vector() {
+        let context_hex = "0001000120a897b53575b4dd35fed4466e4e714bfa949eaa72e616a9c68a47b39cb7a60d2e0000000000000000209769e302a99c457350a8e636009b12a2fee068664004606d6318eb3a1977d818205e57c9364dc71f0f71b19ffe561ab77257c490708a47e29f8f73f2b318201d2f00";
+        let context_bytes = hex_decode(context_hex);
+        let context = super::MlsGroupContext::decode(context_bytes.as_slice()).unwrap();
+        assert_eq!(context.epoch(), 0);
+        assert_eq!(hex_encode(context.encode().as_slice()), String::from(context_hex));
+        let secrets = super::MlsKeySchedule::derive_with_psk(
+            hex_decode("a897b53575b4dd35fed4466e4e714bfa949eaa72e616a9c68a47b39cb7a60d2e").as_slice(),
+            hex_decode("a22606222e350fd7f0937168fe7548fb06626ab143cba7611d641693b1447509").as_slice(),
+            hex_decode("e871b247379522395689182736cb3d1e7b108d6ae934b802223975de8dc3f80b").as_slice(),
+            &context,
+        ).unwrap();
+        assert_bytes_eq(secrets.joiner_secret(), "4fb996ba26b29a70f3ce6c310151ce8701cb812d027f4d4bbf5cc4e9f884638d");
+        assert_bytes_eq(secrets.welcome_secret(), "ddcd9ced2d264798f876cbd00a200cdc4d77311dfef96975257efb66b0ef2c4d");
+        assert_bytes_eq(secrets.sender_data_secret(), "9b3995e08589548b75e149190060cf35228df0eefe3527ea2fb39e49a84125b4");
+        assert_bytes_eq(secrets.encryption_secret(), "01588615c93d02c83bda0b587473303b1637a92bf80783206d963f9197c40a13");
+        assert_bytes_eq(secrets.exporter_secret(), "5a097e149f2a375d0b9e1d1f4dc3a9c6c1788df888e5441f41a8791f4dc56cea");
+        assert_bytes_eq(secrets.external_secret(), "b5cb5666cfb9c501ed76715c6ed1cafbed5061cd6b86898ae5d3fd4cb05abb26");
+        assert_bytes_eq(secrets.external_pub(), "640117516be304ac1160933c894a6df9290231f1843f3685c124fc42c785c02c");
+        assert_bytes_eq(secrets.confirmation_key(), "feabd690de3b4ce985a3dfad86a4c4e6a0be9b84e7cc764842784f2a6b938b75");
+        assert_bytes_eq(secrets.membership_key(), "970744ba7edd21700a3e106cb4e2b4c657cef6b41a1fe5b5a1418f86e76e037e");
+        assert_bytes_eq(secrets.resumption_psk(), "d78ca815e192823f5c7c94b0156bdc7af4791cfb3f240fff613c0c03c01dabd5");
+        assert_bytes_eq(secrets.epoch_authenticator(), "7375d449cde2c5a856c13c8eb52c16bf9ef29eceef59b09d1f946bd1bac24643");
+        assert_bytes_eq(secrets.init_secret(), "505be2ce2ff922aa11e0a03d76346dda2981f1d9edf5cf98ecfc8757f69b00c9");
+        let exported = secrets.exporter(
+            "9ba13d54ecdec7cbefcb47b4268d7b1990fabc6d6e67681e167959389d84e4e4",
+            hex_decode("884f1af892ab002f5be4c5d5081ade9e0e6418c6ea7a9a92e90534f19dcef785").as_slice(),
+            32,
+        ).unwrap();
+        assert_bytes_eq(exported.as_slice(), "dbce4e25e59ab4dfa6f6200f113ed08393cf6e7286d024811141c6a4dd11c0cb");
+    }
+
+    #[test]
+    fn official_tree_math_vectors() {
+        let parent_4: [i32; 7] = [1, 3, 1, -1, 5, 3, 5];
+        let sibling_4: [i32; 7] = [2, 5, 0, -1, 6, 1, 4];
+        let mut i: u32 = 0;
+        while (i as usize) < parent_4.len() {
+            if parent_4[i as usize] < 0 {
+                assert!(super::tree_parent_of(i, 7).is_none());
+            } else {
+                assert_eq!(super::tree_parent_of(i, 7), Some(parent_4[i as usize] as u32));
+            }
+            if sibling_4[i as usize] < 0 {
+                assert!(super::tree_sibling_of(i, 7).is_none());
+            } else {
+                assert_eq!(super::tree_sibling_of(i, 7), Some(sibling_4[i as usize] as u32));
+            }
+            i += 1;
+        }
+        let parent_8: [i32; 15] = [1, 3, 1, 7, 5, 3, 5, -1, 9, 11, 9, 7, 13, 11, 13];
+        let sibling_8: [i32; 15] = [2, 5, 0, 11, 6, 1, 4, -1, 10, 13, 8, 3, 14, 9, 12];
+        let mut j: u32 = 0;
+        while (j as usize) < parent_8.len() {
+            if parent_8[j as usize] < 0 {
+                assert!(super::tree_parent_of(j, 15).is_none());
+            } else {
+                assert_eq!(super::tree_parent_of(j, 15), Some(parent_8[j as usize] as u32));
+            }
+            if sibling_8[j as usize] < 0 {
+                assert!(super::tree_sibling_of(j, 15).is_none());
+            } else {
+                assert_eq!(super::tree_sibling_of(j, 15), Some(sibling_8[j as usize] as u32));
+            }
+            j += 1;
+        }
+        assert_eq!(super::tree_node_count(1), 1);
+        assert_eq!(super::tree_node_count(4), 7);
+        assert_eq!(super::tree_node_count(8), 15);
+        assert_eq!(super::tree_root(1), 0);
+        assert_eq!(super::tree_root(4), 3);
+        assert_eq!(super::tree_root(8), 7);
+        assert_eq!(super::tree_left_child(3), Some(1));
+        assert_eq!(super::tree_right_child(3), Some(5));
+        assert_eq!(super::tree_left_child(1), Some(0));
+        assert_eq!(super::tree_right_child(1), Some(2));
+        assert_eq!(super::tree_left_child(0), None);
+        assert_eq!(super::tree_level_of(3), 2);
+    }
+
 }
