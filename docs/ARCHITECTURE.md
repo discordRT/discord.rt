@@ -13,6 +13,7 @@
 - `src/all/components_v2.rt`, `modal_components.rt`, `embed.rt`, `action_row.rt`, `button.rt`, `string_select.rt`, `entity_select.rt`, `text_input.rt`, `modal.rt`: builders de componentes.
 - `src/all/dave.rt`, `mls.rt`, `voice_*.rt`: voz, cifrado y E2EE.
 - `src/all/voice_e2ee.rt`: puente entre opcodes de voz DAVE y el runtime MLS.
-- `ffi/`: transporte y primitivas nativas (objetivo a portar a Rattle puro).
+- `src/all/crypto_hash.rt`, `crypto_aead.rt`, `crypto_curve.rt`: criptografía en Rattle puro (hash, AEAD, curvas) sin FFI.
+- `ffi/`: transporte pendiente de portar a Rattle puro (`rest_curl.c`, `gateway_ws.c`, `voice_udp.c`).
 - `scripts/generate_rest.py`: generador OpenAPI (objetivo a portar a Rattle).
 - `COVERAGE.md`: inventario de cobertura; `docs/PARITY.md`: estado de paridad.

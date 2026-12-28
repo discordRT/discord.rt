@@ -1,0 +1,965 @@
+use std::vec::Vec;
+
+const SBOX: [u8; 256] = [
+    0x63u8, 0x7cu8, 0x77u8, 0x7bu8, 0xf2u8, 0x6bu8, 0x6fu8, 0xc5u8, 0x30u8, 0x01u8, 0x67u8, 0x2bu8, 0xfeu8, 0xd7u8, 0xabu8, 0x76u8,
+    0xcau8, 0x82u8, 0xc9u8, 0x7du8, 0xfau8, 0x59u8, 0x47u8, 0xf0u8, 0xadu8, 0xd4u8, 0xa2u8, 0xafu8, 0x9cu8, 0xa4u8, 0x72u8, 0xc0u8,
+    0xb7u8, 0xfdu8, 0x93u8, 0x26u8, 0x36u8, 0x3fu8, 0xf7u8, 0xccu8, 0x34u8, 0xa5u8, 0xe5u8, 0xf1u8, 0x71u8, 0xd8u8, 0x31u8, 0x15u8,
+    0x04u8, 0xc7u8, 0x23u8, 0xc3u8, 0x18u8, 0x96u8, 0x05u8, 0x9au8, 0x07u8, 0x12u8, 0x80u8, 0xe2u8, 0xebu8, 0x27u8, 0xb2u8, 0x75u8,
+    0x09u8, 0x83u8, 0x2cu8, 0x1au8, 0x1bu8, 0x6eu8, 0x5au8, 0xa0u8, 0x52u8, 0x3bu8, 0xd6u8, 0xb3u8, 0x29u8, 0xe3u8, 0x2fu8, 0x84u8,
+    0x53u8, 0xd1u8, 0x00u8, 0xedu8, 0x20u8, 0xfcu8, 0xb1u8, 0x5bu8, 0x6au8, 0xcbu8, 0xbeu8, 0x39u8, 0x4au8, 0x4cu8, 0x58u8, 0xcfu8,
+    0xd0u8, 0xefu8, 0xaau8, 0xfbu8, 0x43u8, 0x4du8, 0x33u8, 0x85u8, 0x45u8, 0xf9u8, 0x02u8, 0x7fu8, 0x50u8, 0x3cu8, 0x9fu8, 0xa8u8,
+    0x51u8, 0xa3u8, 0x40u8, 0x8fu8, 0x92u8, 0x9du8, 0x38u8, 0xf5u8, 0xbcu8, 0xb6u8, 0xdau8, 0x21u8, 0x10u8, 0xffu8, 0xf3u8, 0xd2u8,
+    0xcdu8, 0x0cu8, 0x13u8, 0xecu8, 0x5fu8, 0x97u8, 0x44u8, 0x17u8, 0xc4u8, 0xa7u8, 0x7eu8, 0x3du8, 0x64u8, 0x5du8, 0x19u8, 0x73u8,
+    0x60u8, 0x81u8, 0x4fu8, 0xdcu8, 0x22u8, 0x2au8, 0x90u8, 0x88u8, 0x46u8, 0xeeu8, 0xb8u8, 0x14u8, 0xdeu8, 0x5eu8, 0x0bu8, 0xdbu8,
+    0xe0u8, 0x32u8, 0x3au8, 0x0au8, 0x49u8, 0x06u8, 0x24u8, 0x5cu8, 0xc2u8, 0xd3u8, 0xacu8, 0x62u8, 0x91u8, 0x95u8, 0xe4u8, 0x79u8,
+    0xe7u8, 0xc8u8, 0x37u8, 0x6du8, 0x8du8, 0xd5u8, 0x4eu8, 0xa9u8, 0x6cu8, 0x56u8, 0xf4u8, 0xeau8, 0x65u8, 0x7au8, 0xaeu8, 0x08u8,
+    0xbau8, 0x78u8, 0x25u8, 0x2eu8, 0x1cu8, 0xa6u8, 0xb4u8, 0xc6u8, 0xe8u8, 0xddu8, 0x74u8, 0x1fu8, 0x4bu8, 0xbdu8, 0x8bu8, 0x8au8,
+    0x70u8, 0x3eu8, 0xb5u8, 0x66u8, 0x48u8, 0x03u8, 0xf6u8, 0x0eu8, 0x61u8, 0x35u8, 0x57u8, 0xb9u8, 0x86u8, 0xc1u8, 0x1du8, 0x9eu8,
+    0xe1u8, 0xf8u8, 0x98u8, 0x11u8, 0x69u8, 0xd9u8, 0x8eu8, 0x94u8, 0x9bu8, 0x1eu8, 0x87u8, 0xe9u8, 0xceu8, 0x55u8, 0x28u8, 0xdfu8,
+    0x8cu8, 0xa1u8, 0x89u8, 0x0du8, 0xbfu8, 0xe6u8, 0x42u8, 0x68u8, 0x41u8, 0x99u8, 0x2du8, 0x0fu8, 0xb0u8, 0x54u8, 0xbbu8, 0x16u8,
+];
+
+fn load32_le(b: &[u8], off: usize) -> u32 {
+    (b[off] as u32) | ((b[off + 1] as u32) << 8) | ((b[off + 2] as u32) << 16) | ((b[off + 3] as u32) << 24)
+}
+
+fn load64_le(b: &[u8], off: usize) -> u64 {
+    (load32_le(b, off) as u64) | ((load32_le(b, off + 4) as u64) << 32)
+}
+
+fn store32_le(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 24) & 0xff) as u8);
+}
+
+fn xtime(a: u8) -> u8 {
+    let x = (a as u32) << 1;
+    if (x & 0x100) != 0 {
+        ((x & 0xff) as u32 ^ 0x1b) as u8
+    } else {
+        (x & 0xff) as u8
+    }
+}
+
+fn rcon(i: usize) -> u8 {
+    let mut v: u8 = 1;
+    let mut k: usize = 1;
+    while k < i {
+        v = xtime(v);
+        k += 1;
+    }
+    v
+}
+
+fn aes_sub_word(w: u32) -> u32 {
+    let b0 = SBOX[((w >> 24) & 0xff) as usize];
+    let b1 = SBOX[((w >> 16) & 0xff) as usize];
+    let b2 = SBOX[((w >> 8) & 0xff) as usize];
+    let b3 = SBOX[(w & 0xff) as usize];
+    ((b0 as u32) << 24) | ((b1 as u32) << 16) | ((b2 as u32) << 8) | (b3 as u32)
+}
+
+fn aes_key_expansion(key: &[u8]) -> Vec<u32> {
+    let nk = key.len() / 4;
+    let nr = nk + 6;
+    let total = 4 * (nr + 1);
+    let mut w: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < nk {
+        let v = ((key[4 * i] as u32) << 24) | ((key[4 * i + 1] as u32) << 16) | ((key[4 * i + 2] as u32) << 8) | (key[4 * i + 3] as u32);
+        w.push(v);
+        i += 1;
+    }
+    let mut j: usize = nk;
+    while j < total {
+        let mut temp = w[j - 1];
+        if (j % nk) == 0 {
+            temp = ((temp << 8) | (temp >> 24));
+            temp = aes_sub_word(temp) ^ ((rcon(j / nk) as u32) << 24);
+        } else if nk > 6 && (j % nk) == 4 {
+            temp = aes_sub_word(temp);
+        }
+        let prev = w[j - nk];
+        w.push(prev ^ temp);
+        j += 1;
+    }
+    w
+}
+
+fn aes_add_round_key(state: &mut [u8; 16], w: &Vec<u32>, round: usize) {
+    let mut c: usize = 0;
+    while c < 4 {
+        let word = w[round * 4 + c];
+        state[4 * c] ^= ((word >> 24) & 0xff) as u8;
+        state[4 * c + 1] ^= ((word >> 16) & 0xff) as u8;
+        state[4 * c + 2] ^= ((word >> 8) & 0xff) as u8;
+        state[4 * c + 3] ^= (word & 0xff) as u8;
+        c += 1;
+    }
+}
+
+fn aes_encrypt_block(w: &Vec<u32>, nr: usize, input: &[u8]) -> [u8; 16] {
+    let mut state = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        state[i] = input[i];
+        i += 1;
+    }
+    aes_add_round_key(&mut state, w, 0);
+    let mut round: usize = 1;
+    while round < nr {
+        let mut sub_shifted = [0u8; 16];
+        let mut c: usize = 0;
+        while c < 4 {
+            let mut r: usize = 0;
+            while r < 4 {
+                sub_shifted[4 * c + r] = SBOX[state[4 * ((c + r) % 4) + r] as usize];
+                r += 1;
+            }
+            c += 1;
+        }
+        let mut col: usize = 0;
+        while col < 4 {
+            let s0 = sub_shifted[4 * col];
+            let s1 = sub_shifted[4 * col + 1];
+            let s2 = sub_shifted[4 * col + 2];
+            let s3 = sub_shifted[4 * col + 3];
+            let tt = s0 ^ s1 ^ s2 ^ s3;
+            state[4 * col] = s0 ^ tt ^ xtime(s0 ^ s1);
+            state[4 * col + 1] = s1 ^ tt ^ xtime(s1 ^ s2);
+            state[4 * col + 2] = s2 ^ tt ^ xtime(s2 ^ s3);
+            state[4 * col + 3] = s3 ^ tt ^ xtime(s3 ^ s0);
+            col += 1;
+        }
+        aes_add_round_key(&mut state, w, round);
+        round += 1;
+    }
+    let mut out = [0u8; 16];
+    let mut c2: usize = 0;
+    while c2 < 4 {
+        let mut r2: usize = 0;
+        while r2 < 4 {
+            out[4 * c2 + r2] = SBOX[state[4 * ((c2 + r2) % 4) + r2] as usize];
+            r2 += 1;
+        }
+        c2 += 1;
+    }
+    aes_add_round_key(&mut out, w, nr);
+    out
+}
+
+fn ghash_mul(xh: u64, xl: u64, hh: u64, hl: u64) -> (u64, u64) {
+    let mut zh: u64 = 0;
+    let mut zl: u64 = 0;
+    let mut vh = hh;
+    let mut vl = hl;
+    let mut i: usize = 0;
+    while i < 128 {
+        let bit: u64 = if i < 64 { (xh >> (63 - i)) & 1 } else { (xl >> (127 - i)) & 1 };
+        if bit != 0 {
+            zh ^= vh;
+            zl ^= vl;
+        }
+        let lsb = vl & 1;
+        let carry = vh & 1;
+        vh = vh >> 1;
+        vl = (vl >> 1) | (carry << 63);
+        if lsb != 0 {
+            vh ^= 0xe100000000000000u64;
+        }
+        i += 1;
+    }
+    (zh, zl)
+}
+
+fn ghash_block(yh: u64, yl: u64, hh: u64, hl: u64, block: &[u8], off: usize) -> (u64, u64) {
+    let mut bh: u64 = 0;
+    let mut bl: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        bh = (bh << 8) | (block[off + i] as u64);
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 8 {
+        bl = (bl << 8) | (block[off + 8 + j] as u64);
+        j += 1;
+    }
+    ghash_mul(yh ^ bh, yl ^ bl, hh, hl)
+}
+
+fn gctr_xor(w: &Vec<u32>, nr: usize, nonce: &[u8], start_counter: u32, data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut counter = start_counter;
+    let mut off: usize = 0;
+    while off < data.len() {
+        let mut block = [0u8; 16];
+        let mut i: usize = 0;
+        while i < 12 {
+            block[i] = nonce[i];
+            i += 1;
+        }
+        block[12] = ((counter >> 24) & 0xff) as u8;
+        block[13] = ((counter >> 16) & 0xff) as u8;
+        block[14] = ((counter >> 8) & 0xff) as u8;
+        block[15] = (counter & 0xff) as u8;
+        let stream = aes_encrypt_block(w, nr, &block);
+        let mut j: usize = 0;
+        while j < 16 && off + j < data.len() {
+            out.push(data[off + j] ^ stream[j]);
+            j += 1;
+        }
+        off += 16;
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+fn aes_gcm_tag(w: &Vec<u32>, nr: usize, nonce: &[u8], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+    let mut zeros = [0u8; 16];
+    let mut z: usize = 0;
+    while z < 16 {
+        zeros[z] = 0;
+        z += 1;
+    }
+    let hblock = aes_encrypt_block(w, nr, &zeros);
+    let mut hh: u64 = 0;
+    let mut hl: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        hh = (hh << 8) | (hblock[i] as u64);
+        hl = (hl << 8) | (hblock[8 + i] as u64);
+        i += 1;
+    }
+    let mut auth: Vec<u8> = Vec::new();
+    let mut a: usize = 0;
+    while a < aad.len() {
+        auth.push(aad[a]);
+        a += 1;
+    }
+    while (auth.len() % 16) != 0 {
+        auth.push(0u8);
+    }
+    let mut c: usize = 0;
+    while c < ct.len() {
+        auth.push(ct[c]);
+        c += 1;
+    }
+    while (auth.len() % 16) != 0 {
+        auth.push(0u8);
+    }
+    let a_bits = (aad.len() as u64).wrapping_mul(8);
+    let c_bits = (ct.len() as u64).wrapping_mul(8);
+    let mut q: usize = 0;
+    while q < 8 {
+        auth.push(((a_bits >> (56 - 8 * q)) & 0xff) as u8);
+        q += 1;
+    }
+    let mut q2: usize = 0;
+    while q2 < 8 {
+        auth.push(((c_bits >> (56 - 8 * q2)) & 0xff) as u8);
+        q2 += 1;
+    }
+    let mut yh: u64 = 0;
+    let mut yl: u64 = 0;
+    let mut off: usize = 0;
+    while off < auth.len() {
+        let (nh, nl) = ghash_block(yh, yl, hh, hl, auth.as_slice(), off);
+        yh = nh;
+        yl = nl;
+        off += 16;
+    }
+    let mut j0 = [0u8; 16];
+    let mut n: usize = 0;
+    while n < 12 {
+        j0[n] = nonce[n];
+        n += 1;
+    }
+    j0[15] = 1u8;
+    let e0 = aes_encrypt_block(w, nr, &j0);
+    let mut tag = [0u8; 16];
+    let mut t: usize = 0;
+    while t < 8 {
+        tag[t] = e0[t] ^ (((yh >> (56 - 8 * t)) & 0xff) as u8);
+        tag[8 + t] = e0[8 + t] ^ (((yl >> (56 - 8 * t)) & 0xff) as u8);
+        t += 1;
+    }
+    tag
+}
+
+pub fn aes_gcm_encrypt(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let w = aes_key_expansion(key);
+    let nr = (key.len() / 4) + 6;
+    let ct = gctr_xor(&w, nr, nonce, 2u32, plaintext);
+    let tag = aes_gcm_tag(&w, nr, nonce, aad, ct.as_slice());
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < ct.len() {
+        out.push(ct[i]);
+        i += 1;
+    }
+    let mut t: usize = 0;
+    while t < 16 {
+        out.push(tag[t]);
+        t += 1;
+    }
+    out
+}
+
+pub fn aes_gcm_decrypt(key: &[u8], nonce: &[u8], aad: &[u8], ciphertext: &[u8], tag: &[u8]) -> Option<Vec<u8>> {
+    if tag.len() > 16 || tag.len() < 4 || key.len() != 16 && key.len() != 32 || nonce.len() != 12 {
+        return None;
+    }
+    let w = aes_key_expansion(key);
+    let nr = (key.len() / 4) + 6;
+    let expected = aes_gcm_tag(&w, nr, nonce, aad, ciphertext);
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    while i < tag.len() {
+        diff |= expected[i] ^ tag[i];
+        i += 1;
+    }
+    if diff != 0 {
+        return None;
+    }
+    Some(gctr_xor(&w, nr, nonce, 2u32, ciphertext))
+}
+
+pub fn poly1305_mac(key: &[u8], msg: &[u8]) -> [u8; 16] {
+    let r0 = load32_le(key, 0) & 0x3ffffff;
+    let r1 = (load32_le(key, 3) >> 2) & 0x3ffff03;
+    let r2 = (load32_le(key, 6) >> 4) & 0x3ffc0ff;
+    let r3 = (load32_le(key, 9) >> 6) & 0x3f03fff;
+    let r4 = (load32_le(key, 12) >> 8) & 0x00fffff;
+    let s1 = r1.wrapping_mul(5);
+    let s2 = r2.wrapping_mul(5);
+    let s3 = r3.wrapping_mul(5);
+    let s4 = r4.wrapping_mul(5);
+    let mut h0: u32 = 0;
+    let mut h1: u32 = 0;
+    let mut h2: u32 = 0;
+    let mut h3: u32 = 0;
+    let mut h4: u32 = 0;
+    let mut off: usize = 0;
+    while off < msg.len() {
+        let mut block = [0u8; 16];
+        let mut n = msg.len() - off;
+        if n > 16 {
+            n = 16;
+        }
+        let mut i: usize = 0;
+        while i < n {
+            block[i] = msg[off + i];
+            i += 1;
+        }
+        let mut hibit: u32 = 0;
+        if n == 16 {
+            hibit = 1u32 << 24;
+        } else {
+            block[n] = 1u8;
+        }
+        h0 = h0.wrapping_add(load32_le(&block, 0) & 0x3ffffff);
+        h1 = h1.wrapping_add((load32_le(&block, 3) >> 2) & 0x3ffffff);
+        h2 = h2.wrapping_add((load32_le(&block, 6) >> 4) & 0x3ffffff);
+        h3 = h3.wrapping_add((load32_le(&block, 9) >> 6) & 0x3ffffff);
+        h4 = h4.wrapping_add((load32_le(&block, 12) >> 8) | hibit);
+
+        let d0 = (h0 as u64) * (r0 as u64) + (h1 as u64) * (s4 as u64) + (h2 as u64) * (s3 as u64) + (h3 as u64) * (s2 as u64) + (h4 as u64) * (s1 as u64);
+        let mut d1 = (h0 as u64) * (r1 as u64) + (h1 as u64) * (r0 as u64) + (h2 as u64) * (s4 as u64) + (h3 as u64) * (s3 as u64) + (h4 as u64) * (s2 as u64);
+        let mut d2 = (h0 as u64) * (r2 as u64) + (h1 as u64) * (r1 as u64) + (h2 as u64) * (r0 as u64) + (h3 as u64) * (s4 as u64) + (h4 as u64) * (s3 as u64);
+        let mut d3 = (h0 as u64) * (r3 as u64) + (h1 as u64) * (r2 as u64) + (h2 as u64) * (r1 as u64) + (h3 as u64) * (r0 as u64) + (h4 as u64) * (s4 as u64);
+        let mut d4 = (h0 as u64) * (r4 as u64) + (h1 as u64) * (r3 as u64) + (h2 as u64) * (r2 as u64) + (h3 as u64) * (r1 as u64) + (h4 as u64) * (r0 as u64);
+
+        let mut c: u64 = d0 >> 26;
+        h0 = (d0 as u32) & 0x3ffffff;
+        d1 += c;
+        c = d1 >> 26;
+        h1 = (d1 as u32) & 0x3ffffff;
+        d2 += c;
+        c = d2 >> 26;
+        h2 = (d2 as u32) & 0x3ffffff;
+        d3 += c;
+        c = d3 >> 26;
+        h3 = (d3 as u32) & 0x3ffffff;
+        d4 += c;
+        c = d4 >> 26;
+        h4 = (d4 as u32) & 0x3ffffff;
+        h0 = h0.wrapping_add((c as u32).wrapping_mul(5));
+        let c2 = h0 >> 26;
+        h0 &= 0x3ffffff;
+        h1 = h1.wrapping_add(c2);
+        off += n;
+    }
+    let mut c = h1 >> 26;
+    h1 &= 0x3ffffff;
+    h2 = h2.wrapping_add(c);
+    c = h2 >> 26;
+    h2 &= 0x3ffffff;
+    h3 = h3.wrapping_add(c);
+    c = h3 >> 26;
+    h3 &= 0x3ffffff;
+    h4 = h4.wrapping_add(c);
+    c = h4 >> 26;
+    h4 &= 0x3ffffff;
+    h0 = h0.wrapping_add(c.wrapping_mul(5));
+    c = h0 >> 26;
+    h0 &= 0x3ffffff;
+    h1 = h1.wrapping_add(c);
+
+    let mut g0 = h0.wrapping_add(5);
+    let mut cc = g0 >> 26;
+    g0 &= 0x3ffffff;
+    let mut g1 = h1.wrapping_add(cc);
+    cc = g1 >> 26;
+    g1 &= 0x3ffffff;
+    let mut g2 = h2.wrapping_add(cc);
+    cc = g2 >> 26;
+    g2 &= 0x3ffffff;
+    let mut g3 = h3.wrapping_add(cc);
+    cc = g3 >> 26;
+    g3 &= 0x3ffffff;
+    let g4 = h4.wrapping_add(cc).wrapping_sub(1u32 << 26);
+    let mask = (g4 >> 31).wrapping_sub(1);
+
+    h0 = (h0 & !mask) | (g0 & mask);
+    h1 = (h1 & !mask) | (g1 & mask);
+    h2 = (h2 & !mask) | (g2 & mask);
+    h3 = (h3 & !mask) | (g3 & mask);
+    h4 = (h4 & !mask) | (g4 & mask);
+
+    let pad0 = load32_le(key, 16);
+    let pad1 = load32_le(key, 20);
+    let pad2 = load32_le(key, 24);
+    let pad3 = load32_le(key, 28);
+
+    let w0 = ((h0 as u64) | ((h1 as u64) << 26)) & 0xffffffff;
+    let f0 = w0 + (pad0 as u64);
+    let w1 = (((h1 as u64) >> 6) | ((h2 as u64) << 20)) & 0xffffffff;
+    let f1 = w1 + (pad1 as u64) + (f0 >> 32);
+    let w2 = (((h2 as u64) >> 12) | ((h3 as u64) << 14)) & 0xffffffff;
+    let f2 = w2 + (pad2 as u64) + (f1 >> 32);
+    let w3 = (((h3 as u64) >> 18) | ((h4 as u64) << 8)) & 0xffffffff;
+    let f3 = w3 + (pad3 as u64) + (f2 >> 32);
+
+    let mut tag = [0u8; 16];
+    let words = [f0 as u32, f1 as u32, f2 as u32, f3 as u32];
+    let mut i2: usize = 0;
+    while i2 < 4 {
+        let v = words[i2];
+        tag[i2 * 4] = (v & 0xff) as u8;
+        tag[i2 * 4 + 1] = ((v >> 8) & 0xff) as u8;
+        tag[i2 * 4 + 2] = ((v >> 16) & 0xff) as u8;
+        tag[i2 * 4 + 3] = ((v >> 24) & 0xff) as u8;
+        i2 += 1;
+    }
+    tag
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    while i < a.len() {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+fn chacha_qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(7);
+}
+
+fn chacha_rounds(s: &mut [u32; 16]) {
+    let mut r: usize = 0;
+    while r < 10 {
+        chacha_qr(s, 0, 4, 8, 12);
+        chacha_qr(s, 1, 5, 9, 13);
+        chacha_qr(s, 2, 6, 10, 14);
+        chacha_qr(s, 3, 7, 11, 15);
+        chacha_qr(s, 0, 5, 10, 15);
+        chacha_qr(s, 1, 6, 11, 12);
+        chacha_qr(s, 2, 7, 8, 13);
+        chacha_qr(s, 3, 4, 9, 14);
+        r += 1;
+    }
+}
+
+fn chacha_init(key: &[u8], counter: u32, nonce: &[u8]) -> [u32; 16] {
+    let mut s = [0u32; 16];
+    s[0] = 0x61707865u32;
+    s[1] = 0x3320646eu32;
+    s[2] = 0x79622d32u32;
+    s[3] = 0x6b206574u32;
+    let mut i: usize = 0;
+    while i < 8 {
+        s[4 + i] = load32_le(key, 4 * i);
+        i += 1;
+    }
+    s[12] = counter;
+    s[13] = load32_le(nonce, 0);
+    s[14] = load32_le(nonce, 4);
+    s[15] = load32_le(nonce, 8);
+    s
+}
+
+pub fn chacha20_block(key: &[u8], counter: u32, nonce: &[u8]) -> [u8; 64] {
+    let initial = chacha_init(key, counter, nonce);
+    let mut s = [0u32; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        s[i] = initial[i];
+        i += 1;
+    }
+    chacha_rounds(&mut s);
+    let mut out = [0u8; 64];
+    let mut k: usize = 0;
+    while k < 16 {
+        let v = s[k].wrapping_add(initial[k]);
+        out[k * 4] = (v & 0xff) as u8;
+        out[k * 4 + 1] = ((v >> 8) & 0xff) as u8;
+        out[k * 4 + 2] = ((v >> 16) & 0xff) as u8;
+        out[k * 4 + 3] = ((v >> 24) & 0xff) as u8;
+        k += 1;
+    }
+    out
+}
+
+pub fn hchacha20_bytes(key: &[u8], nonce16: &[u8]) -> [u8; 32] {
+    let mut s = [0u32; 16];
+    s[0] = 0x61707865u32;
+    s[1] = 0x3320646eu32;
+    s[2] = 0x79622d32u32;
+    s[3] = 0x6b206574u32;
+    let mut i: usize = 0;
+    while i < 8 {
+        s[4 + i] = load32_le(key, 4 * i);
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 4 {
+        s[12 + j] = load32_le(nonce16, 4 * j);
+        j += 1;
+    }
+    chacha_rounds(&mut s);
+    let mut out = [0u8; 32];
+    let idx = [0usize, 1, 2, 3, 12, 13, 14, 15];
+    let mut k: usize = 0;
+    while k < 8 {
+        let v = s[idx[k]];
+        out[k * 4] = (v & 0xff) as u8;
+        out[k * 4 + 1] = ((v >> 8) & 0xff) as u8;
+        out[k * 4 + 2] = ((v >> 16) & 0xff) as u8;
+        out[k * 4 + 3] = ((v >> 24) & 0xff) as u8;
+        k += 1;
+    }
+    out
+}
+
+fn chacha20_xor(key: &[u8], nonce12: &[u8], start_counter: u32, data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut counter = start_counter;
+    let mut off: usize = 0;
+    while off < data.len() {
+        let block = chacha20_block(key, counter, nonce12);
+        let mut i: usize = 0;
+        while i < 64 && off + i < data.len() {
+            out.push(data[off + i] ^ block[i]);
+            i += 1;
+        }
+        off += 64;
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+fn aead_mac_data(aad: &[u8], ct: &[u8]) -> Vec<u8> {
+    let mut data: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < aad.len() {
+        data.push(aad[i]);
+        i += 1;
+    }
+    while (data.len() % 16) != 0 {
+        data.push(0u8);
+    }
+    let mut j: usize = 0;
+    while j < ct.len() {
+        data.push(ct[j]);
+        j += 1;
+    }
+    while (data.len() % 16) != 0 {
+        data.push(0u8);
+    }
+    let a_len = aad.len() as u64;
+    let c_len = ct.len() as u64;
+    let mut k: usize = 0;
+    while k < 8 {
+        data.push(((a_len >> (8 * k)) & 0xff) as u8);
+        k += 1;
+    }
+    let mut m: usize = 0;
+    while m < 8 {
+        data.push(((c_len >> (8 * m)) & 0xff) as u8);
+        m += 1;
+    }
+    data
+}
+
+pub fn xchacha20_poly1305_encrypt(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let subkey = hchacha20_bytes(key, &nonce[0..16]);
+    let mut nonce12 = [0u8; 12];
+    let mut i: usize = 0;
+    while i < 4 {
+        nonce12[i] = 0;
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 8 {
+        nonce12[4 + j] = nonce[16 + j];
+        j += 1;
+    }
+    let block0 = chacha20_block(&subkey, 0u32, &nonce12);
+    let mut poly_key = [0u8; 32];
+    let mut k: usize = 0;
+    while k < 32 {
+        poly_key[k] = block0[k];
+        k += 1;
+    }
+    let ct = chacha20_xor(&subkey, &nonce12, 1u32, plaintext);
+    let mac_data = aead_mac_data(aad, ct.as_slice());
+    let tag = poly1305_mac(&poly_key, mac_data.as_slice());
+    let mut out: Vec<u8> = Vec::new();
+    let mut c: usize = 0;
+    while c < ct.len() {
+        out.push(ct[c]);
+        c += 1;
+    }
+    let mut t: usize = 0;
+    while t < 16 {
+        out.push(tag[t]);
+        t += 1;
+    }
+    out
+}
+
+pub fn xchacha20_poly1305_decrypt(key: &[u8], nonce: &[u8], aad: &[u8], input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() < 16 {
+        return None;
+    }
+    let subkey = hchacha20_bytes(key, &nonce[0..16]);
+    let mut nonce12 = [0u8; 12];
+    let mut i: usize = 0;
+    while i < 4 {
+        nonce12[i] = 0;
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 8 {
+        nonce12[4 + j] = nonce[16 + j];
+        j += 1;
+    }
+    let block0 = chacha20_block(&subkey, 0u32, &nonce12);
+    let mut poly_key = [0u8; 32];
+    let mut k: usize = 0;
+    while k < 32 {
+        poly_key[k] = block0[k];
+        k += 1;
+    }
+    let ct = &input[0..input.len() - 16];
+    let tag = &input[input.len() - 16..input.len()];
+    let mac_data = aead_mac_data(aad, ct);
+    let expected = poly1305_mac(&poly_key, mac_data.as_slice());
+    if !ct_eq(&expected, tag) {
+        return None;
+    }
+    Some(chacha20_xor(&subkey, &nonce12, 1u32, ct))
+}
+
+fn salsa_qr(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    x[b] = x[b] ^ (x[a].wrapping_add(x[d])).rotate_left(7);
+    x[c] = x[c] ^ (x[b].wrapping_add(x[a])).rotate_left(9);
+    x[d] = x[d] ^ (x[c].wrapping_add(x[b])).rotate_left(13);
+    x[a] = x[a] ^ (x[d].wrapping_add(x[c])).rotate_left(18);
+}
+
+fn salsa_rounds(x: &mut [u32; 16]) {
+    let mut r: usize = 0;
+    while r < 10 {
+        salsa_qr(x, 0, 4, 8, 12);
+        salsa_qr(x, 5, 9, 13, 1);
+        salsa_qr(x, 10, 14, 2, 6);
+        salsa_qr(x, 15, 3, 7, 11);
+        salsa_qr(x, 0, 1, 2, 3);
+        salsa_qr(x, 5, 6, 7, 4);
+        salsa_qr(x, 10, 11, 8, 9);
+        salsa_qr(x, 15, 12, 13, 14);
+        r += 1;
+    }
+}
+
+fn salsa_load_key(x: &mut [u32; 16], key: &[u8]) {
+    x[0] = 0x61707865u32;
+    x[1] = 0x3320646eu32;
+    x[2] = 0x79622d32u32;
+    x[3] = 0x6b206574u32;
+    let mut i: usize = 0;
+    while i < 8 {
+        x[4 + i] = load32_le(key, 4 * i);
+        i += 1;
+    }
+}
+
+pub fn salsa20_block(key: &[u8], nonce8: &[u8], counter: u64) -> [u8; 64] {
+    let mut initial = [0u32; 16];
+    salsa_load_key(&mut initial, key);
+    initial[12] = load32_le(nonce8, 0);
+    initial[13] = load32_le(nonce8, 4);
+    initial[14] = (counter & 0xffffffff) as u32;
+    initial[15] = (counter >> 32) as u32;
+    let mut x = [0u32; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        x[i] = initial[i];
+        i += 1;
+    }
+    salsa_rounds(&mut x);
+    let mut out = [0u8; 64];
+    let mut k: usize = 0;
+    while k < 16 {
+        let v = x[k].wrapping_add(initial[k]);
+        out[k * 4] = (v & 0xff) as u8;
+        out[k * 4 + 1] = ((v >> 8) & 0xff) as u8;
+        out[k * 4 + 2] = ((v >> 16) & 0xff) as u8;
+        out[k * 4 + 3] = ((v >> 24) & 0xff) as u8;
+        k += 1;
+    }
+    out
+}
+
+pub fn hsalsa20_bytes(key: &[u8], nonce16: &[u8]) -> [u8; 32] {
+    let mut x = [0u32; 16];
+    salsa_load_key(&mut x, key);
+    let mut i: usize = 0;
+    while i < 4 {
+        x[12 + i] = load32_le(nonce16, 4 * i);
+        i += 1;
+    }
+    salsa_rounds(&mut x);
+    let idx = [0usize, 5, 10, 15, 6, 7, 8, 9];
+    let mut out = [0u8; 32];
+    let mut k: usize = 0;
+    while k < 8 {
+        let v = x[idx[k]];
+        out[k * 4] = (v & 0xff) as u8;
+        out[k * 4 + 1] = ((v >> 8) & 0xff) as u8;
+        out[k * 4 + 2] = ((v >> 16) & 0xff) as u8;
+        out[k * 4 + 3] = ((v >> 24) & 0xff) as u8;
+        k += 1;
+    }
+    out
+}
+
+fn xsalsa20_stream_xor(key: &[u8], nonce24: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let subkey = hsalsa20_bytes(key, &nonce24[0..16]);
+    let nonce8 = &nonce24[16..24];
+    let mut out: Vec<u8> = Vec::new();
+    let first = salsa20_block(&subkey, nonce8, 0u64);
+    let mut off: usize = 0;
+    while off < plaintext.len() && off < 32 {
+        out.push(plaintext[off] ^ first[32 + off]);
+        off += 1;
+    }
+    let mut counter: u64 = 1;
+    while off < plaintext.len() {
+        let block = salsa20_block(&subkey, nonce8, counter);
+        let mut i: usize = 0;
+        while i < 64 && off + i < plaintext.len() {
+            out.push(plaintext[off + i] ^ block[i]);
+            i += 1;
+        }
+        off += 64;
+        counter += 1;
+    }
+    out
+}
+
+pub fn xsalsa20_poly1305_encrypt(key: &[u8], nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let subkey = hsalsa20_bytes(key, &nonce[0..16]);
+    let nonce8 = &nonce[16..24];
+    let block0 = salsa20_block(&subkey, nonce8, 0u64);
+    let mut poly_key = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        poly_key[i] = block0[i];
+        i += 1;
+    }
+    let ct = xsalsa20_stream_xor(key, nonce, plaintext);
+    let tag = poly1305_mac(&poly_key, ct.as_slice());
+    let mut out: Vec<u8> = Vec::new();
+    let mut t: usize = 0;
+    while t < 16 {
+        out.push(tag[t]);
+        t += 1;
+    }
+    let mut c: usize = 0;
+    while c < ct.len() {
+        out.push(ct[c]);
+        c += 1;
+    }
+    out
+}
+
+pub fn xsalsa20_poly1305_decrypt(key: &[u8], nonce: &[u8], input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() < 16 {
+        return None;
+    }
+    let subkey = hsalsa20_bytes(key, &nonce[0..16]);
+    let nonce8 = &nonce[16..24];
+    let block0 = salsa20_block(&subkey, nonce8, 0u64);
+    let mut poly_key = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        poly_key[i] = block0[i];
+        i += 1;
+    }
+    let tag = &input[0..16];
+    let ct = &input[16..input.len()];
+    let expected = poly1305_mac(&poly_key, ct);
+    if !ct_eq(&expected, tag) {
+        return None;
+    }
+    Some(xsalsa20_stream_xor(key, nonce, ct))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        aes_gcm_decrypt, aes_gcm_encrypt, chacha20_block, hchacha20_bytes, poly1305_mac,
+        xchacha20_poly1305_decrypt, xchacha20_poly1305_encrypt, xsalsa20_poly1305_decrypt,
+        xsalsa20_poly1305_encrypt,
+    };
+    use crate::crypto_hash::sha256_bytes;
+    use std::string::String;
+    use std::vec::Vec;
+
+    fn hex(bytes: &[u8]) -> String {
+        let digits = b"0123456789abcdef";
+        let mut out = String::new();
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            out.push(digits[(bytes[i] >> 4) as usize] as char);
+            out.push(digits[(bytes[i] & 15) as usize] as char);
+            i += 1;
+        }
+        out
+    }
+
+    fn from_hex(text: &str) -> Vec<u8> {
+        let raw = text.as_bytes();
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i + 1 < raw.len() {
+            let hi = hex_nibble(raw[i]);
+            let lo = hex_nibble(raw[i + 1]);
+            out.push(((hi << 4) | lo) as u8);
+            i += 2;
+        }
+        out
+    }
+
+    fn hex_nibble(c: u8) -> u8 {
+        if c >= b'0' && c <= b'9' { c - b'0' } else if c >= b'a' && c <= b'f' { c - b'a' + 10 } else { c - b'A' + 10 }
+    }
+
+    #[test]
+    fn aes128_gcm_nist_vector() {
+        let key = from_hex("00000000000000000000000000000000");
+        let nonce = from_hex("000000000000000000000000");
+        let out = aes_gcm_encrypt(key.as_slice(), nonce.as_slice(), &[], &[]);
+        assert_eq!(hex(out.as_slice()).as_str(), "58e2fccefa7e3061367f1d57a4e7455a");
+        let plain = from_hex("00000000000000000000000000000000");
+        let out2 = aes_gcm_encrypt(key.as_slice(), nonce.as_slice(), &[], plain.as_slice());
+        assert_eq!(hex(out2.as_slice()).as_str(), "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf");
+        let dec = aes_gcm_decrypt(key.as_slice(), nonce.as_slice(), &[], &out2[0..16], &out2[16..32]).unwrap();
+        assert_eq!(hex(dec.as_slice()).as_str(), "00000000000000000000000000000000");
+    }
+
+    #[test]
+    fn aes256_gcm_nist_vector() {
+        let key = from_hex("0000000000000000000000000000000000000000000000000000000000000000");
+        let nonce = from_hex("000000000000000000000000");
+        let out = aes_gcm_encrypt(key.as_slice(), nonce.as_slice(), &[], &[]);
+        assert_eq!(hex(out.as_slice()).as_str(), "530f8afbc74536b9a963b4f1c4cb738b");
+    }
+
+    #[test]
+    fn chacha20_block_rfc8439() {
+        let key = from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let nonce = from_hex("000000090000004a00000000");
+        let block = chacha20_block(key.as_slice(), 1u32, nonce.as_slice());
+        assert_eq!(hex(&block).as_str(), "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e");
+    }
+
+    #[test]
+    fn hchacha20_draft_vector() {
+        let key = from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let nonce = from_hex("000000090000004a0000000031415927");
+        let sub = hchacha20_bytes(key.as_slice(), nonce.as_slice());
+        assert_eq!(hex(&sub).as_str(), "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc");
+    }
+
+    #[test]
+    fn poly1305_rfc8439_vector() {
+        let key = from_hex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
+        let msg = b"Cryptographic Forum Research Group";
+        let tag = poly1305_mac(key.as_slice(), msg);
+        assert_eq!(hex(&tag).as_str(), "a8061dc1305136c6c22b8baf0c0127a9");
+    }
+
+    #[test]
+    fn xchacha20_poly1305_draft_vector() {
+        let key = from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+        let nonce = from_hex("404142434445464748494a4b4c4d4e4f5051525354555657");
+        let aad = from_hex("50515253c0c1c2c3c4c5c6c7");
+        let plain = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let out = xchacha20_poly1305_encrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), plain);
+        let ct = &out[0..out.len() - 16];
+        let tag = &out[out.len() - 16..out.len()];
+        assert_eq!(hex(ct).as_str(), "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e");
+        assert_eq!(hex(tag).as_str(), "c0875924c1c7987947deafd8780acf49");
+        let dec = xchacha20_poly1305_decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), out.as_slice()).unwrap();
+        assert_eq!(dec.as_slice(), plain);
+    }
+
+    #[test]
+    fn xsalsa20_poly1305_round_trip_and_hash() {
+        let key = [0x1bu8; 32];
+        let nonce = [0x42u8; 24];
+        let plain = b"secretbox payload for discord voice";
+        let sealed = xsalsa20_poly1305_encrypt(&key, &nonce, plain);
+        assert_eq!(sealed.len(), plain.len() + 16);
+        let opened = xsalsa20_poly1305_decrypt(&key, &nonce, sealed.as_slice()).unwrap();
+        assert_eq!(opened.as_slice(), plain);
+        let mut tampered: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < sealed.len() {
+            tampered.push(sealed[i]);
+            i += 1;
+        }
+        tampered[3] ^= 1;
+        assert!(xsalsa20_poly1305_decrypt(&key, &nonce, tampered.as_slice()).is_none());
+        let _ = sha256_bytes(b"x");
+    }
+}

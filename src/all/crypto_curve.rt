@@ -1,0 +1,810 @@
+use crate::crypto_hash::sha512_bytes;
+use std::vec::Vec;
+
+const P_LIMBS: [u32; 16] = [
+    65517u32, 65535u32, 65535u32, 65535u32, 65535u32, 65535u32, 65535u32, 65535u32,
+    65535u32, 65535u32, 65535u32, 65535u32, 65535u32, 65535u32, 65535u32, 32767u32,
+];
+
+const L_LIMBS: [u32; 8] = [
+    0x5cf5d3edu32, 0x5812631au32, 0xa2f79cd6u32, 0x14def9deu32,
+    0u32, 0u32, 0u32, 0x10000000u32,
+];
+
+fn fe_zero() -> [u32; 16] {
+    [0u32; 16]
+}
+
+fn fe_one() -> [u32; 16] {
+    let mut r = [0u32; 16];
+    r[0] = 1u32;
+    r
+}
+
+fn fe_ge_p(a: &[u32; 16]) -> bool {
+    let mut i: usize = 16;
+    while i > 0 {
+        i -= 1;
+        if a[i] > P_LIMBS[i] {
+            return true;
+        }
+        if a[i] < P_LIMBS[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn fe_sub_p(a: &[u32; 16]) -> [u32; 16] {
+    let mut r = [0u32; 16];
+    let mut borrow: i64 = 0;
+    let mut i: usize = 0;
+    while i < 16 {
+        let mut d: i64 = (a[i] as i64) - (P_LIMBS[i] as i64) - borrow;
+        if d < 0 {
+            d += 65536;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        r[i] = d as u32;
+        i += 1;
+    }
+    r
+}
+
+fn fe_from_wide(w_in: [u64; 16]) -> [u32; 16] {
+    let mut w = w_in;
+    let mut round: usize = 0;
+    let mut done = false;
+    while round < 12 && !done {
+        let mut any = false;
+        let mut i: usize = 0;
+        while i < 16 {
+            if w[i] >= 65536 {
+                let carry = w[i] >> 16;
+                w[i] = w[i] & 0xffff;
+                if i < 15 {
+                    w[i + 1] += carry;
+                } else {
+                    w[0] += carry * 38;
+                }
+                any = true;
+            }
+            i += 1;
+        }
+        if w[15] >= 32768 {
+            let top = w[15] >> 15;
+            w[15] = w[15] & 0x7fff;
+            w[0] += top * 19;
+            any = true;
+        }
+        if any {
+            round += 1;
+        } else {
+            done = true;
+        }
+    }
+    let mut r = [0u32; 16];
+    let mut j: usize = 0;
+    while j < 16 {
+        r[j] = w[j] as u32;
+        j += 1;
+    }
+    if fe_ge_p(&r) {
+        return fe_sub_p(&r);
+    }
+    r
+}
+
+fn fe_add(a: &[u32; 16], b: &[u32; 16]) -> [u32; 16] {
+    let mut w = [0u64; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        w[i] = (a[i] as u64) + (b[i] as u64);
+        i += 1;
+    }
+    fe_from_wide(w)
+}
+
+fn fe_sub(a: &[u32; 16], b: &[u32; 16]) -> [u32; 16] {
+    let mut w = [0u64; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        w[i] = (a[i] as u64) + (2u64 * (P_LIMBS[i] as u64)) - (b[i] as u64);
+        i += 1;
+    }
+    fe_from_wide(w)
+}
+
+fn fe_neg(a: &[u32; 16]) -> [u32; 16] {
+    let z = fe_zero();
+    fe_sub(&z, a)
+}
+
+fn fe_mul(a: &[u32; 16], b: &[u32; 16]) -> [u32; 16] {
+    let mut t = [0u64; 32];
+    let mut i: usize = 0;
+    while i < 16 {
+        let ai = a[i] as u64;
+        let mut j: usize = 0;
+        while j < 16 {
+            t[i + j] += ai * (b[j] as u64);
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut w = [0u64; 16];
+    let mut k: usize = 0;
+    while k < 16 {
+        w[k] = t[k] + t[k + 16] * 38u64;
+        k += 1;
+    }
+    fe_from_wide(w)
+}
+
+fn fe_sq(a: &[u32; 16]) -> [u32; 16] {
+    fe_mul(a, a)
+}
+
+fn fe_from_u32(v: u32) -> [u32; 16] {
+    let mut w = [0u64; 16];
+    w[0] = v as u64;
+    fe_from_wide(w)
+}
+
+fn fe_eq(a: &[u32; 16], b: &[u32; 16]) -> bool {
+    let mut i: usize = 0;
+    while i < 16 {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn fe_from_bytes(bytes: &[u8]) -> [u32; 16] {
+    let mut r = [0u32; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        r[i] = (bytes[2 * i] as u32) | ((bytes[2 * i + 1] as u32) << 8);
+        i += 1;
+    }
+    r[15] = r[15] & 0x7fff;
+    r
+}
+
+fn fe_to_bytes(a: &[u32; 16]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 16 {
+        out[2 * i] = (a[i] & 0xff) as u8;
+        out[2 * i + 1] = ((a[i] >> 8) & 0xff) as u8;
+        i += 1;
+    }
+    out
+}
+
+fn fe_pow_le(a: &[u32; 16], exp: &[u8]) -> [u32; 16] {
+    let mut result = fe_one();
+    let mut idx: usize = exp.len();
+    while idx > 0 {
+        idx -= 1;
+        let mut bit: usize = 8;
+        while bit > 0 {
+            bit -= 1;
+            result = fe_sq(&result);
+            if ((exp[idx] >> bit) & 1) != 0 {
+                result = fe_mul(&result, a);
+            }
+        }
+    }
+    result
+}
+
+fn fe_inv(a: &[u32; 16]) -> [u32; 16] {
+    let mut e = [0xffu8; 32];
+    e[0] = 0xebu8;
+    e[31] = 0x7fu8;
+    fe_pow_le(a, &e)
+}
+
+fn fe_sqrt_m1() -> [u32; 16] {
+    let mut e = [0xffu8; 32];
+    e[0] = 0xfbu8;
+    e[31] = 0x1fu8;
+    let two = fe_from_u32(2u32);
+    fe_pow_le(&two, &e)
+}
+
+fn fe_sqrt_exp() -> [u8; 32] {
+    let mut e = [0xffu8; 32];
+    e[0] = 0xfeu8;
+    e[31] = 0x0fu8;
+    e
+}
+
+pub fn x25519_public_bytes(secret: &[u8]) -> [u8; 32] {
+    let mut base = [0u8; 32];
+    let mut z: usize = 0;
+    while z < 32 {
+        base[z] = 0;
+        z += 1;
+    }
+    base[0] = 9u8;
+    let shared = x25519_ladder(secret, &base);
+    shared
+}
+
+fn x25519_ladder(secret: &[u8], u_bytes: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        k[i] = secret[i];
+        i += 1;
+    }
+    k[0] = k[0] & 248u8;
+    k[31] = k[31] & 127u8;
+    k[31] = k[31] | 64u8;
+    let x_1 = fe_from_bytes(u_bytes);
+    let x_2 = fe_one();
+    let z_2 = fe_zero();
+    let x_3 = x_1;
+    let z_3 = fe_one();
+    let mut x2 = x_2;
+    let mut z2 = z_2;
+    let mut x3 = x_3;
+    let mut z3 = z_3;
+    let mut swap: u8 = 0;
+    let mut t: usize = 255;
+    while t > 0 {
+        t -= 1;
+        let kt = (k[t / 8] >> (t % 8)) & 1;
+        swap ^= kt;
+        let m = 0u32.wrapping_sub(swap as u32);
+        let mut j: usize = 0;
+        while j < 16 {
+            let d1 = (x2[j] ^ x3[j]) & m;
+            x2[j] ^= d1;
+            x3[j] ^= d1;
+            let d2 = (z2[j] ^ z3[j]) & m;
+            z2[j] ^= d2;
+            z3[j] ^= d2;
+            j += 1;
+        }
+        swap = kt;
+        let a = fe_add(&x2, &z2);
+        let aa = fe_sq(&a);
+        let b = fe_sub(&x2, &z2);
+        let bb = fe_sq(&b);
+        let e = fe_sub(&aa, &bb);
+        let c = fe_add(&x3, &z3);
+        let d = fe_sub(&x3, &z3);
+        let da = fe_mul(&d, &a);
+        let cb = fe_mul(&c, &b);
+        x3 = fe_sq(&fe_add(&da, &cb));
+        z3 = fe_mul(&x_1, &fe_sq(&fe_sub(&da, &cb)));
+        x2 = fe_mul(&aa, &bb);
+        let a24e = fe_mul(&fe_from_u32(121665u32), &e);
+        z2 = fe_mul(&e, &fe_add(&aa, &a24e));
+    }
+    let m2 = 0u32.wrapping_sub(swap as u32);
+    let mut j2: usize = 0;
+    while j2 < 16 {
+        let d1 = (x2[j2] ^ x3[j2]) & m2;
+        x2[j2] ^= d1;
+        x3[j2] ^= d1;
+        let d2 = (z2[j2] ^ z3[j2]) & m2;
+        z2[j2] ^= d2;
+        z3[j2] ^= d2;
+        j2 += 1;
+    }
+    let zinv = fe_inv(&z2);
+    let res = fe_mul(&x2, &zinv);
+    fe_to_bytes(&res)
+}
+
+pub fn x25519_shared_bytes(secret: &[u8], public_key: &[u8]) -> Option<Vec<u8>> {
+    if secret.len() != 32 || public_key.len() != 32 {
+        return None;
+    }
+    let shared = x25519_ladder(secret, public_key);
+    let mut any: u8 = 0;
+    let mut i: usize = 0;
+    while i < 32 {
+        any |= shared[i];
+        i += 1;
+    }
+    if any == 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut j: usize = 0;
+    while j < 32 {
+        out.push(shared[j]);
+        j += 1;
+    }
+    Some(out)
+}
+
+#[derive(Clone, Copy)]
+struct Point {
+    x: [u32; 16],
+    y: [u32; 16],
+    z: [u32; 16],
+    t: [u32; 16],
+}
+
+fn point_identity() -> Point {
+    Point { x: fe_zero(), y: fe_one(), z: fe_one(), t: fe_zero() }
+}
+
+fn ed_d() -> [u32; 16] {
+    let num = fe_from_u32(121665u32);
+    let den = fe_from_u32(121666u32);
+    let inv = fe_inv(&den);
+    fe_mul(&fe_neg(&num), &inv)
+}
+
+fn point_add(p: &Point, q: &Point) -> Point {
+    let d = ed_d();
+    let two_d = fe_add(&d, &d);
+    let ymx1 = fe_sub(&p.y, &p.x);
+    let ymx2 = fe_sub(&q.y, &q.x);
+    let ypx1 = fe_add(&p.y, &p.x);
+    let ypx2 = fe_add(&q.y, &q.x);
+    let a = fe_mul(&ymx1, &ymx2);
+    let b = fe_mul(&ypx1, &ypx2);
+    let tprod = fe_mul(&p.t, &q.t);
+    let c = fe_mul(&tprod, &two_d);
+    let zprod = fe_mul(&p.z, &q.z);
+    let dd = fe_add(&zprod, &zprod);
+    let e = fe_sub(&b, &a);
+    let f = fe_sub(&dd, &c);
+    let g = fe_add(&dd, &c);
+    let h = fe_add(&b, &a);
+    Point {
+        x: fe_mul(&e, &f),
+        y: fe_mul(&g, &h),
+        z: fe_mul(&f, &g),
+        t: fe_mul(&e, &h),
+    }
+}
+
+fn point_scalar_mult(p: &Point, scalar: &[u8]) -> Point {
+    let mut r = point_identity();
+    let mut i: usize = 256;
+    while i > 0 {
+        i -= 1;
+        r = point_add(&r, &r);
+        let bit = (scalar[i / 8] >> (i % 8)) & 1;
+        if bit != 0 {
+            r = point_add(&r, p);
+        }
+    }
+    r
+}
+
+fn point_compress(p: &Point) -> [u8; 32] {
+    let zinv = fe_inv(&p.z);
+    let x = fe_mul(&p.x, &zinv);
+    let y = fe_mul(&p.y, &zinv);
+    let mut bytes = fe_to_bytes(&y);
+    if (x[0] & 1) != 0 {
+        bytes[31] = bytes[31] | 0x80u8;
+    }
+    bytes
+}
+
+fn point_decompress(bytes: &[u8]) -> Option<Point> {
+    let sign = (bytes[31] >> 7) & 1;
+    let raw = fe_from_bytes(bytes);
+    if fe_ge_p(&raw) {
+        return None;
+    }
+    let y = raw;
+    let y2 = fe_sq(&y);
+    let one = fe_one();
+    let u = fe_sub(&y2, &one);
+    let d = ed_d();
+    let v = fe_add(&fe_mul(&d, &y2), &one);
+    let v_inv = fe_inv(&v);
+    let uv = fe_mul(&u, &v_inv);
+    let exp = fe_sqrt_exp();
+    let mut x = fe_pow_le(&uv, &exp);
+    let check = fe_mul(&fe_sq(&x), &v);
+    if !fe_eq(&check, &u) {
+        let m1 = fe_sqrt_m1();
+        x = fe_mul(&x, &m1);
+        let check2 = fe_mul(&fe_sq(&x), &v);
+        if !fe_eq(&check2, &u) {
+            return None;
+        }
+    }
+    if (x[0] & 1) != (sign as u32) {
+        x = fe_neg(&x);
+    }
+    let t = fe_mul(&x, &y);
+    Some(Point { x, y, z: one, t })
+}
+
+fn ed_base_point() -> Point {
+    let mut encoded = [0x66u8; 32];
+    encoded[0] = 0x58u8;
+    match point_decompress(&encoded) {
+        Some(p) => p,
+        None => point_identity(),
+    }
+}
+
+fn curve_load32_le(b: &[u8], off: usize) -> u32 {
+    (b[off] as u32) | ((b[off + 1] as u32) << 8) | ((b[off + 2] as u32) << 16) | ((b[off + 3] as u32) << 24)
+}
+
+fn sc_zero() -> [u32; 8] {
+    [0u32; 8]
+}
+
+fn sc_from_bytes_le(bytes: &[u8]) -> [u32; 8] {
+    let mut r = [0u32; 8];
+    let mut i: usize = 0;
+    while i < 8 {
+        r[i] = curve_load32_le(bytes, 4 * i);
+        i += 1;
+    }
+    r
+}
+
+fn sc_to_bytes_le(s: &[u32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 8 {
+        let v = s[i];
+        out[4 * i] = (v & 0xff) as u8;
+        out[4 * i + 1] = ((v >> 8) & 0xff) as u8;
+        out[4 * i + 2] = ((v >> 16) & 0xff) as u8;
+        out[4 * i + 3] = ((v >> 24) & 0xff) as u8;
+        i += 1;
+    }
+    out
+}
+
+fn sc_ge_l(a: &[u32; 8]) -> bool {
+    let mut i: usize = 8;
+    while i > 0 {
+        i -= 1;
+        if a[i] > L_LIMBS[i] {
+            return true;
+        }
+        if a[i] < L_LIMBS[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn sc_sub_l(a: &[u32; 8]) -> [u32; 8] {
+    let mut r = [0u32; 8];
+    let mut borrow: i64 = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        let mut d: i64 = (a[i] as i64) - (L_LIMBS[i] as i64) - borrow;
+        if d < 0 {
+            d += 4294967296;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        r[i] = d as u32;
+        i += 1;
+    }
+    r
+}
+
+fn sc_add_mod(a: &[u32; 8], b: &[u32; 8]) -> [u32; 8] {
+    let mut r = [0u32; 8];
+    let mut carry: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        let sum = (a[i] as u64) + (b[i] as u64) + carry;
+        r[i] = sum as u32;
+        carry = sum >> 32;
+        i += 1;
+    }
+    if carry != 0 {
+        let mut c2 = carry as u32;
+        let mut j: usize = 0;
+        while j < 8 && c2 != 0 {
+            let sum2 = (r[j] as u64) + (c2 as u64);
+            r[j] = sum2 as u32;
+            c2 = (sum2 >> 32) as u32;
+            j += 1;
+        }
+    }
+    if sc_ge_l(&r) {
+        return sc_sub_l(&r);
+    }
+    r
+}
+
+fn sc_mul_mod(a: &[u32; 8], b: &[u32; 8]) -> [u32; 8] {
+    let mut result = sc_zero();
+    let mut i: usize = 256;
+    while i > 0 {
+        i -= 1;
+        result = sc_add_mod(&result, &result);
+        let bit = (b[i / 32] >> (i % 32)) & 1;
+        if bit != 0 {
+            result = sc_add_mod(&result, a);
+        }
+    }
+    result
+}
+
+fn sc_reduce_bits(bytes: &[u8], total_bits: usize) -> [u32; 8] {
+    let mut r = sc_zero();
+    let mut bitpos = total_bits;
+    while bitpos > 0 {
+        bitpos -= 1;
+        let mut carry: u32 = 0;
+        let mut i: usize = 0;
+        while i < 8 {
+            let next_carry = r[i] >> 31;
+            r[i] = (r[i] << 1) | carry;
+            carry = next_carry;
+            i += 1;
+        }
+        let bit = ((bytes[bitpos / 8] as u32) >> (bitpos % 8)) & 1;
+        r[0] = r[0] | bit;
+        if sc_ge_l(&r) {
+            r = sc_sub_l(&r);
+        }
+    }
+    r
+}
+
+pub fn ed25519_public_key(seed: &[u8]) -> [u8; 32] {
+    let h = sha512_bytes(seed);
+    let mut a_bytes = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        a_bytes[i] = h[i];
+        i += 1;
+    }
+    a_bytes[0] = a_bytes[0] & 248u8;
+    a_bytes[31] = a_bytes[31] & 127u8;
+    a_bytes[31] = a_bytes[31] | 64u8;
+    let base = ed_base_point();
+    let pa = point_scalar_mult(&base, &a_bytes);
+    point_compress(&pa)
+}
+
+pub fn ed25519_sign_detached(secret64: &[u8], message: &[u8]) -> [u8; 64] {
+    let mut seed = [0u8; 32];
+    let mut pk = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        seed[i] = secret64[i];
+        pk[i] = secret64[32 + i];
+        i += 1;
+    }
+    let h = sha512_bytes(&seed);
+    let mut a_bytes = [0u8; 32];
+    let mut j: usize = 0;
+    while j < 32 {
+        a_bytes[j] = h[j];
+        j += 1;
+    }
+    a_bytes[0] = a_bytes[0] & 248u8;
+    a_bytes[31] = a_bytes[31] & 127u8;
+    a_bytes[31] = a_bytes[31] | 64u8;
+    let a_sc = sc_reduce_bits(&a_bytes, 256);
+    let mut rbuf: Vec<u8> = Vec::new();
+    let mut k: usize = 32;
+    while k < 64 {
+        rbuf.push(h[k]);
+        k += 1;
+    }
+    let mut m: usize = 0;
+    while m < message.len() {
+        rbuf.push(message[m]);
+        m += 1;
+    }
+    let r_hash = sha512_bytes(rbuf.as_slice());
+    let r = sc_reduce_bits(&r_hash, 512);
+    let base = ed_base_point();
+    let r_bytes = sc_to_bytes_le(&r);
+    let r_point = point_scalar_mult(&base, &r_bytes);
+    let r_enc = point_compress(&r_point);
+    let mut kbuf: Vec<u8> = Vec::new();
+    let mut a: usize = 0;
+    while a < 32 {
+        kbuf.push(r_enc[a]);
+        a += 1;
+    }
+    let mut a2: usize = 0;
+    while a2 < 32 {
+        kbuf.push(pk[a2]);
+        a2 += 1;
+    }
+    let mut mm: usize = 0;
+    while mm < message.len() {
+        kbuf.push(message[mm]);
+        mm += 1;
+    }
+    let k_hash = sha512_bytes(kbuf.as_slice());
+    let k_sc = sc_reduce_bits(&k_hash, 512);
+    let ka = sc_mul_mod(&k_sc, &a_sc);
+    let s = sc_add_mod(&r, &ka);
+    let s_bytes = sc_to_bytes_le(&s);
+    let mut sig = [0u8; 64];
+    let mut q: usize = 0;
+    while q < 32 {
+        sig[q] = r_enc[q];
+        sig[32 + q] = s_bytes[q];
+        q += 1;
+    }
+    sig
+}
+
+fn point_equal(a: &Point, b: &Point) -> bool {
+    let x1 = fe_mul(&a.x, &b.z);
+    let x2 = fe_mul(&b.x, &a.z);
+    let y1 = fe_mul(&a.y, &b.z);
+    let y2 = fe_mul(&b.y, &a.z);
+    fe_eq(&x1, &x2) && fe_eq(&y1, &y2)
+}
+
+pub fn ed25519_verify_detached(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if public_key.len() != 32 || signature.len() != 64 {
+        return false;
+    }
+    let a_point = match point_decompress(public_key) {
+        Some(p) => p,
+        None => return false,
+    };
+    let r_point = match point_decompress(&signature[0..32]) {
+        Some(p) => p,
+        None => return false,
+    };
+    let s = sc_from_bytes_le(&signature[32..64]);
+    if sc_ge_l(&s) {
+        return false;
+    }
+    let mut kbuf: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 32 {
+        kbuf.push(signature[i]);
+        i += 1;
+    }
+    let mut i2: usize = 0;
+    while i2 < 32 {
+        kbuf.push(public_key[i2]);
+        i2 += 1;
+    }
+    let mut m: usize = 0;
+    while m < message.len() {
+        kbuf.push(message[m]);
+        m += 1;
+    }
+    let k_hash = sha512_bytes(kbuf.as_slice());
+    let k_sc = sc_reduce_bits(&k_hash, 512);
+    let base = ed_base_point();
+    let s_bytes = sc_to_bytes_le(&s);
+    let lhs = point_scalar_mult(&base, &s_bytes);
+    let k_bytes = sc_to_bytes_le(&k_sc);
+    let ka = point_scalar_mult(&a_point, &k_bytes);
+    let rhs = point_add(&r_point, &ka);
+    point_equal(&lhs, &rhs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ed25519_public_key, ed25519_sign_detached, ed25519_verify_detached, x25519_public_bytes,
+        x25519_shared_bytes,
+    };
+    use std::string::String;
+    use std::vec::Vec;
+
+    fn hex(bytes: &[u8]) -> String {
+        let digits = b"0123456789abcdef";
+        let mut out = String::new();
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            out.push(digits[(bytes[i] >> 4) as usize] as char);
+            out.push(digits[(bytes[i] & 15) as usize] as char);
+            i += 1;
+        }
+        out
+    }
+
+    fn from_hex(text: &str) -> Vec<u8> {
+        let raw = text.as_bytes();
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i + 1 < raw.len() {
+            let hi = if raw[i] >= b'a' { raw[i] - b'a' + 10 } else { raw[i] - b'0' };
+            let lo = if raw[i + 1] >= b'a' { raw[i + 1] - b'a' + 10 } else { raw[i + 1] - b'0' };
+            out.push(((hi << 4) | lo) as u8);
+            i += 2;
+        }
+        out
+    }
+
+    #[test]
+    fn x25519_rfc7748_vector() {
+        let a_sec = from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let b_sec = from_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        let a_pub = x25519_public_bytes(a_sec.as_slice());
+        let b_pub = x25519_public_bytes(b_sec.as_slice());
+        assert_eq!(hex(&a_pub).as_str(), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        assert_eq!(hex(&b_pub).as_str(), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared_a = x25519_shared_bytes(a_sec.as_slice(), &b_pub).unwrap();
+        let shared_b = x25519_shared_bytes(b_sec.as_slice(), &a_pub).unwrap();
+        assert_eq!(hex(shared_a.as_slice()).as_str(), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+        assert_eq!(hex(shared_b.as_slice()).as_str(), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+    }
+
+    #[test]
+    fn x25519_rfc7748_iterated_one_round() {
+        let mut nine = [0u8; 32];
+        nine[0] = 9u8;
+        let mut k = [0u8; 32];
+        k[0] = 9u8;
+        let next = super::x25519_ladder(&k, &nine);
+        assert_eq!(hex(&next).as_str(), "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079");
+    }
+
+    #[test]
+    fn ed25519_base_point_round_trip() {
+        let base = super::ed_base_point();
+        let enc = super::point_compress(&base);
+        assert_eq!(hex(&enc).as_str(), "5866666666666666666666666666666666666666666666666666666666666666");
+        let seed1 = from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+        let pk1 = ed25519_public_key(seed1.as_slice());
+        assert_eq!(hex(&pk1).as_str(), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        let pt = super::point_decompress(&pk1).unwrap();
+        let id = super::point_scalar_mult(&base, &[0u8; 32]);
+        assert!(super::point_equal(&pt, &pt));
+        assert!(super::point_equal(&id, &super::point_identity()));
+    }
+
+    #[test]
+    fn ed25519_sig1_signs() {
+        let seed1 = from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+        let pk1 = ed25519_public_key(seed1.as_slice());
+        let mut sk1: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < 32 { sk1.push(seed1[i]); i += 1; }
+        let mut i2: usize = 0;
+        while i2 < 32 { sk1.push(pk1[i2]); i2 += 1; }
+        let sig1 = ed25519_sign_detached(sk1.as_slice(), &[]);
+        assert_eq!(hex(&sig1).as_str(), "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    }
+
+    #[test]
+    fn ed25519_sig1_verifies() {
+        let pk1 = from_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        let sig1 = from_hex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+        assert!(ed25519_verify_detached(pk1.as_slice(), &[], sig1.as_slice()));
+        assert!(!ed25519_verify_detached(pk1.as_slice(), b"x", sig1.as_slice()));
+    }
+
+    #[test]
+    fn ed25519_sig2_signs_and_verifies() {
+        let seed2 = from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+        let pk2 = ed25519_public_key(seed2.as_slice());
+        assert_eq!(hex(&pk2).as_str(), "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+        let mut sk2: Vec<u8> = Vec::new();
+        let mut j: usize = 0;
+        while j < 32 { sk2.push(seed2[j]); j += 1; }
+        let mut j2: usize = 0;
+        while j2 < 32 { sk2.push(pk2[j2]); j2 += 1; }
+        let msg = [0x72u8];
+        let sig2 = ed25519_sign_detached(sk2.as_slice(), &msg);
+        assert_eq!(hex(&sig2).as_str(), "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00");
+        assert!(ed25519_verify_detached(&pk2, &msg, &sig2));
+    }
+}
