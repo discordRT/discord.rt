@@ -553,7 +553,7 @@ Total REST listado: 250 operaciones.
 
 ## Infraestructura / FFI / Codegen
 - [hecho] Capa generada desde OpenAPI: `rest_generated.rt` (250), `typed_generated.rt` (250 typed + 230 requests + 45 query builders + 22 uniones), `model_generated.rt` (486 decoders), `enums_generated.rt` (93 namespaces) desde `discord/discord-api-spec`.
-- [parcial] El generador es `scripts/generate_rest.py` (Python). Pendiente portar a Rattle puro (`codegen/src/*.rt`) para cumplir objetivo full-Rattle.
+- [parcial] Codegen Rattle en `codegen/`: `gen_rest` portada y verificada (genera `rest_generated.rt` idéntico al actual). Faltan portar `model_generated`, `typed_generated` y `enums_generated` para retirar `scripts/generate_rest.py`.
 - [hecho] Crypto en Rattle puro: se eliminó `ffi/voice_crypto.c` y las dependencias OpenSSL/libsodium; random vía /dev/urandom, AES-GCM, XSalsa20-Poly1305, XChaCha20-Poly1305, X25519 y Ed25519 con tests de vectores oficiales.
 - [hecho] UDP de voz en Rattle puro: `voice_udp.rt` usa `std::net::UdpSocket` con timeouts, cierre y test loopback; `ffi/voice_udp.c` eliminado.
 - [parcial] FFI C restante (libcurl): `ffi/rest_curl.c` (REST/HTTP) y `ffi/gateway_ws.c` (WebSocket). Requiere TLS 1.3/HTTP/WebSocket en Rattle puro para eliminar.
@@ -561,7 +561,7 @@ Total REST listado: 250 operaciones.
 - [hecho] `.gitattributes` marca `*.rt` como Rust para Linguist y marca generados.
 
 ## Pendientes principales (siguiente trabajo)
-- Portar `scripts/generate_rest.py` a codegen Rattle (`codegen/src/*.rt`) leyendo `openapi.json` y emitiendo los 4 archivos generados; validar salida contra los actuales y retirar Python.
+- Completar codegen Rattle (`codegen/`): portar `model_generated`, `typed_generated` y `enums_generated` (ya existe `gen_rest` verificada), validar contra los archivos actuales y retirar `scripts/generate_rest.py`.
 - Sustituir `ffi/rest_curl.c` y `ffi/gateway_ws.c` por implementaciones en Rattle puro (TLS 1.3, HTTP/1.1, WebSocket).
 - Completar interoperabilidad byte a byte MLS/DAVE (GroupInfo/Welcome/Commit/MLSMessage wire format) contra vectores `welcome.json`/`messages.json` y cliente Discord real.
 - Voz completa: Opus/MP3, mezcla, recepción/decodificación, speaking real, reconexión de llamada, API de alto nivel.
