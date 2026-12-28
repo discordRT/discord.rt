@@ -14,6 +14,6 @@
 - `src/all/dave.rt`, `mls.rt`, `voice_*.rt`: voz, cifrado y E2EE.
 - `src/all/voice_e2ee.rt`: puente entre opcodes de voz DAVE y el runtime MLS.
 - `src/all/crypto_hash.rt`, `crypto_aead.rt`, `crypto_curve.rt`: criptografía en Rattle puro (hash, AEAD, curvas) sin FFI.
-- `ffi/`: transporte pendiente de portar a Rattle puro (`rest_curl.c`, `gateway_ws.c`, `voice_udp.c`).
+- `ffi/`: transporte pendiente de portar a Rattle puro (`rest_curl.c`, `gateway_ws.c`). `voice_udp.rt` ya usa `std::net::UdpSocket`.
 - `scripts/generate_rest.py`: generador OpenAPI (objetivo a portar a Rattle).
 - `COVERAGE.md`: inventario de cobertura; `docs/PARITY.md`: estado de paridad.

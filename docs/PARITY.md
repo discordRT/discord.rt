@@ -5,7 +5,7 @@ Estado honesto de la cobertura frente a Discord API v10 (REST, Gateway, Voice, D
 ## REST v10
 
 - Generado desde OpenAPI oficial (`discord/discord-api-spec`): 250 operaciones `api_*`, 250 helpers `api_*_typed`, 45 query builders, 230 structs de request con `to_json`/`from_json`, 22 uniones de request y 32 de response, 486 decoders y 93 namespaces de constantes.
-- Transporte REST/Gateway/WebSocket/UDP: `ffi/rest_curl.c` (libcurl), `ffi/gateway_ws.c` (libcurl), `ffi/voice_udp.c` (sockets POSIX). Buckets de rate limit y reintentos, `X-Audit-Log-Reason`, multipart real con `curl_mime` (`MultipartForm`, `MultipartFile`, `create_message_with_files`, `edit_message_with_files`).
+- Transporte REST/Gateway/WebSocket: `ffi/rest_curl.c` y `ffi/gateway_ws.c` (libcurl). UDP de voz en Rattle puro (`voice_udp.rt`, `std::net::UdpSocket`). Buckets de rate limit y reintentos, `X-Audit-Log-Reason`, multipart real con `curl_mime` (`MultipartForm`, `MultipartFile`, `create_message_with_files`, `edit_message_with_files`).
 - Cripto (SHA-256/512, HMAC, HKDF, AES-128/256-GCM, ChaCha20/XChaCha20-Poly1305, Salsa20/XSalsa20-Poly1305, X25519, Ed25519) 100% en Rattle puro (`crypto_hash.rt`, `crypto_aead.rt`, `crypto_curve.rt`, `voice_crypto.rt`), verificada contra vectores oficiales; `ffi/voice_crypto.c` eliminado.
 - Capa hand-written: Guild core, Webhooks, Interactions, Messages create/edit, Components V2 y componentes de modal.
 
@@ -44,7 +44,7 @@ Estado honesto de la cobertura frente a Discord API v10 (REST, Gateway, Voice, D
 ## Pendiente (siguiente trabajo)
 
 - [ ] Portar `scripts/generate_rest.py` (Python) a un codegen en Rattle y eliminar Python del repo.
-- [ ] Sustituir el resto del FFI C (`ffi/rest_curl.c`, `gateway_ws.c`, `voice_udp.c`) por implementaciones en Rattle puro (TLS 1.3, HTTP, WebSocket, UDP).
+- [ ] Sustituir el resto del FFI C (`ffi/rest_curl.c`, `gateway_ws.c`) por implementaciones en Rattle puro (TLS 1.3, HTTP, WebSocket).
 - [ ] Voz completa: audio Opus/MP3, mezcla, escucha, reconexión de llamada.
 - [ ] Mock de Discord para tests sin token, ejemplos y guías de uso.
 - [ ] Interoperabilidad byte a byte MLS/DAVE con el cliente real de Discord (vectores `messages.json`/`welcome.json`).

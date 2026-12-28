@@ -300,11 +300,11 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 
 ## Voice
 - [hecho] Voice gateway handshake completo: Hello/Identify/Ready (modos negociados), discovery UDP, Select Protocol una sola vez, Session Description con `secret_key()` tipada, Speaking, Heartbeat con detección zombie y Resume (`voice_gateway.rt`) con tests.
-- [hecho/parcial] UDP discovery/send/recv (`voice_udp.rt`).
+- [hecho] UDP discovery/send/recv en Rattle puro con `std::net::UdpSocket` (`voice_udp.rt`), test loopback incluido; `ffi/voice_udp.c` eliminado.
 - [hecho/parcial] RTP packet build/parse (`voice_rtp.rt`).
 - [hecho] Cifrado/modos: xsalsa20_poly1305, xsalsa20_poly1305_suffix, xsalsa20_poly1305_lite_rtpsize, aead_aes256_gcm_rtpsize, aead_xchacha20_poly1305_rtpsize en Rattle puro (`voice_crypto.rt`, `crypto_aead.rt`, `crypto_hash.rt`, `crypto_curve.rt`); sin FFI C ni OpenSSL/libsodium.
 - [hecho] Voice media session: construcción desde Session Description y renegociación con reset de contadores (`voice_media.rt`) con tests.
-- [hecho/parcial] Flujo extremo a extremo (sin socket en tests) Hello→Identify→Ready→discovery→Select Protocol→Session Description→media; socket UDP/WS real vía `voice_udp`/`gateway_ws`. Falta runtime MLS (abajo).
+- [hecho/parcial] Flujo extremo a extremo (sin socket en tests) Hello→Identify→Ready→discovery→Select Protocol→Session Description→media; socket UDP real vía `voice_udp` (Rattle puro) y WS vía `gateway_ws` (FFI libcurl). Falta runtime MLS (abajo).
 
 ## DAVE / MLS (E2EE Voice)
 - [hecho/parcial] Protocolo DAVE: opcodes oficiales 21-31 corregidos, framing ULEB128 (`encode/decode_uleb128`, frames de transición), sesión de transiciones con `SendTransitionReady`, prepare epoch y downgrade (`dave.rt`, `voice_gateway.rt`) con tests.
@@ -327,13 +327,14 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - [hecho] MLS endurecido contra vectores oficiales RFC 9420/9180 (cipher suite 1): `ExpandWithLabel`, `DeriveSecret`, `DeriveTreeSecret`, `RefHash`, `SignWithLabel`/`VerifyWithLabel`, `EncryptWithLabel`, key schedule y tree math verificados.
 - [hecho] `.gitattributes`: Rattle marcado como Rust para GitHub Linguist, generados marcados y Python oculto de estadísticas; docs `docs/PARITY.md` y `docs/ARCHITECTURE.md`.
 
-- [hecho] Crypto en Rattle puro: se eliminó `ffi/voice_crypto.c` y las dependencias OpenSSL/libsodium del build; random vía /dev/urandom, AES-GCM, XSalsa20-Poly1305, XChaCha20-Poly1305, X25519 y Ed25519 con tests de vectores oficiales (348 tests totales).
+- [hecho] Crypto en Rattle puro: se eliminó `ffi/voice_crypto.c` y las dependencias OpenSSL/libsodium del build; random vía /dev/urandom, AES-GCM, XSalsa20-Poly1305, XChaCha20-Poly1305, X25519 y Ed25519 con tests de vectores oficiales.
+- [hecho] UDP de voz en Rattle puro: `voice_udp.rt` usa `std::net::UdpSocket` con timeouts, cierre y test loopback; `ffi/voice_udp.c` eliminado.
 
 ## Pendientes principales (siguiente trabajo)
 - Completar modelos/request/response tipados para endpoints marcados [parcial] (sin typed helper) por recurso completo.
 - Completar eventos Gateway v10 faltantes y payloads tipados.
 - Completar interoperabilidad byte a byte MLS/DAVE (GroupInfo/Welcome/Commit exactos contra vectores `welcome.json`/`messages.json`).
-- Portar `scripts/generate_rest.py` a codegen Rattle y sustituir el resto del FFI C (`rest_curl.c`, `gateway_ws.c`, `voice_udp.c`).
+- Portar `scripts/generate_rest.py` a codegen Rattle y sustituir el resto del FFI C (`rest_curl.c`, `gateway_ws.c`).
 - Voz completa: audio Opus/MP3, mezcla, escucha, reconexión de llamada; mock de Discord, ejemplos y pruebas formales.
 - Añadir tests por cada recurso completado.
 
