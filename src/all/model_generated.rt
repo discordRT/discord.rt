@@ -1,7 +1,7 @@
 //! Generated model decoders from the official Discord OpenAPI specification
 //! (discord/discord-api-spec, specs/openapi.json). Hand-written typed models
 //! live in model.rs; this module covers the remaining object schemas with
-//! the same from_json convention. Regenerate with scripts/generate_rest.py.
+//! the same from_json convention. Regenerate with bazel run //codegen:generate.
 
 use crate::model::ModelError;
 use crate::{JsonValue, Snowflake};

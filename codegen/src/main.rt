@@ -1,0 +1,116 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codegen::generate::gen_rest;
+use codegen::generators::{gen_enums_from_spec, gen_models_from_spec, gen_typed_from_spec};
+use codegen::json::parse;
+use std::fs;
+use std::string::String;
+use std::vec::Vec;
+
+fn read_first(paths: &Vec<String>) -> Option<(String, String)> {
+    let mut i: usize = 0;
+    while i < paths.len() {
+        let p = paths[i].clone();
+        match fs::read_to_string(p.as_str()) {
+            Ok(text) => return Some((p, text)),
+            Err(_) => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn die(message: &str) -> ! {
+    println!("error: {}", message);
+    std::process::exit(1)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut roots: Vec<String> = Vec::new();
+    match std::env::var("BUILD_WORKSPACE_DIRECTORY") {
+        Ok(v) => {
+            if v.len() > 0 {
+                roots.push(v);
+            }
+        }
+        Err(_) => {}
+    }
+    roots.push(String::from("."));
+    roots.push(String::from(".."));
+    let mut root = String::new();
+    let mut model_text = String::new();
+    let mut found_model = false;
+    let mut ri: usize = 0;
+    while ri < roots.len() {
+        let r = roots[ri].clone();
+        let mut model_paths: Vec<String> = Vec::new();
+        model_paths.push(format!("{}/src/all/model.rs", r));
+        model_paths.push(format!("{}/src/all/model.rt", r));
+        match read_first(&model_paths) {
+            Some((_, text)) => {
+                root = r;
+                model_text = text;
+                found_model = true;
+                break;
+            }
+            None => {}
+        }
+        ri += 1;
+    }
+    if !found_model {
+        die("model.rt not found; run from the repository root");
+    }
+    let mut spec_paths: Vec<String> = Vec::new();
+    if args.len() > 1 {
+        spec_paths.push(args[1].clone());
+    }
+    spec_paths.push(format!("{}/openapi.json", root));
+    spec_paths.push(String::from("openapi.json"));
+    spec_paths.push(format!("{}/../discord-api-spec/specs/openapi.json", root));
+    spec_paths.push(String::from("/workspaces/discord-api-spec/specs/openapi.json"));
+    let (spec_path, spec_text) = match read_first(&spec_paths) {
+        Some(v) => v,
+        None => die("openapi.json not found; pass its path as argument"),
+    };
+    let spec = match parse(spec_text.as_str()) {
+        Ok(v) => v,
+        Err(_) => die("openapi.json is not valid JSON"),
+    };
+    let (model_out, model_count) = gen_models_from_spec(&spec, model_text.as_str());
+    let (rest_out, op_count) = match gen_rest(&spec) {
+        Ok(v) => v,
+        Err(_) => die("REST generation failed"),
+    };
+    let (typed_out, req_structs, req_fields, query_structs, typed_methods, union_enums) = gen_typed_from_spec(&spec, model_text.as_str());
+    let (enums_out, enum_count) = gen_enums_from_spec(&spec);
+    let model_target = format!("{}/src/all/model_generated.rt", root);
+    let rest_target = format!("{}/src/all/rest_generated.rt", root);
+    let typed_target = format!("{}/src/all/typed_generated.rt", root);
+    let enums_target = format!("{}/src/all/enums_generated.rt", root);
+    match fs::write(model_target.as_str(), model_out.as_str()) {
+        Ok(_) => {}
+        Err(_) => die("could not write model_generated.rt"),
+    }
+    match fs::write(rest_target.as_str(), rest_out.as_str()) {
+        Ok(_) => {}
+        Err(_) => die("could not write rest_generated.rt"),
+    }
+    match fs::write(typed_target.as_str(), typed_out.as_str()) {
+        Ok(_) => {}
+        Err(_) => die("could not write typed_generated.rt"),
+    }
+    match fs::write(enums_target.as_str(), enums_out.as_str()) {
+        Ok(_) => {}
+        Err(_) => die("could not write enums_generated.rt"),
+    }
+    println!("spec: {}", spec_path);
+    println!("operations: {}", op_count);
+    println!("models: {}", model_count);
+    println!("typed request structs: {} fields: {}", req_structs, req_fields);
+    println!("typed query structs: {}", query_structs);
+    println!("typed helpers: {}", typed_methods);
+    println!("typed unions: {}", union_enums);
+    println!("enum namespaces: {}", enum_count);
+}

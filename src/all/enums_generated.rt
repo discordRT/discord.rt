@@ -1,5 +1,5 @@
 //! Generated constant namespaces for OpenAPI const-union schemas
-//! (discord/discord-api-spec). Regenerate with scripts/generate_rest.py.
+//! (discord/discord-api-spec). Regenerate with bazel run //codegen:generate.
 
 use std::string::String;
 

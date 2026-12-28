@@ -1,0 +1,3652 @@
+#![dialect(Rust)]
+
+use crate::json::JsonValue;
+use std::string::String;
+use std::vec::Vec;
+
+const MODEL_HELPERS: &str = "\nfn req_decode<T, F>(parent: &JsonValue, name: &str, f: F) -> Result<T, ModelError>\nwhere\n    F: Fn(&JsonValue) -> Result<T, ModelError>,\n{\n    match parent.get(name) {\n        Some(v) => f(v),\n        None => Err(ModelError::MissingField(String::from(name))),\n    }\n}\n\nfn opt_decode<T, F>(parent: &JsonValue, name: &str, f: F) -> Result<Option<T>, ModelError>\nwhere\n    F: Fn(&JsonValue) -> Result<T, ModelError>,\n{\n    match parent.get(name) {\n        None => Ok(None),\n        Some(JsonValue::Null) => Ok(None),\n        Some(v) => Ok(Some(f(v)?)),\n    }\n}\n\nfn d_str(v: &JsonValue, name: &str) -> Result<String, ModelError> {\n    match v {\n        JsonValue::String(s) => Ok(String::from(s.as_str())),\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_snow(v: &JsonValue, name: &str) -> Result<Snowflake, ModelError> {\n    match v {\n        JsonValue::String(s) => match s.as_str().parse::<u64>() {\n            Ok(n) => Ok(Snowflake::new(n)),\n            Err(_) => Err(ModelError::InvalidSnowflake(String::from(name))),\n        },\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_i64(v: &JsonValue, name: &str) -> Result<i64, ModelError> {\n    match v {\n        JsonValue::Number(n) => match n.as_str().parse::<i64>() {\n            Ok(x) => Ok(x),\n            Err(_) => Err(ModelError::InvalidInteger(String::from(name))),\n        },\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_num(v: &JsonValue, name: &str) -> Result<String, ModelError> {\n    match v {\n        JsonValue::Number(n) => Ok(String::from(n.as_str())),\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_bool(v: &JsonValue, name: &str) -> Result<bool, ModelError> {\n    match v {\n        JsonValue::Bool(b) => Ok(*b),\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_json(v: &JsonValue, _name: &str) -> Result<JsonValue, ModelError> {\n    Ok(v.clone())\n}\n\nfn d_map(v: &JsonValue, name: &str) -> Result<Vec<(String, JsonValue)>, ModelError> {\n    match v {\n        JsonValue::Object(pairs) => Ok(pairs.clone()),\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_arr<T, F>(v: &JsonValue, name: &str, f: F) -> Result<Vec<T>, ModelError>\nwhere\n    F: Fn(&JsonValue) -> Result<T, ModelError>,\n{\n    match v {\n        JsonValue::Array(items) => {\n            let mut out: Vec<T> = Vec::new();\n            for i in 0..items.len() {\n                out.push(f(&items[i])?);\n            }\n            Ok(out)\n        }\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_typedmap<T, F>(v: &JsonValue, name: &str, f: F) -> Result<Vec<(String, T)>, ModelError>\nwhere\n    F: Fn(&JsonValue) -> Result<T, ModelError>,\n{\n    match v {\n        JsonValue::Object(pairs) => {\n            let mut out: Vec<(String, T)> = Vec::new();\n            let mut i = 0;\n            while i < pairs.len() {\n                out.push((pairs[i].0.clone(), f(&pairs[i].1)?));\n                i += 1;\n            }\n            Ok(out)\n        }\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n";
+
+fn jget<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    match value {
+        JsonValue::Object(pairs) => {
+            let mut i: usize = 0;
+            while i < pairs.len() {
+                if pairs[i].0.as_str() == key {
+                    return Some(&pairs[i].1);
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_dict(v: &JsonValue) -> bool {
+    matches!(v, JsonValue::Object(_))
+}
+
+fn is_list(v: &JsonValue) -> bool {
+    matches!(v, JsonValue::Array(_))
+}
+
+fn jval_class(v: &JsonValue) -> i32 {
+    match v {
+        JsonValue::Bool(_) => 1,
+        JsonValue::Number(n) => {
+            let b = n.as_bytes();
+            let mut i: usize = 0;
+            while i < b.len() {
+                if b[i] == b'.' || b[i] == b'e' || b[i] == b'E' {
+                    return 3;
+                }
+                i += 1;
+            }
+            2
+        }
+        JsonValue::String(_) => 4,
+        _ => 0,
+    }
+}
+
+fn jtruthy(v: &JsonValue) -> bool {
+    match v {
+        JsonValue::Null => false,
+        JsonValue::Bool(b) => *b,
+        JsonValue::Number(n) => {
+            let b = n.as_bytes();
+            let mut i: usize = 0;
+            while i < b.len() {
+                if b[i] >= b'1' && b[i] <= b'9' {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        JsonValue::String(s) => s.len() > 0,
+        JsonValue::Array(items) => items.len() > 0,
+        JsonValue::Object(pairs) => pairs.len() > 0,
+    }
+}
+
+fn jget_truthy<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    match jget(value, key) {
+        Some(v) => {
+            if jtruthy(v) {
+                Some(v)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+fn jget_str(value: &JsonValue, key: &str) -> Option<String> {
+    match jget(value, key) {
+        Some(v) => match v {
+            JsonValue::String(s) => Some(s.clone()),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+fn jhas(value: &JsonValue, key: &str) -> bool {
+    jget(value, key).is_some()
+}
+
+fn jarr(v: &JsonValue) -> &[JsonValue] {
+    match v {
+        JsonValue::Array(items) => items.as_slice(),
+        _ => &[],
+    }
+}
+
+fn jobj(v: &JsonValue) -> &[(String, JsonValue)] {
+    match v {
+        JsonValue::Object(pairs) => pairs.as_slice(),
+        _ => &[],
+    }
+}
+
+fn empty_obj() -> JsonValue {
+    JsonValue::Object(Vec::new())
+}
+
+fn obj_or_empty_opt(v: Option<&JsonValue>) -> JsonValue {
+    match v {
+        Some(x) => {
+            if jtruthy(x) {
+                x.clone()
+            } else {
+                empty_obj()
+            }
+        }
+        None => empty_obj(),
+    }
+}
+
+fn obj_from_truthy_get(v: &JsonValue, key: &str) -> JsonValue {
+    match jget_truthy(v, key) {
+        Some(x) => x.clone(),
+        None => empty_obj(),
+    }
+}
+
+fn items_or_empty(v: &JsonValue) -> JsonValue {
+    obj_from_truthy_get(v, "items")
+}
+
+fn copy_with_type(sch: &JsonValue, new_type: &JsonValue) -> JsonValue {
+    let pairs = jobj(sch);
+    let mut out: Vec<(String, JsonValue)> = Vec::new();
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        if pairs[i].0.as_str() == "type" {
+            out.push((String::from("type"), new_type.clone()));
+            found = true;
+        } else {
+            out.push((pairs[i].0.clone(), pairs[i].1.clone()));
+        }
+        i += 1;
+    }
+    if !found {
+        out.push((String::from("type"), new_type.clone()));
+    }
+    JsonValue::Object(out)
+}
+
+fn is_alnum(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+fn is_ident_char(c: char) -> bool {
+    is_alnum(c) || c == '_'
+}
+
+fn is_keyword(s: &str) -> bool {
+    matches!(s, "as"|"async"|"await"|"break"|"const"|"continue"|"crate"|"dyn"|"else"|"enum"|"extern"|"false"|"fn"|"for"|"if"|"impl"|"in"|"let"|"loop"|"match"|"mod"|"move"|"mut"|"pub"|"ref"|"return"|"self"|"Self"|"static"|"struct"|"super"|"trait"|"true"|"type"|"unsafe"|"use"|"where"|"while"|"abstract"|"become"|"box"|"do"|"final"|"macro"|"override"|"priv"|"typeof"|"unsized"|"virtual"|"yield"|"try")
+}
+
+fn sanitize_field(name: &str) -> String {
+    let mut s = String::new();
+    let chars: Vec<char> = name.chars().collect();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        if is_ident_char(chars[i]) {
+            s.push(chars[i]);
+        } else {
+            s.push('_');
+        }
+        i += 1;
+    }
+    if s.len() > 0 {
+        let first = s.chars().next().unwrap();
+        if first >= '0' && first <= '9' {
+            let mut t = String::from("f_");
+            t.push_str(s.as_str());
+            s = t;
+        }
+    }
+    if is_keyword(s.as_str()) {
+        s.push('_');
+    }
+    s
+}
+
+fn sanitize_type(name: &str) -> String {
+    let mut s = String::new();
+    let chars: Vec<char> = name.chars().collect();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        if is_ident_char(chars[i]) {
+            s.push(chars[i]);
+        } else {
+            s.push('_');
+        }
+        i += 1;
+    }
+    if s.len() > 0 {
+        let first = s.chars().next().unwrap();
+        if first >= '0' && first <= '9' {
+            let mut t = String::from("Gen");
+            t.push_str(s.as_str());
+            s = t;
+        }
+    }
+    if is_keyword(s.as_str()) {
+        s.push('_');
+    }
+    s
+}
+
+fn snow_hint(name: &str) -> bool {
+    if name == "custom_id" || name.ends_with("_custom_id") {
+        return false;
+    }
+    name == "id" || name.ends_with("_id") || name.ends_with("_ids")
+}
+
+fn is_null_branch(b: &JsonValue) -> bool {
+    if !is_dict(b) {
+        return false;
+    }
+    match jget(b, "type") {
+        Some(v) => match v {
+            JsonValue::String(s) => s.as_str() == "null",
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn json_literal(name: &str) -> String {
+    let mut s = String::from("\"");
+    let parts: Vec<&str> = name.split('\\').collect();
+    let mut i: usize = 0;
+    while i < parts.len() {
+        if i > 0 {
+            s.push_str("\\\\");
+        }
+        let sub = parts[i].split('"').collect::<Vec<&str>>();
+        let mut j: usize = 0;
+        while j < sub.len() {
+            if j > 0 {
+                s.push_str("\\\"");
+            }
+            s.push_str(sub[j]);
+            j += 1;
+        }
+        i += 1;
+    }
+    s.push('"');
+    s
+}
+
+fn non_alnum_run_sub(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        if is_alnum(chars[i]) {
+            out.push(chars[i]);
+            i += 1;
+        } else {
+            out.push('_');
+            while i < chars.len() && !is_alnum(chars[i]) {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn strip_underscores(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut start: usize = 0;
+    let mut end: usize = chars.len();
+    while start < end && chars[start] == '_' {
+        start += 1;
+    }
+    while end > start && chars[end - 1] == '_' {
+        end -= 1;
+    }
+    let mut out = String::new();
+    let mut i: usize = start;
+    while i < end {
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn upper_ascii(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c >= 'a' && c <= 'z' {
+            out.push(((c as u8) - 32) as char);
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn pascal_name(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        while i < chars.len() && !is_alnum(chars[i]) {
+            i += 1;
+        }
+        if i < chars.len() {
+            let start = i;
+            while i < chars.len() && is_alnum(chars[i]) {
+                i += 1;
+            }
+            let c = chars[start];
+            if c >= 'a' && c <= 'z' {
+                out.push(((c as u8) - 32) as char);
+            } else {
+                out.push(c);
+            }
+            let mut k: usize = start + 1;
+            while k < i {
+                out.push(chars[k]);
+                k += 1;
+            }
+        }
+    }
+    if out.len() == 0 {
+        out.push_str("Op");
+    }
+    let first = out.chars().next().unwrap();
+    if first >= '0' && first <= '9' {
+        let mut t = String::from("Op");
+        t.push_str(out.as_str());
+        out = t;
+    }
+    if is_keyword(out.as_str()) {
+        out.push('_');
+    }
+    out
+}
+
+fn snake_name(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c >= 'A' && c <= 'Z' && i > 0 {
+            let prev = chars[i - 1];
+            let prev_upper = prev >= 'A' && prev <= 'Z';
+            let has_next = i + 1 < chars.len();
+            let next_lower = if has_next { chars[i + 1] >= 'a' && chars[i + 1] <= 'z' } else { false };
+            if !prev_upper || (has_next && next_lower) {
+                out.push('_');
+            }
+        }
+        if c >= 'A' && c <= 'Z' {
+            out.push(((c as u8) + 32) as char);
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    if out.len() == 0 {
+        out.push_str("value");
+    }
+    let first = out.chars().next().unwrap();
+    if first >= '0' && first <= '9' {
+        let mut t = String::from("v_");
+        t.push_str(out.as_str());
+        out = t;
+    }
+    if is_keyword(out.as_str()) {
+        out.push('_');
+    }
+    out
+}
+
+fn const_name(title: Option<&str>, value: &str) -> String {
+    let raw = match title {
+        Some(t) => {
+            if t.len() > 0 {
+                t
+            } else {
+                value
+            }
+        }
+        None => value,
+    };
+    let mut s = strip_underscores(non_alnum_run_sub(raw).as_str());
+    if s.len() == 0 {
+        let mut t = String::from("V_");
+        t.push_str(strip_underscores(non_alnum_run_sub(value).as_str()).as_str());
+        s = t;
+    } else {
+        s = upper_ascii(s.as_str());
+    }
+    let first = s.chars().next().unwrap();
+    if first >= '0' && first <= '9' {
+        let mut t = String::from("V_");
+        t.push_str(s.as_str());
+        s = t;
+    }
+    s
+}
+
+fn param_type(name: &str) -> String {
+    if name == "code" || name.ends_with("_token") {
+        return String::from("&str");
+    }
+    if snow_hint(name) {
+        return String::from("Snowflake");
+    }
+    String::from("&str")
+}
+
+fn path_params(path: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let bytes = path.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            i += 1;
+            let mut name = String::new();
+            while i < bytes.len() && bytes[i] != b'}' {
+                name.push(bytes[i] as char);
+                i += 1;
+            }
+            out.push(name);
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn replace_path_params(path: &str) -> String {
+    let mut out = String::new();
+    let bytes = path.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            out.push_str("{}");
+            while i < bytes.len() && bytes[i] != b'}' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn list_has(items: &Vec<String>, s: &str) -> bool {
+    let mut i: usize = 0;
+    while i < items.len() {
+        if items[i].as_str() == s {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn list_add(items: &mut Vec<String>, s: String) -> bool {
+    if list_has(items, s.as_str()) {
+        return false;
+    }
+    items.push(s);
+    true
+}
+
+fn map_lookup(map: &Vec<(String, String)>, key: &str) -> Option<String> {
+    let mut i: usize = 0;
+    while i < map.len() {
+        if map[i].0.as_str() == key {
+            return Some(map[i].1.clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn map_set(map: &mut Vec<(String, String)>, key: String, val: String) {
+    let mut i: usize = 0;
+    while i < map.len() {
+        if map[i].0.as_str() == key.as_str() {
+            map[i].1 = val;
+            return;
+        }
+        i += 1;
+    }
+    map.push((key, val));
+}
+
+fn map_has_value(map: &Vec<(String, String)>, val: &str) -> bool {
+    let mut i: usize = 0;
+    while i < map.len() {
+        if map[i].1.as_str() == val {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn sorted_strings(items: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = items.clone();
+    let mut i: usize = 0;
+    while i < out.len() {
+        let mut j: usize = i + 1;
+        while j < out.len() {
+            if out[j].as_str() < out[i].as_str() {
+                let tmp = out[i].clone();
+                out[i] = out[j].clone();
+                out[j] = tmp;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn sorted_codes(items: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = items.clone();
+    let mut i: usize = 0;
+    while i < out.len() {
+        let mut j: usize = i + 1;
+        while j < out.len() {
+            let a = out[j].as_str();
+            let b = out[i].as_str();
+            let less = a.len() < b.len() || (a.len() == b.len() && a < b);
+            if less {
+                let tmp = out[i].clone();
+                out[i] = out[j].clone();
+                out[j] = tmp;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn join_lines(lines: &Vec<String>) -> String {
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(lines[i].as_str());
+        i += 1;
+    }
+    out
+}
+
+fn last_segment(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < chars.len() {
+        if chars[i] == '/' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let mut out = String::new();
+    let mut k: usize = start;
+    while k < chars.len() {
+        out.push(chars[k]);
+        k += 1;
+    }
+    out
+}
+
+fn chars_sub_match(chars: &Vec<char>, start: usize, end: usize, pat: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    if p.len() == 0 {
+        return true;
+    }
+    let mut i: usize = start;
+    while i + p.len() <= end {
+        let mut ok = true;
+        let mut k: usize = 0;
+        while k < p.len() {
+            if chars[i + k] != p[k] {
+                ok = false;
+                break;
+            }
+            k += 1;
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_space_char(c: char) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{0b}' || c == '\u{0c}'
+}
+
+fn decodable_structs(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        if chars[i] == 'i' && chars[i + 1] == 'm' && chars[i + 2] == 'p' && chars[i + 3] == 'l' {
+            let mut j: usize = i + 4;
+            let ws_start = j;
+            while j < n && is_space_char(chars[j]) {
+                j += 1;
+            }
+            if j > ws_start {
+                let wstart = j;
+                while j < n && is_ident_char(chars[j]) {
+                    j += 1;
+                }
+                if j > wstart {
+                    let mut name = String::new();
+                    let mut k: usize = wstart;
+                    while k < j {
+                        name.push(chars[k]);
+                        k += 1;
+                    }
+                    let end = if i + 6000 < n { i + 6000 } else { n };
+                    let mut seg_end = end;
+                    let mut off: usize = 10;
+                    while off + 6 <= end - i {
+                        if chars[i + off] == '\n'
+                            && chars[i + off + 1] == 'i'
+                            && chars[i + off + 2] == 'm'
+                            && chars[i + off + 3] == 'p'
+                            && chars[i + off + 4] == 'l'
+                            && chars[i + off + 5] == ' '
+                        {
+                            seg_end = i + off;
+                            break;
+                        }
+                        off += 1;
+                    }
+                    if chars_sub_match(&chars, i, seg_end, "fn from_json") {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone)]
+struct Dec {
+    kind: String,
+    text: String,
+    inner_t: String,
+    inner: Option<Box<Dec>>,
+}
+
+fn dec_of(kind: &str) -> Dec {
+    Dec { kind: String::from(kind), text: String::new(), inner_t: String::new(), inner: None }
+}
+
+fn dec_ref(path: &str) -> Dec {
+    Dec { kind: String::from("ref"), text: String::from(path), inner_t: String::new(), inner: None }
+}
+
+fn dec_union(path: &str) -> Dec {
+    Dec { kind: String::from("union"), text: String::from(path), inner_t: String::new(), inner: None }
+}
+
+fn dec_arr(inner_t: &str, inner: Dec) -> Dec {
+    Dec { kind: String::from("arr"), text: String::new(), inner_t: String::from(inner_t), inner: Some(Box::new(inner)) }
+}
+
+fn dec_typedmap(inner_t: &str, inner: Dec) -> Dec {
+    Dec { kind: String::from("typedmap"), text: String::new(), inner_t: String::from(inner_t), inner: Some(Box::new(inner)) }
+}
+
+fn dec_kind_allows_union(k: &str) -> bool {
+    k == "ref" || k == "union" || k == "str" || k == "snow" || k == "i64" || k == "bool" || k == "num"
+}
+
+#[derive(Clone)]
+struct UnionVariant {
+    name: String,
+    t: String,
+    dec: Dec,
+}
+
+struct Gen {
+    schemas: JsonValue,
+    existing_decodable: Vec<String>,
+    name_map: Vec<(String, String)>,
+    union_enums: Vec<(String, Vec<UnionVariant>)>,
+    union_by_sig: Vec<(String, String)>,
+    used_union_names: Vec<String>,
+}
+
+impl Gen {
+    fn schema(&self, name: &str) -> Option<JsonValue> {
+        match self.schemas.get(name) {
+            Some(v) => Some(v.clone()),
+            None => None,
+        }
+    }
+
+    fn is_object_schema(&self, sch: &JsonValue) -> bool {
+        if !is_dict(sch) {
+            return false;
+        }
+        match jget_str(sch, "type") {
+            Some(t) => {
+                if t.as_str() == "object" {
+                    return true;
+                }
+            }
+            None => {}
+        }
+        jhas(sch, "properties")
+    }
+
+    fn resolve_ref(&mut self, refname: &str, prop: &str, seen: &Vec<String>) -> (String, Dec) {
+        if list_has(seen, refname) {
+            return (String::from("JsonValue"), dec_of("json"));
+        }
+        let target = match self.schema(refname) {
+            Some(v) => v,
+            None => return (String::from("JsonValue"), dec_of("json")),
+        };
+        if list_has(&self.existing_decodable, refname) {
+            let mut path = String::from("crate::model::");
+            path.push_str(refname);
+            return (path.clone(), dec_ref(path.as_str()));
+        }
+        if self.is_object_schema(&target) {
+            match map_lookup(&self.name_map, refname) {
+                Some(gn) => {
+                    return (gn.clone(), dec_ref(gn.as_str()));
+                }
+                None => return (String::from("JsonValue"), dec_of("json")),
+            }
+        }
+        let t = match jget_str(&target, "type") {
+            Some(x) => x,
+            None => String::new(),
+        };
+        if t.as_str() == "array" {
+            let items = items_or_empty(&target);
+            let mut seen2 = seen.clone();
+            seen2.push(String::from(refname));
+            let (inner_t, inner_d) = self.resolve(&items, prop, &seen2);
+            let mut rt = String::from("Vec<");
+            rt.push_str(inner_t.as_str());
+            rt.push('>');
+            return (rt, dec_arr(inner_t.as_str(), inner_d));
+        }
+        if jtruthy(match jget(&target, "enum") { Some(v) => v, None => &JsonValue::Null }) && jhas(&target, "enum") {
+            let en = jget(&target, "enum").unwrap();
+            let items = jarr(en);
+            if items.len() > 0 {
+                match jval_class(&items[0]) {
+                    1 => return (String::from("bool"), dec_of("bool")),
+                    2 => return (String::from("i64"), dec_of("i64")),
+                    3 => return (String::from("String"), dec_of("num")),
+                    4 => {
+                        let mut obj = empty_obj();
+                        if let JsonValue::Object(ref mut pairs) = obj {
+                            pairs.push((String::from("type"), JsonValue::String(String::from("string"))));
+                        }
+                        let mut seen2 = seen.clone();
+                        seen2.push(String::from(refname));
+                        return self.resolve(&obj, prop, &seen2);
+                    }
+                    _ => return (String::from("JsonValue"), dec_of("json")),
+                }
+            }
+        }
+        if jhas(&target, "oneOf") || jhas(&target, "anyOf") || jhas(&target, "allOf") {
+            let mut seen2 = seen.clone();
+            seen2.push(String::from(refname));
+            return self.resolve(&target, prop, &seen2);
+        }
+        if t.as_str() == "string" || t.as_str() == "integer" || t.as_str() == "number" || t.as_str() == "boolean" {
+            let mut seen2 = seen.clone();
+            seen2.push(String::from(refname));
+            return self.resolve(&target, prop, &seen2);
+        }
+        (String::from("JsonValue"), dec_of("json"))
+    }
+
+    fn const_union_prim(&self, branches: &[JsonValue]) -> (String, Dec) {
+        let mut all_bool = true;
+        let mut all_int = true;
+        let mut all_num = true;
+        let mut all_str = true;
+        let mut i: usize = 0;
+        while i < branches.len() {
+            let v = match jget(&branches[i], "const") {
+                Some(x) => x,
+                None => &JsonValue::Null,
+            };
+            let cls = jval_class(v);
+            if cls != 1 {
+                all_bool = false;
+            }
+            if cls != 2 {
+                all_int = false;
+            }
+            if cls != 2 && cls != 3 {
+                all_num = false;
+            }
+            if cls != 4 {
+                all_str = false;
+            }
+            i += 1;
+        }
+        if branches.len() > 0 && all_bool {
+            return (String::from("bool"), dec_of("bool"));
+        }
+        if branches.len() > 0 && all_int {
+            return (String::from("i64"), dec_of("i64"));
+        }
+        if branches.len() > 0 && all_num {
+            return (String::from("String"), dec_of("num"));
+        }
+        if branches.len() > 0 && all_str {
+            return (String::from("String"), dec_of("str"));
+        }
+        (String::from("JsonValue"), dec_of("json"))
+    }
+
+    fn union_variant_label(&self, rust_type: &str, kind: &str) -> String {
+        if kind == "ref" || kind == "union" {
+            let mut t = String::from(rust_type);
+            if t.starts_with("crate::model::") {
+                t = String::from(&rust_type["crate::model::".len()..]);
+            } else if t.starts_with("crate::model_generated::") {
+                t = String::from(&rust_type["crate::model_generated::".len()..]);
+            }
+            return sanitize_type(t.as_str());
+        }
+        if kind == "str" {
+            return String::from("Text");
+        }
+        if kind == "snow" {
+            return String::from("Snowflake");
+        }
+        if kind == "i64" {
+            return String::from("Integer");
+        }
+        if kind == "bool" {
+            return String::from("Bool");
+        }
+        if kind == "num" {
+            return String::from("Number");
+        }
+        String::from("Raw")
+    }
+
+    fn make_union(&mut self, branches: &[JsonValue], prop: &str, seen: &Vec<String>) -> (String, Dec) {
+        let mut descs: Vec<(String, Dec)> = Vec::new();
+        let mut sig: Vec<String> = Vec::new();
+        let mut bi: usize = 0;
+        while bi < branches.len() {
+            if !is_dict(&branches[bi]) {
+                return (String::from("JsonValue"), dec_of("json"));
+            }
+            let (t, d) = self.resolve(&branches[bi], prop, seen);
+            if !dec_kind_allows_union(d.kind.as_str()) {
+                return (String::from("JsonValue"), dec_of("json"));
+            }
+            let mut key = d.kind.clone();
+            key.push('#');
+            key.push_str(t.as_str());
+            if !list_has(&sig, key.as_str()) {
+                sig.push(key);
+                descs.push((t, d));
+            }
+            bi += 1;
+        }
+        if descs.len() < 2 {
+            if descs.len() == 1 {
+                return (descs[0].0.clone(), descs[0].1.clone());
+            }
+            return (String::from("JsonValue"), dec_of("json"));
+        }
+        let mut sig_key = String::new();
+        let mut si: usize = 0;
+        while si < sig.len() {
+            if si > 0 {
+                sig_key.push(';');
+            }
+            sig_key.push_str(sig[si].as_str());
+            si += 1;
+        }
+        if let Some(existing) = map_lookup(&self.union_by_sig, sig_key.as_str()) {
+            return (existing.clone(), dec_union(existing.as_str()));
+        }
+        let mut base = String::from("ModelUnion");
+        base.push_str(pascal_name(prop).as_str());
+        let mut name = base.clone();
+        let mut n: u64 = 2;
+        let mut clash = true;
+        while clash {
+            clash = list_has(&self.used_union_names, name.as_str()) || map_has_value(&self.name_map, name.as_str());
+            if clash {
+                name = base.clone();
+                name.push_str(n.to_string().as_str());
+                n += 1;
+            }
+        }
+        self.used_union_names.push(name.clone());
+        let mut used_v: Vec<String> = Vec::new();
+        let mut variants: Vec<UnionVariant> = Vec::new();
+        let mut di: usize = 0;
+        while di < descs.len() {
+            let label = self.union_variant_label(descs[di].0.as_str(), descs[di].1.kind.as_str());
+            let mut cand = label.clone();
+            let mut k: u64 = 2;
+            while list_has(&used_v, cand.as_str()) {
+                cand = label.clone();
+                cand.push_str(k.to_string().as_str());
+                k += 1;
+            }
+            used_v.push(cand.clone());
+            variants.push(UnionVariant { name: cand, t: descs[di].0.clone(), dec: descs[di].1.clone() });
+            di += 1;
+        }
+        self.union_enums.push((name.clone(), variants));
+        map_set(&mut self.union_by_sig, sig_key, name.clone());
+        (name.clone(), dec_union(name.as_str()))
+    }
+
+    fn resolve(&mut self, schema: &JsonValue, prop: &str, seen: &Vec<String>) -> (String, Dec) {
+        if !is_dict(schema) {
+            return (String::from("JsonValue"), dec_of("json"));
+        }
+        let ref_opt = jget(schema, "$ref");
+        if let Some(JsonValue::String(r)) = ref_opt {
+            let rn = last_segment(r.as_str());
+            return self.resolve_ref(rn.as_str(), prop, seen);
+        }
+        let keys = ["oneOf", "anyOf"];
+        let mut ki: usize = 0;
+        while ki < keys.len() {
+            if let Some(v) = jget_truthy(schema, keys[ki]) {
+                let raw = jarr(v);
+                let mut branches: Vec<JsonValue> = Vec::new();
+                let mut bi: usize = 0;
+                while bi < raw.len() {
+                    if !is_null_branch(&raw[bi]) {
+                        branches.push(raw[bi].clone());
+                    }
+                    bi += 1;
+                }
+                if branches.len() == 1 {
+                    return self.resolve(&branches[0], prop, seen);
+                }
+                let mut all_const = branches.len() > 0;
+                let mut all_type_str = branches.len() > 0;
+                let mut all_type_int = branches.len() > 0;
+                let mut i: usize = 0;
+                while i < branches.len() {
+                    if !is_dict(&branches[i]) || !jhas(&branches[i], "const") {
+                        all_const = false;
+                    }
+                    if !is_dict(&branches[i]) || jget_str(&branches[i], "type").unwrap_or(String::new()).as_str() != "string" {
+                        all_type_str = false;
+                    }
+                    if !is_dict(&branches[i]) || jget_str(&branches[i], "type").unwrap_or(String::new()).as_str() != "integer" {
+                        all_type_int = false;
+                    }
+                    i += 1;
+                }
+                if all_const {
+                    return self.const_union_prim(branches.as_slice());
+                }
+                if all_type_str {
+                    return (String::from("String"), dec_of("str"));
+                }
+                if all_type_int {
+                    return (String::from("i64"), dec_of("i64"));
+                }
+                return self.make_union(branches.as_slice(), prop, seen);
+            }
+            ki += 1;
+        }
+        if jhas(schema, "allOf") {
+            if let Some(v) = jget(schema, "allOf") {
+                if !matches!(v, JsonValue::Null) {
+                    let raw = jarr(v);
+                    let mut branches: Vec<JsonValue> = Vec::new();
+                    let mut bi: usize = 0;
+                    while bi < raw.len() {
+                        if !is_null_branch(&raw[bi]) {
+                            branches.push(raw[bi].clone());
+                        }
+                        bi += 1;
+                    }
+                    if branches.len() == 1 {
+                        return self.resolve(&branches[0], prop, seen);
+                    }
+                    return (String::from("JsonValue"), dec_of("json"));
+                }
+            }
+        }
+        if let Some(tv) = jget(schema, "type") {
+            if let JsonValue::Array(items) = tv {
+                let mut nn: Vec<JsonValue> = Vec::new();
+                let mut i: usize = 0;
+                while i < items.len() {
+                    match &items[i] {
+                        JsonValue::String(s) => {
+                            if s.as_str() != "null" {
+                                nn.push(items[i].clone());
+                            }
+                        }
+                        _ => nn.push(items[i].clone()),
+                    }
+                    i += 1;
+                }
+                if nn.len() == 1 {
+                    let s2 = copy_with_type(schema, &nn[0]);
+                    return self.resolve(&s2, prop, seen);
+                }
+                return (String::from("JsonValue"), dec_of("json"));
+            }
+        }
+        let t = jget_str(schema, "type").unwrap_or(String::new());
+        if t.as_str() == "string" {
+            if snow_hint(prop) {
+                return (String::from("Snowflake"), dec_of("snow"));
+            }
+            return (String::from("String"), dec_of("str"));
+        }
+        if t.as_str() == "integer" {
+            return (String::from("i64"), dec_of("i64"));
+        }
+        if t.as_str() == "number" {
+            return (String::from("String"), dec_of("num"));
+        }
+        if t.as_str() == "boolean" {
+            return (String::from("bool"), dec_of("bool"));
+        }
+        if t.as_str() == "array" {
+            let items = items_or_empty(schema);
+            let (inner_t, inner_d) = self.resolve(&items, prop, seen);
+            let mut rt = String::from("Vec<");
+            rt.push_str(inner_t.as_str());
+            rt.push('>');
+            return (rt, dec_arr(inner_t.as_str(), inner_d));
+        }
+        if t.as_str() == "object" {
+            if let Some(ap) = jget(schema, "additionalProperties") {
+                if is_dict(ap) && jtruthy(ap) {
+                    let (inner_t, inner_d) = self.resolve(ap, prop, seen);
+                    if dec_kind_allows_union(inner_d.kind.as_str()) {
+                        let mut rt = String::from("Vec<(String, ");
+                        rt.push_str(inner_t.as_str());
+                        rt.push_str(")>");
+                        return (rt, dec_typedmap(inner_t.as_str(), inner_d));
+                    }
+                    return (String::from("Vec<(String, JsonValue)>"), dec_of("map"));
+                }
+                if jtruthy(ap) {
+                    return (String::from("Vec<(String, JsonValue)>"), dec_of("map"));
+                }
+            }
+            return (String::from("JsonValue"), dec_of("json"));
+        }
+        if jhas(schema, "enum") {
+            if let Some(en) = jget_truthy(schema, "enum") {
+                let items = jarr(en);
+                if items.len() > 0 {
+                    match jval_class(&items[0]) {
+                        1 => return (String::from("bool"), dec_of("bool")),
+                        2 => return (String::from("i64"), dec_of("i64")),
+                        3 => return (String::from("String"), dec_of("num")),
+                        4 => {
+                            let mut obj = empty_obj();
+                            if let JsonValue::Object(ref mut pairs) = obj {
+                                pairs.push((String::from("type"), JsonValue::String(String::from("string"))));
+                            }
+                            return self.resolve(&obj, prop, seen);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (String::from("JsonValue"), dec_of("json"))
+    }
+
+    fn decode_expr(&self, dec: &Dec, var: &str, prop_literal: &str) -> String {
+        let k = dec.kind.as_str();
+        if k == "str" {
+            return format!("d_str({}, {})", var, prop_literal);
+        }
+        if k == "snow" {
+            return format!("d_snow({}, {})", var, prop_literal);
+        }
+        if k == "i64" {
+            return format!("d_i64({}, {})", var, prop_literal);
+        }
+        if k == "num" {
+            return format!("d_num({}, {})", var, prop_literal);
+        }
+        if k == "bool" {
+            return format!("d_bool({}, {})", var, prop_literal);
+        }
+        if k == "json" {
+            return format!("d_json({}, {})", var, prop_literal);
+        }
+        if k == "map" {
+            return format!("d_map({}, {})", var, prop_literal);
+        }
+        if k == "ref" || k == "union" {
+            let mut s = dec.text.clone();
+            s.push_str("::from_json(");
+            s.push_str(var);
+            s.push(')');
+            return s;
+        }
+        if k == "typedmap" {
+            let inner = dec.inner.as_ref().unwrap();
+            let mut s = String::from("d_typedmap(");
+            s.push_str(var);
+            s.push_str(", ");
+            s.push_str(prop_literal);
+            s.push_str(", |item| ");
+            s.push_str(self.decode_expr(inner, "item", prop_literal).as_str());
+            s.push(')');
+            return s;
+        }
+        if k == "arr" {
+            let inner = dec.inner.as_ref().unwrap();
+            let mut s = String::from("d_arr(");
+            s.push_str(var);
+            s.push_str(", ");
+            s.push_str(prop_literal);
+            s.push_str(", |item| ");
+            s.push_str(self.decode_expr(inner, "item", prop_literal).as_str());
+            s.push(')');
+            return s;
+        }
+        format!("d_json({}, {})", var, prop_literal)
+    }
+
+    fn accessor(&self, fname: &str, rust_type: &str, dec: &Dec, optional: bool) -> String {
+        let kind = dec.kind.as_str();
+        let ret = if optional {
+            let mut r = String::from("Option<");
+            r.push_str(rust_type);
+            r.push('>');
+            r
+        } else {
+            String::from(rust_type)
+        };
+        if kind == "str" || kind == "num" {
+            if optional {
+                let body = format!("match &self.{} {{ Some(v) => Some(v.as_str()), None => None }}", fname);
+                return format!("    pub fn {}(&self) -> Option<&str> {{ {} }}", fname, body);
+            }
+            return format!("    pub fn {}(&self) -> &str {{ self.{}.as_str() }}", fname, fname);
+        }
+        if kind == "snow" || kind == "i64" || kind == "bool" {
+            return format!("    pub fn {}(&self) -> {} {{ self.{} }}", fname, ret, fname);
+        }
+        if kind == "arr" || kind == "map" || kind == "typedmap" {
+            let elem = if rust_type.starts_with("Vec<") {
+                String::from(&rust_type[4..rust_type.len() - 1])
+            } else {
+                String::from("JsonValue")
+            };
+            if optional {
+                let body = format!("match &self.{} {{ Some(v) => Some(v.as_slice()), None => None }}", fname);
+                return format!("    pub fn {}(&self) -> Option<&[{}]> {{ {} }}", fname, elem, body);
+            }
+            return format!("    pub fn {}(&self) -> &[{}] {{ self.{}.as_slice() }}", fname, elem, fname);
+        }
+        if optional {
+            let body = format!("match &self.{} {{ Some(v) => Some(v), None => None }}", fname);
+            return format!("    pub fn {}(&self) -> Option<&{}> {{ {} }}", fname, rust_type, body);
+        }
+        format!("    pub fn {}(&self) -> &{} {{ &self.{} }}", fname, rust_type, fname)
+    }
+}
+
+fn is_nullable(schema: &JsonValue) -> bool {
+    if !is_dict(schema) {
+        return false;
+    }
+    if let Some(v) = jget(schema, "nullable") {
+        if let JsonValue::Bool(b) = v {
+            if *b {
+                return true;
+            }
+        }
+    }
+    if let Some(t) = jget(schema, "type") {
+        if let JsonValue::Array(items) = t {
+            let mut i: usize = 0;
+            while i < items.len() {
+                if let Some(s) = items[i].as_str() {
+                    if s == "null" {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    let keys = ["oneOf", "anyOf"];
+    let mut ki: usize = 0;
+    while ki < keys.len() {
+        if let Some(v) = jget(schema, keys[ki]) {
+            let items = jarr(v);
+            let mut i: usize = 0;
+            while i < items.len() {
+                if is_null_branch(&items[i]) {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+        ki += 1;
+    }
+    false
+}
+
+struct ModelField {
+    prop: String,
+    fname: String,
+    rust_type: String,
+    dec: Dec,
+    optional: bool,
+}
+
+fn gen_models_text(g: &mut Gen) -> (String, u64) {
+    let mut out: Vec<String> = Vec::new();
+    out.push(String::from("//! Generated model decoders from the official Discord OpenAPI specification"));
+    out.push(String::from("//! (discord/discord-api-spec, specs/openapi.json). Hand-written typed models"));
+    out.push(String::from("//! live in model.rs; this module covers the remaining object schemas with"));
+    out.push(String::from("//! the same from_json convention. Regenerate with bazel run //codegen:generate."));
+    out.push(String::from(""));
+    out.push(String::from("use crate::model::ModelError;"));
+    out.push(String::from("use crate::{JsonValue, Snowflake};"));
+    out.push(String::from("use std::string::String;"));
+    out.push(String::from("use std::vec::Vec;"));
+    out.push(String::from(MODEL_HELPERS));
+    let mut count: u64 = 0;
+    let pairs = jobj(&g.schemas).to_vec();
+    let mut pi: usize = 0;
+    while pi < pairs.len() {
+        let name = pairs[pi].0.clone();
+        let sch = pairs[pi].1.clone();
+        if list_has(&g.existing_decodable, name.as_str()) {
+            pi += 1;
+            continue;
+        }
+        if !g.is_object_schema(&sch) {
+            pi += 1;
+            continue;
+        }
+        let gn = match map_lookup(&g.name_map, name.as_str()) {
+            Some(v) => v,
+            None => {
+                pi += 1;
+                continue;
+            }
+        };
+        if gn.starts_with("crate::") {
+            pi += 1;
+            continue;
+        }
+        let props = match jget(&sch, "properties") {
+            Some(v) => jobj(v).to_vec(),
+            None => Vec::new(),
+        };
+        let mut required: Vec<String> = Vec::new();
+        if let Some(rv) = jget(&sch, "required") {
+            let items = jarr(rv);
+            let mut ri: usize = 0;
+            while ri < items.len() {
+                if let Some(s) = items[ri].as_str() {
+                    required.push(String::from(s));
+                }
+                ri += 1;
+            }
+        }
+        out.push(format!("/// Generated from OpenAPI schema {}.", name));
+        out.push(String::from("#[derive(Drop)]"));
+        if props.len() == 0 {
+            let has_ap = match jget(&sch, "additionalProperties") {
+                Some(v) => jtruthy(v),
+                None => false,
+            };
+            if has_ap {
+                out.push(format!("pub struct {} {{", gn));
+                out.push(String::from("    entries: Vec<(String, JsonValue)>,"));
+                out.push(String::from("}"));
+                out.push(format!("impl {} {{", gn));
+                out.push(format!("    pub fn from_json(root: &JsonValue) -> Result<{}, ModelError> {{", gn));
+                out.push(String::from("        let entries = d_map(root, \"entries\")?;"));
+                out.push(format!("        Ok({} {{ entries }})", gn));
+                out.push(String::from("    }"));
+                out.push(String::from("    pub fn entries(&self) -> &[(String, JsonValue)] { self.entries.as_slice() }"));
+                out.push(String::from("}"));
+            } else {
+                out.push(format!("pub struct {} {{", gn));
+                out.push(String::from("    raw: JsonValue,"));
+                out.push(String::from("}"));
+                out.push(format!("impl {} {{", gn));
+                out.push(format!("    pub fn from_json(root: &JsonValue) -> Result<{}, ModelError> {{", gn));
+                out.push(String::from("        let raw = root.clone();"));
+                out.push(format!("        Ok({} {{ raw }})", gn));
+                out.push(String::from("    }"));
+                out.push(String::from("    pub fn raw(&self) -> &JsonValue { &self.raw }"));
+                out.push(String::from("}"));
+            }
+            out.push(String::from(""));
+            count += 1;
+            pi += 1;
+            continue;
+        }
+        let mut fields: Vec<ModelField> = Vec::new();
+        let mut used_fields: Vec<String> = Vec::new();
+        let mut fi: usize = 0;
+        while fi < props.len() {
+            let prop = props[fi].0.clone();
+            let pschema = props[fi].1.clone();
+            let mut fname = sanitize_field(prop.as_str());
+            if fname.len() == 0 {
+                fi += 1;
+                continue;
+            }
+            let fbase = fname.clone();
+            let mut n: u64 = 2;
+            while list_has(&used_fields, fname.as_str()) {
+                fname = fbase.clone();
+                fname.push('_');
+                fname.push_str(n.to_string().as_str());
+                n += 1;
+            }
+            used_fields.push(fname.clone());
+            let empty_seen: Vec<String> = Vec::new();
+            let (rust_type, dec) = g.resolve(&pschema, prop.as_str(), &empty_seen);
+            let optional = !list_has(&required, prop.as_str()) || is_nullable(&pschema);
+            fields.push(ModelField { prop, fname, rust_type, dec, optional });
+            fi += 1;
+        }
+        out.push(format!("pub struct {} {{", gn));
+        let mut i: usize = 0;
+        while i < fields.len() {
+            let mut ft = String::from("Option<");
+            ft.push_str(fields[i].rust_type.as_str());
+            ft.push('>');
+            if !fields[i].optional {
+                ft = fields[i].rust_type.clone();
+            }
+            out.push(format!("    {}: {},", fields[i].fname, ft));
+            i += 1;
+        }
+        out.push(String::from("}"));
+        out.push(format!("impl {} {{", gn));
+        out.push(format!("    pub fn from_json(root: &JsonValue) -> Result<{}, ModelError> {{", gn));
+        i = 0;
+        while i < fields.len() {
+            let lit = json_literal(fields[i].prop.as_str());
+            let expr = g.decode_expr(&fields[i].dec, "v", lit.as_str());
+            let fn_name = if fields[i].optional { "opt_decode" } else { "req_decode" };
+            out.push(format!("        let {} = {}(root, {}, |v| {})?;", fields[i].fname, fn_name, lit, expr));
+            i += 1;
+        }
+        out.push(format!("        Ok({} {{", gn));
+        i = 0;
+        while i < fields.len() {
+            out.push(format!("            {},", fields[i].fname));
+            i += 1;
+        }
+        out.push(String::from("        })"));
+        out.push(String::from("    }"));
+        i = 0;
+        while i < fields.len() {
+            out.push(g.accessor(fields[i].fname.as_str(), fields[i].rust_type.as_str(), &fields[i].dec, fields[i].optional));
+            i += 1;
+        }
+        out.push(String::from("}"));
+        out.push(String::from(""));
+        count += 1;
+        pi += 1;
+    }
+    let unions = g.union_enums.clone();
+    let mut ui: usize = 0;
+    while ui < unions.len() {
+        let (uname, variants) = (&unions[ui].0, &unions[ui].1);
+        out.push(String::from("#[derive(Drop)]"));
+        out.push(format!("pub enum {} {{", uname));
+        let mut vi: usize = 0;
+        while vi < variants.len() {
+            out.push(format!("    {}({}),", variants[vi].name, variants[vi].t));
+            vi += 1;
+        }
+        out.push(String::from("}"));
+        out.push(format!("impl {} {{", uname));
+        out.push(format!("    pub fn from_json(root: &JsonValue) -> Result<{}, ModelError> {{", uname));
+        vi = 0;
+        while vi < variants.len() {
+            let kind = variants[vi].dec.kind.as_str();
+            if kind == "ref" || kind == "union" {
+                out.push(format!("        match {}::from_json(root) {{", variants[vi].t));
+                out.push(format!("            Ok(v) => {{ return Ok({}::{}(v)); }}", uname, variants[vi].name));
+                out.push(String::from("            Err(_) => {}"));
+                out.push(String::from("        }"));
+            } else if kind == "str" {
+                out.push(String::from("        match root {"));
+                out.push(format!("            JsonValue::String(s) => {{ return Ok({}::{}(String::from(s.as_str()))); }}", uname, variants[vi].name));
+                out.push(String::from("            _ => {}"));
+                out.push(String::from("        }"));
+            } else if kind == "num" {
+                out.push(String::from("        match root {"));
+                out.push(format!("            JsonValue::Number(n) => {{ return Ok({}::{}(String::from(n.as_str()))); }}", uname, variants[vi].name));
+                out.push(String::from("            _ => {}"));
+                out.push(String::from("        }"));
+            } else {
+                let helper = if kind == "i64" { "d_i64" } else if kind == "bool" { "d_bool" } else { "d_snow" };
+                out.push(format!("        match {}(root, \"{}\") {{", helper, uname));
+                out.push(format!("            Ok(v) => {{ return Ok({}::{}(v)); }}", uname, variants[vi].name));
+                out.push(String::from("            Err(_) => {}"));
+                out.push(String::from("        }"));
+            }
+            vi += 1;
+        }
+        out.push(format!("        Err(ModelError::WrongType(String::from(\"{}\")))", uname));
+        out.push(String::from("    }"));
+        vi = 0;
+        while vi < variants.len() {
+            let kind = variants[vi].dec.kind.as_str();
+            let mname = snake_name(variants[vi].name.as_str());
+            out.push(format!("    pub fn is_{}(&self) -> bool {{ match self {{ {}::{}(_) => true, _ => false }} }}", mname, uname, variants[vi].name));
+            if kind == "i64" || kind == "bool" || kind == "snow" {
+                out.push(format!("    pub fn as_{}(&self) -> Option<{}> {{ match self {{ {}::{}(v) => Some(*v), _ => None }} }}", mname, variants[vi].t, uname, variants[vi].name));
+            } else if kind == "str" || kind == "num" {
+                out.push(format!("    pub fn as_{}(&self) -> Option<&str> {{ match self {{ {}::{}(v) => Some(v.as_str()), _ => None }} }}", mname, uname, variants[vi].name));
+            } else {
+                out.push(format!("    pub fn as_{}(&self) -> Option<&{}> {{ match self {{ {}::{}(v) => Some(v), _ => None }} }}", mname, variants[vi].t, uname, variants[vi].name));
+            }
+            vi += 1;
+        }
+        out.push(String::from("}"));
+        out.push(String::from(""));
+        count += 1;
+        ui += 1;
+    }
+    (join_lines(&out), count)
+}
+
+enum ConstVal {
+    S(String),
+    I(String),
+    B(bool),
+}
+
+fn gen_enums_text(spec: &JsonValue) -> (String, u64) {
+    let schemas = match jget(spec, "components") {
+        Some(c) => match jget(c, "schemas") {
+            Some(s) => s.clone(),
+            None => empty_obj(),
+        },
+        None => empty_obj(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    out.push(String::from("//! Generated constant namespaces for OpenAPI const-union schemas"));
+    out.push(String::from("//! (discord/discord-api-spec). Regenerate with bazel run //codegen:generate."));
+    out.push(String::from(""));
+    out.push(String::from("use std::string::String;"));
+    out.push(String::from(""));
+    let mut used: Vec<String> = Vec::new();
+    let mut count: u64 = 0;
+    let pairs = jobj(&schemas).to_vec();
+    let mut pi: usize = 0;
+    while pi < pairs.len() {
+        let name = pairs[pi].0.clone();
+        let sch = pairs[pi].1.clone();
+        if !is_dict(&sch) {
+            pi += 1;
+            continue;
+        }
+        let mut branches_opt: Option<Vec<JsonValue>> = None;
+        let rkeys = ["oneOf", "anyOf"];
+        let mut ki: usize = 0;
+        while ki < rkeys.len() {
+            if let Some(v) = jget_truthy(&sch, rkeys[ki]) {
+                branches_opt = Some(jarr(v).to_vec());
+                break;
+            }
+            ki += 1;
+        }
+        let branches = match branches_opt {
+            Some(b) => b,
+            None => {
+                pi += 1;
+                continue;
+            }
+        };
+        if branches.len() == 0 {
+            pi += 1;
+            continue;
+        }
+        let mut ok = true;
+        let mut i: usize = 0;
+        while i < branches.len() {
+            if !is_dict(&branches[i]) || !jhas(&branches[i], "const") {
+                ok = false;
+                break;
+            }
+            i += 1;
+        }
+        if !ok {
+            pi += 1;
+            continue;
+        }
+        let mut all_str = true;
+        let mut all_bool = true;
+        let mut all_int = true;
+        i = 0;
+        while i < branches.len() {
+            let v = jget(&branches[i], "const").unwrap();
+            let cls = jval_class(v);
+            if cls != 4 {
+                all_str = false;
+            }
+            if cls != 1 {
+                all_bool = false;
+            }
+            if cls != 2 {
+                all_int = false;
+            }
+            i += 1;
+        }
+        let kind = if all_str { "str" } else if all_bool { "bool" } else if all_int { "int" } else { "other" };
+        if kind == "other" {
+            pi += 1;
+            continue;
+        }
+        let mut base = sanitize_type(name.as_str());
+        base.push_str("Values");
+        let mut ename = base.clone();
+        let mut n: u64 = 2;
+        while list_has(&used, ename.as_str()) {
+            ename = base.clone();
+            ename.push_str(n.to_string().as_str());
+            n += 1;
+        }
+        used.push(ename.clone());
+        let mut seen_consts: Vec<String> = Vec::new();
+        let mut items: Vec<(String, ConstVal)> = Vec::new();
+        i = 0;
+        while i < branches.len() {
+            let v = jget(&branches[i], "const").unwrap();
+            let title = match jget(&branches[i], "title") {
+                Some(JsonValue::String(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let (val_str, cval) = match kind {
+                "str" => {
+                    let s = match v {
+                        JsonValue::String(x) => x.clone(),
+                        _ => String::new(),
+                    };
+                    (s.clone(), ConstVal::S(s))
+                }
+                "int" => {
+                    let s = match v {
+                        JsonValue::Number(x) => x.clone(),
+                        _ => String::new(),
+                    };
+                    (s.clone(), ConstVal::I(s))
+                }
+                _ => {
+                    let b = match v {
+                        JsonValue::Bool(x) => *x,
+                        _ => false,
+                    };
+                    (if b { String::from("True") } else { String::from("False") }, ConstVal::B(b))
+                }
+            };
+            let title_ref: Option<&str> = match &title {
+                Some(s) => Some(s.as_str()),
+                None => None,
+            };
+            let cname = const_name(title_ref, val_str.as_str());
+            let mut cand = cname.clone();
+            let mut k: u64 = 2;
+            while list_has(&seen_consts, cand.as_str()) {
+                cand = cname.clone();
+                cand.push('_');
+                cand.push_str(k.to_string().as_str());
+                k += 1;
+            }
+            seen_consts.push(cand.clone());
+            items.push((cand, cval));
+            i += 1;
+        }
+        out.push(format!("pub struct {};", ename));
+        out.push(format!("impl {} {{", ename));
+        i = 0;
+        while i < items.len() {
+            let cname = items[i].0.as_str();
+            if kind == "str" {
+                if let ConstVal::S(ref s) = items[i].1 {
+                    out.push(format!("    pub const {}: &str = {};", cname, json_literal(s.as_str())));
+                }
+            } else if kind == "int" {
+                if let ConstVal::I(ref s) = items[i].1 {
+                    out.push(format!("    pub const {}: i64 = {};", cname, s));
+                }
+            } else {
+                if let ConstVal::B(b) = items[i].1 {
+                    out.push(format!("    pub const {}: bool = {};", cname, if b { "true" } else { "false" }));
+                }
+            }
+            i += 1;
+        }
+        if kind == "str" {
+            out.push(String::from("    pub fn is_known(value: &str) -> bool {"));
+            out.push(String::from("        match value {"));
+            let mut pats = String::new();
+            i = 0;
+            while i < items.len() {
+                if i > 0 {
+                    pats.push_str(" | ");
+                }
+                if let ConstVal::S(ref s) = items[i].1 {
+                    pats.push_str(json_literal(s.as_str()).as_str());
+                }
+                i += 1;
+            }
+            out.push(format!("            {} => true,", pats));
+            out.push(String::from("            _ => false,"));
+            out.push(String::from("        }"));
+            out.push(String::from("    }"));
+        } else if kind == "int" {
+            out.push(String::from("    pub fn is_known(value: i64) -> bool {"));
+            out.push(String::from("        match value {"));
+            let mut pats = String::new();
+            i = 0;
+            while i < items.len() {
+                if i > 0 {
+                    pats.push_str(" | ");
+                }
+                if let ConstVal::I(ref s) = items[i].1 {
+                    pats.push_str(s.as_str());
+                }
+                i += 1;
+            }
+            out.push(format!("            {} => true,", pats));
+            out.push(String::from("            _ => false,"));
+            out.push(String::from("        }"));
+            out.push(String::from("    }"));
+        } else {
+            out.push(String::from("    pub fn is_known(value: bool) -> bool {"));
+            out.push(String::from("        match value {"));
+            let mut pats = String::new();
+            i = 0;
+            while i < items.len() {
+                if i > 0 {
+                    pats.push_str(" | ");
+                }
+                if let ConstVal::B(b) = items[i].1 {
+                    pats.push_str(if b { "true" } else { "false" });
+                }
+                i += 1;
+            }
+            out.push(format!("            {} => true,", pats));
+            out.push(String::from("            _ => false,"));
+            out.push(String::from("        }"));
+            out.push(String::from("    }"));
+        }
+        out.push(format!("    pub fn count() -> usize {{ {} }}", items.len()));
+        out.push(String::from("}"));
+        out.push(String::from(""));
+        count += 1;
+        pi += 1;
+    }
+    (join_lines(&out), count)
+}
+
+pub fn gen_models_from_spec(spec: &JsonValue, model_text: &str) -> (String, u64) {
+    let schemas = match jget(spec, "components") {
+        Some(c) => match jget(c, "schemas") {
+            Some(s) => s.clone(),
+            None => empty_obj(),
+        },
+        None => empty_obj(),
+    };
+    let decodable = decodable_structs(model_text);
+    let mut name_map: Vec<(String, String)> = Vec::new();
+    let mut used: Vec<String> = Vec::new();
+    let pairs = jobj(&schemas).to_vec();
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        let name = pairs[i].0.clone();
+        let sch = pairs[i].1.clone();
+        if !is_dict(&sch) {
+            i += 1;
+            continue;
+        }
+        let is_obj = match jget_str(&sch, "type") {
+            Some(t) => t.as_str() == "object",
+            None => false,
+        } || jhas(&sch, "properties");
+        if !is_obj {
+            i += 1;
+            continue;
+        }
+        if list_has(&decodable, name.as_str()) {
+            let mut path = String::from("crate::model::");
+            path.push_str(name.as_str());
+            map_set(&mut name_map, name, path);
+            i += 1;
+            continue;
+        }
+        let mut gn = sanitize_type(name.as_str());
+        let base_name = gn.clone();
+        let mut n: u64 = 2;
+        while list_has(&used, gn.as_str()) {
+            gn = base_name.clone();
+            gn.push('_');
+            gn.push_str(n.to_string().as_str());
+            n += 1;
+        }
+        used.push(gn.clone());
+        map_set(&mut name_map, name, gn);
+        i += 1;
+    }
+    let mut g = Gen {
+        schemas,
+        existing_decodable: decodable,
+        name_map,
+        union_enums: Vec::new(),
+        union_by_sig: Vec::new(),
+        used_union_names: Vec::new(),
+    };
+    gen_models_text(&mut g)
+}
+
+pub fn gen_enums_from_spec(spec: &JsonValue) -> (String, u64) {
+    gen_enums_text(spec)
+}
+
+
+const DECODE_HELPERS: &str = "\nfn opt_decode<T, F>(parent: &JsonValue, name: &str, f: F) -> Result<Option<T>, ModelError>\nwhere\n    F: Fn(&JsonValue) -> Result<T, ModelError>,\n{\n    match parent.get(name) {\n        None => Ok(None),\n        Some(JsonValue::Null) => Ok(None),\n        Some(v) => Ok(Some(f(v)?)),\n    }\n}\n\nfn d_str(v: &JsonValue, name: &str) -> Result<String, ModelError> {\n    match v {\n        JsonValue::String(s) => Ok(String::from(s.as_str())),\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_snow(v: &JsonValue, name: &str) -> Result<Snowflake, ModelError> {\n    match v {\n        JsonValue::String(s) => match s.as_str().parse::<u64>() {\n            Ok(n) => Ok(Snowflake::new(n)),\n            Err(_) => Err(ModelError::InvalidSnowflake(String::from(name))),\n        },\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_i64(v: &JsonValue, name: &str) -> Result<i64, ModelError> {\n    match v {\n        JsonValue::Number(n) => match n.as_str().parse::<i64>() {\n            Ok(x) => Ok(x),\n            Err(_) => Err(ModelError::InvalidInteger(String::from(name))),\n        },\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_num(v: &JsonValue, name: &str) -> Result<String, ModelError> {\n    match v {\n        JsonValue::Number(n) => Ok(String::from(n.as_str())),\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_bool(v: &JsonValue, name: &str) -> Result<bool, ModelError> {\n    match v {\n        JsonValue::Bool(b) => Ok(*b),\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_json(v: &JsonValue) -> Result<JsonValue, ModelError> {\n    Ok(v.clone())\n}\n\nfn d_arr<T, F>(v: &JsonValue, name: &str, f: F) -> Result<Vec<T>, ModelError>\nwhere\n    F: Fn(&JsonValue) -> Result<T, ModelError>,\n{\n    match v {\n        JsonValue::Array(items) => {\n            let mut out: Vec<T> = Vec::new();\n            let mut index: usize = 0;\n            while index < items.len() {\n                out.push(f(&items[index])?);\n                index += 1;\n            }\n            Ok(out)\n        }\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n\nfn d_map<T, F>(v: &JsonValue, name: &str, f: F) -> Result<Vec<(String, T)>, ModelError>\nwhere\n    F: Fn(&JsonValue) -> Result<T, ModelError>,\n{\n    match v {\n        JsonValue::Object(pairs) => {\n            let mut out: Vec<(String, T)> = Vec::new();\n            let mut index: usize = 0;\n            while index < pairs.len() {\n                out.push((pairs[index].0.clone(), f(&pairs[index].1)?));\n                index += 1;\n            }\n            Ok(out)\n        }\n        _ => Err(ModelError::WrongType(String::from(name))),\n    }\n}\n";
+const QUERY_HELPERS: &str = "\npub fn query_separator(out: &mut String) {\n    if out.len() > 0 {\n        out.push('&');\n    }\n}\n\npub fn query_hex(n: u8) -> char {\n    if n < 10 {\n        (b'0' + n) as char\n    } else {\n        (b'A' + (n - 10)) as char\n    }\n}\n\npub fn query_encode(out: &mut String, value: &str) {\n    let bytes = value.as_bytes();\n    let mut index: usize = 0;\n    while index < bytes.len() {\n        let b = bytes[index];\n        let unreserved = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' || b == b'.' || b == b'~';\n        if unreserved {\n            out.push(core::char::from_u32(b as u32).unwrap());\n        } else {\n            out.push('%');\n            out.push(query_hex(b >> 4));\n            out.push(query_hex(b & 15));\n        }\n        index += 1;\n    }\n}\n\npub fn query_append_str(out: &mut String, key: &str, value: &Option<String>) {\n    match value {\n        Some(v) => {\n            query_separator(out);\n            query_encode(out, key);\n            out.push('=');\n            query_encode(out, v.as_str());\n        }\n        None => {}\n    }\n}\n\npub fn query_append_snow(out: &mut String, key: &str, value: &Option<Snowflake>) {\n    match value {\n        Some(v) => {\n            query_separator(out);\n            query_encode(out, key);\n            out.push('=');\n            out.push_str(v.to_string().as_str());\n        }\n        None => {}\n    }\n}\n\npub fn query_append_i64(out: &mut String, key: &str, value: &Option<i64>) {\n    match value {\n        Some(v) => {\n            query_separator(out);\n            query_encode(out, key);\n            out.push('=');\n            out.push_str(v.to_string().as_str());\n        }\n        None => {}\n    }\n}\n\npub fn query_append_bool(out: &mut String, key: &str, value: &Option<bool>) {\n    match value {\n        Some(v) => {\n            query_separator(out);\n            query_encode(out, key);\n            out.push('=');\n            if *v {\n                out.push_str(\"true\");\n            } else {\n                out.push_str(\"false\");\n            }\n        }\n        None => {}\n    }\n}\n\npub fn query_append_str_list(out: &mut String, key: &str, value: &Option<Vec<String>>) {\n    match value {\n        Some(items) => {\n            let mut index: usize = 0;\n            while index < items.len() {\n                query_separator(out);\n                query_encode(out, key);\n                out.push('=');\n                query_encode(out, items[index].as_str());\n                index += 1;\n            }\n        }\n        None => {}\n    }\n}\n\npub fn query_append_i64_list(out: &mut String, key: &str, value: &Option<Vec<i64>>) {\n    match value {\n        Some(items) => {\n            let mut index: usize = 0;\n            while index < items.len() {\n                query_separator(out);\n                query_encode(out, key);\n                out.push('=');\n                out.push_str(items[index].to_string().as_str());\n                index += 1;\n            }\n        }\n        None => {}\n    }\n}\n\npub fn decode_vec<T, F>(value: &JsonValue, f: F) -> Result<Vec<T>, ApiFailure>\nwhere\n    F: Fn(&JsonValue) -> Result<T, ModelError>,\n{\n    match value {\n        JsonValue::Array(items) => {\n            let mut out: Vec<T> = Vec::new();\n            let mut index: usize = 0;\n            while index < items.len() {\n                out.push(f(&items[index]).map_err(|e| ApiFailure::InvalidModel(e))?);\n                index += 1;\n            }\n            Ok(out)\n        }\n        _ => Err(ApiFailure::InvalidModel(ModelError::WrongType(String::from(\"array\")))),\n    }\n}\n";
+
+fn is_object_schema(sch: &JsonValue) -> bool {
+    if !is_dict(sch) {
+        return false;
+    }
+    let typed_obj = match jget_str(sch, "type") {
+        Some(t) => t.as_str() == "object",
+        None => false,
+    };
+    typed_obj || jhas(sch, "properties")
+}
+
+fn is_struct_schema(sch: &JsonValue) -> bool {
+    if !is_dict(sch) {
+        return false;
+    }
+    if !is_object_schema(sch) {
+        return false;
+    }
+    match jget(sch, "properties") {
+        Some(JsonValue::Object(pairs)) => pairs.len() > 0,
+        _ => false,
+    }
+}
+
+#[derive(Clone)]
+struct Desc {
+    k: String,
+    t: String,
+    elem: Option<Box<Desc>>,
+    val: Option<Box<Desc>>,
+}
+
+fn tprim(k: &str) -> Desc {
+    let t = if k == "str" {
+        "String"
+    } else if k == "snow" {
+        "Snowflake"
+    } else if k == "bool" {
+        "bool"
+    } else if k == "i64" {
+        "i64"
+    } else if k == "num" {
+        "String"
+    } else {
+        "JsonValue"
+    };
+    Desc { k: String::from(k), t: String::from(t), elem: None, val: None }
+}
+
+fn desc_kt(k: &str, t: &str) -> Desc {
+    Desc { k: String::from(k), t: String::from(t), elem: None, val: None }
+}
+
+fn desc_arr_t(elem: Desc) -> Desc {
+    let mut t = String::from("Vec<");
+    t.push_str(elem.t.as_str());
+    t.push('>');
+    Desc { k: String::from("arr"), t, elem: Some(Box::new(elem)), val: None }
+}
+
+fn desc_map_t(val: Desc) -> Desc {
+    let mut t = String::from("Vec<(String, ");
+    t.push_str(val.t.as_str());
+    t.push_str(")>");
+    Desc { k: String::from("map"), t, elem: None, val: Some(Box::new(val)) }
+}
+
+fn desc_sig_key(d: &Desc) -> String {
+    if d.k.as_str() == "ref" {
+        let mut s = String::from("ref#");
+        s.push_str(d.t.as_str());
+        return s;
+    }
+    let mut s = d.k.clone();
+    s.push('#');
+    s
+}
+
+fn union_variant_name(desc: &Desc, used: &mut Vec<String>) -> String {
+    let k = desc.k.as_str();
+    let name = if k == "ref" {
+        let mut base = desc.t.clone();
+        if base.starts_with("Req") {
+            base = String::from(&base[3..]);
+        }
+        sanitize_type(base.as_str())
+    } else if k == "str" {
+        String::from("Text")
+    } else if k == "snow" {
+        String::from("Snowflake")
+    } else if k == "i64" {
+        String::from("Integer")
+    } else if k == "bool" {
+        String::from("Bool")
+    } else if k == "num" {
+        String::from("Number")
+    } else {
+        String::from("Raw")
+    };
+    let mut cand = name.clone();
+    let mut n: u64 = 2;
+    while list_has(used, cand.as_str()) {
+        cand = name.clone();
+        cand.push_str(n.to_string().as_str());
+        n += 1;
+    }
+    used.push(cand.clone());
+    cand
+}
+
+#[derive(Clone)]
+struct RespDesc {
+    kind: String,
+    t: String,
+    name: String,
+    elem: Option<Box<RespDesc>>,
+}
+
+fn resp_of(kind: &str) -> RespDesc {
+    RespDesc { kind: String::from(kind), t: String::new(), name: String::new(), elem: None }
+}
+
+fn resp_typed(kind: &str, t: &str, name: &str) -> RespDesc {
+    RespDesc { kind: String::from(kind), t: String::from(t), name: String::from(name), elem: None }
+}
+
+fn resp_arr(elem: RespDesc) -> RespDesc {
+    let mut t = String::from("Vec<");
+    t.push_str(elem.t.as_str());
+    t.push('>');
+    RespDesc { kind: String::from("arr"), t, name: String::new(), elem: Some(Box::new(elem)) }
+}
+
+#[derive(Clone)]
+struct TOp {
+    path: String,
+    method: String,
+    raw: String,
+    mname: String,
+    path_params: Vec<String>,
+    query: Vec<JsonValue>,
+    body: Option<JsonValue>,
+    op: JsonValue,
+    inline_key: Option<String>,
+    body_desc: Option<Desc>,
+    resp_desc: Option<RespDesc>,
+}
+
+struct TypedGen {
+    schemas: JsonValue,
+    paths: JsonValue,
+    existing_decodable: Vec<String>,
+    name_map: Vec<(String, String)>,
+    req_names: Vec<(String, String)>,
+    used_types: Vec<String>,
+    inline_keys: Vec<(String, (String, JsonValue))>,
+    structs: Vec<(String, JsonValue, String)>,
+    ops: Vec<TOp>,
+    used_query: Vec<String>,
+    unions: Vec<(String, Vec<(String, Desc)>)>,
+    union_by_sig: Vec<(String, String)>,
+}
+
+fn merge_typed_params(shared: &Vec<JsonValue>, op_params: &Vec<JsonValue>) -> Vec<JsonValue> {
+    let mut keys: Vec<(String, String)> = Vec::new();
+    let mut vals: Vec<JsonValue> = Vec::new();
+    let mut pass: usize = 0;
+    while pass < 2 {
+        let items: &Vec<JsonValue> = if pass == 0 { shared } else { op_params };
+        let mut i: usize = 0;
+        while i < items.len() {
+            let p = &items[i];
+            let name = jget_str(p, "name").unwrap_or(String::new());
+            let loc = jget_str(p, "in").unwrap_or(String::new());
+            let mut found: i64 = -1;
+            let mut k: usize = 0;
+            while k < keys.len() {
+                if keys[k].0.as_str() == name.as_str() && keys[k].1.as_str() == loc.as_str() {
+                    found = k as i64;
+                    break;
+                }
+                k += 1;
+            }
+            if found >= 0 {
+                vals[found as usize] = p.clone();
+            } else {
+                keys.push((name, loc));
+                vals.push(p.clone());
+            }
+            i += 1;
+        }
+        pass += 1;
+    }
+    vals
+}
+
+impl TypedGen {
+    fn is_inline_body(&self, sch: &JsonValue) -> bool {
+        is_dict(sch)
+            && !jhas(sch, "$ref")
+            && is_struct_schema(sch)
+            && !jhas(sch, "oneOf")
+            && !jhas(sch, "anyOf")
+            && !jhas(sch, "allOf")
+    }
+
+    fn unique_type(&mut self, base_name: &str) -> String {
+        let mut t = String::from(base_name);
+        let mut n: u64 = 2;
+        while list_has(&self.used_types, t.as_str()) {
+            t = String::from(base_name);
+            t.push_str(n.to_string().as_str());
+            n += 1;
+        }
+        self.used_types.push(t.clone());
+        t
+    }
+
+    fn walk_refs(&self, x: &JsonValue, out: &mut Vec<String>) {
+        match x {
+            JsonValue::Object(pairs) => {
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if pairs[i].0.as_str() == "$ref" {
+                        if let JsonValue::String(r) = &pairs[i].1 {
+                            let rn = last_segment(r.as_str());
+                            list_add(out, rn);
+                        }
+                    }
+                    i += 1;
+                }
+                i = 0;
+                while i < pairs.len() {
+                    self.walk_refs(&pairs[i].1, out);
+                    i += 1;
+                }
+            }
+            JsonValue::Array(items) => {
+                let mut i: usize = 0;
+                while i < items.len() {
+                    self.walk_refs(&items[i], out);
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn prepare(&mut self) {
+        let path_pairs = jobj(&self.paths).to_vec();
+        let mut used: Vec<String> = Vec::new();
+        let methods = ["get", "post", "put", "patch", "delete"];
+        let mut pi: usize = 0;
+        while pi < path_pairs.len() {
+            let path = path_pairs[pi].0.clone();
+            let item = path_pairs[pi].1.clone();
+            let pparams = path_params(path.as_str());
+            let shared: Vec<JsonValue> = match jget(&item, "parameters") {
+                Some(v) => {
+                    if jtruthy(v) {
+                        jarr(v).to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                None => Vec::new(),
+            };
+            let mut mi: usize = 0;
+            while mi < methods.len() {
+                let method = methods[mi];
+                let op_val = match jget(&item, method) {
+                    Some(v) => v.clone(),
+                    None => {
+                        mi += 1;
+                        continue;
+                    }
+                };
+                let fallback_raw = {
+                    let mut f = String::from(method);
+                    f.push('_');
+                    f.push_str(strip_underscores(non_alnum_run_sub(path.as_str()).as_str()).as_str());
+                    f
+                };
+                let raw = match jget(&op_val, "operationId") {
+                    Some(JsonValue::String(s)) => {
+                        if s.len() > 0 {
+                            s.clone()
+                        } else {
+                            fallback_raw.clone()
+                        }
+                    }
+                    _ => fallback_raw.clone(),
+                };
+                let mut bname = String::from("api_");
+                bname.push_str(sanitize_field(raw.as_str()).as_str());
+                let mut mname = bname.clone();
+                let mut n: u64 = 2;
+                while list_has(&used, mname.as_str()) {
+                    mname = bname.clone();
+                    mname.push('_');
+                    mname.push_str(n.to_string().as_str());
+                    n += 1;
+                }
+                used.push(mname.clone());
+                let op_params: Vec<JsonValue> = match jget(&op_val, "parameters") {
+                    Some(v) => {
+                        if jtruthy(v) {
+                            jarr(v).to_vec()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    None => Vec::new(),
+                };
+                let merged = merge_typed_params(&shared, &op_params);
+                let mut qparams: Vec<JsonValue> = Vec::new();
+                let mut qpi: usize = 0;
+                while qpi < merged.len() {
+                    if jget_str(&merged[qpi], "in").unwrap_or(String::new()).as_str() == "query" {
+                        qparams.push(merged[qpi].clone());
+                    }
+                    qpi += 1;
+                }
+                let mut body_schema: Option<JsonValue> = None;
+                if let Some(rb) = jget(&op_val, "requestBody") {
+                    if !matches!(rb, JsonValue::Null) {
+                        let content = obj_from_truthy_get(rb, "content");
+                        let cts = ["application/json", "multipart/form-data", "application/x-www-form-urlencoded"];
+                        let mut ci: usize = 0;
+                        while ci < cts.len() {
+                            if jhas(&content, cts[ci]) {
+                                let c = jget(&content, cts[ci]).unwrap();
+                                if let Some(sch) = jget(c, "schema") {
+                                    if !matches!(sch, JsonValue::Null) {
+                                        body_schema = Some(sch.clone());
+                                        break;
+                                    }
+                                }
+                            }
+                            ci += 1;
+                        }
+                        if body_schema.is_none() {
+                            let cpairs = jobj(&content).to_vec();
+                            let mut k: usize = 0;
+                            while k < cpairs.len() {
+                                let c = &cpairs[k].1;
+                                if is_dict(c) {
+                                    if let Some(sch) = jget(c, "schema") {
+                                        if !matches!(sch, JsonValue::Null) {
+                                            body_schema = Some(sch.clone());
+                                            break;
+                                        }
+                                    }
+                                }
+                                k += 1;
+                            }
+                        }
+                    }
+                }
+                let mut inline_key: Option<String> = None;
+                if let Some(bs) = body_schema.clone() {
+                    if self.is_inline_body(&bs) {
+                        let mut tbase = String::from("Req");
+                        tbase.push_str(pascal_name(raw.as_str()).as_str());
+                        tbase.push_str("Body");
+                        let tname = self.unique_type(tbase.as_str());
+                        let mut key = String::from("__inline__");
+                        key.push_str(mname.as_str());
+                        map_set(&mut self.req_names, key.clone(), tname.clone());
+                        self.inline_keys.push((key.clone(), (tname, bs.clone())));
+                        inline_key = Some(key);
+                    }
+                }
+                self.ops.push(TOp {
+                    path: path.clone(),
+                    method: String::from(method),
+                    raw,
+                    mname,
+                    path_params: pparams.clone(),
+                    query: qparams,
+                    body: body_schema,
+                    op: op_val,
+                    inline_key,
+                    body_desc: None,
+                    resp_desc: None,
+                });
+                mi += 1;
+            }
+            pi += 1;
+        }
+        let mut refs: Vec<String> = Vec::new();
+        let mut oi: usize = 0;
+        while oi < self.ops.len() {
+            if let Some(body) = self.ops[oi].body.clone() {
+                self.walk_refs(&body, &mut refs);
+            }
+            oi += 1;
+        }
+        let ik = self.inline_keys.clone();
+        let mut ii: usize = 0;
+        while ii < ik.len() {
+            self.walk_refs(&ik[ii].1 .1.clone(), &mut refs);
+            ii += 1;
+        }
+        let mut seen: Vec<String> = Vec::new();
+        let mut stack: Vec<String> = refs.clone();
+        while stack.len() > 0 {
+            let n = stack.pop().unwrap();
+            if list_has(&seen, n.as_str()) {
+                continue;
+            }
+            let sch_opt = match self.schemas.get(n.as_str()) {
+                Some(v) => Some(v.clone()),
+                None => None,
+            };
+            if sch_opt.is_none() {
+                continue;
+            }
+            seen.push(n.clone());
+            let mut out: Vec<String> = Vec::new();
+            self.walk_refs(&sch_opt.unwrap(), &mut out);
+            let mut j: usize = 0;
+            while j < out.len() {
+                stack.push(out[j].clone());
+                j += 1;
+            }
+        }
+        let sorted = sorted_strings(&seen);
+        let mut si: usize = 0;
+        while si < sorted.len() {
+            let name = sorted[si].clone();
+            let sch = self.schemas.get(name.as_str()).unwrap().clone();
+            if is_struct_schema(&sch) {
+                let mut tb = String::from("Req");
+                tb.push_str(sanitize_type(name.as_str()).as_str());
+                let tname = self.unique_type(tb.as_str());
+                map_set(&mut self.req_names, name.clone(), tname);
+            }
+            si += 1;
+        }
+        si = 0;
+        while si < sorted.len() {
+            let name = sorted[si].clone();
+            let sch = self.schemas.get(name.as_str()).unwrap().clone();
+            if is_struct_schema(&sch) {
+                let tname = map_lookup(&self.req_names, name.as_str()).unwrap();
+                self.structs.push((tname, sch, name));
+            }
+            si += 1;
+        }
+        let ik2 = self.inline_keys.clone();
+        let mut ij: usize = 0;
+        while ij < ik2.len() {
+            let key = ik2[ij].0.clone();
+            let tname = ik2[ij].1 .0.clone();
+            let sch = ik2[ij].1 .1.clone();
+            self.structs.push((tname, sch, key));
+            ij += 1;
+        }
+    }
+
+    fn unique_query_name(&mut self, base_name: &str) -> String {
+        let mut t = String::from(base_name);
+        let mut n: u64 = 2;
+        while list_has(&self.used_query, t.as_str()) {
+            t = String::from(base_name);
+            t.push_str(n.to_string().as_str());
+            n += 1;
+        }
+        self.used_query.push(t.clone());
+        t
+    }
+
+    fn resolve(&mut self, sch: &JsonValue, prop: &str, struct_key: &str, seen: &Vec<String>) -> Desc {
+        if !is_dict(sch) {
+            return tprim("json");
+        }
+        if let Some(JsonValue::String(r)) = jget(sch, "$ref") {
+            let rn = last_segment(r.as_str());
+            return self.resolve_ref(rn.as_str(), prop, struct_key, seen);
+        }
+        let keys = ["oneOf", "anyOf"];
+        let mut ki: usize = 0;
+        while ki < keys.len() {
+            if let Some(v) = jget_truthy(sch, keys[ki]) {
+                let raw = jarr(v).to_vec();
+                let mut branches: Vec<JsonValue> = Vec::new();
+                let mut bi: usize = 0;
+                while bi < raw.len() {
+                    if !is_null_branch(&raw[bi]) {
+                        branches.push(raw[bi].clone());
+                    }
+                    bi += 1;
+                }
+                if branches.len() == 1 {
+                    return self.resolve(&branches[0], prop, struct_key, seen);
+                }
+                if branches.len() > 0 {
+                    let mut all_const = true;
+                    let mut all_str = true;
+                    let mut all_int = true;
+                    let mut i: usize = 0;
+                    while i < branches.len() {
+                        if !is_dict(&branches[i]) || !jhas(&branches[i], "const") {
+                            all_const = false;
+                        }
+                        if !is_dict(&branches[i]) || jget_str(&branches[i], "type").unwrap_or(String::new()).as_str() != "string" {
+                            all_str = false;
+                        }
+                        if !is_dict(&branches[i]) || jget_str(&branches[i], "type").unwrap_or(String::new()).as_str() != "integer" {
+                            all_int = false;
+                        }
+                        i += 1;
+                    }
+                    if all_const {
+                        let v0 = jget(&branches[0], "const").unwrap();
+                        let cls = jval_class(v0);
+                        if cls == 1 {
+                            return tprim("bool");
+                        }
+                        if cls == 2 {
+                            return tprim("i64");
+                        }
+                        if cls == 4 {
+                            return tprim("str");
+                        }
+                    }
+                    if all_str {
+                        return tprim("str");
+                    }
+                    if all_int {
+                        return tprim("i64");
+                    }
+                }
+                return self.make_union(&branches, prop, struct_key, seen);
+            }
+            ki += 1;
+        }
+        if let Some(v) = jget_truthy(sch, "allOf") {
+            let raw = jarr(v).to_vec();
+            let mut branches: Vec<JsonValue> = Vec::new();
+            let mut bi: usize = 0;
+            while bi < raw.len() {
+                if !is_null_branch(&raw[bi]) {
+                    branches.push(raw[bi].clone());
+                }
+                bi += 1;
+            }
+            if branches.len() == 1 {
+                return self.resolve(&branches[0], prop, struct_key, seen);
+            }
+            return tprim("json");
+        }
+        if let Some(JsonValue::Array(items)) = jget(sch, "type") {
+            let mut nn: Vec<JsonValue> = Vec::new();
+            let mut i: usize = 0;
+            while i < items.len() {
+                match &items[i] {
+                    JsonValue::String(s) => {
+                        if s.as_str() != "null" {
+                            nn.push(items[i].clone());
+                        }
+                    }
+                    _ => nn.push(items[i].clone()),
+                }
+                i += 1;
+            }
+            if nn.len() == 1 {
+                let s2 = copy_with_type(sch, &nn[0]);
+                return self.resolve(&s2, prop, struct_key, seen);
+            }
+            return tprim("json");
+        }
+        let t = jget_str(sch, "type").unwrap_or(String::new());
+        if t.as_str() == "string" {
+            if jget_str(sch, "format").unwrap_or(String::new()).as_str() == "snowflake" || snow_hint(prop) {
+                return tprim("snow");
+            }
+            return tprim("str");
+        }
+        if t.as_str() == "integer" {
+            return tprim("i64");
+        }
+        if t.as_str() == "number" {
+            return tprim("num");
+        }
+        if t.as_str() == "boolean" {
+            return tprim("bool");
+        }
+        if t.as_str() == "array" {
+            let items = items_or_empty(sch);
+            let mut elem = self.resolve(&items, prop, struct_key, seen);
+            if elem.k.as_str() == "arr" || elem.k.as_str() == "map" {
+                elem = tprim("json");
+            }
+            return desc_arr_t(elem);
+        }
+        if t.as_str() == "object" || jhas(sch, "properties") {
+            if let Some(ap) = jget(sch, "additionalProperties") {
+                if is_dict(ap) && jtruthy(ap) {
+                    let mut val = self.resolve(ap, prop, struct_key, seen);
+                    if val.k.as_str() == "arr" || val.k.as_str() == "map" || val.k.as_str() == "ref" || val.k.as_str() == "union" {
+                        val = tprim("json");
+                    }
+                    return desc_map_t(val);
+                }
+                if matches!(ap, JsonValue::Bool(true)) {
+                    return desc_map_t(tprim("json"));
+                }
+            }
+            return tprim("json");
+        }
+        tprim("json")
+    }
+
+    fn resolve_ref(&mut self, refname: &str, prop: &str, struct_key: &str, seen: &Vec<String>) -> Desc {
+        if refname == struct_key || list_has(seen, refname) {
+            return tprim("json");
+        }
+        let target = match self.schemas.get(refname) {
+            Some(v) => v.clone(),
+            None => return tprim("json"),
+        };
+        let is_snow = refname == "SnowflakeType"
+            || (jget_str(&target, "format").unwrap_or(String::new()).as_str() == "snowflake" && !is_struct_schema(&target));
+        if is_snow {
+            return tprim("snow");
+        }
+        if is_struct_schema(&target) {
+            if let Some(tname) = map_lookup(&self.req_names, refname) {
+                return desc_kt("ref", tname.as_str());
+            }
+            return tprim("json");
+        }
+        let mut seen2 = seen.clone();
+        seen2.push(String::from(refname));
+        self.resolve(&target, prop, struct_key, &seen2)
+    }
+
+    fn make_union(&mut self, branches: &[JsonValue], prop: &str, struct_key: &str, seen: &Vec<String>) -> Desc {
+        let mut descs: Vec<Desc> = Vec::new();
+        let mut sig: Vec<String> = Vec::new();
+        let mut bi: usize = 0;
+        while bi < branches.len() {
+            let d = self.resolve(&branches[bi], prop, struct_key, seen);
+            let k = d.k.as_str();
+            if !(k == "ref" || k == "str" || k == "snow" || k == "i64" || k == "bool" || k == "num") {
+                return tprim("json");
+            }
+            let sk = desc_sig_key(&d);
+            if !list_has(&sig, sk.as_str()) {
+                sig.push(sk);
+                descs.push(d);
+            }
+            bi += 1;
+        }
+        if descs.len() == 0 {
+            return tprim("json");
+        }
+        if descs.len() == 1 {
+            return descs[0].clone();
+        }
+        let mut key = String::new();
+        let mut si: usize = 0;
+        while si < sig.len() {
+            if si > 0 {
+                key.push(';');
+            }
+            key.push_str(sig[si].as_str());
+            si += 1;
+        }
+        if let Some(existing) = map_lookup(&self.union_by_sig, key.as_str()) {
+            return desc_kt("union", existing.as_str());
+        }
+        let ctx = if struct_key.len() > 0 {
+            let replaced = String::from(struct_key).replace("__inline__", "");
+            pascal_name(replaced.as_str())
+        } else {
+            String::new()
+        };
+        let mut base = String::from("ReqUnion");
+        base.push_str(ctx.as_str());
+        base.push_str(pascal_name(prop).as_str());
+        let name = self.unique_type(base.as_str());
+        let mut used: Vec<String> = Vec::new();
+        let mut variants: Vec<(String, Desc)> = Vec::new();
+        let mut di: usize = 0;
+        while di < descs.len() {
+            let vn = union_variant_name(&descs[di], &mut used);
+            variants.push((vn, descs[di].clone()));
+            di += 1;
+        }
+        self.unions.push((name.clone(), variants));
+        map_set(&mut self.union_by_sig, key, name.clone());
+        desc_kt("union", name.as_str())
+    }
+
+    fn query_kind(&self, sch: &JsonValue, pname: &str) -> String {
+        if !is_dict(sch) {
+            return String::from("str");
+        }
+        if let Some(JsonValue::String(r)) = jget(sch, "$ref") {
+            let rn = last_segment(r.as_str());
+            if rn.as_str() == "SnowflakeType" {
+                return String::from("snow");
+            }
+            let target = match self.schemas.get(rn.as_str()) {
+                Some(v) => v.clone(),
+                None => return String::from("str"),
+            };
+            return self.query_kind(&target, pname);
+        }
+        if let Some(JsonValue::Array(items)) = jget(sch, "type") {
+            let mut nn: Vec<JsonValue> = Vec::new();
+            let mut i: usize = 0;
+            while i < items.len() {
+                match &items[i] {
+                    JsonValue::String(s) => {
+                        if s.as_str() != "null" {
+                            nn.push(items[i].clone());
+                        }
+                    }
+                    _ => nn.push(items[i].clone()),
+                }
+                i += 1;
+            }
+            if nn.len() == 1 {
+                let s2 = copy_with_type(sch, &nn[0]);
+                return self.query_kind(&s2, pname);
+            }
+            return String::from("str");
+        }
+        let t = jget_str(sch, "type").unwrap_or(String::new());
+        if t.as_str() == "array" {
+            let items = items_or_empty(sch);
+            let inner = self.query_kind(&items, pname);
+            if inner.as_str() == "i64" {
+                return String::from("i64_list");
+            }
+            return String::from("str_list");
+        }
+        if t.as_str() == "integer" {
+            return String::from("i64");
+        }
+        if t.as_str() == "boolean" {
+            return String::from("bool");
+        }
+        if t.as_str() == "string" {
+            if jget_str(sch, "format").unwrap_or(String::new()).as_str() == "snowflake" || snow_hint(pname) {
+                return String::from("snow");
+            }
+            return String::from("str");
+        }
+        String::from("str")
+    }
+
+    fn resolve_body(&mut self, op: &TOp) -> Option<Desc> {
+        let body = match &op.body {
+            Some(v) => v.clone(),
+            None => return None,
+        };
+        if let Some(key) = &op.inline_key {
+            if let Some(tname) = map_lookup(&self.req_names, key.as_str()) {
+                return Some(desc_kt("ref", tname.as_str()));
+            }
+        }
+        let empty_seen: Vec<String> = Vec::new();
+        Some(self.resolve(&body, "body", "", &empty_seen))
+    }
+
+    fn resolve_response(&self, op: &TOp) -> RespDesc {
+        let responses = match jget(&op.op, "responses") {
+            Some(v) => {
+                if jtruthy(v) {
+                    v.clone()
+                } else {
+                    empty_obj()
+                }
+            }
+            None => empty_obj(),
+        };
+        let mut codes: Vec<String> = Vec::new();
+        let rpairs = jobj(&responses);
+        let mut i: usize = 0;
+        while i < rpairs.len() {
+            if rpairs[i].0.starts_with("2") {
+                codes.push(rpairs[i].0.clone());
+            }
+            i += 1;
+        }
+        let codes = sorted_codes(&codes);
+        let mut schema: Option<JsonValue> = None;
+        let mut ci: usize = 0;
+        while ci < codes.len() {
+            let r = match jget(&responses, codes[ci].as_str()) {
+                Some(v) => {
+                    if is_dict(v) {
+                        v.clone()
+                    } else {
+                        empty_obj()
+                    }
+                }
+                None => empty_obj(),
+            };
+            let content = obj_from_truthy_get(&r, "content");
+            if jobj(&content).len() == 0 {
+                ci += 1;
+                continue;
+            }
+            if jhas(&content, "application/json") {
+                let c = jget(&content, "application/json").unwrap();
+                if let Some(sch) = jget(c, "schema") {
+                    if !matches!(sch, JsonValue::Null) {
+                        schema = Some(sch.clone());
+                        break;
+                    }
+                }
+            }
+            let cpairs = jobj(&content);
+            let mut k: usize = 0;
+            while k < cpairs.len() {
+                let cc = &cpairs[k].1;
+                if is_dict(cc) {
+                    if let Some(sch) = jget(cc, "schema") {
+                        if !matches!(sch, JsonValue::Null) {
+                            schema = Some(sch.clone());
+                            break;
+                        }
+                    }
+                }
+                k += 1;
+            }
+            if schema.is_some() {
+                break;
+            }
+            ci += 1;
+        }
+        match schema {
+            Some(s) => {
+                let empty_seen: Vec<String> = Vec::new();
+                self.resolve_resp(&s, &empty_seen)
+            }
+            None => resp_of("unit"),
+        }
+    }
+
+    fn resolve_resp(&self, sch: &JsonValue, seen: &Vec<String>) -> RespDesc {
+        if !is_dict(sch) {
+            return resp_of("json");
+        }
+        if let Some(JsonValue::String(r)) = jget(sch, "$ref") {
+            let rn = last_segment(r.as_str());
+            if list_has(seen, rn.as_str()) {
+                return resp_of("json");
+            }
+            let target = match self.schemas.get(rn.as_str()) {
+                Some(v) => v.clone(),
+                None => return resp_of("json"),
+            };
+            if is_object_schema(&target) {
+                if list_has(&self.existing_decodable, rn.as_str()) {
+                    let mut t = String::from("crate::model::");
+                    t.push_str(rn.as_str());
+                    return resp_typed("model", t.as_str(), rn.as_str());
+                }
+                if let Some(gn) = map_lookup(&self.name_map, rn.as_str()) {
+                    if !gn.starts_with("crate::") {
+                        let mut t = String::from("crate::model_generated::");
+                        t.push_str(gn.as_str());
+                        return resp_typed("gen", t.as_str(), gn.as_str());
+                    }
+                }
+                return resp_of("json");
+            }
+            let mut seen2 = seen.clone();
+            seen2.push(rn);
+            return self.resolve_resp(&target, &seen2);
+        }
+        let keys = ["oneOf", "anyOf"];
+        let mut ki: usize = 0;
+        while ki < keys.len() {
+            if let Some(v) = jget_truthy(sch, keys[ki]) {
+                let raw = jarr(v);
+                let mut br: Vec<JsonValue> = Vec::new();
+                let mut i: usize = 0;
+                while i < raw.len() {
+                    if !is_null_branch(&raw[i]) {
+                        br.push(raw[i].clone());
+                    }
+                    i += 1;
+                }
+                if br.len() == 1 {
+                    return self.resolve_resp(&br[0], seen);
+                }
+                return resp_of("json");
+            }
+            ki += 1;
+        }
+        if let Some(v) = jget_truthy(sch, "allOf") {
+            let raw = jarr(v);
+            let mut br: Vec<JsonValue> = Vec::new();
+            let mut i: usize = 0;
+            while i < raw.len() {
+                if !is_null_branch(&raw[i]) {
+                    br.push(raw[i].clone());
+                }
+                i += 1;
+            }
+            if br.len() == 1 {
+                return self.resolve_resp(&br[0], seen);
+            }
+            return resp_of("json");
+        }
+        if let Some(JsonValue::Array(items)) = jget(sch, "type") {
+            let mut nn: Vec<JsonValue> = Vec::new();
+            let mut i: usize = 0;
+            while i < items.len() {
+                match &items[i] {
+                    JsonValue::String(s) => {
+                        if s.as_str() != "null" {
+                            nn.push(items[i].clone());
+                        }
+                    }
+                    _ => nn.push(items[i].clone()),
+                }
+                i += 1;
+            }
+            if nn.len() == 1 {
+                let s2 = copy_with_type(sch, &nn[0]);
+                return self.resolve_resp(&s2, seen);
+            }
+            return resp_of("json");
+        }
+        let t = jget_str(sch, "type").unwrap_or(String::new());
+        if t.as_str() == "array" {
+            let items = items_or_empty(sch);
+            let inner = self.resolve_resp(&items, seen);
+            if inner.kind.as_str() == "model" || inner.kind.as_str() == "gen" {
+                return resp_arr(inner);
+            }
+            return resp_of("json");
+        }
+        resp_of("json")
+    }
+}
+
+impl TypedGen {
+    fn setter_info(&self, desc: &Desc) -> (String, String) {
+        let k = desc.k.as_str();
+        if k == "str" || k == "num" {
+            return (String::from("&str"), String::from("String::from(value)"));
+        }
+        if k == "snow" || k == "i64" || k == "bool" {
+            return (desc.t.clone(), String::from("value"));
+        }
+        (desc.t.clone(), String::from("value"))
+    }
+
+    fn emit_elem(&self, desc: &Desc, var: &str, out_var: &str) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let k = desc.k.as_str();
+        if k == "str" {
+            lines.push(format!("super::json::string(&mut {}, {}.as_str());", out_var, var));
+            return lines;
+        }
+        if k == "num" {
+            lines.push(format!("{}.push_str({}.as_str());", out_var, var));
+            return lines;
+        }
+        if k == "snow" {
+            lines.push(format!("super::json::string(&mut {}, {}.to_string().as_str());", out_var, var));
+            return lines;
+        }
+        if k == "i64" {
+            lines.push(format!("{}.push_str({}.to_string().as_str());", out_var, var));
+            return lines;
+        }
+        if k == "bool" {
+            lines.push(format!("if *{} {{", var));
+            lines.push(format!("    {}.push_str(\"true\");", out_var));
+            lines.push(String::from("} else {"));
+            lines.push(format!("    {}.push_str(\"false\");", out_var));
+            lines.push(String::from("}"));
+            return lines;
+        }
+        if k == "json" {
+            lines.push(format!("{}.to_json(&mut {});", var, out_var));
+            return lines;
+        }
+        if k == "ref" || k == "union" {
+            lines.push(format!("{}.push_str({}.to_json().as_str());", out_var, var));
+            return lines;
+        }
+        lines.push(format!("{}.to_json(&mut {});", var, out_var));
+        lines
+    }
+
+    fn emit_value(&self, desc: &Desc, out_var: &str, v: &str, pad: &str) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let k = desc.k.as_str();
+        if k == "str" {
+            lines.push(format!("super::json::string(&mut {}, {}.as_str());", out_var, v));
+            return lines;
+        }
+        if k == "num" {
+            lines.push(format!("{}.push_str({}.as_str());", out_var, v));
+            return lines;
+        }
+        if k == "snow" {
+            lines.push(format!("super::json::string(&mut {}, {}.to_string().as_str());", out_var, v));
+            return lines;
+        }
+        if k == "i64" {
+            lines.push(format!("{}.push_str({}.to_string().as_str());", out_var, v));
+            return lines;
+        }
+        if k == "bool" {
+            lines.push(format!("if *{} {{", v));
+            lines.push(format!("{}{}.push_str(\"true\");", pad, out_var));
+            lines.push(String::from("} else {"));
+            lines.push(format!("{}{}.push_str(\"false\");", pad, out_var));
+            lines.push(String::from("}"));
+            return lines;
+        }
+        if k == "json" {
+            lines.push(format!("{}.to_json(&mut {});", v, out_var));
+            return lines;
+        }
+        if k == "ref" || k == "union" {
+            lines.push(format!("{}.push_str({}.to_json().as_str());", out_var, v));
+            return lines;
+        }
+        if k == "arr" {
+            let elem_lines = self.emit_elem(desc.elem.as_ref().unwrap(), "item", out_var);
+            lines.push(format!("{}.push('[');", out_var));
+            lines.push(String::from("let mut first_item = true;"));
+            lines.push(format!("for item in {}.as_slice() {{", v));
+            lines.push(format!("{}if !first_item {{ {}.push(','); }}", pad, out_var));
+            lines.push(format!("{}first_item = false;", pad));
+            let mut i: usize = 0;
+            while i < elem_lines.len() {
+                let mut l = String::from(pad);
+                l.push_str(elem_lines[i].as_str());
+                lines.push(l);
+                i += 1;
+            }
+            lines.push(String::from("}"));
+            lines.push(format!("{}.push(']');", out_var));
+            return lines;
+        }
+        if k == "map" {
+            let val = desc.val.as_ref().unwrap();
+            let vk = val.k.as_str();
+            let mut val_lines: Vec<String> = Vec::new();
+            if vk == "str" {
+                val_lines.push(format!("super::json::string(&mut {}, entry.1.as_str());", out_var));
+            } else if vk == "num" {
+                val_lines.push(format!("{}.push_str(entry.1.as_str());", out_var));
+            } else if vk == "snow" {
+                val_lines.push(format!("super::json::string(&mut {}, entry.1.to_string().as_str());", out_var));
+            } else if vk == "i64" {
+                val_lines.push(format!("{}.push_str(entry.1.to_string().as_str());", out_var));
+            } else if vk == "bool" {
+                val_lines.push(String::from("if *entry.1 {"));
+                val_lines.push(format!("{}{}.push_str(\"true\");", pad, out_var));
+                val_lines.push(String::from("} else {"));
+                val_lines.push(format!("{}{}.push_str(\"false\");", pad, out_var));
+                val_lines.push(String::from("}"));
+            } else {
+                val_lines.push(format!("entry.1.to_json(&mut {});", out_var));
+            }
+            lines.push(format!("{}.push('{{');", out_var));
+            lines.push(String::from("let mut first_entry = true;"));
+            lines.push(format!("for entry in {}.as_slice() {{", v));
+            lines.push(format!("{}if !first_entry {{ {}.push(','); }}", pad, out_var));
+            lines.push(format!("{}first_entry = false;", pad));
+            lines.push(format!("{}super::json::string(&mut {}, entry.0.as_str());", pad, out_var));
+            lines.push(format!("{}{}.push(':');", pad, out_var));
+            let mut i: usize = 0;
+            while i < val_lines.len() {
+                let mut l = String::from(pad);
+                l.push_str(val_lines[i].as_str());
+                lines.push(l);
+                i += 1;
+            }
+            lines.push(String::from("}"));
+            lines.push(format!("{}.push('}}');", out_var));
+            return lines;
+        }
+        lines
+    }
+
+    fn decode_req(&self, desc: &Desc, var: &str, lit: &str) -> String {
+        let k = desc.k.as_str();
+        if k == "str" {
+            return format!("d_str({}, {})", var, lit);
+        }
+        if k == "snow" {
+            return format!("d_snow({}, {})", var, lit);
+        }
+        if k == "i64" {
+            return format!("d_i64({}, {})", var, lit);
+        }
+        if k == "num" {
+            return format!("d_num({}, {})", var, lit);
+        }
+        if k == "bool" {
+            return format!("d_bool({}, {})", var, lit);
+        }
+        if k == "json" {
+            return format!("d_json({})", var);
+        }
+        if k == "ref" || k == "union" {
+            return format!("{}::from_json({})", desc.t, var);
+        }
+        if k == "arr" {
+            let inner = self.decode_req(desc.elem.as_ref().unwrap(), "item", lit);
+            return format!("d_arr({}, {}, |item| {})", var, lit, inner);
+        }
+        if k == "map" {
+            let inner = self.decode_req(desc.val.as_ref().unwrap(), "item", lit);
+            return format!("d_map({}, {}, |item| {})", var, lit, inner);
+        }
+        format!("d_json({})", var)
+    }
+
+    fn emit_struct(&mut self, tname: &str, schema: &JsonValue, key: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let props = match jget(schema, "properties") {
+            Some(v) => jobj(v).to_vec(),
+            None => Vec::new(),
+        };
+        let mut fields: Vec<(String, String, Desc)> = Vec::new();
+        let mut used: Vec<String> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < props.len() {
+            let prop = props[pi].0.clone();
+            let ps = props[pi].1.clone();
+            let mut fname = sanitize_field(prop.as_str());
+            if fname.len() == 0 {
+                pi += 1;
+                continue;
+            }
+            let fb = fname.clone();
+            let mut n: u64 = 2;
+            while list_has(&used, fname.as_str()) {
+                fname = fb.clone();
+                fname.push('_');
+                fname.push_str(n.to_string().as_str());
+                n += 1;
+            }
+            used.push(fname.clone());
+            let empty_seen: Vec<String> = Vec::new();
+            let desc = self.resolve(&ps, prop.as_str(), key, &empty_seen);
+            fields.push((prop, fname, desc));
+            pi += 1;
+        }
+        out.push(String::from("#[derive(Drop)]"));
+        out.push(format!("pub struct {} {{", tname));
+        let mut fi: usize = 0;
+        while fi < fields.len() {
+            out.push(format!("    {}: Option<{}>,", fields[fi].1, fields[fi].2.t));
+            fi += 1;
+        }
+        out.push(String::from("}"));
+        out.push(format!("impl {} {{", tname));
+        out.push(format!("    pub fn new() -> {} {{", tname));
+        out.push(format!("        {} {{", tname));
+        fi = 0;
+        while fi < fields.len() {
+            out.push(format!("            {}: None,", fields[fi].1));
+            fi += 1;
+        }
+        out.push(String::from("        }"));
+        out.push(String::from("    }"));
+        fi = 0;
+        while fi < fields.len() {
+            let prop = fields[fi].0.clone();
+            let fname = fields[fi].1.clone();
+            let desc = fields[fi].2.clone();
+            let (arg_type, conv) = self.setter_info(&desc);
+            let k = desc.k.as_str();
+            out.push(format!("    pub fn set_{}(&mut self, value: {}) {{ self.{} = Some({}); }}", fname, arg_type, fname, conv));
+            if k == "str" || k == "num" {
+                out.push(format!("    pub fn {}(&self) -> Option<&str> {{ match &self.{} {{ Some(v) => Some(v.as_str()), None => None }} }}", fname, fname));
+            } else if k == "snow" || k == "i64" || k == "bool" {
+                out.push(format!("    pub fn {}(&self) -> Option<{}> {{ match &self.{} {{ Some(v) => Some(*v), None => None }} }}", fname, desc.t, fname));
+            } else {
+                out.push(format!("    pub fn {}(&self) -> Option<&{}> {{ match &self.{} {{ Some(v) => Some(v), None => None }} }}", fname, desc.t, fname));
+            }
+            let _ = prop;
+            fi += 1;
+        }
+        out.push(String::from("    pub fn to_json(&self) -> String {"));
+        out.push(String::from("        let mut out = String::from(\"{\");"));
+        out.push(String::from("        let mut first = true;"));
+        fi = 0;
+        while fi < fields.len() {
+            let prop = fields[fi].0.clone();
+            let fname = fields[fi].1.clone();
+            let desc = fields[fi].2.clone();
+            let lit = json_literal(prop.as_str());
+            out.push(format!("        match &self.{} {{", fname));
+            out.push(String::from("            Some(v) => {"));
+            out.push(format!("                super::json::key(&mut out, {}, &mut first);", lit));
+            let vlines = self.emit_value(&desc, "out", "v", "                ");
+            let mut vi: usize = 0;
+            while vi < vlines.len() {
+                let mut l = String::from("                ");
+                l.push_str(vlines[vi].as_str());
+                out.push(l);
+                vi += 1;
+            }
+            out.push(String::from("            }"));
+            out.push(String::from("            None => {}"));
+            out.push(String::from("        }"));
+            fi += 1;
+        }
+        out.push(String::from("        out.push('}');"));
+        out.push(String::from("        out"));
+        out.push(String::from("    }"));
+        out.push(format!("    pub fn from_json(root: &JsonValue) -> Result<{}, ModelError> {{", tname));
+        fi = 0;
+        while fi < fields.len() {
+            let prop = fields[fi].0.clone();
+            let fname = fields[fi].1.clone();
+            let desc = fields[fi].2.clone();
+            let lit = json_literal(prop.as_str());
+            let expr = self.decode_req(&desc, "v", lit.as_str());
+            out.push(format!("        let {} = opt_decode(root, {}, |v| {})?;", fname, lit, expr));
+            fi += 1;
+        }
+        out.push(format!("        Ok({} {{", tname));
+        fi = 0;
+        while fi < fields.len() {
+            out.push(format!("            {},", fields[fi].1));
+            fi += 1;
+        }
+        out.push(String::from("        })"));
+        out.push(String::from("    }"));
+        out.push(String::from("}"));
+        out.push(String::from(""));
+        out
+    }
+
+    fn emit_query_struct(&mut self, op: &TOp) -> (Option<String>, Vec<String>) {
+        let mut out: Vec<String> = Vec::new();
+        let mut fields: Vec<(String, String, String)> = Vec::new();
+        let mut used: Vec<String> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < op.query.len() {
+            let p = &op.query[pi];
+            let pname = jget_str(p, "name").unwrap_or(String::new());
+            let mut fname = sanitize_field(pname.as_str());
+            if fname.len() == 0 {
+                pi += 1;
+                continue;
+            }
+            let fb = fname.clone();
+            let mut n: u64 = 2;
+            while list_has(&used, fname.as_str()) {
+                fname = fb.clone();
+                fname.push('_');
+                fname.push_str(n.to_string().as_str());
+                n += 1;
+            }
+            used.push(fname.clone());
+            let schema = match jget(p, "schema") {
+                Some(v) => {
+                    if jtruthy(v) {
+                        v.clone()
+                    } else {
+                        empty_obj()
+                    }
+                }
+                None => empty_obj(),
+            };
+            let kind = self.query_kind(&schema, pname.as_str());
+            fields.push((pname, fname, kind));
+            pi += 1;
+        }
+        if fields.len() == 0 {
+            return (None, Vec::new());
+        }
+        let mut qbase = pascal_name(op.raw.as_str());
+        qbase.push_str("Query");
+        let qname = self.unique_query_name(qbase.as_str());
+        out.push(String::from("#[derive(Drop)]"));
+        out.push(format!("pub struct {} {{", qname));
+        let mut fi: usize = 0;
+        while fi < fields.len() {
+            let kind = fields[fi].2.as_str();
+            let t = if kind == "str" {
+                "String"
+            } else if kind == "snow" {
+                "Snowflake"
+            } else if kind == "i64" {
+                "i64"
+            } else if kind == "bool" {
+                "bool"
+            } else if kind == "str_list" {
+                "Vec<String>"
+            } else {
+                "Vec<i64>"
+            };
+            out.push(format!("    {}: Option<{}>,", fields[fi].1, t));
+            fi += 1;
+        }
+        out.push(String::from("}"));
+        out.push(format!("impl {} {{", qname));
+        out.push(format!("    pub fn new() -> {} {{", qname));
+        out.push(format!("        {} {{", qname));
+        fi = 0;
+        while fi < fields.len() {
+            out.push(format!("            {}: None,", fields[fi].1));
+            fi += 1;
+        }
+        out.push(String::from("        }"));
+        out.push(String::from("    }"));
+        fi = 0;
+        while fi < fields.len() {
+            let fname = fields[fi].1.clone();
+            let kind = fields[fi].2.as_str();
+            if kind == "str" || kind == "num" {
+                out.push(format!("    pub fn set_{}(&mut self, value: &str) {{ self.{} = Some(String::from(value)); }}", fname, fname));
+                out.push(format!("    pub fn {}(&self) -> Option<&str> {{ match &self.{} {{ Some(v) => Some(v.as_str()), None => None }} }}", fname, fname));
+            } else if kind == "snow" {
+                out.push(format!("    pub fn set_{}(&mut self, value: Snowflake) {{ self.{} = Some(value); }}", fname, fname));
+                out.push(format!("    pub fn {}(&self) -> Option<Snowflake> {{ match &self.{} {{ Some(v) => Some(*v), None => None }} }}", fname, fname));
+            } else if kind == "i64" {
+                out.push(format!("    pub fn set_{}(&mut self, value: i64) {{ self.{} = Some(value); }}", fname, fname));
+                out.push(format!("    pub fn {}(&self) -> Option<i64> {{ match &self.{} {{ Some(v) => Some(*v), None => None }} }}", fname, fname));
+            } else if kind == "bool" {
+                out.push(format!("    pub fn set_{}(&mut self, value: bool) {{ self.{} = Some(value); }}", fname, fname));
+                out.push(format!("    pub fn {}(&self) -> Option<bool> {{ match &self.{} {{ Some(v) => Some(*v), None => None }} }}", fname, fname));
+            } else if kind == "str_list" {
+                out.push(format!("    pub fn set_{}(&mut self, value: Vec<String>) {{ self.{} = Some(value); }}", fname, fname));
+                out.push(format!("    pub fn {}(&self) -> Option<&Vec<String>> {{ match &self.{} {{ Some(v) => Some(v), None => None }} }}", fname, fname));
+            } else {
+                out.push(format!("    pub fn set_{}(&mut self, value: Vec<i64>) {{ self.{} = Some(value); }}", fname, fname));
+                out.push(format!("    pub fn {}(&self) -> Option<&Vec<i64>> {{ match &self.{} {{ Some(v) => Some(v), None => None }} }}", fname, fname));
+            }
+            fi += 1;
+        }
+        out.push(String::from("    pub fn to_query(&self) -> String {"));
+        out.push(String::from("        let mut out = String::new();"));
+        fi = 0;
+        while fi < fields.len() {
+            let pname = fields[fi].0.clone();
+            let fname = fields[fi].1.clone();
+            let kind = fields[fi].2.as_str();
+            let helper = if kind == "str" || kind == "num" {
+                "query_append_str"
+            } else if kind == "snow" {
+                "query_append_snow"
+            } else if kind == "i64" {
+                "query_append_i64"
+            } else if kind == "bool" {
+                "query_append_bool"
+            } else if kind == "str_list" {
+                "query_append_str_list"
+            } else {
+                "query_append_i64_list"
+            };
+            out.push(format!("        {}(&mut out, {}, &self.{});", helper, json_literal(pname.as_str()), fname));
+            fi += 1;
+        }
+        out.push(String::from("        out"));
+        out.push(String::from("    }"));
+        out.push(String::from("}"));
+        out.push(String::from(""));
+        (Some(qname), out)
+    }
+
+    fn body_param_type(&self, desc: &Desc) -> String {
+        let k = desc.k.as_str();
+        if k == "str" || k == "num" {
+            return String::from("&str");
+        }
+        if k == "snow" {
+            return String::from("Snowflake");
+        }
+        if k == "i64" {
+            return String::from("i64");
+        }
+        if k == "bool" {
+            return String::from("bool");
+        }
+        if k == "json" {
+            return String::from("&JsonValue");
+        }
+        if k == "ref" || k == "union" || k == "arr" || k == "map" {
+            let mut t = String::from("&");
+            t.push_str(desc.t.as_str());
+            return t;
+        }
+        String::from("&JsonValue")
+    }
+
+    fn body_serialize(&self, desc: &Desc) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let k = desc.k.as_str();
+        if k == "ref" || k == "union" {
+            out.push(String::from("        let body_text = body.to_json();"));
+            return out;
+        }
+        if k == "json" {
+            out.push(String::from("        let mut body_text = String::new();"));
+            out.push(String::from("        body.to_json(&mut body_text);"));
+            return out;
+        }
+        if k == "str" {
+            out.push(String::from("        let mut body_text = String::new();"));
+            out.push(String::from("        JsonValue::String(String::from(body)).to_json(&mut body_text);"));
+            return out;
+        }
+        if k == "num" {
+            out.push(String::from("        let mut body_text = String::new();"));
+            out.push(String::from("        JsonValue::Number(String::from(body)).to_json(&mut body_text);"));
+            return out;
+        }
+        if k == "i64" {
+            out.push(String::from("        let body_text = body.to_string();"));
+            return out;
+        }
+        if k == "bool" {
+            out.push(String::from("        let body_text = if body { String::from(\"true\") } else { String::from(\"false\") };"));
+            return out;
+        }
+        if k == "snow" {
+            out.push(String::from("        let mut body_text = String::new();"));
+            out.push(String::from("        JsonValue::String(body.to_string()).to_json(&mut body_text);"));
+            return out;
+        }
+        if k == "arr" {
+            let elem = desc.elem.as_ref().unwrap();
+            out.push(String::from("        let mut body_text = String::from(\"[\");"));
+            out.push(String::from("        let mut first_item = true;"));
+            out.push(String::from("        for item in body.as_slice() {"));
+            out.push(String::from("            if !first_item { body_text.push(','); }"));
+            out.push(String::from("            first_item = false;"));
+            let ek = elem.k.as_str();
+            if ek == "ref" || ek == "union" {
+                out.push(String::from("            body_text.push_str(item.to_json().as_str());"));
+            } else if ek == "json" {
+                out.push(String::from("            item.to_json(&mut body_text);"));
+            } else if ek == "str" {
+                out.push(String::from("            JsonValue::String(item.clone()).to_json(&mut body_text);"));
+            } else if ek == "num" {
+                out.push(String::from("            body_text.push_str(item.as_str());"));
+            } else if ek == "snow" {
+                out.push(String::from("            JsonValue::String(item.to_string()).to_json(&mut body_text);"));
+            } else if ek == "i64" {
+                out.push(String::from("            body_text.push_str(item.to_string().as_str());"));
+            } else if ek == "bool" {
+                out.push(String::from("            if *item { body_text.push_str(\"true\"); } else { body_text.push_str(\"false\"); }"));
+            }
+            out.push(String::from("        }"));
+            out.push(String::from("        body_text.push(']');"));
+            return out;
+        }
+        if k == "map" {
+            let val = desc.val.as_ref().unwrap();
+            out.push(String::from("        let mut body_text = String::from(\"{\");"));
+            out.push(String::from("        let mut first_entry = true;"));
+            out.push(String::from("        for entry in body.as_slice() {"));
+            out.push(String::from("            if !first_entry { body_text.push(','); }"));
+            out.push(String::from("            first_entry = false;"));
+            out.push(String::from("            JsonValue::String(entry.0.clone()).to_json(&mut body_text);"));
+            out.push(String::from("            body_text.push(':');"));
+            let vk = val.k.as_str();
+            if vk == "str" {
+                out.push(String::from("            JsonValue::String(entry.1.clone()).to_json(&mut body_text);"));
+            } else if vk == "num" {
+                out.push(String::from("            body_text.push_str(entry.1.as_str());"));
+            } else if vk == "snow" {
+                out.push(String::from("            JsonValue::String(entry.1.to_string()).to_json(&mut body_text);"));
+            } else if vk == "i64" {
+                out.push(String::from("            body_text.push_str(entry.1.to_string().as_str());"));
+            } else if vk == "bool" {
+                out.push(String::from("            if *entry.1 { body_text.push_str(\"true\"); } else { body_text.push_str(\"false\"); }"));
+            } else {
+                out.push(String::from("            entry.1.to_json(&mut body_text);"));
+            }
+            out.push(String::from("        }"));
+            out.push(String::from("        body_text.push('}');"));
+            return out;
+        }
+        out
+    }
+
+    fn emit_union_enum(&self, name: &str, variants: &Vec<(String, Desc)>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        out.push(String::from("#[derive(Drop)]"));
+        out.push(format!("pub enum {} {{", name));
+        let mut vi: usize = 0;
+        while vi < variants.len() {
+            out.push(format!("    {}({}),", variants[vi].0, variants[vi].1.t));
+            vi += 1;
+        }
+        out.push(String::from("}"));
+        out.push(format!("impl {} {{", name));
+        out.push(String::from("    pub fn to_json(&self) -> String {"));
+        out.push(String::from("        match self {"));
+        vi = 0;
+        while vi < variants.len() {
+            let vname = variants[vi].0.clone();
+            let d = variants[vi].1.clone();
+            out.push(format!("            {}::{}(v) => {{", name, vname));
+            if d.k.as_str() == "ref" {
+                out.push(String::from("                v.to_json()"));
+            } else {
+                out.push(String::from("                let mut out = String::new();"));
+                let vlines = self.emit_value(&d, "out", "v", "                ");
+                let mut li: usize = 0;
+                while li < vlines.len() {
+                    let mut l = String::from("                ");
+                    l.push_str(vlines[li].as_str());
+                    out.push(l);
+                    li += 1;
+                }
+                out.push(String::from("                out"));
+            }
+            out.push(String::from("            }"));
+            vi += 1;
+        }
+        out.push(String::from("        }"));
+        out.push(String::from("    }"));
+        out.push(format!("    pub fn from_json(root: &JsonValue) -> Result<{}, ModelError> {{", name));
+        vi = 0;
+        while vi < variants.len() {
+            let vname = variants[vi].0.clone();
+            let d = variants[vi].1.clone();
+            let k = d.k.as_str();
+            if k == "ref" {
+                out.push(format!("        match {}::from_json(root) {{", d.t));
+                out.push(format!("            Ok(v) => {{ return Ok({}::{}(v)); }}", name, vname));
+                out.push(String::from("            Err(_) => {}"));
+                out.push(String::from("        }"));
+            } else if k == "str" {
+                out.push(String::from("        match root {"));
+                out.push(format!("            JsonValue::String(s) => {{ return Ok({}::{}(String::from(s.as_str()))); }}", name, vname));
+                out.push(String::from("            _ => {}"));
+                out.push(String::from("        }"));
+            } else if k == "num" {
+                out.push(String::from("        match root {"));
+                out.push(format!("            JsonValue::Number(n) => {{ return Ok({}::{}(String::from(n.as_str()))); }}", name, vname));
+                out.push(String::from("            _ => {}"));
+                out.push(String::from("        }"));
+            } else if k == "bool" {
+                out.push(String::from("        match root {"));
+                out.push(format!("            JsonValue::Bool(b) => {{ return Ok({}::{}(*b)); }}", name, vname));
+                out.push(String::from("            _ => {}"));
+                out.push(String::from("        }"));
+            } else {
+                let helper = if k == "i64" { "d_i64" } else { "d_snow" };
+                out.push(format!("        match {}(root, \"{}\") {{", helper, name));
+                out.push(format!("            Ok(v) => {{ return Ok({}::{}(v)); }}", name, vname));
+                out.push(String::from("            Err(_) => {}"));
+                out.push(String::from("        }"));
+            }
+            vi += 1;
+        }
+        out.push(format!("        Err(ModelError::WrongType(String::from(\"{}\")))", name));
+        out.push(String::from("    }"));
+        vi = 0;
+        while vi < variants.len() {
+            let vname = variants[vi].0.clone();
+            let d = variants[vi].1.clone();
+            let k = d.k.as_str();
+            let mut fn_name = snake_name(vname.as_str());
+            if fn_name.as_str() == "to_json" || fn_name.as_str() == "encode" || fn_name.as_str() == "from_json" {
+                fn_name.push_str("_value");
+            }
+            if k == "str" || k == "num" {
+                out.push(format!("    pub fn {}(value: &str) -> {} {{ {}::{}(String::from(value)) }}", fn_name, name, name, vname));
+            } else {
+                out.push(format!("    pub fn {}(value: {}) -> {} {{ {}::{}(value) }}", fn_name, d.t, name, name, vname));
+            }
+            let sn = snake_name(vname.as_str());
+            out.push(format!("    pub fn is_{}(&self) -> bool {{ match self {{ {}::{}(_) => true, _ => false }} }}", sn, name, vname));
+            if k == "i64" || k == "bool" || k == "snow" {
+                out.push(format!("    pub fn as_{}(&self) -> Option<{}> {{ match self {{ {}::{}(v) => Some(*v), _ => None }} }}", sn, d.t, name, vname));
+            } else if k == "str" || k == "num" {
+                out.push(format!("    pub fn as_{}(&self) -> Option<&str> {{ match self {{ {}::{}(v) => Some(v.as_str()), _ => None }} }}", sn, name, vname));
+            } else {
+                out.push(format!("    pub fn as_{}(&self) -> Option<&{}> {{ match self {{ {}::{}(v) => Some(v), _ => None }} }}", sn, d.t, name, vname));
+            }
+            vi += 1;
+        }
+        out.push(String::from("    pub fn encode(&self) -> String { self.to_json() }"));
+        out.push(String::from("}"));
+        out.push(String::from(""));
+        out
+    }
+
+    fn emit_typed_method(&self, op: &TOp, qname: &Option<String>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let m = op.mname.clone();
+        let mut sig: Vec<String> = Vec::new();
+        sig.push(String::from("&self"));
+        let mut call_args: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < op.path_params.len() {
+            let pname = op.path_params[i].clone();
+            let rn = sanitize_field(pname.as_str());
+            sig.push(format!("{}: {}", rn, param_type(pname.as_str())));
+            call_args.push(rn);
+            i += 1;
+        }
+        if let Some(q) = qname {
+            let mut s = String::from("query: Option<&");
+            s.push_str(q.as_str());
+            s.push('>');
+            sig.push(s);
+            call_args.push(String::from("query_text.as_str()"));
+        }
+        let body_desc = op.body_desc.clone();
+        if let Some(bd) = &body_desc {
+            let mut s = String::from("body: ");
+            s.push_str(self.body_param_type(bd).as_str());
+            sig.push(s);
+            call_args.push(String::from("Some(body_text.as_str())"));
+        }
+        let resp = match &op.resp_desc {
+            Some(r) => r.clone(),
+            None => resp_of("unit"),
+        };
+        let ret = if resp.kind.as_str() == "unit" {
+            String::from("()")
+        } else if resp.kind.as_str() == "json" {
+            String::from("JsonValue")
+        } else {
+            resp.t.clone()
+        };
+        let mut sig_joined = String::new();
+        i = 0;
+        while i < sig.len() {
+            if i > 0 {
+                sig_joined.push_str(", ");
+            }
+            sig_joined.push_str(sig[i].as_str());
+            i += 1;
+        }
+        out.push(format!("    pub fn {}_typed({}) -> Result<{}, ApiFailure> {{", m, sig_joined, ret));
+        if qname.is_some() {
+            out.push(String::from("        let query_text = match query {"));
+            out.push(String::from("            Some(value) => value.to_query(),"));
+            out.push(String::from("            None => String::from(\"\"),"));
+            out.push(String::from("        };"));
+        }
+        if let Some(bd) = &body_desc {
+            let blines = self.body_serialize(bd);
+            let mut bi: usize = 0;
+            while bi < blines.len() {
+                out.push(blines[bi].clone());
+                bi += 1;
+            }
+        }
+        let mut args_joined = String::new();
+        i = 0;
+        while i < call_args.len() {
+            if i > 0 {
+                args_joined.push_str(", ");
+            }
+            args_joined.push_str(call_args[i].as_str());
+            i += 1;
+        }
+        let call = format!("self.{}({})?", m, args_joined);
+        if resp.kind.as_str() == "unit" {
+            out.push(format!("        let _ = {};", call));
+            out.push(String::from("        Ok(())"));
+        } else if resp.kind.as_str() == "json" {
+            out.push(format!("        let value = {};", call));
+            out.push(String::from("        Ok(value)"));
+        } else if resp.kind.as_str() == "model" || resp.kind.as_str() == "gen" {
+            out.push(format!("        let value = {};", call));
+            out.push(format!("        match {}::from_json(&value) {{", resp.t));
+            out.push(String::from("            Ok(v) => Ok(v),"));
+            out.push(String::from("            Err(e) => Err(ApiFailure::InvalidModel(e)),"));
+            out.push(String::from("        }"));
+        } else {
+            out.push(format!("        let value = {};", call));
+            let elem_t = resp.elem.as_ref().unwrap().t.clone();
+            out.push(format!("        decode_vec(&value, |item| {}::from_json(item))", elem_t));
+        }
+        out.push(String::from("    }"));
+        out.push(String::from(""));
+        out
+    }
+}
+
+pub fn gen_typed_from_spec(spec: &JsonValue, model_text: &str) -> (String, u64, u64, u64, u64, u64) {
+    let schemas = match jget(spec, "components") {
+        Some(c) => match jget(c, "schemas") {
+            Some(s) => s.clone(),
+            None => empty_obj(),
+        },
+        None => empty_obj(),
+    };
+    let decodable = decodable_structs(model_text);
+    let mut name_map: Vec<(String, String)> = Vec::new();
+    let mut used_names: Vec<String> = Vec::new();
+    let name_pairs = jobj(&schemas).to_vec();
+    let mut ni: usize = 0;
+    while ni < name_pairs.len() {
+        let name = name_pairs[ni].0.clone();
+        let sch = name_pairs[ni].1.clone();
+        if !is_dict(&sch) {
+            ni += 1;
+            continue;
+        }
+        let is_obj = match jget_str(&sch, "type") {
+            Some(t) => t.as_str() == "object",
+            None => false,
+        } || jhas(&sch, "properties");
+        if !is_obj {
+            ni += 1;
+            continue;
+        }
+        if list_has(&decodable, name.as_str()) {
+            let mut path = String::from("crate::model::");
+            path.push_str(name.as_str());
+            map_set(&mut name_map, name, path);
+            ni += 1;
+            continue;
+        }
+        let mut gn = sanitize_type(name.as_str());
+        let base_name = gn.clone();
+        let mut n: u64 = 2;
+        while list_has(&used_names, gn.as_str()) {
+            gn = base_name.clone();
+            gn.push('_');
+            gn.push_str(n.to_string().as_str());
+            n += 1;
+        }
+        used_names.push(gn.clone());
+        map_set(&mut name_map, name, gn);
+        ni += 1;
+    }
+    let paths = match jget(spec, "paths") {
+        Some(v) => v.clone(),
+        None => empty_obj(),
+    };
+    let mut tg = TypedGen {
+        schemas,
+        paths,
+        existing_decodable: decodable,
+        name_map,
+        req_names: Vec::new(),
+        used_types: Vec::new(),
+        inline_keys: Vec::new(),
+        structs: Vec::new(),
+        ops: Vec::new(),
+        used_query: Vec::new(),
+        unions: Vec::new(),
+        union_by_sig: Vec::new(),
+    };
+    tg.prepare();
+    let mut out: Vec<String> = Vec::new();
+    out.push(String::from("//! Generated typed request models, query builders and api_*_typed helpers"));
+    out.push(String::from("//! from the official Discord OpenAPI specification (discord/discord-api-spec)."));
+    out.push(String::from("//! Do not edit by hand; regenerate with bazel run //codegen:generate."));
+    out.push(String::from(""));
+    out.push(String::from("use super::json;"));
+    out.push(String::from("use crate::json::JsonValue;"));
+    out.push(String::from("use crate::model::ModelError;"));
+    out.push(String::from("use crate::{ApiFailure, DiscordRest, Snowflake};"));
+    out.push(String::from("use std::string::String;"));
+    out.push(String::from("use std::vec::Vec;"));
+    out.push(String::from(""));
+    out.push(String::from(DECODE_HELPERS));
+    out.push(String::from(QUERY_HELPERS));
+    let mut struct_count: u64 = 0;
+    let mut field_count: u64 = 0;
+    let mut query_count: u64 = 0;
+    let mut method_count: u64 = 0;
+    let mut union_count: u64 = 0;
+    let mut oi: usize = 0;
+    let ops_len = tg.ops.len();
+    while oi < ops_len {
+        let op = tg.ops[oi].clone();
+        let bd = tg.resolve_body(&op);
+        let rd = tg.resolve_response(&op);
+        tg.ops[oi].body_desc = bd;
+        tg.ops[oi].resp_desc = Some(rd);
+        oi += 1;
+    }
+    let structs = tg.structs.clone();
+    let mut si: usize = 0;
+    while si < structs.len() {
+        let tname = structs[si].0.clone();
+        let schema = structs[si].1.clone();
+        let key = structs[si].2.clone();
+        let slines = tg.emit_struct(tname.as_str(), &schema, key.as_str());
+        let mut li: usize = 0;
+        while li < slines.len() {
+            out.push(slines[li].clone());
+            li += 1;
+        }
+        struct_count += 1;
+        let prop_count = match jget(&schema, "properties") {
+            Some(JsonValue::Object(pairs)) => pairs.len() as u64,
+            _ => 0,
+        };
+        field_count += prop_count;
+        si += 1;
+    }
+    let unions = tg.unions.clone();
+    let mut ui: usize = 0;
+    while ui < unions.len() {
+        let uname = unions[ui].0.clone();
+        let variants = unions[ui].1.clone();
+        let ulines = tg.emit_union_enum(uname.as_str(), &variants);
+        let mut li: usize = 0;
+        while li < ulines.len() {
+            out.push(ulines[li].clone());
+            li += 1;
+        }
+        union_count += 1;
+        ui += 1;
+    }
+    let mut query_by_op: Vec<(String, Option<String>)> = Vec::new();
+    let mut qi: usize = 0;
+    while qi < ops_len {
+        let op = tg.ops[qi].clone();
+        let (qname, qlines) = tg.emit_query_struct(&op);
+        if qname.is_some() {
+            let mut li: usize = 0;
+            while li < qlines.len() {
+                out.push(qlines[li].clone());
+                li += 1;
+            }
+            query_count += 1;
+        }
+        query_by_op.push((op.mname.clone(), qname));
+        qi += 1;
+    }
+    out.push(String::from("impl DiscordRest {"));
+    let mut mi: usize = 0;
+    while mi < ops_len {
+        let op = tg.ops[mi].clone();
+        let mut qname: Option<String> = None;
+        let mut k: usize = 0;
+        while k < query_by_op.len() {
+            if query_by_op[k].0.as_str() == op.mname.as_str() {
+                qname = query_by_op[k].1.clone();
+                break;
+            }
+            k += 1;
+        }
+        let mlines = tg.emit_typed_method(&op, &qname);
+        let mut li: usize = 0;
+        while li < mlines.len() {
+            out.push(mlines[li].clone());
+            li += 1;
+        }
+        method_count += 1;
+        mi += 1;
+    }
+    out.push(String::from("}"));
+    (join_lines(&out), struct_count, field_count, query_count, method_count, union_count)
+}

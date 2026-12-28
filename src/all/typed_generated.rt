@@ -1,6 +1,6 @@
 //! Generated typed request models, query builders and api_*_typed helpers
 //! from the official Discord OpenAPI specification (discord/discord-api-spec).
-//! Do not edit by hand; regenerate with scripts/generate_rest.py.
+//! Do not edit by hand; regenerate with bazel run //codegen:generate.
 
 use super::json;
 use crate::json::JsonValue;

@@ -3,7 +3,7 @@
 //! operation: typed path params, optional query string, optional JSON body,
 //! decoded JsonValue (or empty) response. Hand-written typed helpers in
 //! rest_api.rs / rest_resources.rs / rest_resources_more.rs remain primary.
-//! Regenerate with scripts/generate_rest.py.
+//! Regenerate with bazel run //codegen:generate.
 
 use crate::{ApiFailure, DiscordRest, JsonValue, Snowflake};
 use std::string::String;

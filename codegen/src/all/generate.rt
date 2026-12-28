@@ -223,7 +223,7 @@ pub fn gen_rest(spec: &JsonValue) -> Result<(String, u64), String> {
     push_line(&mut out, "//! operation: typed path params, optional query string, optional JSON body,");
     push_line(&mut out, "//! decoded JsonValue (or empty) response. Hand-written typed helpers in");
     push_line(&mut out, "//! rest_api.rs / rest_resources.rs / rest_resources_more.rs remain primary.");
-    push_line(&mut out, "//! Regenerate with scripts/generate_rest.py.");
+    push_line(&mut out, "//! Regenerate with bazel run //codegen:generate.");
     push_line(&mut out, "");
     push_line(&mut out, "use crate::{ApiFailure, DiscordRest, JsonValue, Snowflake};");
     push_line(&mut out, "use std::string::String;");
@@ -338,6 +338,36 @@ mod tests {
     use crate::json::parse;
     use std::fs;
 
+    use crate::generators::{gen_models_from_spec, gen_enums_from_spec, gen_typed_from_spec};
+
+    fn report_diff(label: &str, out: &str, expected: &str) -> bool {
+        if out == expected {
+            println!("{} MATCH", label);
+            return true;
+        }
+        println!("{} MISMATCH expected={} got={}", label, expected.len(), out.len());
+        let a: Vec<char> = expected.chars().collect();
+        let b: Vec<char> = out.chars().collect();
+        let mut i: usize = 0;
+        while i < a.len() && i < b.len() {
+            if a[i] != b[i] {
+                println!("{} DIFF at char {}", label, i);
+                let mut sa = String::new();
+                let mut sb = String::new();
+                let mut k: usize = if i > 60 { i - 60 } else { 0 };
+                while k < i + 60 && k < a.len() { sa.push(a[k]); k += 1; }
+                k = if i > 60 { i - 60 } else { 0 };
+                while k < i + 60 && k < b.len() { sb.push(b[k]); k += 1; }
+                println!("EXP[{}]", sa);
+                println!("GOT[{}]", sb);
+                return false;
+            }
+            i += 1;
+        }
+        println!("{} DIFF at end common={}", label, i);
+        false
+    }
+
     #[test]
     fn generate_rest_matches_when_spec_available() {
         let spec_text = match fs::read_to_string("/workspaces/discord-api-spec/specs/openapi.json") {
@@ -351,6 +381,69 @@ mod tests {
             Ok(v) => v,
             Err(_) => return,
         };
+        report_diff("REST", out.as_str(), expected.as_str());
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn generate_enums_matches_when_spec_available() {
+        let spec_text = match fs::read_to_string("/workspaces/discord-api-spec/specs/openapi.json") {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let spec = parse(spec_text.as_str()).unwrap();
+        let (out, count) = gen_enums_from_spec(&spec);
+        println!("ENUMS count {}", count);
+        let expected = match fs::read_to_string("/workspaces/discord.rt/src/all/enums_generated.rt") {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if !report_diff("ENUMS", out.as_str(), expected.as_str()) {
+            panic!("enums mismatch");
+        }
+    }
+
+    #[test]
+    fn generate_models_matches_when_spec_available() {
+        let spec_text = match fs::read_to_string("/workspaces/discord-api-spec/specs/openapi.json") {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let spec = parse(spec_text.as_str()).unwrap();
+        let model_text = match fs::read_to_string("/workspaces/discord.rt/src/all/model.rt") {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let (out, count) = gen_models_from_spec(&spec, model_text.as_str());
+        println!("MODELS count {}", count);
+        let expected = match fs::read_to_string("/workspaces/discord.rt/src/all/model_generated.rt") {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if !report_diff("MODELS", out.as_str(), expected.as_str()) {
+            panic!("models mismatch");
+        }
+    }
+
+    #[test]
+    fn generate_typed_matches_when_spec_available() {
+        let spec_text = match fs::read_to_string("/workspaces/discord-api-spec/specs/openapi.json") {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let spec = parse(spec_text.as_str()).unwrap();
+        let model_text = match fs::read_to_string("/workspaces/discord.rt/src/all/model.rt") {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let (out, structs, fields, queries, methods, unions) = gen_typed_from_spec(&spec, model_text.as_str());
+        println!("TYPED structs={} fields={} queries={} methods={} unions={}", structs, fields, queries, methods, unions);
+        let expected = match fs::read_to_string("/workspaces/discord.rt/src/all/typed_generated.rt") {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if !report_diff("TYPED", out.as_str(), expected.as_str()) {
+            panic!("typed mismatch");
+        }
     }
 }

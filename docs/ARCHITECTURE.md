@@ -5,7 +5,7 @@
 - `src/all/rest.rt`: transporte REST bloqueante (rate limits, reintentos, multipart).
 - `src/all/rest_api.rt`, `rest_resources*.rt`, `rest_api_extra.rt`: endpoints tipados escritos a mano (incluye delegación a la capa generada para cubrir 250/250 operaciones).
 - `src/all/rest_generated.rt`, `model_generated.rt`, `typed_generated.rt`, `enums_generated.rt`: capa generada desde el OpenAPI oficial (no editar a mano).
-- `codegen/`: generador OpenAPI en Rattle (en progreso; `gen_rest` verificada).
+- `codegen/`: generador OpenAPI en Rattle (`gen_rest`, `gen_models`, `gen_enums`, `gen_typed`); regenerar con `bazel run //codegen:generate`.
 - `src/all/model.rt`: modelos de dominio con `from_json`.
 - `src/all/gateway*.rt`: protocolo Gateway v10, sesión, shards, WebSocket.
 - `src/all/client.rt`: cliente de alto nivel y eventos.
@@ -16,5 +16,4 @@
 - `src/all/voice_e2ee.rt`: puente entre opcodes de voz DAVE y el runtime MLS.
 - `src/all/crypto_hash.rt`, `crypto_aead.rt`, `crypto_curve.rt`: criptografía en Rattle puro (hash, AEAD, curvas) sin FFI.
 - `ffi/`: transporte pendiente de portar a Rattle puro (`rest_curl.c`, `gateway_ws.c`). `voice_udp.rt` ya usa `std::net::UdpSocket`.
-- `scripts/generate_rest.py`: generador OpenAPI (objetivo a portar a Rattle).
 - `COVERAGE.md`: inventario de cobertura; `docs/PARITY.md`: estado de paridad.
