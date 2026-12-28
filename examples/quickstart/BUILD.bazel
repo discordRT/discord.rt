@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "quickstart",
+    deps = [
+        "//:discord",
+        "@rattle//library/std",
+    ],
+    cc_deps = [],
+    proved = False,
+)

@@ -43,7 +43,7 @@ pub const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_HEADERS: usize = 256;
 
 /// User agent sent with every request.
-pub const REST_USER_AGENT: &str = "DiscordBot (https://github.com/ry8h/discord.rt, 0.1.0)";
+pub const REST_USER_AGENT: &str = "DiscordBot (https://github.com/discordRT/discord.rt, 0.2.0)";
 
 /// Maximum number of files in one multipart message upload.
 pub const MAX_MULTIPART_FILES: usize = 10;
@@ -1618,7 +1618,7 @@ mod tests {
         ));
         assert!(contains_text(
             request.as_str(),
-            "\r\nUser-Agent: DiscordBot (https://github.com/ry8h/discord.rt, 0.1.0)\r\n"
+            "\r\nUser-Agent: DiscordBot (https://github.com/discordRT/discord.rt, 0.2.0)\r\n"
         ));
         assert!(contains_text(
             request.as_str(),

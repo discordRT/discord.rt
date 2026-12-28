@@ -1,0 +1,22 @@
+use discord::*;
+
+fn main() {
+    let token = match std::env::var("DISCORD_TOKEN") {
+        Ok(value) => value,
+        Err(_) => {
+            println!("set DISCORD_TOKEN");
+            return;
+        }
+    };
+    let rest = DiscordRest::new(token.as_str()).unwrap();
+    let me = rest.get_current_user().unwrap();
+    println!("logged in as {}", me.username());
+
+    let channel = Snowflake::new(123456789012345678);
+    let message = MessageCreate::builder()
+        .content("hello from discord.rt")
+        .build()
+        .unwrap();
+    let sent = rest.create_message(channel, &message).unwrap();
+    println!("sent message {}", sent.id());
+}

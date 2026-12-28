@@ -4,6 +4,6 @@ discord.rt is in early development. Only the latest commit on `main` receives fi
 
 ## Reporting a vulnerability
 
-Please do not open a public issue. Use [private vulnerability reporting](https://github.com/ry8h/discord.rt/security/advisories/new) and include the affected commit, steps to reproduce and the impact.
+Please do not open a public issue. Use [private vulnerability reporting](https://github.com/discordRT/discord.rt/security/advisories/new) and include the affected commit, steps to reproduce and the impact.
 
 Never include a real bot token. If one was exposed, reset it in the Discord Developer Portal right away.

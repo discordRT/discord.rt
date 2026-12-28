@@ -14,6 +14,6 @@
 - `src/all/components_v2.rt`, `modal_components.rt`, `embed.rt`, `action_row.rt`, `button.rt`, `string_select.rt`, `entity_select.rt`, `text_input.rt`, `modal.rt`: builders de componentes.
 - `src/all/dave.rt`, `mls.rt`, `voice_*.rt`: voz, cifrado y E2EE.
 - `src/all/voice_e2ee.rt`: puente entre opcodes de voz DAVE y el runtime MLS.
-- `src/all/crypto_hash.rt`, `crypto_aead.rt`, `crypto_curve.rt`: criptografía en Rattle puro (hash, AEAD, curvas) sin FFI.
+- `src/all/crypto_hash.rt`, `crypto_aead.rt`, `crypto_curve.rt`, `base64.rt`, `crypto_bigint.rt`, `crypto_der.rt`, `crypto_ecdsa.rt`, `crypto_rsa.rt`, `x509.rt`: criptografía y X.509 en Rattle puro (hash, HMAC, HKDF, AEAD, curvas, RSA/ECDSA, certificados) sin FFI.
 - `ffi/`: transporte pendiente de portar a Rattle puro (`rest_curl.c`, `gateway_ws.c`). `voice_udp.rt` ya usa `std::net::UdpSocket`.
 - `COVERAGE.md`: inventario de cobertura; `docs/PARITY.md`: estado de paridad.

@@ -23,12 +23,61 @@
 **discord.rt** is a native **Rattle** library built directly on the official Discord API (`REST v10`, `Gateway v10`, `Voice v8`).
 Pre-1.0, active development.
 
+> **Official repository:** [discordRT/discord.rt](https://github.com/discordRT/discord.rt) is the only official home of discord.rt, maintained by the `discordRT` organization. Other organizations, repositories, forks or packages using the discord.rt name are unofficial and not affiliated with this project.
+
 ## Links
 
 - [Discord Server](https://discord.gg/dnyfmZaqFa)
 - [Discord API Docs](https://docs.discord.com/developers)
 - [GitHub](https://github.com/discordRT/discord.rt)
 - [Releases](https://github.com/discordRT/discord.rt/releases)
+
+## Quickstart
+
+Requirements: x86-64 Linux with AVX2, `bazel` (Bazelisk 9.3.1), `gcc`, `curl`, `libcurl`, `libsodium`, and a Rattle checkout at `../rattle/rattle` with the prebuilt compiler at `../rattle/rattle/build/rattle` (the exact setup is in [`.github/workflows/rattle-build.yml`](.github/workflows/rattle-build.yml)).
+
+```sh
+git clone https://github.com/discordRT/discord.rt.git
+cd discord.rt
+bazel build //...
+bazel test //:discord_test //codegen:codegen_test --test_output=errors
+```
+
+Regenerate the typed OpenAPI layer and verify that it matches the committed files:
+
+```sh
+git clone https://github.com/discord/discord-api-spec.git ../discord-api-spec
+git -C ../discord-api-spec checkout 860a27080be053cf05dc1a7f810eec5e0631ef43
+bazel run //codegen:generate -- "$PWD/../discord-api-spec/specs/openapi.json"
+git diff --exit-code -- src/all/model_generated.rt src/all/rest_generated.rt src/all/typed_generated.rt src/all/enums_generated.rt
+```
+
+Minimal REST client (full build file in [`examples/quickstart`](examples/quickstart)):
+
+```rattle
+use discord::*;
+
+fn main() {
+    let token = match std::env::var("DISCORD_TOKEN") {
+        Ok(value) => value,
+        Err(_) => {
+            println!("set DISCORD_TOKEN");
+            return;
+        }
+    };
+    let rest = DiscordRest::new(token.as_str()).unwrap();
+    let me = rest.get_current_user().unwrap();
+    println!("logged in as {}", me.username());
+
+    let channel = Snowflake::new(123456789012345678);
+    let message = MessageCreate::builder()
+        .content("hello from discord.rt")
+        .build()
+        .unwrap();
+    let sent = rest.create_message(channel, &message).unwrap();
+    println!("sent message {}", sent.id());
+}
+```
 
 ## Contributing
 
