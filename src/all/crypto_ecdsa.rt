@@ -1,0 +1,592 @@
+use std::vec::Vec;
+
+use crate::crypto_bigint::{big_from_u32, big_from_hex, BigUint, Montgomery};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EcCurve {
+    P256,
+    P384,
+}
+
+pub struct Curve {
+    field: Montgomery,
+    order: Montgomery,
+    p: BigUint,
+    b: BigUint,
+    n: BigUint,
+    gx: BigUint,
+    gy: BigUint,
+    p_minus_2: Vec<u8>,
+    n_minus_2: Vec<u8>,
+    bit_len: usize,
+}
+
+struct JPoint {
+    x: BigUint,
+    y: BigUint,
+    z: BigUint,
+}
+
+fn curve_from_hex(
+    p_hex: &str,
+    b_hex: &str,
+    n_hex: &str,
+    gx_hex: &str,
+    gy_hex: &str,
+    bit_len: usize,
+) -> Option<Curve> {
+    let p = big_from_hex(p_hex)?;
+    let b = big_from_hex(b_hex)?;
+    let n = big_from_hex(n_hex)?;
+    let gx = big_from_hex(gx_hex)?;
+    let gy = big_from_hex(gy_hex)?;
+    let field = Montgomery::new(&p)?;
+    let order = Montgomery::new(&n)?;
+    let p_minus_2 = p.sub_u32(2).to_be_bytes();
+    let n_minus_2 = n.sub_u32(2).to_be_bytes();
+    Some(Curve {
+        field,
+        order,
+        p,
+        b,
+        n,
+        gx,
+        gy,
+        p_minus_2,
+        n_minus_2,
+        bit_len,
+    })
+}
+
+pub fn curve_params(which: EcCurve) -> Option<Curve> {
+    match which {
+        EcCurve::P256 => curve_from_hex(
+            "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+            "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+            "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+            256,
+        ),
+        EcCurve::P384 => curve_from_hex(
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+            "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+            "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+            "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+            384,
+        ),
+    }
+}
+
+impl Curve {
+    fn mul(&self, a: &BigUint, b: &BigUint) -> BigUint {
+        self.field.mod_mul(a, b)
+    }
+
+    fn sq(&self, a: &BigUint) -> BigUint {
+        self.field.mod_mul(a, a)
+    }
+
+    fn add(&self, a: &BigUint, b: &BigUint) -> BigUint {
+        self.field.mod_add(a, b)
+    }
+
+    fn sub(&self, a: &BigUint, b: &BigUint) -> BigUint {
+        self.field.mod_sub(a, b)
+    }
+
+    fn double_field(&self, a: &BigUint) -> BigUint {
+        let sum = self.add(a, a);
+        sum
+    }
+
+    fn infinity(&self) -> JPoint {
+        JPoint {
+            x: big_from_u32(0),
+            y: big_from_u32(1),
+            z: big_from_u32(0),
+        }
+    }
+
+    fn is_infinity(&self, p: &JPoint) -> bool {
+        p.z.is_zero()
+    }
+
+    fn affine_point(&self, x: BigUint, y: BigUint) -> JPoint {
+        JPoint {
+            x,
+            y,
+            z: big_from_u32(1),
+        }
+    }
+
+    fn jac_double(&self, p: &JPoint) -> JPoint {
+        if self.is_infinity(p) || p.y.is_zero() {
+            return self.infinity();
+        }
+        let z2 = self.sq(&p.z);
+        let gamma = self.sq(&p.y);
+        let beta = self.mul(&p.x, &gamma);
+        let x_minus = self.sub(&p.x, &z2);
+        let x_plus = self.add(&p.x, &z2);
+        let prod = self.mul(&x_minus, &x_plus);
+        let alpha = self.add(&self.double_field(&prod), &prod);
+        let beta2 = self.double_field(&beta);
+        let beta4 = self.double_field(&beta2);
+        let beta8 = self.double_field(&beta4);
+        let alpha2 = self.sq(&alpha);
+        let x3 = self.sub(&alpha2, &beta8);
+        let yz = self.mul(&p.y, &p.z);
+        let z3 = self.double_field(&yz);
+        let gamma2 = self.sq(&gamma);
+        let g2 = self.double_field(&gamma2);
+        let g4 = self.double_field(&g2);
+        let g8 = self.double_field(&g4);
+        let inner = self.sub(&beta4, &x3);
+        let term = self.mul(&alpha, &inner);
+        let y3 = self.sub(&term, &g8);
+        JPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    fn jac_add_affine(&self, p: &JPoint, x2: &BigUint, y2: &BigUint) -> JPoint {
+        if self.is_infinity(p) {
+            return self.affine_point(x2.clone(), y2.clone());
+        }
+        let z1z1 = self.sq(&p.z);
+        let u2 = self.mul(x2, &z1z1);
+        let z1z1z1 = self.mul(&z1z1, &p.z);
+        let s2 = self.mul(y2, &z1z1z1);
+        let h = self.sub(&u2, &p.x);
+        let r = self.sub(&s2, &p.y);
+        if h.is_zero() {
+            if r.is_zero() {
+                return self.jac_double(p);
+            }
+            return self.infinity();
+        }
+        let hh = self.sq(&h);
+        let hhh = self.mul(&h, &hh);
+        let v = self.mul(&p.x, &hh);
+        let r2 = self.sq(&r);
+        let two_v = self.double_field(&v);
+        let x3 = self.sub(&self.sub(&r2, &hhh), &two_v);
+        let v_minus_x3 = self.sub(&v, &x3);
+        let term1 = self.mul(&r, &v_minus_x3);
+        let term2 = self.mul(&p.y, &hhh);
+        let y3 = self.sub(&term1, &term2);
+        let z3 = self.mul(&p.z, &h);
+        JPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    fn jac_add(&self, p: &JPoint, q: &JPoint) -> JPoint {
+        if self.is_infinity(p) {
+            return JPoint {
+                x: q.x.clone(),
+                y: q.y.clone(),
+                z: q.z.clone(),
+            };
+        }
+        if self.is_infinity(q) {
+            return JPoint {
+                x: p.x.clone(),
+                y: p.y.clone(),
+                z: p.z.clone(),
+            };
+        }
+        let z1z1 = self.sq(&p.z);
+        let z2z2 = self.sq(&q.z);
+        let u1 = self.mul(&p.x, &z2z2);
+        let u2 = self.mul(&q.x, &z1z1);
+        let z2z2z2 = self.mul(&z2z2, &q.z);
+        let z1z1z1 = self.mul(&z1z1, &p.z);
+        let s1 = self.mul(&p.y, &z2z2z2);
+        let s2 = self.mul(&q.y, &z1z1z1);
+        let h = self.sub(&u2, &u1);
+        let r = self.sub(&s2, &s1);
+        if h.is_zero() {
+            if r.is_zero() {
+                return self.jac_double(p);
+            }
+            return self.infinity();
+        }
+        let hh = self.sq(&h);
+        let hhh = self.mul(&h, &hh);
+        let v = self.mul(&u1, &hh);
+        let r2 = self.sq(&r);
+        let two_v = self.double_field(&v);
+        let x3 = self.sub(&self.sub(&r2, &hhh), &two_v);
+        let v_minus_x3 = self.sub(&v, &x3);
+        let term1 = self.mul(&r, &v_minus_x3);
+        let term2 = self.mul(&s1, &hhh);
+        let y3 = self.sub(&term1, &term2);
+        let zz = self.mul(&p.z, &q.z);
+        let z3 = self.mul(&zz, &h);
+        JPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    fn scalar_mult(&self, px: &BigUint, py: &BigUint, k: &BigUint) -> JPoint {
+        let mut result = self.infinity();
+        let bits = k.bit_len();
+        let mut i = bits;
+        while i > 0 {
+            i -= 1;
+            result = self.jac_double(&result);
+            if k.bit(i) {
+                result = self.jac_add_affine(&result, px, py);
+            }
+        }
+        result
+    }
+
+    fn to_affine(&self, p: &JPoint) -> Option<(BigUint, BigUint)> {
+        if self.is_infinity(p) {
+            return None;
+        }
+        let zinv = self.field.pow(&p.z, self.p_minus_2.as_slice());
+        let zinv2 = self.sq(&zinv);
+        let zinv3 = self.mul(&zinv2, &zinv);
+        let x = self.mul(&p.x, &zinv2);
+        let y = self.mul(&p.y, &zinv3);
+        Some((x, y))
+    }
+
+    fn is_on_curve(&self, x: &BigUint, y: &BigUint) -> bool {
+        if x.cmp_big(&self.p) >= 0 || y.cmp_big(&self.p) >= 0 {
+            return false;
+        }
+        let lhs = self.sq(y);
+        let x2 = self.sq(x);
+        let x3 = self.mul(&x2, x);
+        let two_x = self.add(x, x);
+        let three_x = self.add(&two_x, x);
+        let rhs = self.add(&self.sub(&x3, &three_x), &self.b);
+        lhs == rhs
+    }
+
+    fn reduce_mod_order(&self, value: &BigUint) -> BigUint {
+        let mut r = value.rem(&self.n);
+        if r.cmp_big(&self.n) >= 0 {
+            r = r.sub(&self.n);
+        }
+        r
+    }
+
+    pub fn verify(
+        &self,
+        qx: &BigUint,
+        qy: &BigUint,
+        hash: &[u8],
+        r: &BigUint,
+        s: &BigUint,
+    ) -> bool {
+        let one = big_from_u32(1);
+        if r.is_zero() || r.cmp_big(&self.n) >= 0 {
+            return false;
+        }
+        if s.is_zero() || s.cmp_big(&self.n) >= 0 {
+            return false;
+        }
+        if !self.is_on_curve(qx, qy) {
+            return false;
+        }
+        let mut z_bytes = hash;
+        let max_bytes = (self.bit_len + 7) / 8;
+        if z_bytes.len() > max_bytes {
+            z_bytes = &z_bytes[0..max_bytes];
+        }
+        let z = BigUint::from_be_bytes(z_bytes);
+        let w = self.order.pow(s, self.n_minus_2.as_slice());
+        let u1 = self.order.mod_mul(&z, &w);
+        let u2 = self.order.mod_mul(r, &w);
+        let p1 = self.scalar_mult(&self.gx, &self.gy, &u1);
+        let p2 = self.scalar_mult(qx, qy, &u2);
+        let sum = self.jac_add(&p1, &p2);
+        let affine = match self.to_affine(&sum) {
+            Some(v) => v,
+            None => return false,
+        };
+        let x_mod_n = self.reduce_mod_order(&affine.0);
+        let _ = one;
+        x_mod_n == *r
+    }
+}
+
+pub fn parse_ec_public_key(bytes: &[u8]) -> Option<(BigUint, BigUint)> {
+    if bytes.len() != 65 && bytes.len() != 97 {
+        return None;
+    }
+    if bytes[0] != 0x04 {
+        return None;
+    }
+    let half = (bytes.len() - 1) / 2;
+    let x = BigUint::from_be_bytes(&bytes[1..1 + half]);
+    let y = BigUint::from_be_bytes(&bytes[1 + half..]);
+    Some((x, y))
+}
+
+pub fn ecdsa_verify(
+    which: EcCurve,
+    public_key_uncompressed: &[u8],
+    message_hash: &[u8],
+    r: &BigUint,
+    s: &BigUint,
+) -> bool {
+    let curve = match curve_params(which) {
+        Some(c) => c,
+        None => return false,
+    };
+    let (x, y) = match parse_ec_public_key(public_key_uncompressed) {
+        Some(v) => v,
+        None => return false,
+    };
+    if which == EcCurve::P256 && public_key_uncompressed.len() != 65 {
+        return false;
+    }
+    if which == EcCurve::P384 && public_key_uncompressed.len() != 97 {
+        return false;
+    }
+    curve.verify(&x, &y, message_hash, r, s)
+}
+
+pub fn parse_der_signature(der: &[u8]) -> Option<(BigUint, BigUint)> {
+    if der.len() < 8 {
+        return None;
+    }
+    if der[0] != 0x30 {
+        return None;
+    }
+    let mut pos: usize = 1;
+    let seq_len = read_der_length(der, &mut pos)?;
+    if pos + seq_len != der.len() {
+        return None;
+    }
+    let r = read_der_integer(der, &mut pos)?;
+    let s = read_der_integer(der, &mut pos)?;
+    if pos != der.len() {
+        return None;
+    }
+    Some((r, s))
+}
+
+fn read_der_length(data: &[u8], pos: &mut usize) -> Option<usize> {
+    if *pos >= data.len() {
+        return None;
+    }
+    let first = data[*pos];
+    *pos += 1;
+    if first < 0x80 {
+        return Some(first as usize);
+    }
+    let count = (first & 0x7f) as usize;
+    if count == 0 || count > 4 || *pos + count > data.len() {
+        return None;
+    }
+    let mut len: usize = 0;
+    let mut i: usize = 0;
+    while i < count {
+        len = (len << 8) | (data[*pos + i] as usize);
+        i += 1;
+    }
+    *pos += count;
+    Some(len)
+}
+
+fn read_der_integer(data: &[u8], pos: &mut usize) -> Option<BigUint> {
+    if *pos >= data.len() || data[*pos] != 0x02 {
+        return None;
+    }
+    *pos += 1;
+    let len = read_der_length(data, pos)?;
+    if len == 0 || *pos + len > data.len() {
+        return None;
+    }
+    let slice = &data[*pos..*pos + len];
+    *pos += len;
+    if (slice[0] & 0x80) != 0 {
+        return None;
+    }
+    let mut start: usize = 0;
+    while start + 1 < slice.len() && slice[start] == 0 {
+        start += 1;
+    }
+    Some(BigUint::from_be_bytes(&slice[start..]))
+}
+
+pub fn ecdsa_verify_der(
+    which: EcCurve,
+    public_key_uncompressed: &[u8],
+    message_hash: &[u8],
+    der_signature: &[u8],
+) -> bool {
+    let (r, s) = match parse_der_signature(der_signature) {
+        Some(v) => v,
+        None => return false,
+    };
+    ecdsa_verify(which, public_key_uncompressed, message_hash, &r, &s)
+}
+
+pub fn ecdsa_verify_der_with_sha(
+    which: EcCurve,
+    public_key_uncompressed: &[u8],
+    message: &[u8],
+    der_signature: &[u8],
+) -> bool {
+    match which {
+        EcCurve::P256 => {
+            let hash = crate::crypto_hash::sha256_bytes(message);
+            ecdsa_verify_der(which, public_key_uncompressed, hash.as_slice(), der_signature)
+        }
+        EcCurve::P384 => {
+            let hash = crate::crypto_hash::sha384_bytes(message);
+            ecdsa_verify_der(which, public_key_uncompressed, hash.as_slice(), der_signature)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        curve_params, ecdsa_verify, ecdsa_verify_der, parse_der_signature, EcCurve,
+    };
+    use crate::crypto_bigint::big_from_hex;
+    use crate::crypto_hash::sha256_bytes;
+    use std::vec::Vec;
+
+    fn h(value: &str) -> super::BigUint {
+        match big_from_hex(value) {
+            Some(v) => v,
+            None => super::big_from_u32(0),
+        }
+    }
+
+    fn hex_to_bytes(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i + 1 < bytes.len() {
+            let hi = val(bytes[i]);
+            let lo = val(bytes[i + 1]);
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
+        out
+    }
+
+    fn val(c: u8) -> u8 {
+        if c >= b'0' && c <= b'9' {
+            c - b'0'
+        } else if c >= b'a' && c <= b'f' {
+            c - b'a' + 10
+        } else {
+            c - b'A' + 10
+        }
+    }
+
+    fn der_integer(v: &super::BigUint) -> Vec<u8> {
+        let bytes = v.to_be_bytes();
+        let mut out: Vec<u8> = Vec::new();
+        out.push(0x02);
+        let mut needs_zero = false;
+        if (bytes[0] & 0x80) != 0 {
+            needs_zero = true;
+        }
+        let total = if needs_zero { bytes.len() + 1 } else { bytes.len() };
+        out.push(total as u8);
+        if needs_zero {
+            out.push(0);
+        }
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            out.push(bytes[i]);
+            i += 1;
+        }
+        out
+    }
+
+    fn der_sig(r: &super::BigUint, s: &super::BigUint) -> Vec<u8> {
+        let rb = der_integer(r);
+        let sb = der_integer(s);
+        let mut out: Vec<u8> = Vec::new();
+        out.push(0x30);
+        out.push((rb.len() + sb.len()) as u8);
+        let mut i: usize = 0;
+        while i < rb.len() {
+            out.push(rb[i]);
+            i += 1;
+        }
+        let mut j: usize = 0;
+        while j < sb.len() {
+            out.push(sb[j]);
+            j += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn p256_rfc6979_vector() {
+        let mut pubkey: Vec<u8> = Vec::new();
+        pubkey.push(0x04);
+        let ux = hex_to_bytes("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6");
+        let uy = hex_to_bytes("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299");
+        let mut i: usize = 0;
+        while i < ux.len() {
+            pubkey.push(ux[i]);
+            i += 1;
+        }
+        i = 0;
+        while i < uy.len() {
+            pubkey.push(uy[i]);
+            i += 1;
+        }
+        let hash = sha256_bytes(b"sample");
+        let r = h("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716");
+        let s = h("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
+        assert!(ecdsa_verify(EcCurve::P256, pubkey.as_slice(), hash.as_slice(), &r, &s));
+        let der = der_sig(&r, &s);
+        assert!(ecdsa_verify_der(EcCurve::P256, pubkey.as_slice(), hash.as_slice(), der.as_slice()));
+        let parsed = parse_der_signature(der.as_slice()).unwrap();
+        assert_eq!(parsed.0, r);
+        assert_eq!(parsed.1, s);
+        let bad_s = s.add_u32(1);
+        assert!(!ecdsa_verify(EcCurve::P256, pubkey.as_slice(), hash.as_slice(), &r, &bad_s));
+    }
+
+    #[test]
+    fn p256_and_p384_group_order() {
+        let p256 = curve_params(EcCurve::P256).unwrap();
+        let g = p256.affine_point(p256.gx.clone(), p256.gy.clone());
+        let n_minus_1 = p256.n.sub_u32(1);
+        let q = p256.scalar_mult(&p256.gx, &p256.gy, &n_minus_1);
+        let aff = p256.to_affine(&q).unwrap();
+        let neg_gy = p256.sub(&p256.p, &p256.gy);
+        assert_eq!(aff.0, p256.gx);
+        assert_eq!(aff.1, neg_gy);
+        let zero = p256.scalar_mult(&p256.gx, &p256.gy, &p256.n);
+        assert!(p256.to_affine(&zero).is_none());
+        assert!(p256.is_on_curve(&g.x, &g.y));
+
+        let p384 = curve_params(EcCurve::P384).unwrap();
+        let n_minus_1_384 = p384.n.sub_u32(1);
+        let q384 = p384.scalar_mult(&p384.gx, &p384.gy, &n_minus_1_384);
+        let aff384 = p384.to_affine(&q384).unwrap();
+        let neg_gy384 = p384.sub(&p384.p, &p384.gy);
+        assert_eq!(aff384.0, p384.gx);
+        assert_eq!(aff384.1, neg_gy384);
+        let zero384 = p384.scalar_mult(&p384.gx, &p384.gy, &p384.n);
+        assert!(p384.to_affine(&zero384).is_none());
+        assert!(p384.is_on_curve(&p384.gx, &p384.gy));
+    }
+}

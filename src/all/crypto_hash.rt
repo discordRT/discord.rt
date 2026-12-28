@@ -235,6 +235,236 @@ pub fn sha512_bytes(data: &[u8]) -> [u8; 64] {
     out
 }
 
+const H384: [u64; 8] = [
+    0xcbbb9d5dc1059ed8u64, 0x629a292a367cd507u64, 0x9159015a3070dd17u64, 0x152fecd8f70e5939u64,
+    0x67332667ffc00b31u64, 0x8eb44a8768581511u64, 0xdb0c2e0d64f98fa7u64, 0x47b5481dbefa4fa4u64,
+];
+
+pub fn sha384_bytes(data: &[u8]) -> [u8; 48] {
+    let mut h = [0u64; 8];
+    let mut i: usize = 0;
+    while i < 8 {
+        h[i] = H384[i];
+        i += 1;
+    }
+    let bit_len: u64 = (data.len() as u64).wrapping_mul(8);
+    let mut msg: Vec<u8> = Vec::new();
+    let mut p: usize = 0;
+    while p < data.len() {
+        msg.push(data[p]);
+        p += 1;
+    }
+    msg.push(0x80u8);
+    while (msg.len() % 128) != 112 {
+        msg.push(0u8);
+    }
+    let mut z: usize = 0;
+    while z < 8 {
+        msg.push(0u8);
+        z += 1;
+    }
+    let mut q: usize = 0;
+    while q < 8 {
+        msg.push(((bit_len >> (56 - 8 * q)) & 0xff) as u8);
+        q += 1;
+    }
+    let mut off: usize = 0;
+    while off < msg.len() {
+        let mut w = [0u64; 80];
+        let mut t0: usize = 0;
+        while t0 < 16 {
+            let b0 = msg[off + 8 * t0] as u64;
+            let b1 = msg[off + 8 * t0 + 1] as u64;
+            let b2 = msg[off + 8 * t0 + 2] as u64;
+            let b3 = msg[off + 8 * t0 + 3] as u64;
+            let b4 = msg[off + 8 * t0 + 4] as u64;
+            let b5 = msg[off + 8 * t0 + 5] as u64;
+            let b6 = msg[off + 8 * t0 + 6] as u64;
+            let b7 = msg[off + 8 * t0 + 7] as u64;
+            w[t0] = (b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) | (b4 << 24) | (b5 << 16) | (b6 << 8) | b7;
+            t0 += 1;
+        }
+        let mut t2: usize = 16;
+        while t2 < 80 {
+            let x = w[t2 - 15];
+            let y = w[t2 - 2];
+            let s0 = x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7);
+            let s1 = y.rotate_right(19) ^ y.rotate_right(61) ^ (y >> 6);
+            w[t2] = w[t2 - 16].wrapping_add(s0).wrapping_add(w[t2 - 7]).wrapping_add(s1);
+            t2 += 1;
+        }
+        let mut a = h[0];
+        let mut bb = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+        let mut r: usize = 0;
+        while r < 80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K512[r]).wrapping_add(w[r]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & bb) ^ (a & c) ^ (bb & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = bb;
+            bb = a;
+            a = temp1.wrapping_add(temp2);
+            r += 1;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(bb);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+        off += 128;
+    }
+    let mut out = [0u8; 48];
+    let mut k: usize = 0;
+    while k < 6 {
+        let v = h[k];
+        let mut q2: usize = 0;
+        while q2 < 8 {
+            out[k * 8 + q2] = ((v >> (56 - 8 * q2)) & 0xff) as u8;
+            q2 += 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+pub fn sha1_bytes(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x67452301u32;
+    let mut h1: u32 = 0xefcdab89u32;
+    let mut h2: u32 = 0x98badcfeu32;
+    let mut h3: u32 = 0x10325476u32;
+    let mut h4: u32 = 0xc3d2e1f0u32;
+    let bit_len: u64 = (data.len() as u64).wrapping_mul(8);
+    let mut msg: Vec<u8> = Vec::new();
+    let mut p: usize = 0;
+    while p < data.len() {
+        msg.push(data[p]);
+        p += 1;
+    }
+    msg.push(0x80u8);
+    while (msg.len() % 64) != 56 {
+        msg.push(0u8);
+    }
+    let mut z: usize = 0;
+    while z < 8 {
+        msg.push(((bit_len >> (56 - 8 * z)) & 0xff) as u8);
+        z += 1;
+    }
+    let mut off: usize = 0;
+    while off < msg.len() {
+        let mut w = [0u32; 80];
+        let mut t: usize = 0;
+        while t < 16 {
+            w[t] = ((msg[off + 4 * t] as u32) << 24) | ((msg[off + 4 * t + 1] as u32) << 16) | ((msg[off + 4 * t + 2] as u32) << 8) | (msg[off + 4 * t + 3] as u32);
+            t += 1;
+        }
+        let mut s: usize = 16;
+        while s < 80 {
+            w[s] = (w[s - 3] ^ w[s - 8] ^ w[s - 14] ^ w[s - 16]).rotate_left(1);
+            s += 1;
+        }
+        let mut a = h0;
+        let mut b = h1;
+        let mut c = h2;
+        let mut d = h3;
+        let mut e = h4;
+        let mut i: usize = 0;
+        while i < 80 {
+            let (f, k) = if i < 20 {
+                ((b & c) | ((!b) & d), 0x5a827999u32)
+            } else if i < 40 {
+                (b ^ c ^ d, 0x6ed9eba1u32)
+            } else if i < 60 {
+                ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32)
+            } else {
+                (b ^ c ^ d, 0xca62c1d6u32)
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[i]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+            i += 1;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+        off += 64;
+    }
+    let mut out = [0u8; 20];
+    let hs = [h0, h1, h2, h3, h4];
+    let mut j: usize = 0;
+    while j < 5 {
+        let v = hs[j];
+        out[4 * j] = ((v >> 24) & 0xff) as u8;
+        out[4 * j + 1] = ((v >> 16) & 0xff) as u8;
+        out[4 * j + 2] = ((v >> 8) & 0xff) as u8;
+        out[4 * j + 3] = (v & 0xff) as u8;
+        j += 1;
+    }
+    out
+}
+
+pub fn hmac_sha384_bytes(key: &[u8], data: &[u8]) -> [u8; 48] {
+    let mut block_key = [0u8; 128];
+    if key.len() > 128 {
+        let digest = sha384_bytes(key);
+        let mut i: usize = 0;
+        while i < 48 {
+            block_key[i] = digest[i];
+            i += 1;
+        }
+    } else {
+        let mut i: usize = 0;
+        while i < key.len() {
+            block_key[i] = key[i];
+            i += 1;
+        }
+    }
+    let mut inner_msg: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    while k < 128 {
+        inner_msg.push(block_key[k] ^ 0x36u8);
+        k += 1;
+    }
+    let mut p: usize = 0;
+    while p < data.len() {
+        inner_msg.push(data[p]);
+        p += 1;
+    }
+    let inner = sha384_bytes(inner_msg.as_slice());
+    let mut outer_msg: Vec<u8> = Vec::new();
+    let mut o: usize = 0;
+    while o < 128 {
+        outer_msg.push(block_key[o] ^ 0x5cu8);
+        o += 1;
+    }
+    let mut m: usize = 0;
+    while m < 48 {
+        outer_msg.push(inner[m]);
+        m += 1;
+    }
+    sha384_bytes(outer_msg.as_slice())
+}
+
 pub fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut block_key = [0u8; 64];
     if key.len() > 64 {
@@ -326,7 +556,7 @@ pub fn hkdf_expand_bytes(prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{hkdf_expand_bytes, hkdf_extract_bytes, hmac_sha256_bytes, sha256_bytes, sha512_bytes};
+    use super::{hkdf_expand_bytes, hkdf_extract_bytes, hmac_sha256_bytes, hmac_sha384_bytes, sha1_bytes, sha256_bytes, sha384_bytes, sha512_bytes};
     use std::string::String;
 
     fn hex(bytes: &[u8]) -> String {
@@ -354,11 +584,27 @@ mod tests {
         assert_eq!(hex(&sha512_bytes(b"abc")).as_str(), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
     }
 
+
+    #[test]
+    fn sha384_and_sha1_official_vectors() {
+        assert_eq!(hex(&sha384_bytes(b"")).as_str(), "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b");
+        assert_eq!(hex(&sha384_bytes(b"abc")).as_str(), "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
+        assert_eq!(hex(&sha1_bytes(b"abc")).as_str(), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(hex(&sha1_bytes(b"")).as_str(), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    }
+
     #[test]
     fn hmac_sha256_rfc4231_vector() {
         let key = [0x0bu8; 20];
         let data = b"Hi There";
         assert_eq!(hex(&hmac_sha256_bytes(&key, data)).as_str(), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    }
+
+    #[test]
+    fn hmac_sha384_rfc4231_vector() {
+        let key = [0x0bu8; 20];
+        let data = b"Hi There";
+        assert_eq!(hex(&hmac_sha384_bytes(&key, data)).as_str(), "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6");
     }
 
     #[test]

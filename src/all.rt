@@ -3,12 +3,17 @@
 #![dialect(Rust)]
 
 pub mod action_row;
+pub mod base64;
 pub mod bitfield;
 pub mod button;
 pub mod cache;
 pub mod crypto_aead;
+pub mod crypto_bigint;
 pub mod crypto_curve;
+pub mod crypto_der;
+pub mod crypto_ecdsa;
 pub mod crypto_hash;
+pub mod crypto_rsa;
 pub mod button_style;
 pub mod collection;
 pub mod channel_type;
@@ -65,6 +70,7 @@ pub mod voice_gateway;
 pub mod voice_rtp;
 pub mod voice_udp;
 pub mod webhooks_layer;
+pub mod x509;
 
 pub use action_row::{ActionRow, ActionRowBuildError, ActionRowBuilder, MAX_BUTTONS_PER_ROW};
 pub use bitfield::Bitfield;

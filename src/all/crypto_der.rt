@@ -1,0 +1,394 @@
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy)]
+pub struct DerTlv {
+    pub tag: u8,
+    pub start: usize,
+    pub body_start: usize,
+    pub end: usize,
+}
+
+pub fn der_read(data: &[u8], pos: &mut usize) -> Option<DerTlv> {
+    if *pos >= data.len() {
+        return None;
+    }
+    let start = *pos;
+    let tag = data[*pos];
+    if (tag & 0x1f) == 0x1f {
+        return None;
+    }
+    *pos += 1;
+    if *pos >= data.len() {
+        return None;
+    }
+    let first = data[*pos];
+    *pos += 1;
+    let len: usize;
+    if first < 0x80 {
+        len = first as usize;
+    } else {
+        let count = (first & 0x7f) as usize;
+        if count == 0 || count > 4 || *pos + count > data.len() {
+            return None;
+        }
+        let mut value: usize = 0;
+        let mut i: usize = 0;
+        while i < count {
+            value = (value << 8) | (data[*pos + i] as usize);
+            i += 1;
+        }
+        *pos += count;
+        len = value;
+    }
+    if *pos + len > data.len() {
+        return None;
+    }
+    let body_start = *pos;
+    let end = body_start + len;
+    *pos = end;
+    Some(DerTlv { tag, start, body_start, end })
+}
+
+pub fn der_single(data: &[u8]) -> Option<DerTlv> {
+    let mut pos: usize = 0;
+    let tlv = der_read(data, &mut pos)?;
+    if pos != data.len() {
+        return None;
+    }
+    Some(tlv)
+}
+
+pub fn der_body(data: &[u8], tlv: &DerTlv) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = tlv.body_start;
+    while i < tlv.end {
+        out.push(data[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn der_raw(data: &[u8], tlv: &DerTlv) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = tlv.start;
+    while i < tlv.end {
+        out.push(data[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn der_children(data: &[u8]) -> Option<Vec<DerTlv>> {
+    let mut out: Vec<DerTlv> = Vec::new();
+    let mut pos: usize = 0;
+    while pos < data.len() {
+        let tlv = der_read(data, &mut pos)?;
+        out.push(tlv);
+    }
+    Some(out)
+}
+
+pub fn der_expect(data: &[u8], tlv: &DerTlv, tag: u8) -> bool {
+    tlv.tag == tag && tlv.end <= data.len() && tlv.body_start <= tlv.end
+}
+
+pub fn der_integer_bytes(data: &[u8], tlv: &DerTlv) -> Option<Vec<u8>> {
+    if tlv.tag != 0x02 || tlv.body_start >= tlv.end {
+        return None;
+    }
+    let slice = &data[tlv.body_start..tlv.end];
+    if (slice[0] & 0x80) != 0 {
+        return None;
+    }
+    let mut start: usize = 0;
+    while start + 1 < slice.len() && slice[start] == 0 {
+        start += 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = start;
+    while i < slice.len() {
+        out.push(slice[i]);
+        i += 1;
+    }
+    Some(out)
+}
+
+pub fn der_small_uint(data: &[u8], tlv: &DerTlv) -> Option<u64> {
+    let bytes = der_integer_bytes(data, tlv)?;
+    if bytes.len() > 8 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        value = (value << 8) | (bytes[i] as u64);
+        i += 1;
+    }
+    Some(value)
+}
+
+pub fn der_oid(data: &[u8], tlv: &DerTlv) -> Option<String> {
+    if tlv.tag != 0x06 || tlv.body_start >= tlv.end {
+        return None;
+    }
+    let bytes = &data[tlv.body_start..tlv.end];
+    let first = bytes[0];
+    let mut out = String::new();
+    if first < 40 {
+        out.push_str("0.");
+        out.push_str(dec_u64(first as u64).as_str());
+    } else if first < 80 {
+        out.push_str("1.");
+        out.push_str(dec_u64((first - 40) as u64).as_str());
+    } else {
+        out.push_str("2.");
+        out.push_str(dec_u64((first - 80) as u64).as_str());
+    }
+    let mut pos: usize = 1;
+    while pos < bytes.len() {
+        if bytes[pos] == 0x80 {
+            return None;
+        }
+        let mut value: u64 = 0;
+        let mut count: usize = 0;
+        let mut done = false;
+        while pos < bytes.len() && !done {
+            let b = bytes[pos];
+            if count >= 9 {
+                return None;
+            }
+            value = (value << 7) | ((b & 0x7f) as u64);
+            pos += 1;
+            count += 1;
+            if (b & 0x80) == 0 {
+                done = true;
+            }
+        }
+        if !done {
+            return None;
+        }
+        out.push('.');
+        out.push_str(dec_u64(value).as_str());
+    }
+    Some(out)
+}
+
+fn dec_u64(value: u64) -> String {
+    let mut out = String::new();
+    if value == 0 {
+        out.push('0');
+        return out;
+    }
+    let digits: [u8; 20] = [
+        b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9',
+        b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9',
+    ];
+    let mut tmp: Vec<u8> = Vec::new();
+    let mut v = value;
+    while v > 0 {
+        tmp.push(digits[(v % 10) as usize]);
+        v /= 10;
+    }
+    let mut i = tmp.len();
+    while i > 0 {
+        i -= 1;
+        out.push(tmp[i] as char);
+    }
+    out
+}
+
+pub fn der_bit_string(data: &[u8], tlv: &DerTlv) -> Option<(u8, Vec<u8>)> {
+    if tlv.tag != 0x03 || tlv.body_start >= tlv.end {
+        return None;
+    }
+    let unused = data[tlv.body_start];
+    if unused > 7 {
+        return None;
+    }
+    let start = tlv.body_start + 1;
+    if start == tlv.end {
+        if unused != 0 {
+            return None;
+        }
+        return Some((0, Vec::new()));
+    }
+    let last = data[tlv.end - 1];
+    if unused > 0 && (last & ((1u8 << unused) - 1)) != 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = start;
+    while i < tlv.end {
+        out.push(data[i]);
+        i += 1;
+    }
+    Some((unused, out))
+}
+
+pub fn der_octet_string(data: &[u8], tlv: &DerTlv) -> Option<Vec<u8>> {
+    if tlv.tag != 0x04 {
+        return None;
+    }
+    Some(der_body(data, tlv))
+}
+
+fn parse_fixed_digits(bytes: &[u8], start: usize, count: usize) -> Option<i64> {
+    if start + count > bytes.len() {
+        return None;
+    }
+    let mut value: i64 = 0;
+    let mut i: usize = 0;
+    while i < count {
+        let c = bytes[start + i];
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        value = value * 10 + ((c - b'0') as i64);
+        i += 1;
+    }
+    Some(value)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let mut y = year;
+    if month <= 2 {
+        y -= 1;
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn valid_date(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> bool {
+    if month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59 || hour < 0 || minute < 0 || second < 0 {
+        return false;
+    }
+    let mut max_day: i64 = 31;
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        max_day = 30;
+    } else if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+        max_day = if leap { 29 } else { 28 };
+    }
+    day <= max_day
+}
+
+pub fn der_time_unix(data: &[u8], tlv: &DerTlv) -> Option<i64> {
+    if tlv.body_start >= tlv.end {
+        return None;
+    }
+    let bytes = &data[tlv.body_start..tlv.end];
+    let year: i64;
+    let month: i64;
+    let day: i64;
+    let hour: i64;
+    let minute: i64;
+    let second: i64;
+    if tlv.tag == 0x17 {
+        if bytes.len() != 13 || bytes[12] != b'Z' {
+            return None;
+        }
+        let yy = parse_fixed_digits(bytes, 0, 2)?;
+        year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+        month = parse_fixed_digits(bytes, 2, 2)?;
+        day = parse_fixed_digits(bytes, 4, 2)?;
+        hour = parse_fixed_digits(bytes, 6, 2)?;
+        minute = parse_fixed_digits(bytes, 8, 2)?;
+        second = parse_fixed_digits(bytes, 10, 2)?;
+    } else if tlv.tag == 0x18 {
+        if bytes.len() != 15 || bytes[14] != b'Z' {
+            return None;
+        }
+        year = parse_fixed_digits(bytes, 0, 4)?;
+        month = parse_fixed_digits(bytes, 4, 2)?;
+        day = parse_fixed_digits(bytes, 6, 2)?;
+        hour = parse_fixed_digits(bytes, 8, 2)?;
+        minute = parse_fixed_digits(bytes, 10, 2)?;
+        second = parse_fixed_digits(bytes, 12, 2)?;
+    } else {
+        return None;
+    }
+    if !valid_date(year, month, day, hour, minute, second) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+pub fn unix_to_civil(unix: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let days = unix / 86400;
+    let rem = unix % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    (year, m, d, hour, minute, second)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        days_from_civil, der_children, der_integer_bytes, der_oid, der_single, der_time_unix,
+        unix_to_civil,
+    };
+    use std::vec::Vec;
+
+    #[test]
+    fn oid_decoding_matches_known_arcs() {
+        let der: [u8; 11] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+        let tlv = der_single(der.as_slice()).unwrap();
+        assert_eq!(der_oid(der.as_slice(), &tlv).unwrap().as_str(), "1.2.840.113549.1.1.11");
+        let ec: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+        let tlv2 = der_single(ec.as_slice()).unwrap();
+        assert_eq!(der_oid(ec.as_slice(), &tlv2).unwrap().as_str(), "1.2.840.10045.3.1.7");
+    }
+
+    #[test]
+    fn integer_and_children_parse() {
+        let der: [u8; 8] = [0x30, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x2a];
+        let seq = der_single(der.as_slice()).unwrap();
+        assert_eq!(seq.tag, 0x30);
+        let kids = der_children(&der[2..8]).unwrap();
+        assert_eq!(kids.len(), 2);
+        let a = der_integer_bytes(&der[2..8], &kids[0]).unwrap();
+        let b = der_integer_bytes(&der[2..8], &kids[1]).unwrap();
+        assert_eq!(a[0], 5);
+        assert_eq!(b[0], 42);
+        let bad: [u8; 4] = [0x02, 0x02, 0x80, 0x00];
+        let t = der_single(bad.as_slice()).unwrap();
+        assert!(der_integer_bytes(bad.as_slice(), &t).is_none());
+    }
+
+    #[test]
+    fn time_and_civil_round_trip() {
+        let utc: [u8; 15] = [
+            0x17, 0x0d, b'2', b'6', b'1', b'2', b'2', b'8', b'1', b'4', b'5', b'4', b'4', b'7', b'Z',
+        ];
+        let tlv = der_single(utc.as_slice()).unwrap();
+        let ts = der_time_unix(utc.as_slice(), &tlv).unwrap();
+        assert_eq!(ts, 1798469687);
+        let civil = unix_to_civil(ts);
+        assert_eq!(civil, (2026, 12, 28, 14, 54, 47));
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 2, 29), 11016);
+        let generalized: [u8; 17] = [
+            0x18, 0x0f, b'2', b'1', b'0', b'0', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z',
+        ];
+        let gtlv = der_single(generalized.as_slice()).unwrap();
+        let gts = der_time_unix(generalized.as_slice(), &gtlv).unwrap();
+        assert_eq!(gts, 4102444800);
+    }
+}

@@ -617,6 +617,52 @@ fn aead_mac_data(aad: &[u8], ct: &[u8]) -> Vec<u8> {
     data
 }
 
+pub fn chacha20_poly1305_encrypt(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let block0 = chacha20_block(key, 0u32, nonce);
+    let mut poly_key = [0u8; 32];
+    let mut k: usize = 0;
+    while k < 32 {
+        poly_key[k] = block0[k];
+        k += 1;
+    }
+    let ct = chacha20_xor(key, nonce, 1u32, plaintext);
+    let mac_data = aead_mac_data(aad, ct.as_slice());
+    let tag = poly1305_mac(&poly_key, mac_data.as_slice());
+    let mut out: Vec<u8> = Vec::new();
+    let mut c: usize = 0;
+    while c < ct.len() {
+        out.push(ct[c]);
+        c += 1;
+    }
+    let mut t: usize = 0;
+    while t < 16 {
+        out.push(tag[t]);
+        t += 1;
+    }
+    out
+}
+
+pub fn chacha20_poly1305_decrypt(key: &[u8], nonce: &[u8], aad: &[u8], input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() < 16 {
+        return None;
+    }
+    let block0 = chacha20_block(key, 0u32, nonce);
+    let mut poly_key = [0u8; 32];
+    let mut k: usize = 0;
+    while k < 32 {
+        poly_key[k] = block0[k];
+        k += 1;
+    }
+    let ct = &input[0..input.len() - 16];
+    let tag = &input[input.len() - 16..input.len()];
+    let mac_data = aead_mac_data(aad, ct);
+    let expected = poly1305_mac(&poly_key, mac_data.as_slice());
+    if !ct_eq(&expected, tag) {
+        return None;
+    }
+    Some(chacha20_xor(key, nonce, 1u32, ct))
+}
+
 pub fn xchacha20_poly1305_encrypt(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let subkey = hchacha20_bytes(key, &nonce[0..16]);
     let mut nonce12 = [0u8; 12];
@@ -846,7 +892,8 @@ pub fn xsalsa20_poly1305_decrypt(key: &[u8], nonce: &[u8], input: &[u8]) -> Opti
 #[cfg(test)]
 mod tests {
     use super::{
-        aes_gcm_decrypt, aes_gcm_encrypt, chacha20_block, hchacha20_bytes, poly1305_mac,
+        aes_gcm_decrypt, aes_gcm_encrypt, chacha20_block, chacha20_poly1305_decrypt,
+        chacha20_poly1305_encrypt, hchacha20_bytes, poly1305_mac,
         xchacha20_poly1305_decrypt, xchacha20_poly1305_encrypt, xsalsa20_poly1305_decrypt,
         xsalsa20_poly1305_encrypt,
     };
@@ -941,6 +988,26 @@ mod tests {
         assert_eq!(hex(tag).as_str(), "c0875924c1c7987947deafd8780acf49");
         let dec = xchacha20_poly1305_decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), out.as_slice()).unwrap();
         assert_eq!(dec.as_slice(), plain);
+    }
+
+    #[test]
+    fn chacha20_poly1305_rfc8439_vector() {
+        let key = from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+        let nonce = from_hex("070000004041424344454647");
+        let aad = from_hex("50515253c0c1c2c3c4c5c6c7");
+        let plain = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let out = chacha20_poly1305_encrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), plain);
+        assert_eq!(hex(out.as_slice()).as_str(), "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691");
+        let dec = chacha20_poly1305_decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), out.as_slice()).unwrap();
+        assert_eq!(dec.as_slice(), plain);
+        let mut bad: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < out.len() {
+            bad.push(out[i]);
+            i += 1;
+        }
+        bad[0] ^= 1;
+        assert!(chacha20_poly1305_decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), bad.as_slice()).is_none());
     }
 
     #[test]

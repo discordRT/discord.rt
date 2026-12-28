@@ -1,0 +1,129 @@
+use std::string::String;
+use std::vec::Vec;
+
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn encode_base64(data: &[u8]) -> String {
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i + 3 <= data.len() {
+        let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8) | (data[i + 2] as u32);
+        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 6) & 63) as usize] as char);
+        out.push(ALPHABET[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = data.len() - i;
+    if rem == 1 {
+        let n = (data[i] as u32) << 16;
+        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8);
+        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+fn value_of(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' {
+        return c - b'A';
+    }
+    if c >= b'a' && c <= b'z' {
+        return c - b'a' + 26;
+    }
+    if c >= b'0' && c <= b'9' {
+        return c - b'0' + 52;
+    }
+    if c == b'+' {
+        return 62;
+    }
+    if c == b'/' {
+        return 63;
+    }
+    255u8
+}
+
+pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    let mut clean: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b' ' || c == b'\n' || c == b'\r' || c == b'\t' {
+            i += 1;
+            continue;
+        }
+        clean.push(c);
+        i += 1;
+    }
+    if clean.len() % 4 != 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut p: usize = 0;
+    while p < clean.len() {
+        let c0 = clean[p];
+        let c1 = clean[p + 1];
+        let c2 = clean[p + 2];
+        let c3 = clean[p + 3];
+        let v0 = value_of(c0);
+        let v1 = value_of(c1);
+        if v0 == 255 || v1 == 255 {
+            return None;
+        }
+        let last = p + 4 == clean.len();
+        if c2 == b'=' {
+            if c3 != b'=' || !last || (v1 & 15) != 0 {
+                return None;
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        } else if c3 == b'=' {
+            if !last {
+                return None;
+            }
+            let v2 = value_of(c2);
+            if v2 == 255 || (v2 & 3) != 0 {
+                return None;
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        } else {
+            let v2 = value_of(c2);
+            let v3 = value_of(c3);
+            if v2 == 255 || v3 == 255 {
+                return None;
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            out.push((v2 << 6) | v3);
+        }
+        p += 4;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_base64, encode_base64};
+
+    #[test]
+    fn rfc4648_vectors() {
+        assert_eq!(encode_base64(b"").as_str(), "");
+        assert_eq!(encode_base64(b"f").as_str(), "Zg==");
+        assert_eq!(encode_base64(b"fo").as_str(), "Zm8=");
+        assert_eq!(encode_base64(b"foo").as_str(), "Zm9v");
+        assert_eq!(encode_base64(b"foob").as_str(), "Zm9vYg==");
+        assert_eq!(decode_base64("Zm9vYmFy").unwrap().as_slice(), b"foobar");
+        assert_eq!(decode_base64(" Zm9v\nYmFy ").unwrap().as_slice(), b"foobar");
+        assert!(decode_base64("Zm9v!").is_none());
+        assert!(decode_base64("Zg=").is_none());
+        assert!(decode_base64("Zh==").is_none());
+    }
+}

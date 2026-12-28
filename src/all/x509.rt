@@ -1,0 +1,1038 @@
+use std::string::String;
+use std::vec::Vec;
+
+use crate::base64::decode_base64;
+use crate::crypto_curve::ed25519_verify_detached;
+use crate::crypto_der::{
+    der_bit_string, der_body, der_children, der_octet_string, der_oid, der_raw, der_small_uint,
+    der_single, der_time_unix,
+};
+use crate::crypto_ecdsa::{ecdsa_verify_der, EcCurve};
+use crate::crypto_rsa::{parse_rsa_public_key_pkcs1, HashAlg, RsaPublicKey};
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum SignatureAlgorithm {
+    RsaPkcs1v15(HashAlg),
+    RsaPss(HashAlg, usize),
+    Ecdsa(HashAlg),
+    Ed25519,
+}
+
+#[derive(Clone)]
+pub enum PublicKey {
+    Rsa(RsaPublicKey),
+    EcP256(Vec<u8>),
+    EcP384(Vec<u8>),
+    Ed25519([u8; 32]),
+}
+
+#[derive(Clone)]
+pub struct X509Certificate {
+    tbs: Vec<u8>,
+    serial: Vec<u8>,
+    issuer: Vec<u8>,
+    subject: Vec<u8>,
+    not_before: i64,
+    not_after: i64,
+    public_key: PublicKey,
+    signature_algorithm: SignatureAlgorithm,
+    signature: Vec<u8>,
+    is_ca: bool,
+    path_len: Option<usize>,
+    key_usage: Option<u32>,
+    has_eku: bool,
+    eku_server_auth: bool,
+    san_dns: Vec<String>,
+    common_name: Option<String>,
+}
+
+pub enum X509Error {
+    EmptyChain,
+    MalformedCertificate,
+    HostnameMismatch,
+    CertificateExpired,
+    CertificateNotYetValid,
+    NotServerCertificate,
+    UntrustedRoot,
+}
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn ascii_lower(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b'A' && b <= b'Z' {
+            out.push((b + 32) as char);
+        } else {
+            out.push(b as char);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn hash_alg_from_oid(oid: &str) -> Option<HashAlg> {
+    if oid == "1.3.14.3.2.26" {
+        return Some(HashAlg::Sha1);
+    }
+    if oid == "2.16.840.1.101.3.4.2.1" {
+        return Some(HashAlg::Sha256);
+    }
+    if oid == "2.16.840.1.101.3.4.2.2" {
+        return Some(HashAlg::Sha384);
+    }
+    if oid == "2.16.840.1.101.3.4.2.3" {
+        return Some(HashAlg::Sha512);
+    }
+    None
+}
+
+fn parse_hash_alg_id(alg_der: &[u8]) -> Option<HashAlg> {
+    let outer = der_single(alg_der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let body = der_body(alg_der, &outer);
+    let kids = der_children(&body)?;
+    if kids.is_empty() {
+        return None;
+    }
+    let oid = der_oid(&body, &kids[0])?;
+    hash_alg_from_oid(oid.as_str())
+}
+
+fn parse_mgf_alg_id(alg_der: &[u8]) -> Option<HashAlg> {
+    let outer = der_single(alg_der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let body = der_body(alg_der, &outer);
+    let kids = der_children(&body)?;
+    if kids.len() != 2 {
+        return None;
+    }
+    let oid = der_oid(&body, &kids[0])?;
+    if oid.as_str() != "1.2.840.113549.1.1.8" {
+        return None;
+    }
+    let param = der_raw(&body, &kids[1]);
+    parse_hash_alg_id(param.as_slice())
+}
+
+fn parse_signature_algorithm(alg_der: &[u8]) -> Option<SignatureAlgorithm> {
+    let outer = der_single(alg_der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let body = der_body(alg_der, &outer);
+    let kids = der_children(&body)?;
+    if kids.is_empty() {
+        return None;
+    }
+    let oid = der_oid(&body, &kids[0])?;
+    let text = oid.as_str();
+    if text == "1.2.840.113549.1.1.5" {
+        return Some(SignatureAlgorithm::RsaPkcs1v15(HashAlg::Sha1));
+    }
+    if text == "1.2.840.113549.1.1.11" {
+        return Some(SignatureAlgorithm::RsaPkcs1v15(HashAlg::Sha256));
+    }
+    if text == "1.2.840.113549.1.1.12" {
+        return Some(SignatureAlgorithm::RsaPkcs1v15(HashAlg::Sha384));
+    }
+    if text == "1.2.840.113549.1.1.13" {
+        return Some(SignatureAlgorithm::RsaPkcs1v15(HashAlg::Sha512));
+    }
+    if text == "1.2.840.10045.4.1" {
+        return Some(SignatureAlgorithm::Ecdsa(HashAlg::Sha1));
+    }
+    if text == "1.2.840.10045.4.3.2" {
+        return Some(SignatureAlgorithm::Ecdsa(HashAlg::Sha256));
+    }
+    if text == "1.2.840.10045.4.3.3" {
+        return Some(SignatureAlgorithm::Ecdsa(HashAlg::Sha384));
+    }
+    if text == "1.2.840.10045.4.3.4" {
+        return Some(SignatureAlgorithm::Ecdsa(HashAlg::Sha512));
+    }
+    if text == "1.3.101.112" {
+        return Some(SignatureAlgorithm::Ed25519);
+    }
+    if text == "1.2.840.113549.1.1.10" {
+        let mut hash = HashAlg::Sha1;
+        let mut mgf_hash = HashAlg::Sha1;
+        let mut salt_len: usize = 20;
+        if kids.len() > 2 {
+            return None;
+        }
+        if kids.len() == 2 {
+            if kids[1].tag != 0x30 {
+                return None;
+            }
+            let pbody = der_body(&body, &kids[1]);
+            let pkids = der_children(&pbody)?;
+            let mut i: usize = 0;
+            while i < pkids.len() {
+                let t = &pkids[i];
+                if t.tag == 0xa0 {
+                    let inner = der_body(&pbody, t);
+                    hash = parse_hash_alg_id(inner.as_slice())?;
+                } else if t.tag == 0xa1 {
+                    let inner = der_body(&pbody, t);
+                    mgf_hash = parse_mgf_alg_id(inner.as_slice())?;
+                } else if t.tag == 0xa2 {
+                    let inner = der_body(&pbody, t);
+                    let itlv = der_single(inner.as_slice())?;
+                    salt_len = der_small_uint(inner.as_slice(), &itlv)? as usize;
+                } else if t.tag == 0xa3 {
+                    let inner = der_body(&pbody, t);
+                    let itlv = der_single(inner.as_slice())?;
+                    let trailer = der_small_uint(inner.as_slice(), &itlv)?;
+                    if trailer != 1 {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+                i += 1;
+            }
+        }
+        if hash != mgf_hash {
+            return None;
+        }
+        return Some(SignatureAlgorithm::RsaPss(hash, salt_len));
+    }
+    None
+}
+
+fn parse_spki(spki_der: &[u8]) -> Option<PublicKey> {
+    let outer = der_single(spki_der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let body = der_body(spki_der, &outer);
+    let kids = der_children(&body)?;
+    if kids.len() != 2 || kids[0].tag != 0x30 || kids[1].tag != 0x03 {
+        return None;
+    }
+    let alg_body = der_body(&body, &kids[0]);
+    let alg_kids = der_children(&alg_body)?;
+    if alg_kids.is_empty() {
+        return None;
+    }
+    let oid = der_oid(&alg_body, &alg_kids[0])?;
+    let (unused, bits) = der_bit_string(&body, &kids[1])?;
+    if unused != 0 {
+        return None;
+    }
+    if oid.as_str() == "1.2.840.113549.1.1.1" {
+        let key = parse_rsa_public_key_pkcs1(bits.as_slice())?;
+        return Some(PublicKey::Rsa(key));
+    }
+    if oid.as_str() == "1.2.840.10045.2.1" {
+        if alg_kids.len() != 2 || alg_kids[1].tag != 0x06 {
+            return None;
+        }
+        let curve_oid = der_oid(&alg_body, &alg_kids[1])?;
+        if curve_oid.as_str() == "1.2.840.10045.3.1.7" && bits.len() == 65 && bits[0] == 0x04 {
+            return Some(PublicKey::EcP256(bits));
+        }
+        if curve_oid.as_str() == "1.3.132.0.34" && bits.len() == 97 && bits[0] == 0x04 {
+            return Some(PublicKey::EcP384(bits));
+        }
+        return None;
+    }
+    if oid.as_str() == "1.3.101.112" {
+        if alg_kids.len() != 1 || bits.len() != 32 {
+            return None;
+        }
+        let mut pk = [0u8; 32];
+        let mut i: usize = 0;
+        while i < 32 {
+            pk[i] = bits[i];
+            i += 1;
+        }
+        return Some(PublicKey::Ed25519(pk));
+    }
+    None
+}
+
+fn parse_basic_constraints(der: &[u8]) -> Option<(bool, Option<usize>)> {
+    let outer = der_single(der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let body = der_body(der, &outer);
+    let kids = der_children(&body)?;
+    let mut is_ca = false;
+    let mut path: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < kids.len() {
+        if kids[i].tag == 0x01 {
+            if kids[i].body_start >= kids[i].end {
+                return None;
+            }
+            is_ca = body[kids[i].body_start] != 0;
+        } else if kids[i].tag == 0x02 {
+            path = Some(der_small_uint(&body, &kids[i])? as usize);
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((is_ca, path))
+}
+
+fn parse_key_usage(der: &[u8]) -> Option<u32> {
+    let outer = der_single(der)?;
+    if outer.tag != 0x03 {
+        return None;
+    }
+    let (unused, bits) = der_bit_string(der, &outer)?;
+    if bits.len() > 4 {
+        return None;
+    }
+    let total = bits.len() * 8 - (unused as usize);
+    let mut mask: u32 = 0;
+    let mut i: usize = 0;
+    while i < total {
+        let byte = bits[i / 8];
+        let bit = (byte >> (7 - (i % 8))) & 1;
+        if bit != 0 {
+            mask |= 1u32 << (i as u32);
+        }
+        i += 1;
+    }
+    Some(mask)
+}
+
+fn parse_san(der: &[u8]) -> Option<Vec<String>> {
+    let outer = der_single(der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let body = der_body(der, &outer);
+    let kids = der_children(&body)?;
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < kids.len() {
+        if kids[i].tag == 0x82 {
+            let slice = &body[kids[i].body_start..kids[i].end];
+            let mut name = String::new();
+            let mut j: usize = 0;
+            let mut ok = true;
+            while j < slice.len() {
+                if slice[j] < 0x20 || slice[j] > 0x7e {
+                    ok = false;
+                }
+                name.push(slice[j] as char);
+                j += 1;
+            }
+            if ok && name.len() > 0 {
+                out.push(name);
+            }
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+fn parse_eku(der: &[u8]) -> Option<bool> {
+    let outer = der_single(der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let body = der_body(der, &outer);
+    let kids = der_children(&body)?;
+    let mut server = false;
+    let mut i: usize = 0;
+    while i < kids.len() {
+        let oid = der_oid(&body, &kids[i])?;
+        if oid.as_str() == "1.3.6.1.5.5.7.3.1" || oid.as_str() == "2.5.29.37.0" {
+            server = true;
+        }
+        i += 1;
+    }
+    Some(server)
+}
+
+fn name_common_name(name_der: &[u8]) -> Option<String> {
+    let outer = der_single(name_der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let body = der_body(name_der, &outer);
+    let rdns = der_children(&body)?;
+    let mut i: usize = 0;
+    while i < rdns.len() {
+        if rdns[i].tag == 0x31 {
+            let rdn_body = der_body(&body, &rdns[i]);
+            let atvs = der_children(&rdn_body)?;
+            let mut j: usize = 0;
+            while j < atvs.len() {
+                if atvs[j].tag == 0x30 {
+                    let atv_body = der_body(&rdn_body, &atvs[j]);
+                    let parts = der_children(&atv_body)?;
+                    if parts.len() >= 2 {
+                        let oid = der_oid(&atv_body, &parts[0])?;
+                        if oid.as_str() == "2.5.4.3" {
+                            let value = &atv_body[parts[1].body_start..parts[1].end];
+                            let mut text = String::new();
+                            let mut k: usize = 0;
+                            while k < value.len() {
+                                text.push(value[k] as char);
+                                k += 1;
+                            }
+                            if text.len() > 0 {
+                                return Some(text);
+                            }
+                        }
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+impl PublicKey {
+    pub fn verify(&self, alg: &SignatureAlgorithm, message: &[u8], signature: &[u8]) -> bool {
+        match self {
+            PublicKey::Rsa(key) => match alg {
+                SignatureAlgorithm::RsaPkcs1v15(h) => key.verify_pkcs1v15(*h, message, signature),
+                SignatureAlgorithm::RsaPss(h, salt) => key.verify_pss(*h, message, signature, *salt),
+                _ => false,
+            },
+            PublicKey::EcP256(pubkey) => match alg {
+                SignatureAlgorithm::Ecdsa(h) => {
+                    let digest = h.digest(message);
+                    ecdsa_verify_der(EcCurve::P256, pubkey.as_slice(), digest.as_slice(), signature)
+                }
+                _ => false,
+            },
+            PublicKey::EcP384(pubkey) => match alg {
+                SignatureAlgorithm::Ecdsa(h) => {
+                    let digest = h.digest(message);
+                    ecdsa_verify_der(EcCurve::P384, pubkey.as_slice(), digest.as_slice(), signature)
+                }
+                _ => false,
+            },
+            PublicKey::Ed25519(pubkey) => match alg {
+                SignatureAlgorithm::Ed25519 => {
+                    ed25519_verify_detached(pubkey.as_slice(), message, signature)
+                }
+                _ => false,
+            },
+        }
+    }
+}
+
+impl X509Certificate {
+    pub fn public_key(&self) -> &PublicKey {
+        &self.public_key
+    }
+
+    pub fn is_ca(&self) -> bool {
+        self.is_ca
+    }
+
+    pub fn path_len_constraint(&self) -> Option<usize> {
+        self.path_len
+    }
+
+    pub fn not_before(&self) -> i64 {
+        self.not_before
+    }
+
+    pub fn not_after(&self) -> i64 {
+        self.not_after
+    }
+
+    pub fn serial_bytes(&self) -> &[u8] {
+        self.serial.as_slice()
+    }
+
+    pub fn common_name(&self) -> Option<&str> {
+        match &self.common_name {
+            Some(name) => Some(name.as_str()),
+            None => None,
+        }
+    }
+
+    pub fn san_names(&self) -> &[String] {
+        self.san_dns.as_slice()
+    }
+
+    pub fn time_valid(&self, now_unix: i64) -> bool {
+        now_unix >= self.not_before && now_unix <= self.not_after
+    }
+
+    pub fn key_cert_sign_allowed(&self) -> bool {
+        match self.key_usage {
+            Some(mask) => (mask & (1u32 << 5)) != 0,
+            None => true,
+        }
+    }
+
+    pub fn server_auth_allowed(&self) -> bool {
+        if !self.has_eku {
+            return true;
+        }
+        self.eku_server_auth
+    }
+
+    pub fn path_len_allows(&self, intermediates_below: usize) -> bool {
+        match self.path_len {
+            Some(limit) => intermediates_below <= limit,
+            None => true,
+        }
+    }
+
+    pub fn matches_hostname(&self, hostname: &str) -> bool {
+        let host = ascii_lower(hostname);
+        if self.san_dns.len() > 0 {
+            let mut i: usize = 0;
+            while i < self.san_dns.len() {
+                if dns_pattern_matches(self.san_dns[i].as_str(), host.as_str()) {
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        }
+        match &self.common_name {
+            Some(cn) => dns_pattern_matches(cn.as_str(), host.as_str()),
+            None => false,
+        }
+    }
+
+    pub fn verify_issued_by(&self, issuer: &X509Certificate) -> bool {
+        if !bytes_eq(self.issuer.as_slice(), issuer.subject.as_slice()) {
+            return false;
+        }
+        issuer.public_key.verify(
+            &self.signature_algorithm,
+            self.tbs.as_slice(),
+            self.signature.as_slice(),
+        )
+    }
+}
+
+fn dns_pattern_matches(pattern: &str, host_lower: &str) -> bool {
+    let p = ascii_lower(pattern);
+    let pb = p.as_bytes();
+    let hb = host_lower.as_bytes();
+    if pb.len() >= 2 && pb[0] == b'*' && pb[1] == b'.' {
+        let suffix_len = pb.len() - 1;
+        if hb.len() <= suffix_len {
+            return false;
+        }
+        let prefix_len = hb.len() - suffix_len;
+        let mut i: usize = 0;
+        while i < suffix_len {
+            if hb[prefix_len + i] != pb[1 + i] {
+                return false;
+            }
+            i += 1;
+        }
+        let mut j: usize = 0;
+        while j < prefix_len {
+            if hb[j] == b'.' {
+                return false;
+            }
+            j += 1;
+        }
+        return true;
+    }
+    bytes_eq(pb, hb)
+}
+
+pub fn parse_certificate(der: &[u8]) -> Option<X509Certificate> {
+    let outer = der_single(der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let cert_body = der_body(der, &outer);
+    let kids = der_children(&cert_body)?;
+    if kids.len() != 3 {
+        return None;
+    }
+    if kids[0].tag != 0x30 || kids[1].tag != 0x30 || kids[2].tag != 0x03 {
+        return None;
+    }
+    let tbs_raw = der_raw(&cert_body, &kids[0]);
+    let sig_alg_raw = der_raw(&cert_body, &kids[1]);
+    let signature_algorithm = parse_signature_algorithm(sig_alg_raw.as_slice())?;
+    let (sig_unused, signature) = der_bit_string(&cert_body, &kids[2])?;
+    if sig_unused != 0 {
+        return None;
+    }
+    let tbs_body = der_body(&cert_body, &kids[0]);
+    let tbs_kids = der_children(&tbs_body)?;
+    let mut idx: usize = 0;
+    if tbs_kids.len() > 0 && tbs_kids[0].tag == 0xa0 {
+        let vbody = der_body(&tbs_body, &tbs_kids[0]);
+        let vkids = der_children(&vbody)?;
+        if vkids.len() != 1 {
+            return None;
+        }
+        let v = der_small_uint(&vbody, &vkids[0])?;
+        if v > 2 {
+            return None;
+        }
+        idx = 1;
+    }
+    if tbs_kids.len() < idx + 6 {
+        return None;
+    }
+    if tbs_kids[idx].tag != 0x02 {
+        return None;
+    }
+    let serial = der_body(&tbs_body, &tbs_kids[idx]);
+    if serial.is_empty() {
+        return None;
+    }
+    idx += 1;
+    let tbs_alg_raw = der_raw(&tbs_body, &tbs_kids[idx]);
+    let inner_alg = parse_signature_algorithm(tbs_alg_raw.as_slice())?;
+    if inner_alg != signature_algorithm {
+        return None;
+    }
+    idx += 1;
+    if tbs_kids[idx].tag != 0x30 {
+        return None;
+    }
+    let issuer = der_raw(&tbs_body, &tbs_kids[idx]);
+    idx += 1;
+    if tbs_kids[idx].tag != 0x30 {
+        return None;
+    }
+    let validity_body = der_body(&tbs_body, &tbs_kids[idx]);
+    let validity_kids = der_children(&validity_body)?;
+    if validity_kids.len() != 2 {
+        return None;
+    }
+    let not_before = der_time_unix(&validity_body, &validity_kids[0])?;
+    let not_after = der_time_unix(&validity_body, &validity_kids[1])?;
+    idx += 1;
+    if tbs_kids[idx].tag != 0x30 {
+        return None;
+    }
+    let subject = der_raw(&tbs_body, &tbs_kids[idx]);
+    let common_name = name_common_name(subject.as_slice());
+    idx += 1;
+    if tbs_kids[idx].tag != 0x30 {
+        return None;
+    }
+    let spki_raw = der_raw(&tbs_body, &tbs_kids[idx]);
+    let public_key = parse_spki(spki_raw.as_slice())?;
+    idx += 1;
+    let mut is_ca = false;
+    let mut path_len: Option<usize> = None;
+    let mut key_usage: Option<u32> = None;
+    let mut has_eku = false;
+    let mut eku_server_auth = false;
+    let mut san_dns: Vec<String> = Vec::new();
+    while idx < tbs_kids.len() {
+        let t = &tbs_kids[idx];
+        if t.tag == 0xa3 {
+            let wrapper = der_body(&tbs_body, t);
+            let ext_seq = der_single(wrapper.as_slice())?;
+            if ext_seq.tag != 0x30 {
+                return None;
+            }
+            let ext_body = der_body(&wrapper, &ext_seq);
+            let exts = der_children(&ext_body)?;
+            let mut ei: usize = 0;
+            while ei < exts.len() {
+                if exts[ei].tag != 0x30 {
+                    return None;
+                }
+                let eb = der_body(&ext_body, &exts[ei]);
+                let ek = der_children(&eb)?;
+                if ek.len() < 2 || ek.len() > 3 {
+                    return None;
+                }
+                let eoid = der_oid(&eb, &ek[0])?;
+                let mut val_idx: usize = 1;
+                if ek[1].tag == 0x01 {
+                    if ek.len() < 3 {
+                        return None;
+                    }
+                    val_idx = 2;
+                }
+                if ek[val_idx].tag != 0x04 {
+                    return None;
+                }
+                let val = der_octet_string(&eb, &ek[val_idx])?;
+                if eoid.as_str() == "2.5.29.19" {
+                    let parsed = parse_basic_constraints(val.as_slice())?;
+                    is_ca = parsed.0;
+                    match parsed.1 {
+                        Some(v) => path_len = Some(v),
+                        None => path_len = None,
+                    }
+                } else if eoid.as_str() == "2.5.29.15" {
+                    key_usage = Some(parse_key_usage(val.as_slice())?);
+                } else if eoid.as_str() == "2.5.29.17" {
+                    san_dns = parse_san(val.as_slice())?;
+                } else if eoid.as_str() == "2.5.29.37" {
+                    has_eku = true;
+                    eku_server_auth = parse_eku(val.as_slice())?;
+                }
+                ei += 1;
+            }
+        }
+        idx += 1;
+    }
+    Some(X509Certificate {
+        tbs: tbs_raw,
+        serial,
+        issuer,
+        subject,
+        not_before,
+        not_after,
+        public_key,
+        signature_algorithm,
+        signature,
+        is_ca,
+        path_len,
+        key_usage,
+        has_eku,
+        eku_server_auth,
+        san_dns,
+        common_name,
+    })
+}
+
+fn find_marker(data: &[u8], marker: &[u8], from: usize) -> Option<usize> {
+    if marker.is_empty() || from >= data.len() {
+        return None;
+    }
+    let mut i = from;
+    while i + marker.len() <= data.len() {
+        let mut ok = true;
+        let mut j: usize = 0;
+        while j < marker.len() {
+            if data[i + j] != marker[j] {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if ok {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn load_pem_certificates(pem: &str) -> Vec<Vec<u8>> {
+    let data = pem.as_bytes();
+    let begin = b"-----BEGIN CERTIFICATE-----";
+    let end = b"-----END CERTIFICATE-----";
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut pos: usize = 0;
+    let mut more = true;
+    while more {
+        let bpos = match find_marker(data, begin, pos) {
+            Some(v) => v,
+            None => {
+                more = false;
+                0
+            }
+        };
+        if more {
+            let start = bpos + begin.len();
+            match find_marker(data, end, start) {
+                Some(epos) => {
+                    let mut text = String::new();
+                    let mut i = start;
+                    while i < epos {
+                        let c = data[i];
+                        if c != b'\r' && c != b'\n' && c != b' ' && c != b'\t' {
+                            text.push(c as char);
+                        }
+                        i += 1;
+                    }
+                    match decode_base64(text.as_str()) {
+                        Some(bytes) => {
+                            if !bytes.is_empty() {
+                                out.push(bytes);
+                            }
+                        }
+                        None => {}
+                    }
+                    pos = epos + end.len();
+                }
+                None => {
+                    more = false;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn load_system_roots() -> Vec<Vec<u8>> {
+    match std::fs::read_to_string("/etc/ssl/certs/ca-certificates.crt") {
+        Ok(pem) => return load_pem_certificates(pem.as_str()),
+        Err(_) => {}
+    }
+    match std::fs::read_to_string("/etc/pki/tls/certs/ca-bundle.crt") {
+        Ok(pem) => return load_pem_certificates(pem.as_str()),
+        Err(_) => {}
+    }
+    match std::fs::read_to_string("/etc/ssl/cert.pem") {
+        Ok(pem) => return load_pem_certificates(pem.as_str()),
+        Err(_) => {}
+    }
+    Vec::new()
+}
+
+pub fn unix_now() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(_) => 0,
+    }
+}
+
+pub fn verify_server_chain(
+    chain_der: &[Vec<u8>],
+    root_ders: &[Vec<u8>],
+    hostname: &str,
+    now_unix: i64,
+) -> Result<X509Certificate, X509Error> {
+    if chain_der.is_empty() {
+        return Err(X509Error::EmptyChain);
+    }
+    let mut chain: Vec<X509Certificate> = Vec::new();
+    let mut ci: usize = 0;
+    while ci < chain_der.len() {
+        match parse_certificate(chain_der[ci].as_slice()) {
+            Some(cert) => chain.push(cert),
+            None => return Err(X509Error::MalformedCertificate),
+        }
+        ci += 1;
+    }
+    let mut roots: Vec<X509Certificate> = Vec::new();
+    let mut ri: usize = 0;
+    while ri < root_ders.len() {
+        match parse_certificate(root_ders[ri].as_slice()) {
+            Some(cert) => roots.push(cert),
+            None => {}
+        }
+        ri += 1;
+    }
+    if now_unix < chain[0].not_before {
+        return Err(X509Error::CertificateNotYetValid);
+    }
+    if now_unix > chain[0].not_after {
+        return Err(X509Error::CertificateExpired);
+    }
+    if !chain[0].matches_hostname(hostname) {
+        return Err(X509Error::HostnameMismatch);
+    }
+    if chain[0].is_ca || !chain[0].server_auth_allowed() {
+        return Err(X509Error::NotServerCertificate);
+    }
+    let mut current_index: usize = 0;
+    let mut intermediates_below: usize = 0;
+    let mut depth: usize = 0;
+    while depth < 16 {
+        let issuer_name = chain[current_index].issuer.clone();
+        let alg = chain[current_index].signature_algorithm.clone();
+        let tbs = chain[current_index].tbs.clone();
+        let sig = chain[current_index].signature.clone();
+        let mut root_idx: usize = 0;
+        while root_idx < roots.len() {
+            let root = &roots[root_idx];
+            if bytes_eq(root.subject.as_slice(), issuer_name.as_slice())
+                && root.is_ca
+                && root.key_cert_sign_allowed()
+                && root.path_len_allows(intermediates_below)
+                && root.time_valid(now_unix)
+                && root.public_key.verify(&alg, tbs.as_slice(), sig.as_slice())
+            {
+                return Ok(chain[0].clone());
+            }
+            root_idx += 1;
+        }
+        let mut found: usize = 0;
+        let mut has_found = false;
+        let mut idx: usize = 1;
+        while idx < chain.len() {
+            if idx != current_index {
+                let cand = &chain[idx];
+                if !has_found
+                    && bytes_eq(cand.subject.as_slice(), issuer_name.as_slice())
+                    && cand.is_ca
+                    && cand.key_cert_sign_allowed()
+                    && cand.path_len_allows(intermediates_below)
+                    && cand.time_valid(now_unix)
+                    && cand.public_key.verify(&alg, tbs.as_slice(), sig.as_slice())
+                {
+                    found = idx;
+                    has_found = true;
+                }
+            }
+            idx += 1;
+        }
+        if !has_found {
+            return Err(X509Error::UntrustedRoot);
+        }
+        current_index = found;
+        intermediates_below += 1;
+        depth += 1;
+    }
+    Err(X509Error::UntrustedRoot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        load_pem_certificates, parse_certificate, parse_spki, verify_server_chain, PublicKey,
+        SignatureAlgorithm, X509Error,
+    };
+    use crate::base64::encode_base64;
+    use crate::crypto_rsa::HashAlg;
+    use std::string::String;
+    use std::vec::Vec;
+
+    fn from_hex(text: &str) -> Vec<u8> {
+        let raw = text.as_bytes();
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i + 1 < raw.len() {
+            let hi = if raw[i] >= b'a' { raw[i] - b'a' + 10 } else { raw[i] - b'0' };
+            let lo = if raw[i + 1] >= b'a' { raw[i + 1] - b'a' + 10 } else { raw[i + 1] - b'0' };
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
+        out
+    }
+
+    const P384_SPKI: &str = "3076301006072a8648ce3d020106052b8104002203620004bbc6e9837dd6940358644f7a221269798d172cc58dbd2b42f6c3f0709e28330f3e348c342377955fcba0f274dd664d07e551b75b59462f5d6298a9abaf3b34bfb5178ac1b89708bf5ded661a0b17ad85afc2000aa1a1e7292bceb18fcc8a43da";
+    const SIG_P384: &str = "3065023100ed305c2e1d4aebd3f1290e152f8033892ef3b5a8aa8108c7c1dd2977dfdbc92ce40de05ea8a46e4100cc6ff6e31b7df102305fe5aae032f697e1225f76a23a58e0a03d50e63015b567527f69df0bbc94592a583da33e85e8b7163cb8e1cc4cd1c2ee";
+    const ROOT_DER: &str = "3082035c30820244a0030201020214662743c6741a2fcf478989030ab46c4c7212e3d5300d06092a864886f70d01010b05003045310b300906035504061302555331173015060355040a0c0e446973636f726452542054657374311d301b06035504030c14446973636f7264205254205465737420526f6f743020170d3236313232383134353434355a180f32313236313230343134353434355a3045310b300906035504061302555331173015060355040a0c0e446973636f726452542054657374311d301b06035504030c14446973636f7264205254205465737420526f6f7430820122300d06092a864886f70d01010105000382010f003082010a0282010100c2e66c86b827afcf3e51b7ea1e469d81a268beef6f42c0de342b326f14cb3652c5be291cec2f617a12eedff636a65920a4193932e5be2cc5f9e9d320a65eef9f727590a82690663ffa461aa9cf7ad425a3ec58f35cb75e929fbda2e4c294c2ce0f963c67a14e8d0c80c4c8d0db602cd6ea7c3fc0c610a14a1d7d54024184de0bccc4db496f18a53d2712f9e79443244ce02cdf91f5f68b8b71fb9a6ac387a1ce451b23aef74fbebbe24880eab4b2ef7649a188dc372062444a329f01f4a2674ab58e1bc72941e3b63c13f11ff6b19639eb7d8686f0ae051c58a8be33ccaed95459f6bc2d4d821bb82435a158febf75415df628cc5aec46ccfabbb47ff7fa14410203010001a3423040300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106301d0603551d0e0416041406149d686864d7ec61a43b7701326cd3212f539d300d06092a864886f70d01010b050003820101003f6f30d9bbf82f50cf8d8e4d3fe0c16cb084dea6256201f67b8a57abe5cb133a49a8d61b46c0b1dbea781b0e4a763fae3a9686051274510f28f470556b94f72ad6a6b7e6ea1c3e8ea5e66528369eafda275e13165f77e9ef3db3c34c471ec3837ec9601f95005520c79954f43370b70c21276f72f19d2dfdb2b9eaaad2e7506fc4d3c6e0a1b3d88aacdfb6b108929a4e4a80a0893ae713eac734c6d0cc8849f2818f7460758494d31763d66c1a378063d3cc4be3abbca368e883b932f12d8af045a7ea659e0ad4b059b68aa2cd818b32e619d5ff085e4668cfaeec20824b3fcec8ce950ed687b174df4a58081f56d99e76d82311588a0bbbcc591de12baf48c8";
+    const INT_DER: &str = "308202da308201c2a00302010202143dd069f8431345393927c6993729b8c75635b533300d06092a864886f70d01010c05003045310b300906035504061302555331173015060355040a0c0e446973636f726452542054657374311d301b06035504030c14446973636f7264205254205465737420526f6f743020170d3236313232383134353434365a180f32313235303732323134353434365a304d310b300906035504061302555331173015060355040a0c0e446973636f7264525420546573743125302306035504030c1c446973636f7264205254205465737420496e7465726d6564696174653076301006072a8648ce3d020106052b8104002203620004a9cacb88ec9e6fea50d84f536c29de83bc3097ee16f28f8aed2b80e677c9ecb045f96563a86ccd84acd72ba367da92725ed19c33b35f876d3ca893db498479bc752af0c7517e0ffa68d925c9f16c2763f9b4f41b46b8352c19048769311882e7a366306430120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020106301d0603551d0e04160414e8132edfa85ca18c46131d02dc235b895351ceef301f0603551d2304183016801406149d686864d7ec61a43b7701326cd3212f539d300d06092a864886f70d01010c050003820101007eeb65e1d3d3f1d67de1fef6d66c321f09961103608d60cca3fe8238d84f9733afa04e51c4049502fb84a5a9229ae8d88c41f563269142457fb916403446895d9dda1c681ea7c143d608f2b5f953aefa53809bbf8a6b93214092b9afe9a31a0d4b26308e866dc3381e5b57652da40c0bab1779709d1b90b76855345a3f742dfee4531400ba1a5b8793a3b2141ae6f401eacba6b6e4b197c4b2204a84c5b565e47abd8c89b104be020504ffcef96170d1d29c814c55a755e7067117899224d0528225a6be4fbf639c7758a051ad2d827119ed2e0e85bf1c901a37f93c648dfc9c08fd371526d954906862d1ce90c6b44ead3205de28ffb25a2cb53f65b0e1de91";
+    const LEAF_DER: &str = "30820254308201daa00302010202140f73bb92b807339d55852c93b3e314a01c4df752300a06082a8648ce3d040303304d310b300906035504061302555331173015060355040a0c0e446973636f7264525420546573743125302306035504030c1c446973636f7264205254205465737420496e7465726d6564696174653020170d3236313232383134353434375a180f32313232313032363134353434375a3040310b300906035504061302555331173015060355040a0c0e446973636f7264525420546573743118301606035504030c0f746573742e646973636f72642e72743059301306072a8648ce3d020106082a8648ce3d03010703420004386de3685e57f3c0b6f856ec24c4a8f17b6179095b64ed428006ebadb2fd27b2436238e04cdcf55f81f31f7a299f2148fcc115051f822cce42a7e4e7e3c149cca381a230819f300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301302a0603551d1104233021820f746573742e646973636f72642e7274820e2a2e6578616d706c652e74657374301d0603551d0e04160414dedb26a6823af4e85f37f5c8b41f20e8a05115a2301f0603551d23041830168014e8132edfa85ca18c46131d02dc235b895351ceef300a06082a8648ce3d040303036800306502300d6f44b7967513f2977c97ef2f1aafce962a6bd267f48e1d06ac60b86def937ba6e08fb96ff60fb21fd4bf7c4cd04356023100ea136e18eb0e5effaf794b626641932585caf0136a5226c591013f3e83cd945f35249dbe901b462eb0ee56e1287d50ca";
+
+    #[test]
+    fn p384_ecdsa_signature_verifies_via_spki() {
+        let spki = from_hex(P384_SPKI);
+        let key = parse_spki(spki.as_slice()).unwrap();
+        let sig = from_hex(SIG_P384);
+        let msg = b"discord.rt ecdsa p384 vector";
+        assert!(key.verify(&SignatureAlgorithm::Ecdsa(HashAlg::Sha384), msg, sig.as_slice()));
+        assert!(!key.verify(&SignatureAlgorithm::Ecdsa(HashAlg::Sha256), msg, sig.as_slice()));
+        assert!(!key.verify(&SignatureAlgorithm::Ecdsa(HashAlg::Sha384), b"other", sig.as_slice()));
+        match key {
+            PublicKey::EcP384(_) => {}
+            _ => assert!(false),
+        }
+    }
+
+    #[test]
+    fn parses_and_verifies_generated_chain() {
+        let root = from_hex(ROOT_DER);
+        let int = from_hex(INT_DER);
+        let leaf = from_hex(LEAF_DER);
+        let cert = parse_certificate(leaf.as_slice()).unwrap();
+        assert!(!cert.is_ca());
+        assert_eq!(cert.common_name().unwrap(), "test.discord.rt");
+        assert_eq!(cert.san_names().len(), 2);
+        assert!(cert.time_valid(1800000000));
+        let parsed_int = parse_certificate(int.as_slice()).unwrap();
+        assert!(parsed_int.is_ca());
+        assert_eq!(parsed_int.path_len_constraint(), Some(0));
+        assert!(cert.verify_issued_by(&parsed_int));
+        let parsed_root = parse_certificate(root.as_slice()).unwrap();
+        assert!(parsed_root.is_ca());
+        assert!(parsed_int.verify_issued_by(&parsed_root));
+
+        let mut chain: Vec<Vec<u8>> = Vec::new();
+        chain.push(leaf.clone());
+        chain.push(int.clone());
+        let mut roots: Vec<Vec<u8>> = Vec::new();
+        roots.push(root.clone());
+        let ok = verify_server_chain(chain.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
+        assert!(ok.is_ok());
+        let ok_wild = verify_server_chain(chain.as_slice(), roots.as_slice(), "foo.example.test", 1800000000);
+        assert!(ok_wild.is_ok());
+        let bad_name = verify_server_chain(chain.as_slice(), roots.as_slice(), "a.b.example.test", 1800000000);
+        assert!(matches!(bad_name, Err(X509Error::HostnameMismatch)));
+        let bad_root = verify_server_chain(chain.as_slice(), Vec::new().as_slice(), "test.discord.rt", 1800000000);
+        assert!(bad_root.is_err());
+        let expired = verify_server_chain(chain.as_slice(), roots.as_slice(), "test.discord.rt", 5000000000);
+        assert!(matches!(expired, Err(X509Error::CertificateExpired)));
+        let early = verify_server_chain(chain.as_slice(), roots.as_slice(), "test.discord.rt", 1700000000);
+        assert!(matches!(early, Err(X509Error::CertificateNotYetValid)));
+    }
+
+    #[test]
+    fn rejects_tampered_chain_and_wrong_order() {
+        let root = from_hex(ROOT_DER);
+        let int = from_hex(INT_DER);
+        let leaf = from_hex(LEAF_DER);
+        let mut roots: Vec<Vec<u8>> = Vec::new();
+        roots.push(root.clone());
+        let mut tampered_int = int.clone();
+        tampered_int[100] ^= 0x01;
+        let mut bad_chain: Vec<Vec<u8>> = Vec::new();
+        bad_chain.push(leaf.clone());
+        bad_chain.push(tampered_int);
+        let bad = verify_server_chain(bad_chain.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
+        assert!(bad.is_err());
+        let mut missing_int: Vec<Vec<u8>> = Vec::new();
+        missing_int.push(leaf.clone());
+        let missing = verify_server_chain(missing_int.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
+        assert!(missing.is_err());
+        let mut leaf_only: Vec<Vec<u8>> = Vec::new();
+        leaf_only.push(leaf.clone());
+        let missing = verify_server_chain(leaf_only.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
+        assert!(missing.is_err());
+        let mut full_chain: Vec<Vec<u8>> = Vec::new();
+        full_chain.push(leaf.clone());
+        full_chain.push(int.clone());
+        let ok = verify_server_chain(full_chain.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
+        assert!(ok.is_ok());
+        let mut pem = String::new();
+        pem.push_str("-----BEGIN CERTIFICATE-----\n");
+        let b64 = encode_base64(root.as_slice());
+        let bytes = b64.as_bytes();
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            let mut j: usize = 0;
+            while j < 64 && i + j < bytes.len() {
+                pem.push(bytes[i + j] as char);
+                j += 1;
+            }
+            pem.push('\n');
+            i += 64;
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        let parsed = load_pem_certificates(pem.as_str());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].len(), root.len());
+    }
+}

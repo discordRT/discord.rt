@@ -1,0 +1,395 @@
+use std::vec::Vec;
+
+use crate::crypto_bigint::BigUint;
+use crate::crypto_der::{
+    der_bit_string, der_body, der_children, der_expect, der_integer_bytes, der_oid, der_single,
+};
+use crate::crypto_hash::{sha1_bytes, sha256_bytes, sha384_bytes, sha512_bytes};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HashAlg {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+const PREFIX_SHA1: [u8; 15] = [
+    0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
+];
+const PREFIX_SHA256: [u8; 19] = [
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+];
+const PREFIX_SHA384: [u8; 19] = [
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30,
+];
+const PREFIX_SHA512: [u8; 19] = [
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40,
+];
+
+impl HashAlg {
+    pub fn digest(&self, data: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        match self {
+            HashAlg::Sha1 => {
+                let h = sha1_bytes(data);
+                out.extend_from_slice(h.as_slice());
+            }
+            HashAlg::Sha256 => {
+                let h = sha256_bytes(data);
+                out.extend_from_slice(h.as_slice());
+            }
+            HashAlg::Sha384 => {
+                let h = sha384_bytes(data);
+                out.extend_from_slice(h.as_slice());
+            }
+            HashAlg::Sha512 => {
+                let h = sha512_bytes(data);
+                out.extend_from_slice(h.as_slice());
+            }
+        }
+        out
+    }
+
+    pub fn digest_len(&self) -> usize {
+        match self {
+            HashAlg::Sha1 => 20,
+            HashAlg::Sha256 => 32,
+            HashAlg::Sha384 => 48,
+            HashAlg::Sha512 => 64,
+        }
+    }
+
+    pub fn pkcs1_prefix(&self) -> &'static [u8] {
+        match self {
+            HashAlg::Sha1 => &PREFIX_SHA1,
+            HashAlg::Sha256 => &PREFIX_SHA256,
+            HashAlg::Sha384 => &PREFIX_SHA384,
+            HashAlg::Sha512 => &PREFIX_SHA512,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RsaPublicKey {
+    n: BigUint,
+    k: usize,
+    e_bytes: Vec<u8>,
+}
+
+pub fn parse_rsa_public_key_pkcs1(der: &[u8]) -> Option<RsaPublicKey> {
+    let outer = der_single(der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let body = der_body(der, &outer);
+    let kids = der_children(&body)?;
+    if kids.len() != 2 {
+        return None;
+    }
+    let n_bytes = der_integer_bytes(&body, &kids[0])?;
+    let e_bytes = der_integer_bytes(&body, &kids[1])?;
+    let n = BigUint::from_be_bytes(n_bytes.as_slice());
+    let e = BigUint::from_be_bytes(e_bytes.as_slice());
+    if n.is_zero() || e.is_zero() {
+        return None;
+    }
+    let k = (n.bit_len() + 7) / 8;
+    Some(RsaPublicKey {
+        n,
+        k,
+        e_bytes: e.to_be_bytes(),
+    })
+}
+
+pub fn parse_rsa_public_key_spki(spki_der: &[u8]) -> Option<RsaPublicKey> {
+    let outer = der_single(spki_der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let body = der_body(spki_der, &outer);
+    let kids = der_children(&body)?;
+    if kids.len() != 2 {
+        return None;
+    }
+    if kids[0].tag != 0x30 || kids[1].tag != 0x03 {
+        return None;
+    }
+    let alg_body = der_body(&body, &kids[0]);
+    let alg_kids = der_children(&alg_body)?;
+    if alg_kids.len() < 1 || alg_kids.len() > 2 {
+        return None;
+    }
+    let oid = der_oid(&alg_body, &alg_kids[0])?;
+    if oid.as_str() != "1.2.840.113549.1.1.1" {
+        return None;
+    }
+    if alg_kids.len() == 2 && !der_expect(&alg_body, &alg_kids[1], 0x05) {
+        return None;
+    }
+    let (unused, bits) = der_bit_string(&body, &kids[1])?;
+    if unused != 0 {
+        return None;
+    }
+    parse_rsa_public_key_pkcs1(bits.as_slice())
+}
+
+pub fn mgf1(hash: HashAlg, seed: &[u8], out_len: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut counter: u32 = 0;
+    while out.len() < out_len {
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(seed);
+        input.push(((counter >> 24) & 0xff) as u8);
+        input.push(((counter >> 16) & 0xff) as u8);
+        input.push(((counter >> 8) & 0xff) as u8);
+        input.push((counter & 0xff) as u8);
+        let digest = hash.digest(input.as_slice());
+        let mut i: usize = 0;
+        while i < digest.len() && out.len() < out_len {
+            out.push(digest[i]);
+            i += 1;
+        }
+        counter += 1;
+    }
+    out
+}
+
+impl RsaPublicKey {
+    pub fn modulus_bytes(&self) -> usize {
+        self.k
+    }
+
+    pub fn modulus_bits(&self) -> usize {
+        self.n.bit_len()
+    }
+
+    fn raw_public(&self, signature: &[u8]) -> Option<BigUint> {
+        if signature.len() != self.k {
+            return None;
+        }
+        let s = BigUint::from_be_bytes(signature);
+        if s.cmp_big(&self.n) >= 0 {
+            return None;
+        }
+        Some(s.pow_mod(self.e_bytes.as_slice(), &self.n))
+    }
+
+    pub fn verify_pkcs1v15(&self, hash: HashAlg, message: &[u8], signature: &[u8]) -> bool {
+        let m = match self.raw_public(signature) {
+            Some(v) => v,
+            None => return false,
+        };
+        let em = m.to_be_bytes_fixed(self.k);
+        let prefix = hash.pkcs1_prefix();
+        let digest = hash.digest(message);
+        let t_len = prefix.len() + digest.len();
+        if self.k < t_len + 11 {
+            return false;
+        }
+        if em[0] != 0x00 || em[1] != 0x01 {
+            return false;
+        }
+        let ps_len = self.k - t_len - 3;
+        let mut i: usize = 0;
+        while i < ps_len {
+            if em[2 + i] != 0xff {
+                return false;
+            }
+            i += 1;
+        }
+        if em[2 + ps_len] != 0x00 {
+            return false;
+        }
+        let mut j: usize = 0;
+        while j < prefix.len() {
+            if em[3 + ps_len + j] != prefix[j] {
+                return false;
+            }
+            j += 1;
+        }
+        let mut p: usize = 0;
+        while p < digest.len() {
+            if em[3 + ps_len + prefix.len() + p] != digest[p] {
+                return false;
+            }
+            p += 1;
+        }
+        true
+    }
+
+    pub fn verify_pss(
+        &self,
+        hash: HashAlg,
+        message: &[u8],
+        signature: &[u8],
+        salt_len: usize,
+    ) -> bool {
+        let m = match self.raw_public(signature) {
+            Some(v) => v,
+            None => return false,
+        };
+        let em = m.to_be_bytes_fixed(self.k);
+        let h_len = hash.digest_len();
+        if self.k < h_len + salt_len + 2 {
+            return false;
+        }
+        if em[self.k - 1] != 0xbc {
+            return false;
+        }
+        let db_len = self.k - h_len - 1;
+        let mut h: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < h_len {
+            h.push(em[db_len + i]);
+            i += 1;
+        }
+        let db_mask = mgf1(hash, h.as_slice(), db_len);
+        let em_bits = self.n.bit_len() - 1;
+        let unused_bits = 8 * self.k - em_bits;
+        if unused_bits > 7 {
+            return false;
+        }
+        if unused_bits > 0 {
+            let top_mask = (0xffu8 << (8 - unused_bits)) & 0xff;
+            if (em[0] & top_mask) != 0 {
+                return false;
+            }
+        }
+        let mut db: Vec<u8> = Vec::new();
+        let mut j: usize = 0;
+        while j < db_len {
+            db.push(em[j] ^ db_mask[j]);
+            j += 1;
+        }
+        if unused_bits > 0 {
+            let keep = 0xffu8 >> unused_bits;
+            db[0] = db[0] & keep;
+        }
+        let ps_len = db_len - salt_len - 1;
+        let mut p: usize = 0;
+        while p < ps_len {
+            if db[p] != 0x00 {
+                return false;
+            }
+            p += 1;
+        }
+        if db[ps_len] != 0x01 {
+            return false;
+        }
+        let mut salt: Vec<u8> = Vec::new();
+        let mut s: usize = 0;
+        while s < salt_len {
+            salt.push(db[ps_len + 1 + s]);
+            s += 1;
+        }
+        let m_hash = hash.digest(message);
+        let mut m_prime: Vec<u8> = Vec::new();
+        let mut z: usize = 0;
+        while z < 8 {
+            m_prime.push(0x00);
+            z += 1;
+        }
+        m_prime.extend_from_slice(m_hash.as_slice());
+        m_prime.extend_from_slice(salt.as_slice());
+        let h_prime = hash.digest(m_prime.as_slice());
+        let mut q: usize = 0;
+        while q < h_len {
+            if h_prime[q] != h[q] {
+                return false;
+            }
+            q += 1;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        mgf1, parse_rsa_public_key_spki, HashAlg,
+    };
+    use std::vec::Vec;
+
+    fn from_hex(text: &str) -> Vec<u8> {
+        let raw = text.as_bytes();
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i + 1 < raw.len() {
+            let hi = if raw[i] >= b'a' { raw[i] - b'a' + 10 } else { raw[i] - b'0' };
+            let lo = if raw[i + 1] >= b'a' { raw[i + 1] - b'a' + 10 } else { raw[i + 1] - b'0' };
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
+        out
+    }
+
+    const RSA_SPKI: &str = "30820122300d06092a864886f70d01010105000382010f003082010a0282010100de24193f63302462c9fc996f1bfac9df38f47cb00d1bb10342cc7cc4fe7e601c0d2b97dd735cc7ebb643cac5192f6023b298c2b10f2fbf2bd00bc0f252c0f806754a7194d9213b2fed386687a3391720f1087af3d459b9b1b3c969cda0ff28bf70a078ce32cf0b51578cb14116c6c67e3c46baf5bd9dc2e1224047d78d3f36b0c95ed6c7d1a6bdfad2c71035159383fad154219b39739daffd57e4a9eade2b7026617780b316672b40418965e018c94a5b6410f1da4a36db07684faa32ac0ce1d0f32d855bb159573a913b6be34d2676f35b593efd80fff643b85cca2234eff8bc0d35eeb1515c6722365385399a43e0163a11921f68ae8201c04a7e1c34a35d0203010001";
+    const SIG_PKCS1_256: &str = "b4c827e4925ae879d887af68cda44638a87a0ca5f7fd4cdfa47928f4a0d6f6f99e86cd72b912886f8527aece394357fc94a742ac479eb73a26d6a76e16df6e25e96560a8fab9a0fbcdb72df9a9354bc67c5ed7753d26ee2a349b03dc7e17b3fb1ddd317f9036f6f81a70f28844ea49f85e5f0442d8280734b6e66bd3efd11383367f131f4be1b616cc5739bf0b3f2954b429872069b13fe8ade2d052f10ddd177d0ebb695287067edbc754159b55dd6c554309d26d112e73b56b51d182535290d5553cb1149c8c2b2afce68829a977b8e94560922be979dc17acf4c70c4613030579cdadb53568818c988abb8ae20e251a17af07f1bb812a704144a9950483f5";
+    const SIG_PSS_256: &str = "72ea4bff0effd0f8f48fde577224731441e18389a59b75c2acb40f1162d02984931bc6c58f5b4a062743ddff163d1a318cfc7cb9fc51ee8e6b7b61db7937ba7d434b36d2a0fb7a4e9cbfa077b23e6e2abaa110c2ef1b3777eee47f2d7de03823fb65000093e4fbe7779f6399f5406025cabb9709b459c98437fc342017d642609b4a1332f25dbfc2f43fcf0d2ad2d014d5d8fbde19a4d2ac24b414ed74b6654c961da94f279990b3eca6af3541f98ce9fbc316d97d1aec9bb5006421c0f380872ec3bba06f690a5d9ea746cc705187de369775e6491fb24559b42e9be19c8b112aef0766269a178c3b44919e4e09789a40a5781f983c4fa1376587da5865e6a7";
+    const SIG_PSS_384: &str = "8f585befaeb98111393a33ae8e2d4cfb634efb9e16344acb59aa0769a1e98bbe1354277f440e2b85a57d5ceed9a9f69234868d4122080b849670166704aa29f061f551163f6dbfbdff99c6c5de803470e2d8a876006d84b4032790ed23bc3865825e860ed8353d307e6a3064bbec943cf241a03a0089cd4fc435b033eb5dd2387b02a617b548be52e87e84a93110e6785f780338ff4b74b97c280173657c17dd9c4c4a1009f1c7d87da710116348c8973921eae5b75bfc3e29424791ea4ef67201f53bd209144c00956f58972cf3e7c049837ef88d5ba416660dbf1b4799622792b2f8b071a2c87abd0fad9094bfe740f75400af56324d865af5c9fc18323193";
+
+    #[test]
+    fn rsa_pkcs1v15_sha256_verifies() {
+        let spki = from_hex(RSA_SPKI);
+        let key = parse_rsa_public_key_spki(spki.as_slice()).unwrap();
+        assert_eq!(key.modulus_bytes(), 256);
+        assert_eq!(key.modulus_bits(), 2048);
+        let sig = from_hex(SIG_PKCS1_256);
+        let msg = b"discord.rt rsa vector";
+        assert!(key.verify_pkcs1v15(HashAlg::Sha256, msg, sig.as_slice()));
+        assert!(!key.verify_pkcs1v15(HashAlg::Sha384, msg, sig.as_slice()));
+        assert!(!key.verify_pkcs1v15(HashAlg::Sha256, b"discord.rt rsa vector!", sig.as_slice()));
+        let mut tampered = sig.clone();
+        tampered[0] ^= 0x01;
+        assert!(!key.verify_pkcs1v15(HashAlg::Sha256, msg, tampered.as_slice()));
+    }
+
+    #[test]
+    fn rsa_pss_sha256_and_sha384_verify() {
+        let spki = from_hex(RSA_SPKI);
+        let key = parse_rsa_public_key_spki(spki.as_slice()).unwrap();
+        let msg = b"discord.rt rsa vector";
+        let sig256 = from_hex(SIG_PSS_256);
+        let sig384 = from_hex(SIG_PSS_384);
+        assert!(key.verify_pss(HashAlg::Sha256, msg, sig256.as_slice(), 32));
+        assert!(key.verify_pss(HashAlg::Sha384, msg, sig384.as_slice(), 48));
+        assert!(!key.verify_pss(HashAlg::Sha256, msg, sig256.as_slice(), 20));
+        assert!(!key.verify_pss(HashAlg::Sha384, msg, sig256.as_slice(), 48));
+        assert!(!key.verify_pss(HashAlg::Sha256, b"other message", sig256.as_slice(), 32));
+        let mut tampered = sig256.clone();
+        tampered[255] ^= 0x01;
+        assert!(!key.verify_pss(HashAlg::Sha256, msg, tampered.as_slice(), 32));
+    }
+
+    #[test]
+    fn mgf1_matches_rfc_reference() {
+        let seed = b"discord.rt";
+        let out = mgf1(HashAlg::Sha256, seed, 40);
+        assert_eq!(out.len(), 40);
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(seed);
+        input.push(0);
+        input.push(0);
+        input.push(0);
+        input.push(0);
+        let first = crate::crypto_hash::sha256_bytes(input.as_slice());
+        let mut i: usize = 0;
+        while i < 32 {
+            assert_eq!(out[i], first[i]);
+            i += 1;
+        }
+        let mut input2: Vec<u8> = Vec::new();
+        input2.extend_from_slice(seed);
+        input2.push(0);
+        input2.push(0);
+        input2.push(0);
+        input2.push(1);
+        let second = crate::crypto_hash::sha256_bytes(input2.as_slice());
+        let mut i2: usize = 32;
+        while i2 < 40 {
+            assert_eq!(out[i2], second[i2 - 32]);
+            i2 += 1;
+        }
+    }
+}

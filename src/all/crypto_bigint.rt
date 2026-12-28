@@ -1,0 +1,752 @@
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BigUint {
+    limbs: Vec<u32>,
+}
+
+pub fn big_zero() -> BigUint {
+    BigUint { limbs: Vec::new() }
+}
+
+pub fn big_from_u32(value: u32) -> BigUint {
+    let mut limbs: Vec<u32> = Vec::new();
+    if value != 0 {
+        limbs.push(value);
+    }
+    BigUint { limbs }
+}
+
+pub fn big_from_u64(value: u64) -> BigUint {
+    let mut limbs: Vec<u32> = Vec::new();
+    if value != 0 {
+        limbs.push((value & 0xffffffffu64) as u32);
+        let hi = value >> 32;
+        if hi != 0 {
+            limbs.push(hi as u32);
+        }
+    }
+    BigUint { limbs }
+}
+
+pub fn big_from_be_bytes(bytes: &[u8]) -> BigUint {
+    let mut start: usize = 0;
+    while start < bytes.len() && bytes[start] == 0 {
+        start += 1;
+    }
+    let mut limbs: Vec<u32> = Vec::new();
+    let len = bytes.len() - start;
+    let n_limbs = (len + 3) / 4;
+    let mut i: usize = 0;
+    while i < n_limbs {
+        let from_end = len - i * 4;
+        let mut chunk: [u8; 4] = [0u8; 4];
+        let count = if from_end >= 4 { 4 } else { from_end };
+        let base_index = start + from_end - count;
+        let mut j: usize = 0;
+        while j < count {
+            chunk[4 - count + j] = bytes[base_index + j];
+            j += 1;
+        }
+        let v = ((chunk[0] as u32) << 24) | ((chunk[1] as u32) << 16) | ((chunk[2] as u32) << 8) | (chunk[3] as u32);
+        limbs.push(v);
+        i += 1;
+    }
+    let mut out = BigUint { limbs };
+    out.trim();
+    out
+}
+
+fn hex_nibble(c: u8) -> Option<u32> {
+    if c >= b'0' && c <= b'9' {
+        return Some((c - b'0') as u32);
+    }
+    if c >= b'a' && c <= b'f' {
+        return Some((c - b'a') as u32 + 10);
+    }
+    if c >= b'A' && c <= b'F' {
+        return Some((c - b'A') as u32 + 10);
+    }
+    None
+}
+
+pub fn big_from_hex(text: &str) -> Option<BigUint> {
+    let bytes = text.as_bytes();
+    let mut nibbles: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b' ' || c == b'\n' || c == b'\r' || c == b'\t' || c == b'_' {
+            i += 1;
+            continue;
+        }
+        let v = hex_nibble(c);
+        match v {
+            Some(n) => nibbles.push(n as u8),
+            None => return None,
+        }
+        i += 1;
+    }
+    if nibbles.len() % 2 == 1 {
+        let mut with_zero: Vec<u8> = Vec::new();
+        with_zero.push(0);
+        let mut j: usize = 0;
+        while j < nibbles.len() {
+            with_zero.push(nibbles[j]);
+            j += 1;
+        }
+        nibbles = with_zero;
+    }
+    let mut raw: Vec<u8> = Vec::new();
+    let mut p: usize = 0;
+    while p < nibbles.len() {
+        raw.push((nibbles[p] << 4) | nibbles[p + 1]);
+        p += 2;
+    }
+    Some(big_from_be_bytes(raw.as_slice()))
+}
+
+impl BigUint {
+    pub fn zero() -> BigUint {
+        big_zero()
+    }
+
+    pub fn from_u32(value: u32) -> BigUint {
+        big_from_u32(value)
+    }
+
+    pub fn from_u64(value: u64) -> BigUint {
+        big_from_u64(value)
+    }
+
+    pub fn from_be_bytes(bytes: &[u8]) -> BigUint {
+        big_from_be_bytes(bytes)
+    }
+
+    pub fn from_hex(text: &str) -> Option<BigUint> {
+        big_from_hex(text)
+    }
+
+    fn trim(&mut self) {
+        while self.limbs.len() > 0 && self.limbs[self.limbs.len() - 1] == 0 {
+            self.limbs.pop();
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.limbs.len() == 0
+    }
+
+    pub fn is_odd(&self) -> bool {
+        if self.limbs.len() == 0 {
+            return false;
+        }
+        (self.limbs[0] & 1) == 1
+    }
+
+    pub fn limb_count(&self) -> usize {
+        self.limbs.len()
+    }
+
+    pub fn limb(&self, index: usize) -> u32 {
+        if index < self.limbs.len() {
+            self.limbs[index]
+        } else {
+            0
+        }
+    }
+
+    pub fn bit(&self, index: usize) -> bool {
+        let limb_index = index / 32;
+        if limb_index >= self.limbs.len() {
+            return false;
+        }
+        ((self.limbs[limb_index] >> (index % 32)) & 1) == 1
+    }
+
+    pub fn set_bit(&mut self, index: usize) {
+        let limb_index = index / 32;
+        while self.limbs.len() <= limb_index {
+            self.limbs.push(0);
+        }
+        self.limbs[limb_index] |= 1u32 << (index % 32);
+    }
+
+    pub fn bit_len(&self) -> usize {
+        if self.limbs.len() == 0 {
+            return 0;
+        }
+        let top = self.limbs[self.limbs.len() - 1];
+        let mut bits: usize = 0;
+        let mut v = top;
+        while v != 0 {
+            bits += 1;
+            v >>= 1;
+        }
+        (self.limbs.len() - 1) * 32 + bits
+    }
+
+    pub fn to_be_bytes_fixed(&self, len: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < len {
+            out.push(0);
+            i += 1;
+        }
+        let mut limb_index: usize = 0;
+        while limb_index < self.limbs.len() {
+            let v = self.limbs[limb_index];
+            let mut b: usize = 0;
+            while b < 4 {
+                let byte_index_from_end = limb_index * 4 + b;
+                if byte_index_from_end < len {
+                    out[len - 1 - byte_index_from_end] = ((v >> (8 * b)) & 0xff) as u8;
+                }
+                b += 1;
+            }
+            limb_index += 1;
+        }
+        out
+    }
+
+    pub fn to_be_bytes(&self) -> Vec<u8> {
+        if self.is_zero() {
+            let mut z: Vec<u8> = Vec::new();
+            z.push(0);
+            return z;
+        }
+        let len = (self.bit_len() + 7) / 8;
+        self.to_be_bytes_fixed(len)
+    }
+
+    pub fn to_hex(&self) -> String {
+        let bytes = self.to_be_bytes();
+        let digits = b"0123456789abcdef";
+        let mut out = String::new();
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            out.push(digits[(bytes[i] >> 4) as usize] as char);
+            out.push(digits[(bytes[i] & 15) as usize] as char);
+            i += 1;
+        }
+        out
+    }
+
+    pub fn cmp_big(&self, other: &BigUint) -> i32 {
+        if self.limbs.len() < other.limbs.len() {
+            return -1;
+        }
+        if self.limbs.len() > other.limbs.len() {
+            return 1;
+        }
+        let mut i = self.limbs.len();
+        while i > 0 {
+            i -= 1;
+            if self.limbs[i] < other.limbs[i] {
+                return -1;
+            }
+            if self.limbs[i] > other.limbs[i] {
+                return 1;
+            }
+        }
+        0
+    }
+
+    pub fn add(&self, other: &BigUint) -> BigUint {
+        let n = if self.limbs.len() > other.limbs.len() {
+            self.limbs.len()
+        } else {
+            other.limbs.len()
+        };
+        let mut out: Vec<u32> = Vec::with_capacity(n + 1);
+        let mut carry: u64 = 0;
+        let mut i: usize = 0;
+        while i < n {
+            let sum = (self.limb(i) as u64) + (other.limb(i) as u64) + carry;
+            out.push((sum & 0xffffffffu64) as u32);
+            carry = sum >> 32;
+            i += 1;
+        }
+        if carry != 0 {
+            out.push(carry as u32);
+        }
+        BigUint { limbs: out }
+    }
+
+    pub fn add_u32(&self, value: u32) -> BigUint {
+        let mut out: Vec<u32> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.limbs.len() {
+            out.push(self.limbs[i]);
+            i += 1;
+        }
+        let mut carry: u64 = value as u64;
+        let mut index: usize = 0;
+        while carry != 0 {
+            if index < out.len() {
+                let sum = (out[index] as u64) + carry;
+                out[index] = (sum & 0xffffffffu64) as u32;
+                carry = sum >> 32;
+            } else {
+                out.push(carry as u32);
+                carry = 0;
+            }
+            index += 1;
+        }
+        let mut res = BigUint { limbs: out };
+        res.trim();
+        res
+    }
+
+    pub fn sub(&self, other: &BigUint) -> BigUint {
+        let mut out: Vec<u32> = Vec::with_capacity(self.limbs.len());
+        let mut borrow: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.limbs.len() {
+            let diff = (self.limbs[i] as i64) - (other.limb(i) as i64) - borrow;
+            if diff < 0 {
+                out.push((diff + 4294967296i64) as u32);
+                borrow = 1;
+            } else {
+                out.push(diff as u32);
+                borrow = 0;
+            }
+            i += 1;
+        }
+        let mut res = BigUint { limbs: out };
+        res.trim();
+        res
+    }
+
+    pub fn sub_u32(&self, value: u32) -> BigUint {
+        self.sub(&big_from_u32(value))
+    }
+
+    pub fn mul(&self, other: &BigUint) -> BigUint {
+        if self.is_zero() || other.is_zero() {
+            return big_zero();
+        }
+        let n = self.limbs.len() + other.limbs.len();
+        let mut out: Vec<u32> = Vec::with_capacity(n + 1);
+        let mut z: usize = 0;
+        while z < n + 1 {
+            out.push(0);
+            z += 1;
+        }
+        let mut i: usize = 0;
+        while i < self.limbs.len() {
+            let a = self.limbs[i] as u64;
+            let mut carry: u64 = 0;
+            let mut j: usize = 0;
+            while j < other.limbs.len() {
+                let index = i + j;
+                let sum = (out[index] as u64) + a * (other.limbs[j] as u64) + carry;
+                out[index] = (sum & 0xffffffffu64) as u32;
+                carry = sum >> 32;
+                j += 1;
+            }
+            let mut k = i + other.limbs.len();
+            while carry != 0 {
+                let sum = (out[k] as u64) + carry;
+                out[k] = (sum & 0xffffffffu64) as u32;
+                carry = sum >> 32;
+                k += 1;
+            }
+            i += 1;
+        }
+        let mut res = BigUint { limbs: out };
+        res.trim();
+        res
+    }
+
+    pub fn mul_u32(&self, value: u32) -> BigUint {
+        if value == 0 || self.is_zero() {
+            return big_zero();
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(self.limbs.len() + 1);
+        let mut carry: u64 = 0;
+        let mut i: usize = 0;
+        while i < self.limbs.len() {
+            let sum = (self.limbs[i] as u64) * (value as u64) + carry;
+            out.push((sum & 0xffffffffu64) as u32);
+            carry = sum >> 32;
+            i += 1;
+        }
+        if carry != 0 {
+            out.push(carry as u32);
+        }
+        BigUint { limbs: out }
+    }
+
+    fn shl1(&mut self) {
+        let mut carry: u32 = 0;
+        let mut i: usize = 0;
+        while i < self.limbs.len() {
+            let v = self.limbs[i];
+            self.limbs[i] = (v << 1) | carry;
+            carry = v >> 31;
+            i += 1;
+        }
+        if carry != 0 {
+            self.limbs.push(carry);
+        }
+    }
+
+    pub fn shl_limbs(&self, count: usize) -> BigUint {
+        if self.is_zero() {
+            return big_zero();
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(self.limbs.len() + count);
+        let mut i: usize = 0;
+        while i < count {
+            out.push(0);
+            i += 1;
+        }
+        let mut j: usize = 0;
+        while j < self.limbs.len() {
+            out.push(self.limbs[j]);
+            j += 1;
+        }
+        BigUint { limbs: out }
+    }
+
+    pub fn shr_limbs(&self, count: usize) -> BigUint {
+        if count >= self.limbs.len() {
+            return big_zero();
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(self.limbs.len() - count);
+        let mut i = count;
+        while i < self.limbs.len() {
+            out.push(self.limbs[i]);
+            i += 1;
+        }
+        BigUint { limbs: out }
+    }
+
+    pub fn shr_bits(&self, count: usize) -> BigUint {
+        let limb_shift = count / 32;
+        let bit_shift = count % 32;
+        let mut out: Vec<u32> = Vec::new();
+        if bit_shift != 0 {
+            let mut carry: u32 = 0;
+            let mut j = limb_shift;
+            while j < self.limbs.len() {
+                let v = self.limbs[j];
+                out.push((v >> bit_shift) | carry);
+                carry = v << (32 - bit_shift);
+                j += 1;
+            }
+        } else {
+            let mut i = limb_shift;
+            while i < self.limbs.len() {
+                out.push(self.limbs[i]);
+                i += 1;
+            }
+        }
+        let mut res = BigUint { limbs: out };
+        res.trim();
+        res
+    }
+
+    pub fn low_u64(&self) -> u64 {
+        let lo = self.limb(0) as u64;
+        let hi = self.limb(1) as u64;
+        (hi << 32) | lo
+    }
+
+    pub fn low_u32(&self) -> u32 {
+        self.limb(0)
+    }
+
+    pub fn div_rem(&self, divisor: &BigUint) -> Option<(BigUint, BigUint)> {
+        if divisor.is_zero() {
+            return None;
+        }
+        if self.cmp_big(divisor) < 0 {
+            return Some((big_zero(), self.clone()));
+        }
+        if divisor.limb_count() == 1 {
+            let d = divisor.limbs[0] as u64;
+            let mut q: Vec<u32> = Vec::new();
+            let mut r: u64 = 0;
+            let mut i = self.limbs.len();
+            while i > 0 {
+                i -= 1;
+                let cur = (r << 32) | (self.limbs[i] as u64);
+                q.push((cur / d) as u32);
+                r = cur % d;
+            }
+            let mut q_vec: Vec<u32> = Vec::new();
+            let mut k = q.len();
+            while k > 0 {
+                k -= 1;
+                q_vec.push(q[k]);
+            }
+            let mut quotient = BigUint { limbs: q_vec };
+            quotient.trim();
+            return Some((quotient, big_from_u64(r)));
+        }
+        let mut quotient = big_zero();
+        let mut remainder = big_zero();
+        let bits = self.bit_len();
+        let mut i = bits;
+        while i > 0 {
+            i -= 1;
+            remainder.shl1();
+            if self.bit(i) {
+                remainder = remainder.add_u32(1);
+            }
+            if remainder.cmp_big(divisor) >= 0 {
+                remainder = remainder.sub(divisor);
+                quotient.set_bit(i);
+            }
+        }
+        Some((quotient, remainder))
+    }
+
+    pub fn rem(&self, modulus: &BigUint) -> BigUint {
+        match self.div_rem(modulus) {
+            Some((_, r)) => r,
+            None => big_zero(),
+        }
+    }
+
+    pub fn pow_mod(&self, exponent_be: &[u8], modulus: &BigUint) -> BigUint {
+        if modulus.is_zero() {
+            return big_zero();
+        }
+        let one = big_from_u32(1);
+        if modulus.cmp_big(&one) == 0 {
+            return big_zero();
+        }
+        if !modulus.is_odd() {
+            return pow_mod_general(self, exponent_be, modulus);
+        }
+        match Montgomery::new(modulus) {
+            Some(ctx) => ctx.pow(self, exponent_be),
+            None => big_zero(),
+        }
+    }
+}
+
+fn pow_mod_general(base: &BigUint, exponent_be: &[u8], modulus: &BigUint) -> BigUint {
+    let mut result = big_from_u32(1);
+    let reduced = base.rem(modulus);
+    let mut byte_index: usize = 0;
+    while byte_index < exponent_be.len() {
+        let byte = exponent_be[byte_index];
+        let mut bit: usize = 0;
+        while bit < 8 {
+            let shift = 7 - bit;
+            let b = (byte >> shift) & 1;
+            let sq = result.mul(&result).rem(modulus);
+            if b == 1 {
+                result = sq.mul(&reduced).rem(modulus);
+            } else {
+                result = sq;
+            }
+            bit += 1;
+        }
+        byte_index += 1;
+    }
+    result
+}
+
+#[derive(Clone)]
+pub struct Montgomery {
+    modulus: BigUint,
+    n0inv: u32,
+    r2: BigUint,
+    one_mont: BigUint,
+}
+
+impl Montgomery {
+    pub fn new(modulus: &BigUint) -> Option<Montgomery> {
+        if modulus.is_zero() || !modulus.is_odd() {
+            return None;
+        }
+        let m0 = modulus.limbs[0];
+        let mut inv: u32 = 1;
+        let mut i: usize = 0;
+        while i < 5 {
+            let prod = m0.wrapping_mul(inv);
+            inv = inv.wrapping_mul(2u32.wrapping_sub(prod));
+            i += 1;
+        }
+        let n0inv = 0u32.wrapping_sub(inv);
+        let k = modulus.limbs.len();
+        let mut one_mont = big_from_u32(1);
+        let mut count: usize = 0;
+        while count < 32 * k {
+            one_mont = one_mont.add(&one_mont);
+            if one_mont.cmp_big(modulus) >= 0 {
+                one_mont = one_mont.sub(modulus);
+            }
+            count += 1;
+        }
+        let mut r2 = one_mont.clone();
+        let mut count2: usize = 0;
+        while count2 < 32 * k {
+            r2 = r2.add(&r2);
+            if r2.cmp_big(modulus) >= 0 {
+                r2 = r2.sub(modulus);
+            }
+            count2 += 1;
+        }
+        Some(Montgomery {
+            modulus: modulus.clone(),
+            n0inv,
+            r2,
+            one_mont,
+        })
+    }
+
+    pub fn modulus(&self) -> &BigUint {
+        &self.modulus
+    }
+
+    pub fn mont_mul(&self, a: &BigUint, b: &BigUint) -> BigUint {
+        let mut t = a.mul(b);
+        let k = self.modulus.limbs.len();
+        let mut i: usize = 0;
+        while i < k {
+            let ti = t.limb(i);
+            if ti != 0 {
+                let mi = ti.wrapping_mul(self.n0inv);
+                let product = self.modulus.mul_u32(mi).shl_limbs(i);
+                t = t.add(&product);
+            }
+            i += 1;
+        }
+        let mut res = t.shr_limbs(k);
+        while res.cmp_big(&self.modulus) >= 0 {
+            res = res.sub(&self.modulus);
+        }
+        res
+    }
+
+    pub fn to_mont(&self, value: &BigUint) -> BigUint {
+        let reduced = value.rem(&self.modulus);
+        self.mont_mul(&reduced, &self.r2)
+    }
+
+    pub fn from_mont(&self, value: &BigUint) -> BigUint {
+        self.mont_mul(value, &big_from_u32(1))
+    }
+
+    pub fn one(&self) -> BigUint {
+        self.one_mont.clone()
+    }
+
+    pub fn pow(&self, base: &BigUint, exponent_be: &[u8]) -> BigUint {
+        let base_m = self.to_mont(base);
+        let mut result = self.one();
+        let mut started = false;
+        let mut byte_index: usize = 0;
+        while byte_index < exponent_be.len() {
+            let byte = exponent_be[byte_index];
+            let mut bit: usize = 0;
+            while bit < 8 {
+                let b = (byte >> (7 - bit)) & 1;
+                if started {
+                    result = self.mont_mul(&result, &result);
+                }
+                if b == 1 {
+                    if started {
+                        result = self.mont_mul(&result, &base_m);
+                    } else {
+                        result = base_m.clone();
+                        started = true;
+                    }
+                }
+                bit += 1;
+            }
+            byte_index += 1;
+        }
+        if !started {
+            return big_from_u32(1);
+        }
+        self.from_mont(&result)
+    }
+
+    pub fn mod_add(&self, a: &BigUint, b: &BigUint) -> BigUint {
+        let sum = a.add(b);
+        if sum.cmp_big(&self.modulus) >= 0 {
+            sum.sub(&self.modulus)
+        } else {
+            sum
+        }
+    }
+
+    pub fn mod_sub(&self, a: &BigUint, b: &BigUint) -> BigUint {
+        if a.cmp_big(b) >= 0 {
+            a.sub(b)
+        } else {
+            a.add(&self.modulus).sub(b)
+        }
+    }
+
+    pub fn mod_mul(&self, a: &BigUint, b: &BigUint) -> BigUint {
+        let am = self.to_mont(a);
+        let bm = self.to_mont(b);
+        self.from_mont(&self.mont_mul(&am, &bm))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{big_from_hex, big_from_u32, Montgomery};
+    use std::string::String;
+
+    fn h(value: &str) -> super::BigUint {
+        match big_from_hex(value) {
+            Some(v) => v,
+            None => big_from_u32(0),
+        }
+    }
+
+    #[test]
+    fn bigint_add_sub_mul_div() {
+        let a = h("123456789abcdef0123456789abcdef0");
+        let b = h("fedcba9876543210fedcba9876543210");
+        assert_eq!(a.add(&b).to_hex().as_str(), "0111111111111111011111111111111100");
+        assert_eq!(b.sub(&a).to_hex().as_str(), "eca8641fdb975320eca8641fdb975320");
+        assert_eq!(a.mul(&b).to_hex().as_str(), "121fa00ad77d742247acc9140513b74458fab20783af1222236d88fe5618cf00");
+        assert_eq!(b.div_rem(&a).unwrap().0.to_hex().as_str(), "0e");
+        assert_eq!(b.div_rem(&a).unwrap().1.to_hex().as_str(), "f000000000000000f0");
+        assert_eq!(a.add_u32(0xffffffffu32).sub_u32(0xffffffffu32), a);
+    }
+
+    #[test]
+    fn modexp_matches_reference() {
+        let modulus = h("800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000eb");
+        let base = big_from_u32(3);
+        let exp = [0x01u8, 0x00, 0x01];
+        let out = base.pow_mod(&exp, &modulus);
+        assert_eq!(out.to_hex().as_str(), "6b4cc3c42043445381dffc1609e32e75ac55068d8d959c9b412b456e8fdf2a6ed25de777275ee03cf7e6fbc352dee584d98e996dd2ec4279d1d94bec620abb6a5a51781c0f860d8c4b1574fb4f8e0ce6c5fb35462f0b41725617068a7465706e35c4e12510960a2f2e7c02ff368399feb54017a3d06bce11f3e97ad72ffec11afd0895fb0834c297cf7971a91a4ac159c645b3f2f66ac5a3b3203b24a8bd3e2e8393ff07e209b8a12a087f937ea7bc1150f1e367a7b99081a0c81813d0860a6ead6a5e9b81a85c2d4c097eaffe1417ce6212c5ae255005df01d057c4f9731be5edf601e827d1ad244ccfb6d573e8e2aff3df444ee61481ae156381ec2779f0d6");
+        let ctx = Montgomery::new(&modulus).unwrap();
+        let a = h("123456789abcdef0123456789abcdef0");
+        let b = h("fedcba9876543210fedcba9876543210").rem(&modulus);
+        let product = ctx.mod_mul(&a, &b);
+        let expected = a.mul(&b).rem(&modulus);
+        assert_eq!(product.to_hex(), expected.to_hex());
+    }
+
+    #[test]
+    fn bit_and_shift_helpers() {
+        let one = big_from_u32(1);
+        let mut v = super::big_zero();
+        let mut i: usize = 0;
+        while i < 130 {
+            v.set_bit(i);
+            i += 1;
+        }
+        assert_eq!(v.bit_len(), 130);
+        assert!(v.bit(0));
+        assert!(v.bit(129));
+        assert!(!v.bit(130));
+        assert_eq!(v.shr_bits(64).bit_len(), 66);
+        assert_eq!(one.add_u32(1).bit_len(), 2);
+    }
+}
