@@ -493,6 +493,7 @@ unsafe extern "C" {
     ) -> i32;
     fn discord_voice_ed25519_keypair(pub_out: *mut u8, sec_out: *mut u8) -> i32;
     fn discord_voice_ed25519_sign(sec64: *const u8, msg: *const u8, msg_len: usize, sig_out: *mut u8) -> i32;
+    fn discord_voice_x25519_public(sec32: *const u8, pub_out: *mut u8) -> i32;
     fn discord_voice_ed25519_verify(pub32: *const u8, msg: *const u8, msg_len: usize, sig64: *const u8) -> i32;
 }
 
@@ -626,6 +627,16 @@ pub fn x25519_keypair() -> Result<X25519KeyPair, VoiceCryptoError> {
     let code = unsafe { discord_voice_x25519_keypair(public_key.as_mut_ptr(), secret_key.as_mut_ptr()) };
     if code != VC_OK { return Err(map_err(code)); }
     Ok(X25519KeyPair::new(public_key, secret_key))
+}
+
+pub fn x25519_public(secret: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
+    if secret.len() != 32 { return Err(VoiceCryptoError::InvalidArgument); }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 32 { out.push(0u8); i += 1; }
+    let code = unsafe { discord_voice_x25519_public(secret.as_ptr(), out.as_mut_ptr()) };
+    if code != VC_OK { return Err(map_err(code)); }
+    Ok(out)
 }
 
 pub fn x25519_shared(secret: &[u8], public: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {

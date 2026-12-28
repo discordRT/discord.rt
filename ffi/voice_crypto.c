@@ -279,6 +279,16 @@ int32_t discord_voice_x25519_keypair(uint8_t *pub_out, uint8_t *sec_out) {
     return ok ? VC_OK : VC_ERR_RANDOM;
 }
 
+int32_t discord_voice_x25519_public(const uint8_t *sec32, uint8_t *pub_out) {
+    if (sec32 == NULL || pub_out == NULL) return VC_ERR_INVALID_ARGUMENT;
+    EVP_PKEY *mine = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, sec32, 32);
+    if (mine == NULL) return VC_ERR_DECRYPT;
+    size_t olen = 32;
+    int ok = EVP_PKEY_get_raw_public_key(mine, pub_out, &olen) == 1 && olen == 32;
+    EVP_PKEY_free(mine);
+    return ok ? VC_OK : VC_ERR_DECRYPT;
+}
+
 int32_t discord_voice_x25519_shared(const uint8_t *sec32, const uint8_t *pub32, uint8_t *out32) {
     if (sec32 == NULL || pub32 == NULL || out32 == NULL) return VC_ERR_INVALID_ARGUMENT;
     EVP_PKEY *mine = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, sec32, 32);

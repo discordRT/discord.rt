@@ -10,7 +10,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 - REST: 224 métodos raw públicos + 39 helpers tipados (`*_typed`).
 - Modelos/decoders: 628 funciones/métodos públicos en `model.rt`.
 - Gateway: parser de payloads, dispatch/session/state, constantes de eventos, WS.
-- Voice: gateway voice, UDP, RTP, crypto/modos, sesión media; DAVE protocolo/sesión + key schedule/ratchet/E2EE frame crypto (MLS group protocol completo pendiente).
+- Voice: gateway voice, UDP, RTP, crypto/modos, sesión media; DAVE protocolo/sesión + key schedule/ratchet/E2EE frame crypto (runtime MLS de grupo interno añadido en `mls.rt`; interoperabilidad byte a byte con RFC 9420/vectores oficiales pendiente).
 
 ## REST por recurso
 
@@ -308,6 +308,7 @@ Generado/revisado manualmente a partir del código en `src/all/` (commit de refe
 
 ## DAVE / MLS (E2EE Voice)
 - [hecho/parcial] Protocolo DAVE: opcodes oficiales 21-31 corregidos, framing ULEB128 (`encode/decode_uleb128`, frames de transición), sesión de transiciones con `SendTransitionReady`, prepare epoch y downgrade (`dave.rt`, `voice_gateway.rt`) con tests.
+- [hecho/parcial] Runtime MLS de grupo (`src/all/mls.rt`): HPKE base mode DHKEM(X25519, HKDF-SHA256)+HKDF-SHA256+AES-128-GCM (sellado/opens, tamper), credenciales Basic, LeafNode/KeyPackage con firma Ed25519 y verificación, ratchet tree (resolución, direct path, copath, tree hash, parent hashes, unmerged leaves, update path con path secrets cifrados por HPKE), key schedule RFC 9420 (`joiner`/`welcome`/`epoch` + sender data/encryption/exporter/external/confirm/membership/resumption/init y exporter), `MlsGroup` (create, propose/add/remove, commit+welcome, join_from_welcome, process_commit con verificación de firma/confirmation tag, mensajes de aplicación con sender ratchet) y `DaveMlsRuntime` para opcodes 25–31 (external sender, key package, proposals, commit+welcome, announce, welcome, invalid) con tests de grupo de 2–4 miembros. Limitación honesta: es un runtime MLS propio autoconsistente (codificación TLS simplificada en algunos structs); falta validarlo contra vectores oficiales RFC 9420 y el formato binario exacto de DAVE para interoperar con el cliente de Discord. `voice_crypto` añade `x25519_public` (FFI `discord_voice_x25519_public`).
 - [parcial] Runtime MLS/DAVE (RFC 9420): primitivas reales (SHA-256, HKDF-SHA256, X25519, AES-128-GCM, Ed25519) en `ffi/voice_crypto.c`+`voice_crypto.rt` con vectores (SHA-256 abc, HKDF RFC 5869 case 1, AES-128-GCM OpenSSL); key schedule por época (`expand_with_label`/`derive_secret`, secretos confirm/membership/init/exporter/external/resumption, `epoch_secret_from_commit`), exporter DAVE (`Discord Secure Frames v0`, user id LE64, 16 bytes) y ratchet de sender keys con cache por generación + frames E2EE (ciphertext||tag8||ULEB128 nonce||supplemental_size||0xFAFA) en `dave.rt`. Falta protocolo de grupo MLS completo (árbol de ratchet, propuestas/commit/welcome, HPKE, procesamiento real de opcodes 25-31).
 
 ## Components V2, modales y multipart

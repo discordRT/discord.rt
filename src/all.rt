@@ -25,6 +25,7 @@ pub mod json;
 pub mod message_create;
 pub mod model;
 pub mod model_generated;
+pub mod mls;
 pub mod modal;
 pub mod modal_components;
 pub mod rest_api;
@@ -106,6 +107,16 @@ pub use modal_components::{
     ChoiceOptionBuilder, ColorPicker, ColorPickerBuilder, FileUpload, FileUploadBuilder,
     RadioGroup, RadioGroupBuilder, MAX_CHOICE_OPTIONS, MAX_FILE_TYPES, MAX_FILE_TYPE_LENGTH,
     MAX_OPTION_TEXT_LENGTH, MIN_RADIO_OPTIONS,
+};
+pub use mls::{
+    decode_proposals, encode_proposals, hpke_derive_keypair, hpke_open_base, hpke_seal_base,
+    DaveMlsJoinResult, DaveMlsRuntime, HpkeCiphertext, HpkeContext, MlsCiphertext, MlsCommit,
+    MlsCommitResult, MlsCredential, MlsEncryptedGroupSecret, MlsError, MlsGroup, MlsGroupContext,
+    MlsKeyPackage, MlsKeyPackageBundle, MlsKeySchedule, MlsLeafNode, MlsParentNode, MlsProposal,
+    MlsRatchetTree, MlsUpdatePath, MlsUpdatePathNode, MlsWelcome, MLS_CIPHER_SUITE,
+    MLS_LEAF_SOURCE_COMMIT, MLS_LEAF_SOURCE_KEY_PACKAGE, MLS_LEAF_SOURCE_UPDATE,
+    MLS_MAX_TREE_LEAVES, MLS_PROTOCOL_VERSION, MLS_PROPOSAL_ADD, MLS_PROPOSAL_EXTERNAL_INIT,
+    MLS_PROPOSAL_REMOVE, MLS_PROPOSAL_UPDATE,
 };
 pub use modal::{
     Modal, ModalBuildError, ModalBuilder, MAX_MODAL_CUSTOM_ID_LENGTH,

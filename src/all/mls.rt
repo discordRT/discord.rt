@@ -1,0 +1,2748 @@
+use super::dave::{derive_secret, expand_with_label, SenderKeyRatchet};
+use crate::voice_crypto::{
+    aes128_gcm_decrypt, aes128_gcm_encrypt, ed25519_keypair, ed25519_sign, ed25519_verify,
+    hkdf_expand, hkdf_extract, random_bytes, sha256, x25519_keypair, x25519_public,
+    x25519_shared, VoiceCryptoError, X25519KeyPair,
+};
+use std::string::String;
+use std::vec::Vec;
+
+pub const MLS_PROTOCOL_VERSION: u16 = 1;
+pub const MLS_CIPHER_SUITE: u16 = 2;
+pub const MLS_HPKE_KEM_ID: u16 = 0x0020;
+pub const MLS_HPKE_KDF_ID: u16 = 1;
+pub const MLS_HPKE_AEAD_ID: u16 = 1;
+pub const MLS_MAX_TREE_LEAVES: usize = 1024;
+pub const MLS_LEAF_SOURCE_KEY_PACKAGE: u8 = 1;
+pub const MLS_LEAF_SOURCE_UPDATE: u8 = 2;
+pub const MLS_LEAF_SOURCE_COMMIT: u8 = 3;
+pub const MLS_PROPOSAL_ADD: u16 = 1;
+pub const MLS_PROPOSAL_UPDATE: u16 = 2;
+pub const MLS_PROPOSAL_REMOVE: u16 = 3;
+pub const MLS_PROPOSAL_EXTERNAL_INIT: u16 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlsError {
+    InvalidEncoding,
+    InvalidArgument,
+    Crypto,
+    SignatureInvalid,
+    InvalidState,
+    UnknownMember,
+    HpkeFailure,
+    DecryptionFailed,
+    ProposalInvalid,
+    WelcomeInvalid,
+    TreeInvalid,
+    UnknownLeaf,
+}
+
+fn crypto(error: VoiceCryptoError) -> MlsError {
+    match error {
+        VoiceCryptoError::InvalidArgument => MlsError::InvalidArgument,
+        _ => MlsError::Crypto,
+    }
+}
+
+fn clone_bytes(input: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut index: usize = 0;
+    while index < input.len() {
+        out.push(input[index]);
+        index += 1;
+    }
+    out
+}
+
+fn push_bytes(out: &mut Vec<u8>, input: &[u8]) {
+    let mut index: usize = 0;
+    while index < input.len() {
+        out.push(input[index]);
+        index += 1;
+    }
+}
+
+fn write_u16(out: &mut Vec<u8>, value: u16) {
+    out.push(((value >> 8) & 0xff) as u8);
+    out.push((value & 0xff) as u8);
+}
+
+fn write_u32(out: &mut Vec<u8>, value: u32) {
+    out.push(((value >> 24) & 0xff) as u8);
+    out.push(((value >> 16) & 0xff) as u8);
+    out.push(((value >> 8) & 0xff) as u8);
+    out.push((value & 0xff) as u8);
+}
+
+fn write_u64(out: &mut Vec<u8>, value: u64) {
+    let mut index: i32 = 7;
+    while index >= 0 {
+        out.push(((value >> (8 * index)) & 0xff) as u8);
+        index -= 1;
+    }
+}
+
+fn write_vec16(out: &mut Vec<u8>, data: &[u8]) -> Result<(), MlsError> {
+    if data.len() > 65535 {
+        return Err(MlsError::InvalidArgument);
+    }
+    write_u16(out, data.len() as u16);
+    push_bytes(out, data);
+    Ok(())
+}
+
+fn read_exact(data: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u8>, MlsError> {
+    if count > data.len() || *pos > data.len() - count {
+        return Err(MlsError::InvalidEncoding);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut index: usize = 0;
+    while index < count {
+        out.push(data[*pos + index]);
+        index += 1;
+    }
+    *pos += count;
+    Ok(out)
+}
+
+fn read_u16(data: &[u8], pos: &mut usize) -> Result<u16, MlsError> {
+    let bytes = read_exact(data, pos, 2)?;
+    Ok((((bytes[0] as u16) << 8) | (bytes[1] as u16)) as u16)
+}
+
+fn read_u32(data: &[u8], pos: &mut usize) -> Result<u32, MlsError> {
+    let bytes = read_exact(data, pos, 4)?;
+    let mut value: u32 = 0;
+    let mut index: usize = 0;
+    while index < 4 {
+        value = (value << 8) | (bytes[index] as u32);
+        index += 1;
+    }
+    Ok(value)
+}
+
+fn read_u64(data: &[u8], pos: &mut usize) -> Result<u64, MlsError> {
+    let bytes = read_exact(data, pos, 8)?;
+    let mut value: u64 = 0;
+    let mut index: usize = 0;
+    while index < 8 {
+        value = (value << 8) | (bytes[index] as u64);
+        index += 1;
+    }
+    Ok(value)
+}
+
+fn read_vec16(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, MlsError> {
+    let length = read_u16(data, pos)? as usize;
+    read_exact(data, pos, length)
+}
+
+fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8, MlsError> {
+    let bytes = read_exact(data, pos, 1)?;
+    Ok(bytes[0])
+}
+
+// ---- HPKE base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM ----
+
+fn kem_suite_id() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(b'K');
+    out.push(b'E');
+    out.push(b'M');
+    write_u16(&mut out, MLS_HPKE_KEM_ID);
+    out
+}
+
+fn hpke_suite_id() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(b'H');
+    out.push(b'P');
+    out.push(b'K');
+    out.push(b'E');
+    write_u16(&mut out, MLS_HPKE_KEM_ID);
+    write_u16(&mut out, MLS_HPKE_KDF_ID);
+    write_u16(&mut out, MLS_HPKE_AEAD_ID);
+    out
+}
+
+fn hpke_labeled_extract(salt: &[u8], label: &str, ikm: &[u8], suite: &[u8]) -> Result<Vec<u8>, MlsError> {
+    let mut labeled: Vec<u8> = Vec::new();
+    push_bytes(&mut labeled, b"HPKE-v1");
+    push_bytes(&mut labeled, suite);
+    push_bytes(&mut labeled, label.as_bytes());
+    push_bytes(&mut labeled, ikm);
+    hkdf_extract(salt, labeled.as_slice()).map_err(crypto)
+}
+
+fn hpke_labeled_expand(prk: &[u8], label: &str, info: &[u8], len: usize, suite: &[u8]) -> Result<Vec<u8>, MlsError> {
+    let mut labeled: Vec<u8> = Vec::new();
+    write_u16(&mut labeled, len as u16);
+    push_bytes(&mut labeled, b"HPKE-v1");
+    push_bytes(&mut labeled, suite);
+    push_bytes(&mut labeled, label.as_bytes());
+    push_bytes(&mut labeled, info);
+    hkdf_expand(prk, labeled.as_slice(), len).map_err(crypto)
+}
+
+pub fn hpke_derive_keypair(ikm: &[u8]) -> Result<X25519KeyPair, MlsError> {
+    let kem = kem_suite_id();
+    let dkp_prk = hpke_labeled_extract(&[], "dkp_prk", ikm, kem.as_slice())?;
+    let sk = hpke_labeled_expand(dkp_prk.as_slice(), "sk", &[], 32, kem.as_slice())?;
+    let pk = x25519_public(sk.as_slice()).map_err(crypto)?;
+    Ok(X25519KeyPair::new(pk, sk))
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct HpkeCiphertext {
+    enc: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+impl HpkeCiphertext {
+    pub fn new(enc: Vec<u8>, ciphertext: Vec<u8>) -> HpkeCiphertext {
+        HpkeCiphertext { enc, ciphertext }
+    }
+    pub fn enc(&self) -> &[u8] { self.enc.as_slice() }
+    pub fn ciphertext(&self) -> &[u8] { self.ciphertext.as_slice() }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let _ = write_vec16(&mut out, self.enc.as_slice());
+        let _ = write_vec16(&mut out, self.ciphertext.as_slice());
+        out
+    }
+    pub fn decode(data: &[u8], pos: &mut usize) -> Result<HpkeCiphertext, MlsError> {
+        let enc = read_vec16(data, pos)?;
+        let ciphertext = read_vec16(data, pos)?;
+        Ok(HpkeCiphertext { enc, ciphertext })
+    }
+}
+
+#[derive(Drop)]
+pub struct HpkeContext {
+    key: Vec<u8>,
+    base_nonce: Vec<u8>,
+    exporter_secret: Vec<u8>,
+}
+
+fn hpke_decap(enc: &[u8], secret: &[u8]) -> Result<Vec<u8>, MlsError> {
+    if enc.len() != 32 || secret.len() != 32 {
+        return Err(MlsError::InvalidArgument);
+    }
+    let pk_r = x25519_public(secret).map_err(crypto)?;
+    let dh = x25519_shared(secret, enc).map_err(crypto)?;
+    let mut kem_context: Vec<u8> = Vec::new();
+    push_bytes(&mut kem_context, enc);
+    push_bytes(&mut kem_context, pk_r.as_slice());
+    let kem = kem_suite_id();
+    let eae_prk = hpke_labeled_extract(&[], "eae_prk", dh.as_slice(), kem.as_slice())?;
+    hpke_labeled_expand(eae_prk.as_slice(), "shared_secret", kem_context.as_slice(), 32, kem.as_slice())
+}
+
+fn hpke_encap_shared(pk_r: &[u8]) -> Result<(Vec<u8>, Vec<u8>), MlsError> {
+    if pk_r.len() != 32 {
+        return Err(MlsError::InvalidArgument);
+    }
+    let seed = random_bytes(32).map_err(crypto)?;
+    let ephemeral = hpke_derive_keypair(seed.as_slice())?;
+    let dh = x25519_shared(ephemeral.secret_key(), pk_r).map_err(crypto)?;
+    let mut kem_context: Vec<u8> = Vec::new();
+    push_bytes(&mut kem_context, ephemeral.public_key());
+    push_bytes(&mut kem_context, pk_r);
+    let kem = kem_suite_id();
+    let eae_prk = hpke_labeled_extract(&[], "eae_prk", dh.as_slice(), kem.as_slice())?;
+    let shared = hpke_labeled_expand(eae_prk.as_slice(), "shared_secret", kem_context.as_slice(), 32, kem.as_slice())?;
+    Ok((clone_bytes(ephemeral.public_key()), shared))
+}
+
+fn hpke_key_schedule(shared_secret: &[u8], info: &[u8]) -> Result<HpkeContext, MlsError> {
+    let suite = hpke_suite_id();
+    let psk_id_hash = hpke_labeled_extract(&[], "psk_id_hash", &[], suite.as_slice())?;
+    let info_hash = hpke_labeled_extract(&[], "info_hash", info, suite.as_slice())?;
+    let mut context: Vec<u8> = Vec::new();
+    context.push(0x00);
+    push_bytes(&mut context, psk_id_hash.as_slice());
+    push_bytes(&mut context, info_hash.as_slice());
+    let secret = hpke_labeled_extract(shared_secret, "secret", &[], suite.as_slice())?;
+    let key = hpke_labeled_expand(secret.as_slice(), "key", context.as_slice(), 16, suite.as_slice())?;
+    let base_nonce = hpke_labeled_expand(secret.as_slice(), "base_nonce", context.as_slice(), 12, suite.as_slice())?;
+    let exporter_secret = hpke_labeled_expand(secret.as_slice(), "exp", context.as_slice(), 32, suite.as_slice())?;
+    Ok(HpkeContext { key, base_nonce, exporter_secret })
+}
+
+pub fn hpke_seal_base(pk_r: &[u8], info: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<HpkeCiphertext, MlsError> {
+    let result = hpke_encap_shared(pk_r)?;
+    let enc = result.0;
+    let shared = result.1;
+    let ctx = hpke_key_schedule(shared.as_slice(), info)?;
+    let ct = aes128_gcm_encrypt(ctx.key.as_slice(), ctx.base_nonce.as_slice(), aad, plaintext).map_err(crypto)?;
+    Ok(HpkeCiphertext::new(enc, ct))
+}
+
+pub fn hpke_open_base(enc: &[u8], secret: &[u8], info: &[u8], aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, MlsError> {
+    if ciphertext.len() < 16 {
+        return Err(MlsError::HpkeFailure);
+    }
+    let shared = hpke_decap(enc, secret)?;
+    let ctx = hpke_key_schedule(shared.as_slice(), info)?;
+    let body_len = ciphertext.len() - 16;
+    let mut body: Vec<u8> = Vec::new();
+    let mut index: usize = 0;
+    while index < body_len {
+        body.push(ciphertext[index]);
+        index += 1;
+    }
+    let mut tag: Vec<u8> = Vec::new();
+    while index < ciphertext.len() {
+        tag.push(ciphertext[index]);
+        index += 1;
+    }
+    aes128_gcm_decrypt(ctx.key.as_slice(), ctx.base_nonce.as_slice(), aad, body.as_slice(), tag.as_slice())
+        .map_err(|_| MlsError::HpkeFailure)
+}
+
+// ---- Credentials, leaf nodes and key packages ----
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct MlsCredential {
+    identity: String,
+}
+
+impl MlsCredential {
+    pub fn new(identity: &str) -> MlsCredential {
+        MlsCredential { identity: String::from(identity) }
+    }
+    pub fn identity(&self) -> &str { self.identity.as_str() }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, 1);
+        let _ = write_vec16(&mut out, self.identity.as_bytes());
+        out
+    }
+    pub fn decode(data: &[u8], pos: &mut usize) -> Result<MlsCredential, MlsError> {
+        let kind = read_u16(data, pos)?;
+        if kind != 1 {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let bytes = read_vec16(data, pos)?;
+        match core::str::from_utf8(bytes.as_slice()) {
+            Ok(text) => Ok(MlsCredential::new(text)),
+            Err(_) => Err(MlsError::InvalidEncoding),
+        }
+    }
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct MlsLeafNode {
+    encryption_key: Vec<u8>,
+    signature_key: Vec<u8>,
+    credential: MlsCredential,
+    capabilities: Vec<u8>,
+    source: u8,
+    not_before: u64,
+    not_after: u64,
+    parent_hash: Option<Vec<u8>>,
+    extensions: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl MlsLeafNode {
+    pub fn encryption_key(&self) -> &[u8] { self.encryption_key.as_slice() }
+    pub fn signature_key(&self) -> &[u8] { self.signature_key.as_slice() }
+    pub fn credential(&self) -> &MlsCredential { &self.credential }
+    pub fn identity(&self) -> &str { self.credential.identity() }
+    pub fn source(&self) -> u8 { self.source }
+    pub fn parent_hash(&self) -> Option<&[u8]> {
+        match &self.parent_hash {
+            Some(value) => Some(value.as_slice()),
+            None => None,
+        }
+    }
+    pub fn set_parent_hash(&mut self, value: Vec<u8>) {
+        self.parent_hash = Some(value);
+    }
+    pub fn set_source(&mut self, source: u8) {
+        self.source = source;
+    }
+    pub fn tbs(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, MLS_PROTOCOL_VERSION);
+        write_u16(&mut out, MLS_CIPHER_SUITE);
+        let _ = write_vec16(&mut out, self.encryption_key.as_slice());
+        let _ = write_vec16(&mut out, self.signature_key.as_slice());
+        push_bytes(&mut out, self.credential.encode().as_slice());
+        let _ = write_vec16(&mut out, self.capabilities.as_slice());
+        out.push(self.source);
+        if self.source == MLS_LEAF_SOURCE_KEY_PACKAGE {
+            write_u64(&mut out, self.not_before);
+            write_u64(&mut out, self.not_after);
+        }
+        if self.source == MLS_LEAF_SOURCE_COMMIT {
+            match &self.parent_hash {
+                Some(value) => { let _ = write_vec16(&mut out, value.as_slice()); }
+                None => { let _ = write_vec16(&mut out, &[]); }
+            }
+        }
+        let _ = write_vec16(&mut out, self.extensions.as_slice());
+        out
+    }
+    pub fn sign_with(&mut self, signature_secret: &[u8]) -> Result<(), MlsError> {
+        let tbs = self.tbs();
+        self.signature = ed25519_sign(signature_secret, tbs.as_slice()).map_err(crypto)?;
+        Ok(())
+    }
+    pub fn verify(&self) -> bool {
+        let tbs = self.tbs();
+        match ed25519_verify(self.signature_key.as_slice(), tbs.as_slice(), self.signature.as_slice()) {
+            Ok(()) => true,
+            Err(_) => false,
+        }
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.tbs();
+        let _ = write_vec16(&mut out, self.signature.as_slice());
+        out
+    }
+    pub fn decode(data: &[u8], pos: &mut usize) -> Result<MlsLeafNode, MlsError> {
+        let version = read_u16(data, pos)?;
+        if version != MLS_PROTOCOL_VERSION {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let suite = read_u16(data, pos)?;
+        if suite != MLS_CIPHER_SUITE {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let encryption_key = read_vec16(data, pos)?;
+        let signature_key = read_vec16(data, pos)?;
+        let credential = MlsCredential::decode(data, pos)?;
+        let capabilities = read_vec16(data, pos)?;
+        let source = read_u8(data, pos)?;
+        let mut not_before: u64 = 0;
+        let mut not_after: u64 = 0;
+        let mut parent_hash: Option<Vec<u8>> = None;
+        if source == MLS_LEAF_SOURCE_KEY_PACKAGE {
+            not_before = read_u64(data, pos)?;
+            not_after = read_u64(data, pos)?;
+        }
+        if source == MLS_LEAF_SOURCE_COMMIT {
+            let bytes = read_vec16(data, pos)?;
+            if bytes.len() > 0 {
+                parent_hash = Some(bytes);
+            }
+        }
+        let extensions = read_vec16(data, pos)?;
+        let signature = read_vec16(data, pos)?;
+        Ok(MlsLeafNode { encryption_key, signature_key, credential, capabilities, source, not_before, not_after, parent_hash, extensions, signature })
+    }
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct MlsKeyPackage {
+    version: u16,
+    cipher_suite: u16,
+    init_key: Vec<u8>,
+    leaf: MlsLeafNode,
+    extensions: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl MlsKeyPackage {
+    pub fn init_key(&self) -> &[u8] { self.init_key.as_slice() }
+    pub fn leaf(&self) -> &MlsLeafNode { &self.leaf }
+    pub fn extensions(&self) -> &[u8] { self.extensions.as_slice() }
+    pub fn signature(&self) -> &[u8] { self.signature.as_slice() }
+    pub fn tbs(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, self.version);
+        write_u16(&mut out, self.cipher_suite);
+        let mut init: Vec<u8> = Vec::new();
+        push_bytes(&mut init, self.init_key.as_slice());
+        let _ = write_vec16(&mut out, self.init_key.as_slice());
+        push_bytes(&mut out, self.leaf.encode().as_slice());
+        let _ = write_vec16(&mut out, self.extensions.as_slice());
+        out
+    }
+    pub fn verify(&self) -> bool {
+        if self.version != MLS_PROTOCOL_VERSION || self.cipher_suite != MLS_CIPHER_SUITE {
+            return false;
+        }
+        if !self.leaf.verify() {
+            return false;
+        }
+        let tbs = self.tbs();
+        match ed25519_verify(self.leaf.signature_key.as_slice(), tbs.as_slice(), self.signature.as_slice()) {
+            Ok(()) => true,
+            Err(_) => false,
+        }
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.tbs();
+        let _ = write_vec16(&mut out, self.signature.as_slice());
+        out
+    }
+    pub fn decode(data: &[u8]) -> Result<MlsKeyPackage, MlsError> {
+        let mut pos: usize = 0;
+        let version = read_u16(data, &mut pos)?;
+        let cipher_suite = read_u16(data, &mut pos)?;
+        let init_key = read_vec16(data, &mut pos)?;
+        let leaf = MlsLeafNode::decode(data, &mut pos)?;
+        let extensions = read_vec16(data, &mut pos)?;
+        let signature = read_vec16(data, &mut pos)?;
+        Ok(MlsKeyPackage { version, cipher_suite, init_key, leaf, extensions, signature })
+    }
+    pub fn generate(identity: &str) -> Result<MlsKeyPackageBundle, MlsError> {
+        let init = x25519_keypair().map_err(crypto)?;
+        let leaf_keys = x25519_keypair().map_err(crypto)?;
+        let sig_keys = ed25519_keypair().map_err(crypto)?;
+        let mut leaf = MlsLeafNode {
+            encryption_key: clone_bytes(leaf_keys.public_key()),
+            signature_key: clone_bytes(sig_keys.public_key()),
+            credential: MlsCredential::new(identity),
+            capabilities: Vec::new(),
+            source: MLS_LEAF_SOURCE_KEY_PACKAGE,
+            not_before: 0,
+            not_after: u64::MAX,
+            parent_hash: None,
+            extensions: Vec::new(),
+            signature: Vec::new(),
+        };
+        leaf.sign_with(sig_keys.secret_key())?;
+        let mut package = MlsKeyPackage {
+            version: MLS_PROTOCOL_VERSION,
+            cipher_suite: MLS_CIPHER_SUITE,
+            init_key: clone_bytes(init.public_key()),
+            leaf,
+            extensions: Vec::new(),
+            signature: Vec::new(),
+        };
+        let tbs = package.tbs();
+        package.signature = ed25519_sign(sig_keys.secret_key(), tbs.as_slice()).map_err(crypto)?;
+        Ok(MlsKeyPackageBundle {
+            package,
+            init_secret_key: clone_bytes(init.secret_key()),
+            leaf_secret_key: clone_bytes(leaf_keys.secret_key()),
+            signature_secret_key: clone_bytes(sig_keys.secret_key()),
+        })
+    }
+}
+
+#[derive(Drop)]
+pub struct MlsKeyPackageBundle {
+    package: MlsKeyPackage,
+    init_secret_key: Vec<u8>,
+    leaf_secret_key: Vec<u8>,
+    signature_secret_key: Vec<u8>,
+}
+
+impl MlsKeyPackageBundle {
+    pub fn package(&self) -> &MlsKeyPackage { &self.package }
+    pub fn init_secret_key(&self) -> &[u8] { self.init_secret_key.as_slice() }
+    pub fn leaf_secret_key(&self) -> &[u8] { self.leaf_secret_key.as_slice() }
+    pub fn signature_secret_key(&self) -> &[u8] { self.signature_secret_key.as_slice() }
+}
+
+// ---- Ratchet tree ----
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct MlsParentNode {
+    encryption_key: Vec<u8>,
+    parent_hash: Vec<u8>,
+    unmerged_leaves: Vec<u32>,
+}
+
+impl MlsParentNode {
+    pub fn encryption_key(&self) -> &[u8] { self.encryption_key.as_slice() }
+    pub fn parent_hash(&self) -> &[u8] { self.parent_hash.as_slice() }
+    pub fn unmerged_leaves(&self) -> &[u32] { self.unmerged_leaves.as_slice() }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let _ = write_vec16(&mut out, self.encryption_key.as_slice());
+        let _ = write_vec16(&mut out, self.parent_hash.as_slice());
+        write_u32(&mut out, self.unmerged_leaves.len() as u32);
+        let mut i: usize = 0;
+        while i < self.unmerged_leaves.len() {
+            write_u32(&mut out, self.unmerged_leaves[i]);
+            i += 1;
+        }
+        out
+    }
+    pub fn decode(data: &[u8], pos: &mut usize) -> Result<MlsParentNode, MlsError> {
+        let encryption_key = read_vec16(data, pos)?;
+        let parent_hash = read_vec16(data, pos)?;
+        let count = read_u32(data, pos)? as usize;
+        let mut unmerged_leaves: Vec<u32> = Vec::new();
+        let mut i: usize = 0;
+        while i < count {
+            unmerged_leaves.push(read_u32(data, pos)?);
+            i += 1;
+        }
+        Ok(MlsParentNode { encryption_key, parent_hash, unmerged_leaves })
+    }
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct MlsRatchetTree {
+    size: usize,
+    leaves: Vec<Option<MlsLeafNode>>,
+    parents: Vec<Option<MlsParentNode>>,
+}
+
+fn node_level(x: u32) -> u32 {
+    let mut n = x;
+    let mut level: u32 = 0;
+    while (n & 1) == 1 {
+        level += 1;
+        n >>= 1;
+    }
+    level
+}
+
+fn is_right_child(x: u32) -> bool {
+    let level = node_level(x);
+    if level + 1 >= 32 {
+        return false;
+    }
+    ((x >> (level + 1)) & 1) == 1
+}
+
+fn tree_children(p: u32) -> (u32, u32) {
+    let level = node_level(p);
+    let half = 1u32 << (level - 1);
+    (p - half, p + half)
+}
+
+impl MlsRatchetTree {
+    pub fn new() -> MlsRatchetTree {
+        MlsRatchetTree { size: 1, leaves: Vec::new(), parents: Vec::new() }
+    }
+    fn init(&mut self, self_leaf: MlsLeafNode) {
+        self.size = 1;
+        self.leaves = Vec::new();
+        self.leaves.push(Some(self_leaf));
+        self.parents = Vec::new();
+    }
+    pub fn size(&self) -> usize { self.size }
+    pub fn leaf_count_slots(&self) -> usize { self.leaves.len() }
+    fn parent_of(&self, x: u32) -> Option<u32> {
+        let level = node_level(x);
+        let step = 1u32 << level;
+        let p = if is_right_child(x) { x - step } else { x + step };
+        if (p as usize) >= 2 * self.size - 1 {
+            None
+        } else {
+            Some(p)
+        }
+    }
+    fn parent_slot(x: u32) -> usize {
+        ((x - 1) / 2) as usize
+    }
+    fn grow(&mut self, required_leaves: usize) {
+        let mut new_size = self.size;
+        while new_size < required_leaves {
+            new_size = new_size * 2;
+        }
+        if new_size > self.size {
+            self.size = new_size;
+        }
+        while self.parents.len() < self.size - 1 {
+            self.parents.push(None);
+        }
+        while self.leaves.len() < self.size {
+            self.leaves.push(None);
+        }
+    }
+    pub fn leaf(&self, leaf_index: u32) -> Option<&MlsLeafNode> {
+        let idx = leaf_index as usize;
+        if idx >= self.leaves.len() {
+            return None;
+        }
+        match &self.leaves[idx] {
+            Some(value) => Some(value),
+            None => None,
+        }
+    }
+    pub fn leaf_mut(&mut self, leaf_index: u32) -> Option<&mut MlsLeafNode> {
+        let idx = leaf_index as usize;
+        if idx >= self.leaves.len() {
+            return None;
+        }
+        match &mut self.leaves[idx] {
+            Some(value) => Some(value),
+            None => None,
+        }
+    }
+    pub fn parent(&self, node: u32) -> Option<&MlsParentNode> {
+        if node % 2 == 0 {
+            return None;
+        }
+        let slot = MlsRatchetTree::parent_slot(node);
+        if slot >= self.parents.len() {
+            return None;
+        }
+        match &self.parents[slot] {
+            Some(value) => Some(value),
+            None => None,
+        }
+    }
+    pub fn set_parent(&mut self, node: u32, value: Option<MlsParentNode>) {
+        let slot = MlsRatchetTree::parent_slot(node);
+        if slot < self.parents.len() {
+            self.parents[slot] = value;
+        }
+    }
+    pub fn set_leaf(&mut self, leaf_index: u32, value: Option<MlsLeafNode>) {
+        let idx = leaf_index as usize;
+        if idx >= self.leaves.len() {
+            self.grow(idx + 1);
+        }
+        if idx < self.leaves.len() {
+            self.leaves[idx] = value;
+        }
+    }
+    pub fn direct_path(&self, leaf_index: u32) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        let mut x = leaf_index * 2;
+        loop {
+            match self.parent_of(x) {
+                Some(p) => {
+                    out.push(p);
+                    x = p;
+                }
+                None => break,
+            }
+        }
+        out
+    }
+    pub fn copath(&self, leaf_index: u32) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        let mut x = leaf_index * 2;
+        loop {
+            let p = match self.parent_of(x) {
+                Some(value) => value,
+                None => break,
+            };
+            let children = tree_children(p);
+            if children.0 == x {
+                out.push(children.1);
+            } else {
+                out.push(children.0);
+            }
+            x = p;
+        }
+        out
+    }
+    pub fn sibling(&self, node: u32) -> Option<u32> {
+        let p = self.parent_of(node)?;
+        let children = tree_children(p);
+        if children.0 == node {
+            Some(children.1)
+        } else {
+            Some(children.0)
+        }
+    }
+    pub fn resolution(&self, node: u32) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        if node % 2 == 0 {
+            let leaf_index = (node / 2) as usize;
+            if leaf_index < self.leaves.len() {
+                match &self.leaves[leaf_index] {
+                    Some(_) => out.push(node),
+                    None => {}
+                }
+            }
+            return out;
+        }
+        let slot = MlsRatchetTree::parent_slot(node);
+        let present = if slot < self.parents.len() && self.parents[slot].is_some() { true } else { false };
+        if present {
+            out.push(node);
+            let unmerged = match &self.parents[slot] {
+                Some(value) => clone_unmerged(value.unmerged_leaves()),
+                None => Vec::new(),
+            };
+            let mut index: usize = 0;
+            while index < unmerged.len() {
+                let mut sub = self.resolution(unmerged[index] * 2);
+                let mut j: usize = 0;
+                while j < sub.len() {
+                    out.push(sub[j]);
+                    j += 1;
+                }
+                index += 1;
+            }
+        } else {
+            let children = tree_children(node);
+            let mut left = self.resolution(children.0);
+            let right = self.resolution(children.1);
+            let mut j: usize = 0;
+            while j < right.len() {
+                left.push(right[j]);
+                j += 1;
+            }
+            out = left;
+        }
+        out
+    }
+    pub fn node_public_key(&self, node: u32) -> Option<Vec<u8>> {
+        if node % 2 == 0 {
+            match self.leaf(node / 2) {
+                Some(value) => Some(clone_bytes(value.encryption_key())),
+                None => None,
+            }
+        } else {
+            match self.parent(node) {
+                Some(value) => Some(clone_bytes(value.encryption_key())),
+                None => None,
+            }
+        }
+    }
+    fn hash_node(&self, node: u32) -> Result<Vec<u8>, MlsError> {
+        let mut input: Vec<u8> = Vec::new();
+        if node % 2 == 0 {
+            input.push(0x01);
+            write_u32(&mut input, node / 2);
+            match self.leaf(node / 2) {
+                Some(value) => {
+                    let encoded = value.encode();
+                    let _ = write_vec16(&mut input, encoded.as_slice());
+                }
+                None => { write_u32(&mut input, 0); }
+            }
+        } else {
+            input.push(0x02);
+            match self.parent(node) {
+                Some(value) => {
+                    let encoded = value.encode();
+                    let _ = write_vec16(&mut input, encoded.as_slice());
+                }
+                None => { write_u32(&mut input, 0); }
+            }
+            let children = tree_children(node);
+            let left = self.hash_node(children.0)?;
+            let right = self.hash_node(children.1)?;
+            push_bytes(&mut input, left.as_slice());
+            push_bytes(&mut input, right.as_slice());
+        }
+        sha256(input.as_slice()).map_err(crypto)
+    }
+    pub fn tree_hash(&self) -> Result<Vec<u8>, MlsError> {
+        let root = (self.size - 1) as u32;
+        self.hash_node(root)
+    }
+    pub fn add_leaf(&mut self, leaf: MlsLeafNode) -> u32 {
+        let mut index: usize = 0;
+        while index < self.leaves.len() {
+            match &self.leaves[index] {
+                None => {
+                    self.leaves[index] = Some(leaf);
+                    return index as u32;
+                }
+                Some(_) => {}
+            }
+            index += 1;
+        }
+        let idx = self.leaves.len();
+        self.grow(idx + 1);
+        if idx < self.leaves.len() {
+            self.leaves[idx] = Some(leaf);
+        }
+        idx as u32
+    }
+    fn add_unmerged(&mut self, leaf_index: u32) {
+        let path = self.direct_path(leaf_index);
+        let mut i: usize = 0;
+        while i < path.len() {
+            let node = path[i];
+            let slot = MlsRatchetTree::parent_slot(node);
+            if slot < self.parents.len() {
+                match &mut self.parents[slot] {
+                    Some(parent) => {
+                        let mut exists = false;
+                        let mut j: usize = 0;
+                        while j < parent.unmerged_leaves.len() {
+                            if parent.unmerged_leaves[j] == leaf_index {
+                                exists = true;
+                            }
+                            j += 1;
+                        }
+                        if !exists {
+                            parent.unmerged_leaves.push(leaf_index);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            i += 1;
+        }
+    }
+    fn clean_unmerged(&mut self, removed_leaf: u32) {
+        let mut index: usize = 0;
+        while index < self.parents.len() {
+            match &mut self.parents[index] {
+                Some(parent) => {
+                    let mut kept: Vec<u32> = Vec::new();
+                    let mut i: usize = 0;
+                    while i < parent.unmerged_leaves.len() {
+                        if parent.unmerged_leaves[i] != removed_leaf {
+                            kept.push(parent.unmerged_leaves[i]);
+                        }
+                        i += 1;
+                    }
+                    parent.unmerged_leaves = kept;
+                }
+                None => {}
+            }
+            index += 1;
+        }
+    }
+    pub fn remove_leaf(&mut self, leaf_index: u32) -> Result<(), MlsError> {
+        if self.leaf(leaf_index).is_none() {
+            return Err(MlsError::UnknownLeaf);
+        }
+        self.leaves[leaf_index as usize] = None;
+        let path = self.direct_path(leaf_index);
+        let mut i: usize = 0;
+        while i < path.len() {
+            self.set_parent(path[i], None);
+            i += 1;
+        }
+        self.clean_unmerged(leaf_index);
+        Ok(())
+    }
+    pub fn merge_leaf(&mut self, leaf_index: u32, leaf: MlsLeafNode) {
+        self.set_leaf(leaf_index, Some(leaf));
+    }
+    pub fn leaf_index_of_identity(&self, identity: &str) -> Option<u32> {
+        let mut index: usize = 0;
+        while index < self.leaves.len() {
+            match &self.leaves[index] {
+                Some(leaf) => {
+                    if leaf.identity() == identity {
+                        return Some(index as u32);
+                    }
+                }
+                None => {}
+            }
+            index += 1;
+        }
+        None
+    }
+    pub fn member_leaf_indices(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        let mut index: usize = 0;
+        while index < self.leaves.len() {
+            match &self.leaves[index] {
+                Some(_) => out.push(index as u32),
+                None => {}
+            }
+            index += 1;
+        }
+        out
+    }
+}
+
+fn clone_unmerged(list: &[u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < list.len() {
+        out.push(list[i]);
+        i += 1;
+    }
+    out
+}
+
+// ---- Group context and key schedule ----
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct MlsGroupContext {
+    version: u16,
+    cipher_suite: u16,
+    group_id: Vec<u8>,
+    epoch: u64,
+    tree_hash: Vec<u8>,
+    confirmed_transcript_hash: Vec<u8>,
+    extensions: Vec<u8>,
+}
+
+impl MlsGroupContext {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, self.version);
+        write_u16(&mut out, self.cipher_suite);
+        let _ = write_vec16(&mut out, self.group_id.as_slice());
+        write_u64(&mut out, self.epoch);
+        let _ = write_vec16(&mut out, self.tree_hash.as_slice());
+        let _ = write_vec16(&mut out, self.confirmed_transcript_hash.as_slice());
+        let _ = write_vec16(&mut out, self.extensions.as_slice());
+        out
+    }
+    pub fn decode(data: &[u8]) -> Result<MlsGroupContext, MlsError> {
+        let mut pos: usize = 0;
+        let version = read_u16(data, &mut pos)?;
+        let cipher_suite = read_u16(data, &mut pos)?;
+        let group_id = read_vec16(data, &mut pos)?;
+        let epoch = read_u64(data, &mut pos)?;
+        let tree_hash = read_vec16(data, &mut pos)?;
+        let confirmed_transcript_hash = read_vec16(data, &mut pos)?;
+        let extensions = read_vec16(data, &mut pos)?;
+        Ok(MlsGroupContext { version, cipher_suite, group_id, epoch, tree_hash, confirmed_transcript_hash, extensions })
+    }
+    pub fn group_id(&self) -> &[u8] { self.group_id.as_slice() }
+    pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn tree_hash(&self) -> &[u8] { self.tree_hash.as_slice() }
+    pub fn confirmed_transcript_hash(&self) -> &[u8] { self.confirmed_transcript_hash.as_slice() }
+    pub fn version(&self) -> u16 { self.version }
+    pub fn cipher_suite(&self) -> u16 { self.cipher_suite }
+}
+
+#[derive(Drop)]
+pub struct MlsKeySchedule {
+    epoch: u64,
+    init_secret: Vec<u8>,
+    joiner_secret: Vec<u8>,
+    welcome_secret: Vec<u8>,
+    epoch_secret: Vec<u8>,
+    sender_data_secret: Vec<u8>,
+    encryption_secret: Vec<u8>,
+    exporter_secret: Vec<u8>,
+    external_secret: Vec<u8>,
+    confirmation_key: Vec<u8>,
+    membership_key: Vec<u8>,
+    resumption_secret: Vec<u8>,
+}
+
+impl MlsKeySchedule {
+    pub fn derive(init_secret: &[u8], commit_secret: &[u8], context: &MlsGroupContext) -> Result<MlsKeySchedule, MlsError> {
+        let extracted = hkdf_extract(init_secret, commit_secret).map_err(crypto)?;
+        let context_bytes = context.encode();
+        let joiner_secret = expand_with_label(extracted.as_slice(), "joiner", context_bytes.as_slice(), 32).map_err(crypto)?;
+        let welcome_secret = derive_secret(joiner_secret.as_slice(), "welcome").map_err(crypto)?;
+        let epoch_secret = expand_with_label(joiner_secret.as_slice(), "epoch", context_bytes.as_slice(), 32).map_err(crypto)?;
+        let sender_data_secret = derive_secret(epoch_secret.as_slice(), "sender data").map_err(crypto)?;
+        let encryption_secret = derive_secret(epoch_secret.as_slice(), "encryption").map_err(crypto)?;
+        let exporter_secret = derive_secret(epoch_secret.as_slice(), "exporter").map_err(crypto)?;
+        let external_secret = derive_secret(epoch_secret.as_slice(), "external").map_err(crypto)?;
+        let confirmation_key = derive_secret(epoch_secret.as_slice(), "confirm").map_err(crypto)?;
+        let membership_key = derive_secret(epoch_secret.as_slice(), "membership").map_err(crypto)?;
+        let resumption_secret = derive_secret(epoch_secret.as_slice(), "resumption").map_err(crypto)?;
+        let next_init = derive_secret(epoch_secret.as_slice(), "init").map_err(crypto)?;
+        Ok(MlsKeySchedule {
+            epoch: context.epoch(), init_secret: next_init, joiner_secret, welcome_secret,
+            epoch_secret, sender_data_secret, encryption_secret, exporter_secret, external_secret,
+            confirmation_key, membership_key, resumption_secret,
+        })
+    }
+    pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn init_secret(&self) -> &[u8] { self.init_secret.as_slice() }
+    pub fn joiner_secret(&self) -> &[u8] { self.joiner_secret.as_slice() }
+    pub fn welcome_secret(&self) -> &[u8] { self.welcome_secret.as_slice() }
+    pub fn epoch_secret(&self) -> &[u8] { self.epoch_secret.as_slice() }
+    pub fn sender_data_secret(&self) -> &[u8] { self.sender_data_secret.as_slice() }
+    pub fn encryption_secret(&self) -> &[u8] { self.encryption_secret.as_slice() }
+    pub fn exporter_secret(&self) -> &[u8] { self.exporter_secret.as_slice() }
+    pub fn external_secret(&self) -> &[u8] { self.external_secret.as_slice() }
+    pub fn confirmation_key(&self) -> &[u8] { self.confirmation_key.as_slice() }
+    pub fn membership_key(&self) -> &[u8] { self.membership_key.as_slice() }
+    pub fn resumption_secret(&self) -> &[u8] { self.resumption_secret.as_slice() }
+    pub fn exporter(&self, label: &str, context: &[u8], len: usize) -> Result<Vec<u8>, MlsError> {
+        let derived = derive_secret(self.exporter_secret.as_slice(), label).map_err(crypto)?;
+        let hashed = sha256(context).map_err(crypto)?;
+        expand_with_label(derived.as_slice(), "exported", hashed.as_slice(), len).map_err(crypto)
+    }
+    pub fn confirmation_tag(&self, confirmed_transcript_hash: &[u8]) -> Result<Vec<u8>, MlsError> {
+        hkdf_extract(self.confirmation_key.as_slice(), confirmed_transcript_hash).map_err(crypto)
+    }
+}
+
+fn application_base_secret(encryption_secret: &[u8], sender_leaf: u32) -> Result<Vec<u8>, MlsError> {
+    let mut ctx: Vec<u8> = Vec::new();
+    write_u32(&mut ctx, sender_leaf);
+    expand_with_label(encryption_secret, "app sender", ctx.as_slice(), 32).map_err(crypto)
+}
+
+#[derive(Drop)]
+pub struct MlsCiphertext {
+    sender_leaf: u32,
+    frame: Vec<u8>,
+}
+
+impl MlsCiphertext {
+    pub fn sender_leaf(&self) -> u32 { self.sender_leaf }
+    pub fn frame(&self) -> &[u8] { self.frame.as_slice() }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u32(&mut out, self.sender_leaf);
+        let _ = write_vec16(&mut out, self.frame.as_slice());
+        out
+    }
+    pub fn decode(data: &[u8]) -> Result<MlsCiphertext, MlsError> {
+        let mut pos: usize = 0;
+        let sender_leaf = read_u32(data, &mut pos)?;
+        let frame = read_vec16(data, &mut pos)?;
+        Ok(MlsCiphertext { sender_leaf, frame })
+    }
+}
+
+// ---- Proposals, update path, commit and welcome ----
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub enum MlsProposal {
+    Add(MlsKeyPackage),
+    Remove(u32),
+    ExternalInit(u64),
+}
+
+impl MlsProposal {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        match self {
+            MlsProposal::Add(package) => {
+                write_u16(&mut out, MLS_PROPOSAL_ADD);
+                let encoded = package.encode();
+                let _ = write_vec16(&mut out, encoded.as_slice());
+            }
+            MlsProposal::Remove(leaf) => {
+                write_u16(&mut out, MLS_PROPOSAL_REMOVE);
+                write_u32(&mut out, *leaf);
+            }
+            MlsProposal::ExternalInit(epoch) => {
+                write_u16(&mut out, MLS_PROPOSAL_EXTERNAL_INIT);
+                write_u64(&mut out, *epoch);
+            }
+        }
+        out
+    }
+    pub fn decode(data: &[u8], pos: &mut usize) -> Result<MlsProposal, MlsError> {
+        let kind = read_u16(data, pos)?;
+        if kind == MLS_PROPOSAL_ADD {
+            let bytes = read_vec16(data, pos)?;
+            let package = MlsKeyPackage::decode(bytes.as_slice())?;
+            return Ok(MlsProposal::Add(package));
+        }
+        if kind == MLS_PROPOSAL_REMOVE {
+            return Ok(MlsProposal::Remove(read_u32(data, pos)?));
+        }
+        if kind == MLS_PROPOSAL_EXTERNAL_INIT {
+            return Ok(MlsProposal::ExternalInit(read_u64(data, pos)?));
+        }
+        Err(MlsError::InvalidEncoding)
+    }
+}
+
+pub fn encode_proposals(proposals: &Vec<MlsProposal>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    write_u32(&mut out, proposals.len() as u32);
+    let mut i: usize = 0;
+    while i < proposals.len() {
+        push_bytes(&mut out, proposals[i].encode().as_slice());
+        i += 1;
+    }
+    out
+}
+
+pub fn decode_proposals(data: &[u8]) -> Result<Vec<MlsProposal>, MlsError> {
+    let mut pos: usize = 0;
+    let count = read_u32(data, &mut pos)? as usize;
+    let mut out: Vec<MlsProposal> = Vec::new();
+    let mut i: usize = 0;
+    while i < count {
+        out.push(MlsProposal::decode(data, &mut pos)?);
+        i += 1;
+    }
+    Ok(out)
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct MlsUpdatePathNode {
+    encryption_key: Vec<u8>,
+    encrypted_path_secrets: Vec<HpkeCiphertext>,
+}
+
+impl MlsUpdatePathNode {
+    pub fn encryption_key(&self) -> &[u8] { self.encryption_key.as_slice() }
+    pub fn encrypted_path_secrets(&self) -> &[HpkeCiphertext] { self.encrypted_path_secrets.as_slice() }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let _ = write_vec16(&mut out, self.encryption_key.as_slice());
+        write_u32(&mut out, self.encrypted_path_secrets.len() as u32);
+        let mut i: usize = 0;
+        while i < self.encrypted_path_secrets.len() {
+            let encoded = self.encrypted_path_secrets[i].encode();
+            let _ = write_vec16(&mut out, encoded.as_slice());
+            i += 1;
+        }
+        out
+    }
+    pub fn decode(data: &[u8], pos: &mut usize) -> Result<MlsUpdatePathNode, MlsError> {
+        let encryption_key = read_vec16(data, pos)?;
+        let count = read_u32(data, pos)? as usize;
+        let mut encrypted_path_secrets: Vec<HpkeCiphertext> = Vec::new();
+        let mut i: usize = 0;
+        while i < count {
+            let bytes = read_vec16(data, pos)?;
+            let mut inner: usize = 0;
+            encrypted_path_secrets.push(HpkeCiphertext::decode(bytes.as_slice(), &mut inner)?);
+            i += 1;
+        }
+        Ok(MlsUpdatePathNode { encryption_key, encrypted_path_secrets })
+    }
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct MlsUpdatePath {
+    leaf_node: MlsLeafNode,
+    nodes: Vec<MlsUpdatePathNode>,
+}
+
+impl MlsUpdatePath {
+    pub fn leaf_node(&self) -> &MlsLeafNode { &self.leaf_node }
+    pub fn nodes(&self) -> &[MlsUpdatePathNode] { self.nodes.as_slice() }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        push_bytes(&mut out, self.leaf_node.encode().as_slice());
+        write_u32(&mut out, self.nodes.len() as u32);
+        let mut i: usize = 0;
+        while i < self.nodes.len() {
+            push_bytes(&mut out, self.nodes[i].encode().as_slice());
+            i += 1;
+        }
+        out
+    }
+    pub fn decode(data: &[u8], pos: &mut usize) -> Result<MlsUpdatePath, MlsError> {
+        let leaf_node = MlsLeafNode::decode(data, pos)?;
+        let count = read_u32(data, pos)? as usize;
+        let mut nodes: Vec<MlsUpdatePathNode> = Vec::new();
+        let mut i: usize = 0;
+        while i < count {
+            nodes.push(MlsUpdatePathNode::decode(data, pos)?);
+            i += 1;
+        }
+        Ok(MlsUpdatePath { leaf_node, nodes })
+    }
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct MlsCommit {
+    group_id: Vec<u8>,
+    epoch: u64,
+    sender_leaf: u32,
+    proposals: Vec<MlsProposal>,
+    update_path: MlsUpdatePath,
+    confirmation_tag: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl MlsCommit {
+    pub fn group_id(&self) -> &[u8] { self.group_id.as_slice() }
+    pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn sender_leaf(&self) -> u32 { self.sender_leaf }
+    pub fn proposals(&self) -> &[MlsProposal] { self.proposals.as_slice() }
+    pub fn update_path(&self) -> &MlsUpdatePath { &self.update_path }
+    pub fn confirmation_tag(&self) -> &[u8] { self.confirmation_tag.as_slice() }
+    pub fn tbs(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, MLS_PROTOCOL_VERSION);
+        write_u16(&mut out, MLS_CIPHER_SUITE);
+        let _ = write_vec16(&mut out, self.group_id.as_slice());
+        write_u64(&mut out, self.epoch);
+        write_u32(&mut out, self.sender_leaf);
+        let encoded_proposals = encode_proposals(&self.proposals);
+        let _ = write_vec16(&mut out, encoded_proposals.as_slice());
+        let encoded_path = self.update_path.encode();
+        let _ = write_vec16(&mut out, encoded_path.as_slice());
+        let _ = write_vec16(&mut out, self.confirmation_tag.as_slice());
+        out
+    }
+    pub fn sign_with(&mut self, signature_secret: &[u8]) -> Result<(), MlsError> {
+        let tbs = self.tbs();
+        self.signature = ed25519_sign(signature_secret, tbs.as_slice()).map_err(crypto)?;
+        Ok(())
+    }
+    pub fn verify(&self, signature_public: &[u8]) -> bool {
+        let tbs = self.tbs();
+        match ed25519_verify(signature_public, tbs.as_slice(), self.signature.as_slice()) {
+            Ok(()) => true,
+            Err(_) => false,
+        }
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.tbs();
+        let _ = write_vec16(&mut out, self.signature.as_slice());
+        out
+    }
+    pub fn decode(data: &[u8]) -> Result<MlsCommit, MlsError> {
+        let mut pos: usize = 0;
+        let version = read_u16(data, &mut pos)?;
+        let suite = read_u16(data, &mut pos)?;
+        if version != MLS_PROTOCOL_VERSION || suite != MLS_CIPHER_SUITE {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let group_id = read_vec16(data, &mut pos)?;
+        let epoch = read_u64(data, &mut pos)?;
+        let sender_leaf = read_u32(data, &mut pos)?;
+        let proposals_bytes = read_vec16(data, &mut pos)?;
+        let proposals = decode_proposals(proposals_bytes.as_slice())?;
+        let path_bytes = read_vec16(data, &mut pos)?;
+        let mut path_pos: usize = 0;
+        let update_path = MlsUpdatePath::decode(path_bytes.as_slice(), &mut path_pos)?;
+        let confirmation_tag = read_vec16(data, &mut pos)?;
+        let signature = read_vec16(data, &mut pos)?;
+        Ok(MlsCommit { group_id, epoch, sender_leaf, proposals, update_path, confirmation_tag, signature })
+    }
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct MlsEncryptedGroupSecret {
+    recipient_leaf: u32,
+    ciphertext: HpkeCiphertext,
+}
+
+impl MlsEncryptedGroupSecret {
+    pub fn recipient_leaf(&self) -> u32 { self.recipient_leaf }
+    pub fn ciphertext(&self) -> &HpkeCiphertext { &self.ciphertext }
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct MlsWelcome {
+    group_id: Vec<u8>,
+    epoch: u64,
+    tree: MlsRatchetTree,
+    confirmed_transcript_hash: Vec<u8>,
+    interim_transcript_hash: Vec<u8>,
+    confirmation_tag: Vec<u8>,
+    secrets: Vec<MlsEncryptedGroupSecret>,
+}
+
+impl MlsWelcome {
+    pub fn group_id(&self) -> &[u8] { self.group_id.as_slice() }
+    pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn tree(&self) -> &MlsRatchetTree { &self.tree }
+    pub fn confirmed_transcript_hash(&self) -> &[u8] { self.confirmed_transcript_hash.as_slice() }
+    pub fn confirmation_tag(&self) -> &[u8] { self.confirmation_tag.as_slice() }
+    pub fn interim_transcript_hash(&self) -> &[u8] { self.interim_transcript_hash.as_slice() }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, MLS_PROTOCOL_VERSION);
+        write_u16(&mut out, MLS_CIPHER_SUITE);
+        let _ = write_vec16(&mut out, self.group_id.as_slice());
+        write_u64(&mut out, self.epoch);
+        let tree_bytes = self.tree.encode();
+        let _ = write_vec16(&mut out, tree_bytes.as_slice());
+        let _ = write_vec16(&mut out, self.confirmed_transcript_hash.as_slice());
+        let _ = write_vec16(&mut out, self.interim_transcript_hash.as_slice());
+        let _ = write_vec16(&mut out, self.confirmation_tag.as_slice());
+        write_u32(&mut out, self.secrets.len() as u32);
+        let mut i: usize = 0;
+        while i < self.secrets.len() {
+            write_u32(&mut out, self.secrets[i].recipient_leaf);
+            let ct = self.secrets[i].ciphertext.encode();
+            let _ = write_vec16(&mut out, ct.as_slice());
+            i += 1;
+        }
+        out
+    }
+    pub fn decode(data: &[u8]) -> Result<MlsWelcome, MlsError> {
+        let mut pos: usize = 0;
+        let version = read_u16(data, &mut pos)?;
+        let suite = read_u16(data, &mut pos)?;
+        if version != MLS_PROTOCOL_VERSION || suite != MLS_CIPHER_SUITE {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let group_id = read_vec16(data, &mut pos)?;
+        let epoch = read_u64(data, &mut pos)?;
+        let tree_bytes = read_vec16(data, &mut pos)?;
+        let mut tree_pos: usize = 0;
+        let tree = MlsRatchetTree::decode(tree_bytes.as_slice(), &mut tree_pos)?;
+        let confirmed_transcript_hash = read_vec16(data, &mut pos)?;
+        let interim_transcript_hash = read_vec16(data, &mut pos)?;
+        let confirmation_tag = read_vec16(data, &mut pos)?;
+        let count = read_u32(data, &mut pos)? as usize;
+        let mut secrets: Vec<MlsEncryptedGroupSecret> = Vec::new();
+        let mut i: usize = 0;
+        while i < count {
+            let recipient_leaf = read_u32(data, &mut pos)?;
+            let ct_bytes = read_vec16(data, &mut pos)?;
+            let mut inner: usize = 0;
+            let ciphertext = HpkeCiphertext::decode(ct_bytes.as_slice(), &mut inner)?;
+            secrets.push(MlsEncryptedGroupSecret { recipient_leaf, ciphertext });
+            i += 1;
+        }
+        Ok(MlsWelcome { group_id, epoch, tree, confirmed_transcript_hash, interim_transcript_hash, confirmation_tag, secrets })
+    }
+}
+
+#[derive(Drop)]
+pub struct MlsCommitResult {
+    commit: MlsCommit,
+    welcome: Option<MlsWelcome>,
+}
+
+impl MlsCommitResult {
+    pub fn commit(&self) -> &MlsCommit { &self.commit }
+    pub fn welcome(&self) -> Option<&MlsWelcome> {
+        match &self.welcome {
+            Some(value) => Some(value),
+            None => None,
+        }
+    }
+}
+
+fn blank_hash_node(tree: &MlsRatchetTree, node: u32) -> Result<Vec<u8>, MlsError> {
+    let mut input: Vec<u8> = Vec::new();
+    if node % 2 == 0 {
+        input.push(0x01);
+        write_u32(&mut input, node / 2);
+        match tree.leaf(node / 2) {
+            Some(value) => {
+                let encoded = value.encode();
+                let _ = write_vec16(&mut input, encoded.as_slice());
+            }
+            None => { write_u32(&mut input, 0); }
+        }
+    } else {
+        input.push(0x02);
+        match tree.parent(node) {
+            Some(value) => {
+                let mut copy = value.clone();
+                copy.parent_hash = Vec::new();
+                let encoded = copy.encode();
+                let _ = write_vec16(&mut input, encoded.as_slice());
+            }
+            None => { write_u32(&mut input, 0); }
+        }
+        let children = tree_children(node);
+        let left = blank_hash_node(tree, children.0)?;
+        let right = blank_hash_node(tree, children.1)?;
+        push_bytes(&mut input, left.as_slice());
+        push_bytes(&mut input, right.as_slice());
+    }
+    sha256(input.as_slice()).map_err(crypto)
+}
+
+fn assign_parent_hashes(tree: &mut MlsRatchetTree, node: u32, above: &[u8]) -> Result<(), MlsError> {
+    if node % 2 == 0 {
+        return Ok(());
+    }
+    let children = tree_children(node);
+    let own_key = match tree.parent(node) {
+        Some(value) => clone_bytes(value.encryption_key()),
+        None => return Ok(()),
+    };
+    let own_hash: Vec<u8> = match tree.parent_mut(node) {
+        Some(value) => {
+            value.parent_hash = clone_bytes(above);
+            clone_bytes(value.parent_hash())
+        }
+        None => return Ok(()),
+    };
+    let left_hash = blank_hash_node(tree, children.0)?;
+    let right_hash = blank_hash_node(tree, children.1)?;
+    let mut left_input: Vec<u8> = Vec::new();
+    push_bytes(&mut left_input, own_key.as_slice());
+    push_bytes(&mut left_input, own_hash.as_slice());
+    push_bytes(&mut left_input, right_hash.as_slice());
+    let left_ph = sha256(left_input.as_slice()).map_err(crypto)?;
+    let mut right_input: Vec<u8> = Vec::new();
+    push_bytes(&mut right_input, own_key.as_slice());
+    push_bytes(&mut right_input, own_hash.as_slice());
+    push_bytes(&mut right_input, left_hash.as_slice());
+    let right_ph = sha256(right_input.as_slice()).map_err(crypto)?;
+    if children.0 % 2 == 1 {
+        assign_parent_hashes(tree, children.0, left_ph.as_slice())?;
+    }
+    if children.1 % 2 == 1 {
+        assign_parent_hashes(tree, children.1, right_ph.as_slice())?;
+    }
+    Ok(())
+}
+
+fn recompute_parent_hashes(tree: &mut MlsRatchetTree) -> Result<(), MlsError> {
+    if tree.size <= 1 {
+        return Ok(());
+    }
+    let root = (tree.size - 1) as u32;
+    assign_parent_hashes(tree, root, &[])
+}
+
+fn clone_proposals(list: &[MlsProposal]) -> Vec<MlsProposal> {
+    let mut out: Vec<MlsProposal> = Vec::new();
+    let mut i: usize = 0;
+    while i < list.len() {
+        out.push(list[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn finalize_unmerged(tree: &mut MlsRatchetTree, added: &Vec<u32>, updated: &Vec<u32>) {
+    let mut ai: usize = 0;
+    while ai < added.len() {
+        let leaf = added[ai];
+        let path = tree.direct_path(leaf);
+        let mut pi: usize = 0;
+        while pi < path.len() {
+            let node = path[pi];
+            let mut was_updated = false;
+            let mut ui: usize = 0;
+            while ui < updated.len() {
+                if updated[ui] == node {
+                    was_updated = true;
+                }
+                ui += 1;
+            }
+            if !was_updated {
+                let slot = MlsRatchetTree::parent_slot(node);
+                if slot < tree.parents.len() {
+                    match &mut tree.parents[slot] {
+                        Some(parent) => {
+                            let mut exists = false;
+                            let mut j: usize = 0;
+                            while j < parent.unmerged_leaves.len() {
+                                if parent.unmerged_leaves[j] == leaf {
+                                    exists = true;
+                                }
+                                j += 1;
+                            }
+                            if !exists {
+                                parent.unmerged_leaves.push(leaf);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            pi += 1;
+        }
+        ai += 1;
+    }
+}
+
+// ---- MLS group runtime ----
+
+#[derive(Drop)]
+pub struct MlsGroup {
+    group_id: Vec<u8>,
+    epoch: u64,
+    tree: MlsRatchetTree,
+    self_leaf: u32,
+    identity: String,
+    leaf_secret_key: Vec<u8>,
+    signature_secret_key: Vec<u8>,
+    signature_public_key: Vec<u8>,
+    context: MlsGroupContext,
+    secrets: MlsKeySchedule,
+    confirmed_transcript_hash: Vec<u8>,
+    interim_transcript_hash: Vec<u8>,
+    pending_proposals: Vec<MlsProposal>,
+    node_secrets: Vec<(u32, Vec<u8>)>,
+    send_ratchet: SenderKeyRatchet,
+    send_counter: u32,
+}
+
+impl MlsGroup {
+    pub fn create(group_id: &[u8], identity: &str) -> Result<MlsGroup, MlsError> {
+        let leaf_keys = x25519_keypair().map_err(crypto)?;
+        let sig_keys = ed25519_keypair().map_err(crypto)?;
+        let mut leaf = MlsLeafNode {
+            encryption_key: clone_bytes(leaf_keys.public_key()),
+            signature_key: clone_bytes(sig_keys.public_key()),
+            credential: MlsCredential::new(identity),
+            capabilities: Vec::new(),
+            source: MLS_LEAF_SOURCE_KEY_PACKAGE,
+            not_before: 0,
+            not_after: u64::MAX,
+            parent_hash: None,
+            extensions: Vec::new(),
+            signature: Vec::new(),
+        };
+        leaf.sign_with(sig_keys.secret_key())?;
+        let mut tree = MlsRatchetTree::new();
+        tree.init(leaf);
+        let tree_hash = tree.tree_hash()?;
+        let confirmed = sha256(&[]).map_err(crypto)?;
+        let context = MlsGroupContext {
+            version: MLS_PROTOCOL_VERSION,
+            cipher_suite: MLS_CIPHER_SUITE,
+            group_id: clone_bytes(group_id),
+            epoch: 0,
+            tree_hash,
+            confirmed_transcript_hash: clone_bytes(confirmed.as_slice()),
+            extensions: Vec::new(),
+        };
+        let zero_init: Vec<u8> = clone_bytes(&[0u8; 32]);
+        let zero_commit: Vec<u8> = clone_bytes(&[0u8; 32]);
+        let secrets = MlsKeySchedule::derive(zero_init.as_slice(), zero_commit.as_slice(), &context)?;
+        let mut node_secrets: Vec<(u32, Vec<u8>)> = Vec::new();
+        node_secrets.push((0, clone_bytes(leaf_keys.secret_key())));
+        let mut group = MlsGroup {
+            group_id: clone_bytes(group_id),
+            epoch: 0,
+            tree,
+            self_leaf: 0,
+            identity: String::from(identity),
+            leaf_secret_key: clone_bytes(leaf_keys.secret_key()),
+            signature_secret_key: clone_bytes(sig_keys.secret_key()),
+            signature_public_key: clone_bytes(sig_keys.public_key()),
+            context,
+            secrets,
+            confirmed_transcript_hash: confirmed,
+            interim_transcript_hash: Vec::new(),
+            pending_proposals: Vec::new(),
+            node_secrets,
+            send_ratchet: SenderKeyRatchet::new(clone_bytes(&[0u8; 32])),
+            send_counter: 0,
+        };
+        group.refresh_ratchet()?;
+        Ok(group)
+    }
+
+    pub fn group_id(&self) -> &[u8] { self.group_id.as_slice() }
+    pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn self_leaf(&self) -> u32 { self.self_leaf }
+    pub fn identity(&self) -> &str { self.identity.as_str() }
+    pub fn tree(&self) -> &MlsRatchetTree { &self.tree }
+    pub fn context(&self) -> &MlsGroupContext { &self.context }
+    pub fn secrets(&self) -> &MlsKeySchedule { &self.secrets }
+    pub fn confirmed_transcript_hash(&self) -> &[u8] { self.confirmed_transcript_hash.as_slice() }
+    pub fn export_secret(&self, label: &str, context: &[u8], len: usize) -> Result<Vec<u8>, MlsError> {
+        self.secrets.exporter(label, context, len)
+    }
+
+    fn refresh_ratchet(&mut self) -> Result<(), MlsError> {
+        let base = application_base_secret(self.secrets.encryption_secret(), self.self_leaf)?;
+        self.send_ratchet = SenderKeyRatchet::new(base);
+        self.send_counter = 0;
+        Ok(())
+    }
+
+    fn remember_node_secret(&mut self, node: u32, secret: &[u8]) {
+        let mut index: usize = 0;
+        while index < self.node_secrets.len() {
+            if self.node_secrets[index].0 == node {
+                self.node_secrets[index].1 = clone_bytes(secret);
+                return;
+            }
+            index += 1;
+        }
+        self.node_secrets.push((node, clone_bytes(secret)));
+    }
+
+    fn build_context(&self, epoch: u64, tree_hash: Vec<u8>, confirmed: Vec<u8>) -> MlsGroupContext {
+        MlsGroupContext {
+            version: MLS_PROTOCOL_VERSION,
+            cipher_suite: MLS_CIPHER_SUITE,
+            group_id: clone_bytes(self.group_id.as_slice()),
+            epoch,
+            tree_hash,
+            confirmed_transcript_hash: confirmed,
+            extensions: Vec::new(),
+        }
+    }
+
+    pub fn propose_add(&mut self, package: &MlsKeyPackage) -> Result<(), MlsError> {
+        if !package.verify() {
+            return Err(MlsError::SignatureInvalid);
+        }
+        self.pending_proposals.push(MlsProposal::Add(package.clone()));
+        Ok(())
+    }
+
+    pub fn propose_remove(&mut self, leaf_index: u32) -> Result<(), MlsError> {
+        if leaf_index == self.self_leaf {
+            return Err(MlsError::ProposalInvalid);
+        }
+        if self.tree.leaf(leaf_index).is_none() {
+            return Err(MlsError::UnknownLeaf);
+        }
+        self.pending_proposals.push(MlsProposal::Remove(leaf_index));
+        Ok(())
+    }
+
+    pub fn pending_proposal_count(&self) -> usize {
+        self.pending_proposals.len()
+    }
+
+    pub fn clear_pending_proposals(&mut self) {
+        self.pending_proposals = Vec::new();
+    }
+
+    pub fn add_member(&mut self, package: &MlsKeyPackage) -> Result<MlsCommitResult, MlsError> {
+        self.propose_add(package)?;
+        self.create_commit()
+    }
+
+    pub fn remove_member(&mut self, leaf_index: u32) -> Result<MlsCommitResult, MlsError> {
+        self.propose_remove(leaf_index)?;
+        self.create_commit()
+    }
+
+    pub fn create_commit(&mut self) -> Result<MlsCommitResult, MlsError> {
+        let old_epoch = self.epoch;
+        let old_context = self.context.clone();
+        let proposals = self.pending_proposals.clone();
+        self.pending_proposals = Vec::new();
+        let mut tree = clone_tree(&self.tree);
+        let mut added_leaves: Vec<u32> = Vec::new();
+        let mut added_packages: Vec<(u32, MlsKeyPackage)> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < proposals.len() {
+            match &proposals[pi] {
+                MlsProposal::Add(package) => {
+                    if !package.verify() {
+                        return Err(MlsError::SignatureInvalid);
+                    }
+                    let leaf = tree.add_leaf(package.leaf().clone());
+                    added_leaves.push(leaf);
+                    added_packages.push((leaf, package.clone()));
+                }
+                MlsProposal::Remove(leaf) => {
+                    if *leaf == self.self_leaf {
+                        return Err(MlsError::ProposalInvalid);
+                    }
+                    tree.remove_leaf(*leaf)?;
+                }
+                MlsProposal::ExternalInit(_epoch) => {}
+            }
+            pi += 1;
+        }
+
+        let filtered_parents = filtered_parent_path(&tree, self.self_leaf);
+        let mut filtered_nodes: Vec<u32> = Vec::new();
+        let mut fp: usize = 0;
+        while fp < filtered_parents.len() {
+            filtered_nodes.push(filtered_parents[fp].0);
+            fp += 1;
+        }
+        let mut update_nodes: Vec<MlsUpdatePathNode> = Vec::new();
+        let mut commit_secret: Vec<u8> = Vec::new();
+        let mut new_parent_secrets: Vec<(u32, Vec<u8>)> = Vec::new();
+        if filtered_parents.len() == 0 {
+            let random_commit = random_bytes(32).map_err(crypto)?;
+            commit_secret = clone_bytes(random_commit.as_slice());
+        } else {
+            let mut path_secret = random_bytes(32).map_err(crypto)?;
+            let mut i: usize = 0;
+            while i < filtered_parents.len() {
+                let node = filtered_parents[i].0;
+                let copath = filtered_parents[i].1;
+                let resolution = tree.resolution(copath);
+                let node_secret = derive_secret(path_secret.as_slice(), "node").map_err(crypto)?;
+                let kp = hpke_derive_keypair(node_secret.as_slice())?;
+                let parent = MlsParentNode {
+                    encryption_key: clone_bytes(kp.public_key()),
+                    parent_hash: Vec::new(),
+                    unmerged_leaves: Vec::new(),
+                };
+                tree.set_parent(node, Some(parent));
+                new_parent_secrets.push((node, clone_bytes(kp.secret_key())));
+                let mut ciphertexts: Vec<HpkeCiphertext> = Vec::new();
+                let mut ri: usize = 0;
+                while ri < resolution.len() {
+                    match tree.node_public_key(resolution[ri]) {
+                        Some(public_key) => {
+                            let ct = hpke_seal_base(public_key.as_slice(), old_context.encode().as_slice(), &[], path_secret.as_slice())?;
+                            ciphertexts.push(ct);
+                        }
+                        None => return Err(MlsError::TreeInvalid),
+                    }
+                    ri += 1;
+                }
+                update_nodes.push(MlsUpdatePathNode { encryption_key: clone_bytes(kp.public_key()), encrypted_path_secrets: ciphertexts });
+                let next = derive_secret(path_secret.as_slice(), "path").map_err(crypto)?;
+                if i + 1 == filtered_parents.len() {
+                    commit_secret = next;
+                } else {
+                    path_secret = next;
+                }
+                i += 1;
+            }
+        }
+
+        let new_leaf_keys = x25519_keypair().map_err(crypto)?;
+        let mut new_leaf = match self.tree.leaf(self.self_leaf) {
+            Some(value) => value.clone(),
+            None => return Err(MlsError::TreeInvalid),
+        };
+        new_leaf.encryption_key = clone_bytes(new_leaf_keys.public_key());
+        new_leaf.source = MLS_LEAF_SOURCE_COMMIT;
+        new_leaf.parent_hash = None;
+        new_leaf.signature = Vec::new();
+        new_leaf.sign_with(self.signature_secret_key.as_slice())?;
+        tree.set_leaf(self.self_leaf, Some(new_leaf.clone()));
+        finalize_unmerged(&mut tree, &added_leaves, &filtered_nodes);
+        recompute_parent_hashes(&mut tree)?;
+        let tree_hash = tree.tree_hash()?;
+        let new_epoch = old_epoch + 1;
+        let update_path = MlsUpdatePath { leaf_node: new_leaf.clone(), nodes: update_nodes.clone() };
+        let commit_probe = MlsCommit {
+            group_id: clone_bytes(self.group_id.as_slice()),
+            epoch: old_epoch,
+            sender_leaf: self.self_leaf,
+            proposals: proposals.clone(),
+            update_path: update_path.clone(),
+            confirmation_tag: Vec::new(),
+            signature: Vec::new(),
+        };
+        let t_input = transcript_input(
+            self.confirmed_transcript_hash.as_slice(),
+            self.group_id.as_slice(),
+            old_epoch,
+            self.self_leaf,
+            &proposals,
+            &update_path,
+            tree_hash.as_slice(),
+        );
+        let new_confirmed = sha256(t_input.as_slice()).map_err(crypto)?;
+        let new_context = self.build_context(new_epoch, tree_hash, clone_bytes(new_confirmed.as_slice()));
+        let new_secrets = MlsKeySchedule::derive(self.secrets.init_secret(), commit_secret.as_slice(), &new_context)?;
+        let confirmation_tag = new_secrets.confirmation_tag(new_confirmed.as_slice())?;
+        let mut commit = commit_probe;
+        commit.confirmation_tag = clone_bytes(confirmation_tag.as_slice());
+        let tbs_for_sign = commit.tbs();
+        commit.signature = ed25519_sign(self.signature_secret_key.as_slice(), tbs_for_sign.as_slice()).map_err(crypto)?;
+
+        let mut welcome_secrets: Vec<MlsEncryptedGroupSecret> = Vec::new();
+        let mut wi: usize = 0;
+        while wi < added_packages.len() {
+            let leaf_index = added_packages[wi].0;
+            let package = &added_packages[wi].1;
+            let ciphertext = hpke_seal_base(
+                package.leaf().encryption_key(),
+                b"MLS 1.0 Welcome",
+                &[],
+                new_secrets.joiner_secret(),
+            )?;
+            welcome_secrets.push(MlsEncryptedGroupSecret { recipient_leaf: leaf_index, ciphertext });
+            wi += 1;
+        }
+        let welcome = MlsWelcome {
+            group_id: clone_bytes(self.group_id.as_slice()),
+            epoch: new_epoch,
+            tree: clone_tree(&tree),
+            confirmed_transcript_hash: clone_bytes(new_confirmed.as_slice()),
+            interim_transcript_hash: clone_bytes(new_confirmed.as_slice()),
+            confirmation_tag: clone_bytes(confirmation_tag.as_slice()),
+            secrets: welcome_secrets,
+        };
+
+        self.epoch = new_epoch;
+        self.tree = tree;
+        self.context = new_context;
+        self.secrets = new_secrets;
+        self.confirmed_transcript_hash = new_confirmed;
+        self.interim_transcript_hash = clone_bytes(self.confirmed_transcript_hash.as_slice());
+        self.leaf_secret_key = clone_bytes(new_leaf_keys.secret_key());
+        let own_leaf_secret = clone_bytes(self.leaf_secret_key.as_slice());
+        self.remember_node_secret(self.self_leaf * 2, own_leaf_secret.as_slice());
+        let mut ni: usize = 0;
+        while ni < new_parent_secrets.len() {
+            let node = new_parent_secrets[ni].0;
+            let secret = clone_bytes(new_parent_secrets[ni].1.as_slice());
+            self.remember_node_secret(node, secret.as_slice());
+            ni += 1;
+        }
+        self.refresh_ratchet()?;
+        let welcome_option = if added_packages.len() > 0 { Some(welcome) } else { None };
+        Ok(MlsCommitResult { commit, welcome: welcome_option })
+    }
+
+    pub fn process_commit(&mut self, commit: &MlsCommit) -> Result<(), MlsError> {
+        if commit.group_id().len() != self.group_id.len() {
+            return Err(MlsError::InvalidState);
+        }
+        let mut gi: usize = 0;
+        while gi < self.group_id.len() {
+            if commit.group_id()[gi] != self.group_id[gi] {
+                return Err(MlsError::InvalidState);
+            }
+            gi += 1;
+        }
+        if commit.epoch() != self.epoch {
+            return Err(MlsError::InvalidState);
+        }
+        if commit.sender_leaf() == self.self_leaf {
+            return Err(MlsError::InvalidState);
+        }
+        let sender_public = match self.tree.leaf(commit.sender_leaf()) {
+            Some(leaf) => clone_bytes(leaf.signature_key()),
+            None => return Err(MlsError::UnknownLeaf),
+        };
+        if !commit.verify(sender_public.as_slice()) {
+            return Err(MlsError::SignatureInvalid);
+        }
+        let old_context = self.context.clone();
+        let mut tree = clone_tree(&self.tree);
+        let mut added_leaves: Vec<u32> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < commit.proposals().len() {
+            match &commit.proposals()[pi] {
+                MlsProposal::Add(package) => {
+                    if !package.verify() {
+                        return Err(MlsError::SignatureInvalid);
+                    }
+                    let leaf = tree.add_leaf(package.leaf().clone());
+                    added_leaves.push(leaf);
+                }
+                MlsProposal::Remove(leaf) => {
+                    if *leaf == self.self_leaf {
+                        return Err(MlsError::ProposalInvalid);
+                    }
+                    tree.remove_leaf(*leaf)?;
+                }
+                MlsProposal::ExternalInit(_epoch) => {}
+            }
+            pi += 1;
+        }
+        let filtered_parents = filtered_parent_path(&tree, commit.sender_leaf());
+        let nodes = commit.update_path().nodes();
+        if filtered_parents.len() != nodes.len() {
+            return Err(MlsError::InvalidState);
+        }
+        if commit.update_path().leaf_node().identity() != match tree.leaf(commit.sender_leaf()) {
+            Some(value) => value.identity(),
+            None => return Err(MlsError::UnknownLeaf),
+        } {
+            return Err(MlsError::SignatureInvalid);
+        }
+        if !commit.update_path().leaf_node().verify() {
+            return Err(MlsError::SignatureInvalid);
+        }
+        tree.set_leaf(commit.sender_leaf(), Some(commit.update_path().leaf_node().clone()));
+        let mut filtered_nodes: Vec<u32> = Vec::new();
+        let mut commit_secret: Vec<u8> = Vec::new();
+        let mut found_secret = false;
+        let mut new_parent_secrets: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut i: usize = 0;
+        while i < filtered_parents.len() {
+            let node = filtered_parents[i].0;
+            let copath = filtered_parents[i].1;
+            let resolution = tree.resolution(copath);
+            filtered_nodes.push(node);
+            let update_node = &nodes[i];
+            let parent = MlsParentNode {
+                encryption_key: clone_bytes(update_node.encryption_key()),
+                parent_hash: Vec::new(),
+                unmerged_leaves: Vec::new(),
+            };
+            tree.set_parent(node, Some(parent));
+            if !found_secret {
+                let mut ri: usize = 0;
+                while ri < resolution.len() && !found_secret {
+                    let res_node = resolution[ri];
+                    let mut kn: usize = 0;
+                    while kn < self.node_secrets.len() && !found_secret {
+                        if self.node_secrets[kn].0 == res_node {
+                            let secret = clone_bytes(self.node_secrets[kn].1.as_slice());
+                            let mut ci: usize = 0;
+                            while ci < update_node.encrypted_path_secrets().len() && !found_secret {
+                                let ct = &update_node.encrypted_path_secrets()[ci];
+                                match hpke_open_base(ct.enc(), secret.as_slice(), old_context.encode().as_slice(), &[], ct.ciphertext()) {
+                                    Ok(plain) => {
+                                        let mut ps = plain;
+                                        let mut j = i;
+                                        while j < filtered_parents.len() {
+                                            let derived_node_secret = derive_secret(ps.as_slice(), "node").map_err(crypto)?;
+                                            if j > i {
+                                                new_parent_secrets.push((filtered_parents[j].0, clone_bytes(derived_node_secret.as_slice())));
+                                            }
+                                            ps = derive_secret(ps.as_slice(), "path").map_err(crypto)?;
+                                            j += 1;
+                                        }
+                                        commit_secret = ps;
+                                        found_secret = true;
+                                    }
+                                    Err(_) => {}
+                                }
+                                ci += 1;
+                            }
+                        }
+                        kn += 1;
+                    }
+                    ri += 1;
+                }
+            }
+            i += 1;
+        }
+        if filtered_parents.len() > 0 && !found_secret {
+            return Err(MlsError::DecryptionFailed);
+        }
+        if filtered_parents.len() == 0 {
+            match tree.member_leaf_indices().len() {
+                0 | 1 => { commit_secret = clone_bytes(&[0u8; 32]); }
+                _ => return Err(MlsError::InvalidState),
+            }
+        }
+        finalize_unmerged(&mut tree, &added_leaves, &filtered_nodes);
+        recompute_parent_hashes(&mut tree)?;
+        let tree_hash = tree.tree_hash()?;
+        let new_epoch = self.epoch + 1;
+        let t_input = transcript_input(
+            self.confirmed_transcript_hash.as_slice(),
+            self.group_id.as_slice(),
+            commit.epoch(),
+            commit.sender_leaf(),
+            &clone_proposals(commit.proposals()),
+            commit.update_path(),
+            tree_hash.as_slice(),
+        );
+        let new_confirmed = sha256(t_input.as_slice()).map_err(crypto)?;
+        let new_context = self.build_context(new_epoch, tree_hash, clone_bytes(new_confirmed.as_slice()));
+        let new_secrets = MlsKeySchedule::derive(self.secrets.init_secret(), commit_secret.as_slice(), &new_context)?;
+        let expected_tag = new_secrets.confirmation_tag(new_confirmed.as_slice())?;
+        if expected_tag.len() != commit.confirmation_tag().len() {
+            return Err(MlsError::InvalidState);
+        }
+        let mut ti: usize = 0;
+        while ti < expected_tag.len() {
+            if expected_tag[ti] != commit.confirmation_tag()[ti] {
+                return Err(MlsError::InvalidState);
+            }
+            ti += 1;
+        }
+        let mut kept: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut ks: usize = 0;
+        while ks < self.node_secrets.len() {
+            let node = self.node_secrets[ks].0;
+            let mut replaced = false;
+            let mut ri: usize = 0;
+            while ri < filtered_nodes.len() {
+                if filtered_nodes[ri] == node {
+                    replaced = true;
+                }
+                ri += 1;
+            }
+            if !replaced {
+                kept.push((node, clone_bytes(self.node_secrets[ks].1.as_slice())));
+            }
+            ks += 1;
+        }
+        let mut np: usize = 0;
+        while np < new_parent_secrets.len() {
+            kept.push((new_parent_secrets[np].0, clone_bytes(new_parent_secrets[np].1.as_slice())));
+            np += 1;
+        }
+        self.node_secrets = kept;
+        self.epoch = new_epoch;
+        self.tree = tree;
+        self.context = new_context;
+        self.secrets = new_secrets;
+        self.confirmed_transcript_hash = new_confirmed;
+        self.interim_transcript_hash = clone_bytes(self.confirmed_transcript_hash.as_slice());
+        self.refresh_ratchet()?;
+        Ok(())
+    }
+
+    pub fn join_from_welcome(welcome: &MlsWelcome, bundle: &MlsKeyPackageBundle) -> Result<MlsGroup, MlsError> {
+        let leaf_public = x25519_public(bundle.leaf_secret_key()).map_err(crypto)?;
+        let mut tree = clone_tree(welcome.tree());
+        let mut self_leaf: Option<u32> = None;
+        let leaves = tree.member_leaf_indices();
+        let mut li: usize = 0;
+        while li < leaves.len() {
+            let leaf = tree.leaf(leaves[li]);
+            match leaf {
+                Some(value) => {
+                    if value.encryption_key() == leaf_public.as_slice() {
+                        self_leaf = Some(leaves[li]);
+                    }
+                }
+                None => {}
+            }
+            li += 1;
+        }
+        let my_leaf = match self_leaf {
+            Some(value) => value,
+            None => return Err(MlsError::WelcomeInvalid),
+        };
+        let mut joiner_secret: Option<Vec<u8>> = None;
+        let mut si: usize = 0;
+        while si < welcome.secrets.len() && joiner_secret.is_none() {
+            let secret = &welcome.secrets[si];
+            match hpke_open_base(secret.ciphertext().enc(), bundle.leaf_secret_key(), b"MLS 1.0 Welcome", &[], secret.ciphertext().ciphertext()) {
+                Ok(plain) => { joiner_secret = Some(plain); }
+                Err(_) => {}
+            }
+            si += 1;
+        }
+        let joiner = match joiner_secret {
+            Some(value) => value,
+            None => return Err(MlsError::WelcomeInvalid),
+        };
+        let tree_hash = tree.tree_hash()?;
+        let context = MlsGroupContext {
+            version: MLS_PROTOCOL_VERSION,
+            cipher_suite: MLS_CIPHER_SUITE,
+            group_id: clone_bytes(welcome.group_id()),
+            epoch: welcome.epoch(),
+            tree_hash,
+            confirmed_transcript_hash: clone_bytes(welcome.confirmed_transcript_hash()),
+            extensions: Vec::new(),
+        };
+        let secrets = MlsKeySchedule::from_joiner_secret(joiner.as_slice(), &context)?;
+        let expected_tag = secrets.confirmation_tag(welcome.confirmed_transcript_hash())?;
+        if expected_tag.len() != welcome.confirmation_tag().len() {
+            return Err(MlsError::WelcomeInvalid);
+        }
+        let mut ti: usize = 0;
+        while ti < expected_tag.len() {
+            if expected_tag[ti] != welcome.confirmation_tag()[ti] {
+                return Err(MlsError::WelcomeInvalid);
+            }
+            ti += 1;
+        }
+        let leaf = match tree.leaf(my_leaf) {
+            Some(value) => value.clone(),
+            None => return Err(MlsError::WelcomeInvalid),
+        };
+        let identity = String::from(leaf.identity());
+        let signature_public = clone_bytes(leaf.signature_key());
+        let mut node_secrets: Vec<(u32, Vec<u8>)> = Vec::new();
+        node_secrets.push((my_leaf * 2, clone_bytes(bundle.leaf_secret_key())));
+        let mut group = MlsGroup {
+            group_id: clone_bytes(welcome.group_id()),
+            epoch: welcome.epoch(),
+            tree,
+            self_leaf: my_leaf,
+            identity,
+            leaf_secret_key: clone_bytes(bundle.leaf_secret_key()),
+            signature_secret_key: clone_bytes(bundle.signature_secret_key()),
+            signature_public_key: signature_public,
+            context,
+            secrets,
+            confirmed_transcript_hash: clone_bytes(welcome.confirmed_transcript_hash()),
+            interim_transcript_hash: clone_bytes(welcome.interim_transcript_hash()),
+            pending_proposals: Vec::new(),
+            node_secrets,
+            send_ratchet: SenderKeyRatchet::new(clone_bytes(&[0u8; 32])),
+            send_counter: 0,
+        };
+        group.refresh_ratchet()?;
+        Ok(group)
+    }
+
+    pub fn encrypt_application(&mut self, plaintext: &[u8]) -> Result<MlsCiphertext, MlsError> {
+        if self.send_counter == u32::MAX {
+            return Err(MlsError::InvalidState);
+        }
+        self.send_counter += 1;
+        let frame = self.send_ratchet.encrypt_frame(self.send_counter, plaintext).map_err(crypto)?;
+        Ok(MlsCiphertext { sender_leaf: self.self_leaf, frame })
+    }
+
+    pub fn decrypt_application(&self, message: &MlsCiphertext) -> Result<Vec<u8>, MlsError> {
+        if self.tree.leaf(message.sender_leaf()).is_none() {
+            return Err(MlsError::UnknownLeaf);
+        }
+        let base = application_base_secret(self.secrets.encryption_secret(), message.sender_leaf())?;
+        let mut ratchet = SenderKeyRatchet::new(base);
+        ratchet.decrypt_frame(message.frame()).map_err(|_| MlsError::DecryptionFailed)
+    }
+}
+
+fn transcript_input(
+    confirmed: &[u8],
+    group_id: &[u8],
+    epoch: u64,
+    sender_leaf: u32,
+    proposals: &Vec<MlsProposal>,
+    update_path: &MlsUpdatePath,
+    tree_hash: &[u8],
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, confirmed);
+    write_u16(&mut out, MLS_PROTOCOL_VERSION);
+    write_u16(&mut out, MLS_CIPHER_SUITE);
+    let _ = write_vec16(&mut out, group_id);
+    write_u64(&mut out, epoch);
+    write_u32(&mut out, sender_leaf);
+    let pe = encode_proposals(proposals);
+    let _ = write_vec16(&mut out, pe.as_slice());
+    let ue = update_path.encode();
+    let _ = write_vec16(&mut out, ue.as_slice());
+    let _ = write_vec16(&mut out, tree_hash);
+    out
+}
+
+fn clone_tree(tree: &MlsRatchetTree) -> MlsRatchetTree {
+    let mut leaves: Vec<Option<MlsLeafNode>> = Vec::new();
+    let mut i: usize = 0;
+    while i < tree.leaves.len() {
+        match &tree.leaves[i] {
+            Some(value) => leaves.push(Some(value.clone())),
+            None => leaves.push(None),
+        }
+        i += 1;
+    }
+    let mut parents: Vec<Option<MlsParentNode>> = Vec::new();
+    let mut j: usize = 0;
+    while j < tree.parents.len() {
+        match &tree.parents[j] {
+            Some(value) => parents.push(Some(value.clone())),
+            None => parents.push(None),
+        }
+        j += 1;
+    }
+    MlsRatchetTree { size: tree.size, leaves, parents }
+}
+
+fn filtered_parent_path(tree: &MlsRatchetTree, leaf_index: u32) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut x = leaf_index * 2;
+    loop {
+        let p = match tree.parent_of(x) {
+            Some(value) => value,
+            None => break,
+        };
+        let copath = match tree.sibling(x) {
+            Some(value) => value,
+            None => break,
+        };
+        if tree.resolution(copath).len() > 0 {
+            out.push((p, copath));
+        }
+        x = p;
+    }
+    out
+}
+
+// ---- DAVE MLS runtime (opcodes 25-31) ----
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DaveMlsJoinResult {
+    pub commit: Vec<u8>,
+    pub welcome: Vec<u8>,
+    pub epoch: u64,
+}
+
+#[derive(Drop)]
+pub struct DaveMlsRuntime {
+    group: Option<MlsGroup>,
+    bundle: Option<MlsKeyPackageBundle>,
+    external_sender: Option<Vec<u8>>,
+    last_transition_id: u16,
+}
+
+impl DaveMlsRuntime {
+    pub fn new(identity: &str) -> Result<DaveMlsRuntime, MlsError> {
+        let bundle = MlsKeyPackage::generate(identity)?;
+        Ok(DaveMlsRuntime { group: None, bundle: Some(bundle), external_sender: None, last_transition_id: 0 })
+    }
+
+    pub fn has_group(&self) -> bool {
+        match &self.group {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn group(&self) -> Option<&MlsGroup> {
+        match &self.group {
+            Some(value) => Some(value),
+            None => None,
+        }
+    }
+
+    pub fn group_mut(&mut self) -> Option<&mut MlsGroup> {
+        match &mut self.group {
+            Some(value) => Some(value),
+            None => None,
+        }
+    }
+
+    pub fn key_package_bytes(&self) -> Result<Vec<u8>, MlsError> {
+        match &self.bundle {
+            Some(value) => Ok(value.package().encode()),
+            None => Err(MlsError::InvalidState),
+        }
+    }
+
+    pub fn external_sender_package(&self) -> Option<&[u8]> {
+        match &self.external_sender {
+            Some(value) => Some(value.as_slice()),
+            None => None,
+        }
+    }
+
+    pub fn last_transition_id(&self) -> u16 { self.last_transition_id }
+
+    pub fn create_group(&mut self, group_id: &[u8], identity: &str) -> Result<(), MlsError> {
+        self.group = Some(MlsGroup::create(group_id, identity)?);
+        Ok(())
+    }
+
+    pub fn set_external_sender(&mut self, package: &[u8]) {
+        self.external_sender = Some(clone_bytes(package));
+    }
+
+    pub fn add_member_from_key_package(&mut self, package_bytes: &[u8]) -> Result<DaveMlsJoinResult, MlsError> {
+        let package = MlsKeyPackage::decode(package_bytes)?;
+        if !package.verify() {
+            return Err(MlsError::SignatureInvalid);
+        }
+        let group = match &mut self.group {
+            Some(value) => value,
+            None => return Err(MlsError::InvalidState),
+        };
+        let result = group.add_member(&package)?;
+        let welcome = match result.welcome() {
+            Some(value) => value.encode(),
+            None => Vec::new(),
+        };
+        Ok(DaveMlsJoinResult { commit: result.commit().encode(), welcome, epoch: group.epoch() })
+    }
+
+    pub fn remove_member(&mut self, leaf_index: u32) -> Result<Vec<u8>, MlsError> {
+        let group = match &mut self.group {
+            Some(value) => value,
+            None => return Err(MlsError::InvalidState),
+        };
+        let result = group.remove_member(leaf_index)?;
+        Ok(result.commit().encode())
+    }
+
+    pub fn process_commit_bytes(&mut self, commit_bytes: &[u8]) -> Result<u64, MlsError> {
+        let commit = MlsCommit::decode(commit_bytes)?;
+        let group = match &mut self.group {
+            Some(value) => value,
+            None => return Err(MlsError::InvalidState),
+        };
+        if commit.sender_leaf() == group.self_leaf() {
+            return Ok(group.epoch());
+        }
+        group.process_commit(&commit)?;
+        Ok(group.epoch())
+    }
+
+    pub fn join_from_welcome_bytes(&mut self, welcome_bytes: &[u8]) -> Result<u64, MlsError> {
+        let welcome = MlsWelcome::decode(welcome_bytes)?;
+        let bundle = match &self.bundle {
+            Some(value) => value,
+            None => return Err(MlsError::InvalidState),
+        };
+        let group = MlsGroup::join_from_welcome(&welcome, bundle)?;
+        let epoch = group.epoch();
+        self.group = Some(group);
+        Ok(epoch)
+    }
+
+    pub fn apply_opcode(&mut self, opcode: u16, transition_id: Option<u16>, payload: &[u8]) -> Result<Vec<u8>, MlsError> {
+        if opcode == 25 {
+            self.set_external_sender(payload);
+            return self.key_package_bytes();
+        }
+        if opcode == 26 {
+            let package = MlsKeyPackage::decode(payload)?;
+            if !package.verify() {
+                return Err(MlsError::SignatureInvalid);
+            }
+            return Ok(Vec::new());
+        }
+        if opcode == 27 {
+            let proposals = decode_proposals(payload)?;
+            let group = match &mut self.group {
+                Some(value) => value,
+                None => return Err(MlsError::InvalidState),
+            };
+            let mut i: usize = 0;
+            while i < proposals.len() {
+                match &proposals[i] {
+                    MlsProposal::Add(package) => { group.propose_add(package)?; }
+                    MlsProposal::Remove(leaf) => { group.propose_remove(*leaf)?; }
+                    MlsProposal::ExternalInit(_) => {}
+                }
+                i += 1;
+            }
+            return Ok(Vec::new());
+        }
+        if opcode == 28 || opcode == 29 {
+            let mut id = self.last_transition_id;
+            match transition_id {
+                Some(value) => { id = value; }
+                None => {}
+            }
+            let mut pos: usize = 0;
+            let commit_bytes = read_vec16(payload, &mut pos)?;
+            let welcome_bytes = read_vec16(payload, &mut pos)?;
+            if commit_bytes.len() > 0 {
+                self.process_commit_bytes(commit_bytes.as_slice())?;
+            }
+            if welcome_bytes.len() > 0 && !self.has_group() {
+                self.join_from_welcome_bytes(welcome_bytes.as_slice())?;
+            }
+            self.last_transition_id = id;
+            return Ok(Vec::new());
+        }
+        if opcode == 30 {
+            let mut id = self.last_transition_id;
+            match transition_id {
+                Some(value) => { id = value; }
+                None => {}
+            }
+            self.join_from_welcome_bytes(payload)?;
+            self.last_transition_id = id;
+            return Ok(Vec::new());
+        }
+        if opcode == 31 {
+            self.last_transition_id = 0;
+            return Ok(Vec::new());
+        }
+        Ok(Vec::new())
+    }
+}
+
+
+impl MlsKeySchedule {
+    pub fn from_joiner_secret(joiner_secret: &[u8], context: &MlsGroupContext) -> Result<MlsKeySchedule, MlsError> {
+        let context_bytes = context.encode();
+        let welcome_secret = derive_secret(joiner_secret, "welcome").map_err(crypto)?;
+        let epoch_secret = expand_with_label(joiner_secret, "epoch", context_bytes.as_slice(), 32).map_err(crypto)?;
+        let sender_data_secret = derive_secret(epoch_secret.as_slice(), "sender data").map_err(crypto)?;
+        let encryption_secret = derive_secret(epoch_secret.as_slice(), "encryption").map_err(crypto)?;
+        let exporter_secret = derive_secret(epoch_secret.as_slice(), "exporter").map_err(crypto)?;
+        let external_secret = derive_secret(epoch_secret.as_slice(), "external").map_err(crypto)?;
+        let confirmation_key = derive_secret(epoch_secret.as_slice(), "confirm").map_err(crypto)?;
+        let membership_key = derive_secret(epoch_secret.as_slice(), "membership").map_err(crypto)?;
+        let resumption_secret = derive_secret(epoch_secret.as_slice(), "resumption").map_err(crypto)?;
+        let next_init = derive_secret(epoch_secret.as_slice(), "init").map_err(crypto)?;
+        Ok(MlsKeySchedule {
+            epoch: context.epoch(), init_secret: next_init, joiner_secret: clone_bytes(joiner_secret),
+            welcome_secret, epoch_secret, sender_data_secret, encryption_secret, exporter_secret,
+            external_secret, confirmation_key, membership_key, resumption_secret,
+        })
+    }
+}
+
+impl MlsRatchetTree {
+    pub fn parent_mut(&mut self, node: u32) -> Option<&mut MlsParentNode> {
+        if node % 2 == 0 {
+            return None;
+        }
+        let slot = MlsRatchetTree::parent_slot(node);
+        if slot >= self.parents.len() {
+            return None;
+        }
+        match &mut self.parents[slot] {
+            Some(value) => Some(value),
+            None => None,
+        }
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u32(&mut out, self.size as u32);
+        write_u32(&mut out, self.leaves.len() as u32);
+        let mut i: usize = 0;
+        while i < self.leaves.len() {
+            match &self.leaves[i] {
+                Some(leaf) => {
+                    out.push(1);
+                    let encoded = leaf.encode();
+                    let _ = write_vec16(&mut out, encoded.as_slice());
+                }
+                None => out.push(0),
+            }
+            i += 1;
+        }
+        write_u32(&mut out, self.parents.len() as u32);
+        let mut j: usize = 0;
+        while j < self.parents.len() {
+            match &self.parents[j] {
+                Some(parent) => {
+                    out.push(1);
+                    let encoded = parent.encode();
+                    let _ = write_vec16(&mut out, encoded.as_slice());
+                }
+                None => out.push(0),
+            }
+            j += 1;
+        }
+        out
+    }
+    pub fn decode(data: &[u8], pos: &mut usize) -> Result<MlsRatchetTree, MlsError> {
+        let size = read_u32(data, pos)? as usize;
+        if size == 0 || size > MLS_MAX_TREE_LEAVES || (size & (size - 1)) != 0 {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let leaf_len = read_u32(data, pos)? as usize;
+        if leaf_len > MLS_MAX_TREE_LEAVES {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let mut leaves: Vec<Option<MlsLeafNode>> = Vec::new();
+        let mut i: usize = 0;
+        while i < leaf_len {
+            let present = read_u8(data, pos)?;
+            if present == 1 {
+                let bytes = read_vec16(data, pos)?;
+                let mut inner: usize = 0;
+                leaves.push(Some(MlsLeafNode::decode(bytes.as_slice(), &mut inner)?));
+            } else {
+                leaves.push(None);
+            }
+            i += 1;
+        }
+        let parent_len = read_u32(data, pos)? as usize;
+        if parent_len > MLS_MAX_TREE_LEAVES {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let mut parents: Vec<Option<MlsParentNode>> = Vec::new();
+        let mut j: usize = 0;
+        while j < parent_len {
+            let present = read_u8(data, pos)?;
+            if present == 1 {
+                let bytes = read_vec16(data, pos)?;
+                let mut inner: usize = 0;
+                parents.push(Some(MlsParentNode::decode(bytes.as_slice(), &mut inner)?));
+            } else {
+                parents.push(None);
+            }
+            j += 1;
+        }
+        Ok(MlsRatchetTree { size, leaves, parents })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        decode_proposals, encode_proposals, hpke_derive_keypair, hpke_open_base, hpke_seal_base,
+        DaveMlsRuntime, MlsError, MlsGroup, MlsKeyPackage, MlsProposal, MlsRatchetTree,
+        MLS_CIPHER_SUITE, MLS_PROTOCOL_VERSION,
+    };
+    use crate::voice_crypto::{x25519_keypair, x25519_public, x25519_shared};
+
+    #[test]
+    fn hpke_base_round_trip_and_tamper_detection() {
+        let kp = hpke_derive_keypair(&[7u8; 32]).unwrap();
+        let sealed = hpke_seal_base(kp.public_key(), b"info", b"aad", b"secret payload").unwrap();
+        let opened = hpke_open_base(sealed.enc(), kp.secret_key(), b"info", b"aad", sealed.ciphertext()).unwrap();
+        assert_eq!(opened.as_slice(), b"secret payload");
+        assert_eq!(
+            hpke_open_base(sealed.enc(), kp.secret_key(), b"other", b"aad", sealed.ciphertext()).err(),
+            Some(MlsError::HpkeFailure)
+        );
+        let mut tampered: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < sealed.ciphertext().len() {
+            tampered.push(sealed.ciphertext()[i]);
+            i += 1;
+        }
+        tampered[0] = tampered[0] ^ 0x01;
+        assert_eq!(
+            hpke_open_base(sealed.enc(), kp.secret_key(), b"info", b"aad", tampered.as_slice()).err(),
+            Some(MlsError::HpkeFailure)
+        );
+        let wrong = hpke_derive_keypair(&[9u8; 32]).unwrap();
+        assert_eq!(
+            hpke_open_base(sealed.enc(), wrong.secret_key(), b"info", b"aad", sealed.ciphertext()).err(),
+            Some(MlsError::HpkeFailure)
+        );
+        let round = sealed.encode();
+        let mut pos: usize = 0;
+        let decoded = super::HpkeCiphertext::decode(round.as_slice(), &mut pos).unwrap();
+        assert_eq!(decoded.enc(), sealed.enc());
+        let a = x25519_keypair().unwrap();
+        let b = x25519_keypair().unwrap();
+        let ab = x25519_shared(a.secret_key(), b.public_key()).unwrap();
+        let ba = x25519_shared(b.secret_key(), a.public_key()).unwrap();
+        assert_eq!(ab.as_slice(), ba.as_slice());
+        assert_eq!(x25519_public(a.secret_key()).unwrap().as_slice(), a.public_key());
+    }
+
+    #[test]
+    fn key_package_signs_verifies_and_round_trips() {
+        let bundle = MlsKeyPackage::generate("alice").unwrap();
+        let package = bundle.package();
+        assert!(package.verify());
+        assert_eq!(package.leaf().identity(), "alice");
+        assert_eq!(package.leaf().source(), super::MLS_LEAF_SOURCE_KEY_PACKAGE);
+        let encoded = package.encode();
+        let decoded = MlsKeyPackage::decode(encoded.as_slice()).unwrap();
+        assert!(decoded.verify());
+        assert_eq!(decoded.leaf().identity(), "alice");
+        assert_eq!(decoded.init_key(), package.init_key());
+        assert_eq!(decoded.signature(), package.signature());
+        let mut tampered = encoded.clone();
+        let last = tampered.len() - 1;
+        tampered[last] = tampered[last] ^ 0x01;
+        let bad = MlsKeyPackage::decode(tampered.as_slice()).unwrap();
+        assert!(!bad.verify());
+        let wrong_suite = &[0u8, 1u8][..];
+        assert!(MlsKeyPackage::decode(wrong_suite).is_err());
+        assert_eq!(MLS_PROTOCOL_VERSION, 1);
+        assert_eq!(MLS_CIPHER_SUITE, 2);
+    }
+
+    #[test]
+    fn ratchet_tree_resolution_and_paths() {
+        let mut tree = MlsRatchetTree::new();
+        let a = MlsKeyPackage::generate("a").unwrap();
+        let b = MlsKeyPackage::generate("b").unwrap();
+        let c = MlsKeyPackage::generate("c").unwrap();
+        let leaf_a = tree.add_leaf(a.package().leaf().clone());
+        assert_eq!(leaf_a, 0);
+        assert_eq!(tree.size(), 1);
+        let leaf_b = tree.add_leaf(b.package().leaf().clone());
+        assert_eq!(leaf_b, 1);
+        assert_eq!(tree.size(), 2);
+        let leaf_c = tree.add_leaf(c.package().leaf().clone());
+        assert_eq!(leaf_c, 2);
+        assert_eq!(tree.size(), 4);
+        let expected_direct: Vec<u32> = {
+            let mut v: Vec<u32> = Vec::new(); v.push(1); v.push(3); v
+        };
+        assert_eq!(tree.direct_path(0), expected_direct);
+        let expected_copath: Vec<u32> = {
+            let mut v: Vec<u32> = Vec::new(); v.push(2); v.push(5); v
+        };
+        assert_eq!(tree.copath(0), expected_copath);
+        assert_eq!(tree.sibling(0), Some(2));
+        assert_eq!(tree.sibling(1), Some(5));
+        assert_eq!(tree.resolution(1).len(), 2);
+        let expected_res: Vec<u32> = { let mut v: Vec<u32> = Vec::new(); v.push(0); v };
+        assert_eq!(tree.resolution(0), expected_res);
+        let add = super::MlsProposal::Add(b.package().clone());
+        let decoded = decode_proposals(encode_proposals(&vec![add]).as_slice()).unwrap();
+        assert_eq!(decoded.len(), 1);
+        tree.remove_leaf(1).unwrap();
+        assert!(tree.leaf(1).is_none());
+        let expected_members: Vec<u32> = { let mut v: Vec<u32> = Vec::new(); v.push(0); v.push(2); v };
+        assert_eq!(tree.member_leaf_indices(), expected_members);
+        assert!(tree.remove_leaf(1).is_err());
+        assert!(tree.tree_hash().unwrap().len() == 32);
+    }
+
+    #[test]
+    fn group_adds_member_with_commit_and_welcome() {
+        let mut alice = MlsGroup::create(b"group-1", "alice").unwrap();
+        assert_eq!(alice.epoch(), 0);
+        let bob_bundle = MlsKeyPackage::generate("bob").unwrap();
+        let result = alice.add_member(bob_bundle.package()).unwrap();
+        assert_eq!(alice.epoch(), 1);
+        assert!(result.welcome().is_some());
+        let welcome = result.welcome().unwrap();
+        assert_eq!(welcome.epoch(), 1);
+        assert!(result.commit().verify(alice.tree().leaf(0).unwrap().signature_key()));
+        let bob = MlsGroup::join_from_welcome(welcome, &bob_bundle).unwrap();
+        assert_eq!(bob.epoch(), 1);
+        assert_eq!(bob.identity(), "bob");
+        assert_eq!(bob.self_leaf(), 1);
+        assert_eq!(bob.tree().tree_hash().unwrap().as_slice(), alice.tree().tree_hash().unwrap().as_slice());
+        assert_eq!(bob.confirmed_transcript_hash(), alice.confirmed_transcript_hash());
+        assert_eq!(
+            alice.export_secret("app", b"ctx", 32).unwrap().as_slice(),
+            bob.export_secret("app", b"ctx", 32).unwrap().as_slice()
+        );
+        assert_eq!(alice.secrets().epoch_secret(), bob.secrets().epoch_secret());
+        assert_eq!(alice.secrets().confirmation_key(), bob.secrets().confirmation_key());
+    }
+
+    #[test]
+    fn group_application_messages_and_multiple_members() {
+        let mut alice = MlsGroup::create(b"group-2", "alice").unwrap();
+        let bob_bundle = MlsKeyPackage::generate("bob").unwrap();
+        let bob_welcome = alice.add_member(bob_bundle.package()).unwrap();
+        let mut bob = MlsGroup::join_from_welcome(bob_welcome.welcome().unwrap(), &bob_bundle).unwrap();
+
+        let carol_bundle = MlsKeyPackage::generate("carol").unwrap();
+        let add_carol = alice.add_member(carol_bundle.package()).unwrap();
+        assert_eq!(alice.epoch(), 2);
+        let mut carol = MlsGroup::join_from_welcome(add_carol.welcome().unwrap(), &carol_bundle).unwrap();
+        assert_eq!(carol.epoch(), 2);
+        assert_eq!(carol.secrets().epoch_secret(), alice.secrets().epoch_secret());
+        bob.process_commit(add_carol.commit()).unwrap();
+        assert_eq!(bob.epoch(), 2);
+        assert_eq!(bob.secrets().epoch_secret(), alice.secrets().epoch_secret());
+        assert_eq!(bob.tree().tree_hash().unwrap().as_slice(), carol.tree().tree_hash().unwrap().as_slice());
+
+        let msg = alice.encrypt_application(b"hola desde alice").unwrap();
+        assert_eq!(msg.sender_leaf(), 0);
+        assert_eq!(bob.decrypt_application(&msg).unwrap().as_slice(), b"hola desde alice");
+        assert_eq!(carol.decrypt_application(&msg).unwrap().as_slice(), b"hola desde alice");
+        let reply = bob.encrypt_application(b"hola desde bob").unwrap();
+        assert_eq!(alice.decrypt_application(&reply).unwrap().as_slice(), b"hola desde bob");
+        assert_eq!(carol.decrypt_application(&reply).unwrap().as_slice(), b"hola desde bob");
+
+        let dave_bundle = MlsKeyPackage::generate("dave").unwrap();
+        let add_dave = bob.add_member(dave_bundle.package()).unwrap();
+        assert_eq!(bob.epoch(), 3);
+        alice.process_commit(add_dave.commit()).unwrap();
+        carol.process_commit(add_dave.commit()).unwrap();
+        assert_eq!(alice.epoch(), 3);
+        assert_eq!(carol.secrets().epoch_secret(), bob.secrets().epoch_secret());
+        let mut dave = MlsGroup::join_from_welcome(add_dave.welcome().unwrap(), &dave_bundle).unwrap();
+        assert_eq!(dave.epoch(), 3);
+        let after = dave.encrypt_application(b"from dave").unwrap();
+        assert_eq!(alice.decrypt_application(&after).unwrap().as_slice(), b"from dave");
+        assert_eq!(bob.decrypt_application(&after).unwrap().as_slice(), b"from dave");
+        assert_eq!(carol.decrypt_application(&after).unwrap().as_slice(), b"from dave");
+
+        let remove = alice.remove_member(1).unwrap();
+        assert_eq!(bob.process_commit(remove.commit()).err(), Some(MlsError::ProposalInvalid));
+        assert_eq!(alice.epoch(), 4);
+        dave.process_commit(remove.commit()).unwrap();
+        carol.process_commit(remove.commit()).unwrap();
+        assert_eq!(dave.secrets().epoch_secret(), alice.secrets().epoch_secret());
+        assert!(alice.tree().leaf(1).is_none());
+    }
+
+    #[test]
+    fn rejects_tampered_commit_and_wrong_welcome() {
+        let mut alice = MlsGroup::create(b"group-3", "alice").unwrap();
+        let bob_bundle = MlsKeyPackage::generate("bob").unwrap();
+        let welcome = alice.add_member(bob_bundle.package()).unwrap();
+        let other_bundle = MlsKeyPackage::generate("mallory").unwrap();
+        assert_eq!(
+            MlsGroup::join_from_welcome(welcome.welcome().unwrap(), &other_bundle).err(),
+            Some(MlsError::WelcomeInvalid)
+        );
+        let mut bob = MlsGroup::join_from_welcome(welcome.welcome().unwrap(), &bob_bundle).unwrap();
+        let carol_bundle = MlsKeyPackage::generate("carol").unwrap();
+        let add_carol = alice.add_member(carol_bundle.package()).unwrap();
+        let mut encoded = add_carol.commit().encode();
+        let last = encoded.len() - 1;
+        encoded[last] = encoded[last] ^ 0x01;
+        let tampered = super::MlsCommit::decode(encoded.as_slice()).unwrap();
+        assert_eq!(bob.process_commit(&tampered).err(), Some(MlsError::SignatureInvalid));
+        assert_eq!(bob.epoch(), 1);
+        let wrong_epoch = super::MlsCommit::decode(add_carol.commit().encode().as_slice()).unwrap();
+        bob.process_commit(&wrong_epoch).unwrap();
+        assert_eq!(bob.epoch(), 2);
+        assert_eq!(bob.process_commit(&wrong_epoch).err(), Some(MlsError::InvalidState));
+    }
+
+    #[test]
+    fn dave_runtime_handles_opcodes_25_to_31() {
+        let mut alice = DaveMlsRuntime::new("alice").unwrap();
+        alice.create_group(b"voice-1", "alice").unwrap();
+        assert!(alice.has_group());
+        let key_package = alice.apply_opcode(25, None, b"external-sender-bytes").unwrap();
+        assert!(key_package.len() > 0);
+        assert_eq!(alice.external_sender_package(), Some(&b"external-sender-bytes"[..]));
+        let mut bob = DaveMlsRuntime::new("bob").unwrap();
+        let bob_package_bytes = bob.key_package_bytes().unwrap();
+        assert!(alice.apply_opcode(26, None, bob_package_bytes.as_slice()).unwrap().is_empty());
+        let mut proposals: Vec<MlsProposal> = Vec::new();
+        proposals.push(MlsProposal::Add(MlsKeyPackage::decode(bob_package_bytes.as_slice()).unwrap()));
+        let encoded_proposals = encode_proposals(&proposals);
+        assert!(alice.apply_opcode(27, None, encoded_proposals.as_slice()).unwrap().is_empty());
+        assert_eq!(alice.group().unwrap().pending_proposal_count(), 1);
+        let commit_result = alice.group_mut().unwrap().create_commit().unwrap();
+        let mut commit_welcome: Vec<u8> = Vec::new();
+        super::write_vec16(&mut commit_welcome, commit_result.commit().encode().as_slice()).unwrap();
+        super::write_vec16(&mut commit_welcome, commit_result.welcome().unwrap().encode().as_slice()).unwrap();
+        alice.apply_opcode(28, Some(42), commit_welcome.as_slice()).unwrap();
+        assert_eq!(alice.last_transition_id(), 42);
+        assert_eq!(alice.group().unwrap().epoch(), 1);
+
+        let welcome_bytes = commit_result.welcome().unwrap().encode();
+        bob.apply_opcode(30, Some(42), welcome_bytes.as_slice()).unwrap();
+        assert!(bob.has_group());
+        assert_eq!(bob.group().unwrap().epoch(), 1);
+        assert_eq!(bob.group().unwrap().identity(), "bob");
+        assert_eq!(
+            bob.group().unwrap().secrets().epoch_secret(),
+            alice.group().unwrap().secrets().epoch_secret()
+        );
+        assert_eq!(bob.apply_opcode(31, Some(42), &[]).unwrap().len(), 0);
+        let alice_msg = alice.group_mut().unwrap().encrypt_application(b"dave frame").unwrap();
+        assert_eq!(bob.group().unwrap().decrypt_application(&alice_msg).unwrap().as_slice(), b"dave frame");
+    }
+}
