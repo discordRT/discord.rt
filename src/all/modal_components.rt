@@ -1,0 +1,891 @@
+use super::components_v2::ComponentBuildError;
+use super::json;
+use super::text::utf16_length;
+use crate::ComponentType;
+use std::string::String;
+use std::vec::Vec;
+
+pub const MAX_MODAL_CUSTOM_ID_LENGTH: usize = 100;
+pub const MAX_OPTION_TEXT_LENGTH: usize = 100;
+pub const MAX_CHOICE_OPTIONS: usize = 10;
+pub const MIN_RADIO_OPTIONS: usize = 2;
+pub const MAX_FILE_TYPES: usize = 10;
+pub const MAX_FILE_TYPE_LENGTH: usize = 16;
+pub const MAX_SELECTION_VALUES: u8 = 10;
+
+fn valid_custom_id(value: &str) -> Result<(), ComponentBuildError> {
+    let length = utf16_length(value);
+    if length == 0 {
+        return Err(ComponentBuildError::MissingCustomId);
+    }
+    if length > MAX_MODAL_CUSTOM_ID_LENGTH {
+        return Err(ComponentBuildError::CustomIdTooLong);
+    }
+    Ok(())
+}
+
+fn valid_option_text(value: &str, empty: ComponentBuildError) -> Result<(), ComponentBuildError> {
+    let length = utf16_length(value);
+    if length == 0 {
+        return Err(empty);
+    }
+    if length > MAX_OPTION_TEXT_LENGTH {
+        return Err(ComponentBuildError::OptionTextTooLong);
+    }
+    Ok(())
+}
+
+#[derive(Drop, PartialEq, Eq)]
+pub struct ChoiceOption {
+    label: String,
+    value: String,
+    description: Option<String>,
+    default: bool,
+}
+
+impl ChoiceOption {
+    pub fn builder() -> ChoiceOptionBuilder {
+        ChoiceOptionBuilder::new()
+    }
+
+    pub fn label(&self) -> &str {
+        self.label.as_str()
+    }
+
+    pub fn value(&self) -> &str {
+        self.value.as_str()
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        match &self.description {
+            Some(value) => Some(value.as_str()),
+            None => None,
+        }
+    }
+
+    pub const fn is_default(&self) -> bool {
+        self.default
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"label\":");
+        json::string(&mut out, self.label.as_str());
+        out.push_str(",\"value\":");
+        json::string(&mut out, self.value.as_str());
+        match &self.description {
+            Some(value) => {
+                out.push_str(",\"description\":");
+                json::string(&mut out, value.as_str());
+            }
+            None => {}
+        }
+        if self.default {
+            out.push_str(",\"default\":true");
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct ChoiceOptionBuilder {
+    label: Option<String>,
+    value: Option<String>,
+    description: Option<String>,
+    default: bool,
+}
+
+impl ChoiceOptionBuilder {
+    pub fn new() -> ChoiceOptionBuilder {
+        ChoiceOptionBuilder { label: None, value: None, description: None, default: false }
+    }
+
+    pub fn label(mut self, value: &str) -> ChoiceOptionBuilder {
+        self.label = Some(String::from(value));
+        self
+    }
+
+    pub fn value(mut self, value: &str) -> ChoiceOptionBuilder {
+        self.value = Some(String::from(value));
+        self
+    }
+
+    pub fn description(mut self, value: &str) -> ChoiceOptionBuilder {
+        self.description = Some(String::from(value));
+        self
+    }
+
+    pub const fn default(mut self, value: bool) -> ChoiceOptionBuilder {
+        self.default = value;
+        self
+    }
+
+    pub fn build(self) -> Result<ChoiceOption, ComponentBuildError> {
+        let label = match self.label {
+            Some(value) => value,
+            None => return Err(ComponentBuildError::EmptyOptionLabel),
+        };
+        valid_option_text(label.as_str(), ComponentBuildError::EmptyOptionLabel)?;
+        let value = match self.value {
+            Some(value) => value,
+            None => return Err(ComponentBuildError::EmptyOptionValue),
+        };
+        valid_option_text(value.as_str(), ComponentBuildError::EmptyOptionValue)?;
+        match &self.description {
+            Some(description) => {
+                let length = utf16_length(description.as_str());
+                if length == 0 {
+                    return Err(ComponentBuildError::EmptyDescription);
+                }
+                if length > MAX_OPTION_TEXT_LENGTH {
+                    return Err(ComponentBuildError::OptionTextTooLong);
+                }
+            }
+            None => {}
+        }
+        Ok(ChoiceOption { label, value, description: self.description, default: self.default })
+    }
+}
+
+#[derive(Drop, PartialEq, Eq)]
+pub struct RadioGroup {
+    custom_id: String,
+    required: bool,
+    options: Vec<ChoiceOption>,
+}
+
+impl RadioGroup {
+    pub fn builder() -> RadioGroupBuilder {
+        RadioGroupBuilder::new()
+    }
+
+    pub const fn component_type(&self) -> ComponentType {
+        ComponentType::RadioGroup
+    }
+
+    pub fn custom_id(&self) -> &str {
+        self.custom_id.as_str()
+    }
+
+    pub const fn required(&self) -> bool {
+        self.required
+    }
+
+    pub fn options(&self) -> &[ChoiceOption] {
+        self.options.as_slice()
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"type\":21,\"custom_id\":");
+        json::string(&mut out, self.custom_id.as_str());
+        out.push_str(",\"options\":[");
+        let mut first = true;
+        for option in self.options.as_slice() {
+            if !first { out.push(','); }
+            first = false;
+            out.push_str(option.to_json().as_str());
+        }
+        out.push(']');
+        if !self.required {
+            out.push_str(",\"required\":false");
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct RadioGroupBuilder {
+    custom_id: Option<String>,
+    required: bool,
+    options: Vec<ChoiceOption>,
+}
+
+impl RadioGroupBuilder {
+    pub fn new() -> RadioGroupBuilder {
+        RadioGroupBuilder { custom_id: None, required: true, options: Vec::new() }
+    }
+
+    pub fn custom_id(mut self, value: &str) -> RadioGroupBuilder {
+        self.custom_id = Some(String::from(value));
+        self
+    }
+
+    pub const fn required(mut self, value: bool) -> RadioGroupBuilder {
+        self.required = value;
+        self
+    }
+
+    pub fn add_option(mut self, value: ChoiceOption) -> RadioGroupBuilder {
+        self.options.push(value);
+        self
+    }
+
+    pub fn build(self) -> Result<RadioGroup, ComponentBuildError> {
+        let custom_id = match self.custom_id {
+            Some(value) => value,
+            None => return Err(ComponentBuildError::MissingCustomId),
+        };
+        valid_custom_id(custom_id.as_str())?;
+        if self.options.len() < MIN_RADIO_OPTIONS {
+            return Err(ComponentBuildError::TooFewOptions);
+        }
+        if self.options.len() > MAX_CHOICE_OPTIONS {
+            return Err(ComponentBuildError::TooManyOptions);
+        }
+        Ok(RadioGroup { custom_id, required: self.required, options: self.options })
+    }
+}
+
+#[derive(Drop, PartialEq, Eq)]
+pub struct CheckboxGroup {
+    custom_id: String,
+    min_values: Option<u8>,
+    max_values: Option<u8>,
+    required: bool,
+    options: Vec<ChoiceOption>,
+}
+
+impl CheckboxGroup {
+    pub fn builder() -> CheckboxGroupBuilder {
+        CheckboxGroupBuilder::new()
+    }
+
+    pub const fn component_type(&self) -> ComponentType {
+        ComponentType::CheckboxGroup
+    }
+
+    pub fn custom_id(&self) -> &str {
+        self.custom_id.as_str()
+    }
+
+    pub const fn min_values(&self) -> Option<u8> {
+        self.min_values
+    }
+
+    pub const fn max_values(&self) -> Option<u8> {
+        self.max_values
+    }
+
+    pub const fn required(&self) -> bool {
+        self.required
+    }
+
+    pub fn options(&self) -> &[ChoiceOption] {
+        self.options.as_slice()
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"type\":22,\"custom_id\":");
+        json::string(&mut out, self.custom_id.as_str());
+        match self.min_values {
+            Some(value) => {
+                out.push_str(",\"min_values\":");
+                out.push_str(value.to_string().as_str());
+            }
+            None => {}
+        }
+        match self.max_values {
+            Some(value) => {
+                out.push_str(",\"max_values\":");
+                out.push_str(value.to_string().as_str());
+            }
+            None => {}
+        }
+        if !self.required {
+            out.push_str(",\"required\":false");
+        }
+        out.push_str(",\"options\":[");
+        let mut first = true;
+        for option in self.options.as_slice() {
+            if !first { out.push(','); }
+            first = false;
+            out.push_str(option.to_json().as_str());
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct CheckboxGroupBuilder {
+    custom_id: Option<String>,
+    min_values: Option<u8>,
+    max_values: Option<u8>,
+    required: bool,
+    options: Vec<ChoiceOption>,
+}
+
+impl CheckboxGroupBuilder {
+    pub fn new() -> CheckboxGroupBuilder {
+        CheckboxGroupBuilder {
+            custom_id: None,
+            min_values: None,
+            max_values: None,
+            required: true,
+            options: Vec::new(),
+        }
+    }
+
+    pub fn custom_id(mut self, value: &str) -> CheckboxGroupBuilder {
+        self.custom_id = Some(String::from(value));
+        self
+    }
+
+    pub const fn min_values(mut self, value: u8) -> CheckboxGroupBuilder {
+        self.min_values = Some(value);
+        self
+    }
+
+    pub const fn max_values(mut self, value: u8) -> CheckboxGroupBuilder {
+        self.max_values = Some(value);
+        self
+    }
+
+    pub const fn required(mut self, value: bool) -> CheckboxGroupBuilder {
+        self.required = value;
+        self
+    }
+
+    pub fn add_option(mut self, value: ChoiceOption) -> CheckboxGroupBuilder {
+        self.options.push(value);
+        self
+    }
+
+    pub fn build(self) -> Result<CheckboxGroup, ComponentBuildError> {
+        let custom_id = match self.custom_id {
+            Some(value) => value,
+            None => return Err(ComponentBuildError::MissingCustomId),
+        };
+        valid_custom_id(custom_id.as_str())?;
+        match self.min_values {
+            Some(value) => {
+                if value > MAX_SELECTION_VALUES {
+                    return Err(ComponentBuildError::InvalidMinValues);
+                }
+            }
+            None => {}
+        }
+        match self.max_values {
+            Some(value) => {
+                if value == 0 || value > MAX_SELECTION_VALUES {
+                    return Err(ComponentBuildError::InvalidMaxValues);
+                }
+            }
+            None => {}
+        }
+        match (self.min_values, self.max_values) {
+            (Some(min), Some(max)) => {
+                if min > max {
+                    return Err(ComponentBuildError::InvalidMinMaxValues);
+                }
+            }
+            _ => {}
+        }
+        if self.options.len() == 0 {
+            return Err(ComponentBuildError::TooFewOptions);
+        }
+        if self.options.len() > MAX_CHOICE_OPTIONS {
+            return Err(ComponentBuildError::TooManyOptions);
+        }
+        Ok(CheckboxGroup {
+            custom_id,
+            min_values: self.min_values,
+            max_values: self.max_values,
+            required: self.required,
+            options: self.options,
+        })
+    }
+}
+
+#[derive(Drop, PartialEq, Eq)]
+pub struct Checkbox {
+    custom_id: String,
+    default: bool,
+}
+
+impl Checkbox {
+    pub fn builder() -> CheckboxBuilder {
+        CheckboxBuilder::new()
+    }
+
+    pub const fn component_type(&self) -> ComponentType {
+        ComponentType::Checkbox
+    }
+
+    pub fn custom_id(&self) -> &str {
+        self.custom_id.as_str()
+    }
+
+    pub const fn default_checked(&self) -> bool {
+        self.default
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"type\":23,\"custom_id\":");
+        json::string(&mut out, self.custom_id.as_str());
+        if self.default {
+            out.push_str(",\"default\":true");
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct CheckboxBuilder {
+    custom_id: Option<String>,
+    default: bool,
+}
+
+impl CheckboxBuilder {
+    pub fn new() -> CheckboxBuilder {
+        CheckboxBuilder { custom_id: None, default: false }
+    }
+
+    pub fn custom_id(mut self, value: &str) -> CheckboxBuilder {
+        self.custom_id = Some(String::from(value));
+        self
+    }
+
+    pub const fn default(mut self, value: bool) -> CheckboxBuilder {
+        self.default = value;
+        self
+    }
+
+    pub fn build(self) -> Result<Checkbox, ComponentBuildError> {
+        let custom_id = match self.custom_id {
+            Some(value) => value,
+            None => return Err(ComponentBuildError::MissingCustomId),
+        };
+        valid_custom_id(custom_id.as_str())?;
+        Ok(Checkbox { custom_id, default: self.default })
+    }
+}
+
+#[derive(Drop, PartialEq, Eq)]
+pub struct FileUpload {
+    custom_id: String,
+    min_values: Option<u8>,
+    max_values: Option<u8>,
+    required: bool,
+    file_types: Vec<String>,
+}
+
+impl FileUpload {
+    pub fn builder() -> FileUploadBuilder {
+        FileUploadBuilder::new()
+    }
+
+    pub const fn component_type(&self) -> ComponentType {
+        ComponentType::FileUpload
+    }
+
+    pub fn custom_id(&self) -> &str {
+        self.custom_id.as_str()
+    }
+
+    pub const fn min_values(&self) -> Option<u8> {
+        self.min_values
+    }
+
+    pub const fn max_values(&self) -> Option<u8> {
+        self.max_values
+    }
+
+    pub const fn required(&self) -> bool {
+        self.required
+    }
+
+    pub fn file_types(&self) -> &[String] {
+        self.file_types.as_slice()
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"type\":19,\"custom_id\":");
+        json::string(&mut out, self.custom_id.as_str());
+        match self.min_values {
+            Some(value) => {
+                out.push_str(",\"min_values\":");
+                out.push_str(value.to_string().as_str());
+            }
+            None => {}
+        }
+        match self.max_values {
+            Some(value) => {
+                out.push_str(",\"max_values\":");
+                out.push_str(value.to_string().as_str());
+            }
+            None => {}
+        }
+        if !self.required {
+            out.push_str(",\"required\":false");
+        }
+        if !self.file_types.is_empty() {
+            out.push_str(",\"file_types\":[");
+            let mut first = true;
+            for item in self.file_types.as_slice() {
+                if !first { out.push(','); }
+                first = false;
+                json::string(&mut out, item.as_str());
+            }
+            out.push(']');
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct FileUploadBuilder {
+    custom_id: Option<String>,
+    min_values: Option<u8>,
+    max_values: Option<u8>,
+    required: bool,
+    file_types: Vec<String>,
+}
+
+impl FileUploadBuilder {
+    pub fn new() -> FileUploadBuilder {
+        FileUploadBuilder {
+            custom_id: None,
+            min_values: None,
+            max_values: None,
+            required: true,
+            file_types: Vec::new(),
+        }
+    }
+
+    pub fn custom_id(mut self, value: &str) -> FileUploadBuilder {
+        self.custom_id = Some(String::from(value));
+        self
+    }
+
+    pub const fn min_values(mut self, value: u8) -> FileUploadBuilder {
+        self.min_values = Some(value);
+        self
+    }
+
+    pub const fn max_values(mut self, value: u8) -> FileUploadBuilder {
+        self.max_values = Some(value);
+        self
+    }
+
+    pub const fn required(mut self, value: bool) -> FileUploadBuilder {
+        self.required = value;
+        self
+    }
+
+    pub fn add_file_type(mut self, value: &str) -> FileUploadBuilder {
+        self.file_types.push(String::from(value));
+        self
+    }
+
+    pub fn build(self) -> Result<FileUpload, ComponentBuildError> {
+        let custom_id = match self.custom_id {
+            Some(value) => value,
+            None => return Err(ComponentBuildError::MissingCustomId),
+        };
+        valid_custom_id(custom_id.as_str())?;
+        match self.min_values {
+            Some(value) => {
+                if value > MAX_SELECTION_VALUES {
+                    return Err(ComponentBuildError::InvalidMinValues);
+                }
+            }
+            None => {}
+        }
+        match self.max_values {
+            Some(value) => {
+                if value == 0 || value > MAX_SELECTION_VALUES {
+                    return Err(ComponentBuildError::InvalidMaxValues);
+                }
+            }
+            None => {}
+        }
+        match (self.min_values, self.max_values) {
+            (Some(min), Some(max)) => {
+                if min > max {
+                    return Err(ComponentBuildError::InvalidMinMaxValues);
+                }
+            }
+            _ => {}
+        }
+        if self.file_types.len() > MAX_FILE_TYPES {
+            return Err(ComponentBuildError::TooManyFileTypes);
+        }
+        let mut index: usize = 0;
+        while index < self.file_types.len() {
+            let current = self.file_types[index].as_str();
+            let length = utf16_length(current);
+            if length == 0 {
+                return Err(ComponentBuildError::EmptyFileType);
+            }
+            if length > MAX_FILE_TYPE_LENGTH {
+                return Err(ComponentBuildError::FileTypeTooLong);
+            }
+            let mut previous: usize = 0;
+            while previous < index {
+                if self.file_types[previous].as_str() == current {
+                    return Err(ComponentBuildError::DuplicateFileType);
+                }
+                previous += 1;
+            }
+            index += 1;
+        }
+        Ok(FileUpload {
+            custom_id,
+            min_values: self.min_values,
+            max_values: self.max_values,
+            required: self.required,
+            file_types: self.file_types,
+        })
+    }
+}
+
+#[derive(Drop, PartialEq, Eq)]
+pub struct ColorPicker {
+    custom_id: String,
+    required: bool,
+    default_color: Option<u32>,
+}
+
+impl ColorPicker {
+    pub fn builder() -> ColorPickerBuilder {
+        ColorPickerBuilder::new()
+    }
+
+    pub const fn component_type(&self) -> ComponentType {
+        ComponentType::ColorPicker
+    }
+
+    pub fn custom_id(&self) -> &str {
+        self.custom_id.as_str()
+    }
+
+    pub const fn required(&self) -> bool {
+        self.required
+    }
+
+    pub const fn default_color(&self) -> Option<u32> {
+        self.default_color
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"type\":28,\"custom_id\":");
+        json::string(&mut out, self.custom_id.as_str());
+        match self.default_color {
+            Some(value) => {
+                out.push_str(",\"default\":");
+                out.push_str(value.to_string().as_str());
+            }
+            None => {}
+        }
+        if !self.required {
+            out.push_str(",\"required\":false");
+        }
+        out.push('}');
+        out
+    }
+}
+
+#[derive(Drop)]
+pub struct ColorPickerBuilder {
+    custom_id: Option<String>,
+    required: bool,
+    default_color: Option<u32>,
+}
+
+impl ColorPickerBuilder {
+    pub fn new() -> ColorPickerBuilder {
+        ColorPickerBuilder { custom_id: None, required: true, default_color: None }
+    }
+
+    pub fn custom_id(mut self, value: &str) -> ColorPickerBuilder {
+        self.custom_id = Some(String::from(value));
+        self
+    }
+
+    pub const fn required(mut self, value: bool) -> ColorPickerBuilder {
+        self.required = value;
+        self
+    }
+
+    pub const fn default_color(mut self, value: u32) -> ColorPickerBuilder {
+        self.default_color = Some(value);
+        self
+    }
+
+    pub fn build(self) -> Result<ColorPicker, ComponentBuildError> {
+        let custom_id = match self.custom_id {
+            Some(value) => value,
+            None => return Err(ComponentBuildError::MissingCustomId),
+        };
+        valid_custom_id(custom_id.as_str())?;
+        match self.default_color {
+            Some(value) => {
+                if value > super::components_v2::MAX_ACCENT_COLOR {
+                    return Err(ComponentBuildError::InvalidColor);
+                }
+            }
+            None => {}
+        }
+        Ok(ColorPicker { custom_id, required: self.required, default_color: self.default_color })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Checkbox, CheckboxGroup, ChoiceOption, ColorPicker, FileUpload, RadioGroup,
+    };
+    use crate::components_v2::ComponentBuildError;
+    use crate::ComponentType;
+
+    fn option(label: &str, value: &str) -> ChoiceOption {
+        ChoiceOption::builder().label(label).value(value).build().unwrap()
+    }
+
+    #[test]
+    fn builds_choice_options_and_radio_groups() {
+        assert_eq!(ChoiceOption::builder().build().err(), Some(ComponentBuildError::EmptyOptionLabel));
+        assert_eq!(ChoiceOption::builder().label("A").build().err(), Some(ComponentBuildError::EmptyOptionValue));
+        let selected = ChoiceOption::builder().label("Yes").value("yes").description("Confirm").default(true).build().unwrap();
+        assert_eq!(selected.label(), "Yes");
+        assert_eq!(selected.value(), "yes");
+        assert_eq!(selected.description(), Some("Confirm"));
+        assert!(selected.is_default());
+        assert_eq!(selected.to_json(), "{\"label\":\"Yes\",\"value\":\"yes\",\"description\":\"Confirm\",\"default\":true}");
+
+        assert_eq!(RadioGroup::builder().build().err(), Some(ComponentBuildError::MissingCustomId));
+        assert_eq!(RadioGroup::builder().custom_id("r").add_option(option("A", "a")).build().err(), Some(ComponentBuildError::TooFewOptions));
+        let mut many = RadioGroup::builder().custom_id("r");
+        let mut i: usize = 0;
+        while i < 11 {
+            many = many.add_option(option("A", "a"));
+            i += 1;
+        }
+        assert_eq!(many.build().err(), Some(ComponentBuildError::TooManyOptions));
+
+        let group = RadioGroup::builder()
+            .custom_id("pick")
+            .add_option(option("A", "a"))
+            .add_option(selected)
+            .required(false)
+            .build()
+            .unwrap();
+        assert_eq!(group.component_type(), ComponentType::RadioGroup);
+        assert_eq!(group.custom_id(), "pick");
+        assert!(!group.required());
+        assert_eq!(group.options().len(), 2);
+        assert_eq!(
+            group.to_json(),
+            "{\"type\":21,\"custom_id\":\"pick\",\"options\":[{\"label\":\"A\",\"value\":\"a\"},{\"label\":\"Yes\",\"value\":\"yes\",\"description\":\"Confirm\",\"default\":true}],\"required\":false}"
+        );
+    }
+
+    #[test]
+    fn builds_checkbox_groups_and_checkboxes() {
+        assert_eq!(CheckboxGroup::builder().custom_id("c").build().err(), Some(ComponentBuildError::TooFewOptions));
+        assert_eq!(
+            CheckboxGroup::builder().custom_id("c").min_values(3).max_values(2).add_option(option("A", "a")).build().err(),
+            Some(ComponentBuildError::InvalidMinMaxValues)
+        );
+        assert_eq!(
+            CheckboxGroup::builder().custom_id("c").min_values(11).add_option(option("A", "a")).build().err(),
+            Some(ComponentBuildError::InvalidMinValues)
+        );
+        assert_eq!(
+            CheckboxGroup::builder().custom_id("c").max_values(0).add_option(option("A", "a")).build().err(),
+            Some(ComponentBuildError::InvalidMaxValues)
+        );
+        let group = CheckboxGroup::builder()
+            .custom_id("agree")
+            .min_values(0)
+            .max_values(3)
+            .add_option(option("Terms", "terms"))
+            .add_option(option("News", "news"))
+            .build()
+            .unwrap();
+        assert_eq!(group.component_type(), ComponentType::CheckboxGroup);
+        assert_eq!(group.min_values(), Some(0));
+        assert_eq!(group.max_values(), Some(3));
+        assert!(group.required());
+        assert_eq!(group.options().len(), 2);
+        assert!(group.to_json().starts_with("{\"type\":22,\"custom_id\":\"agree\",\"min_values\":0,\"max_values\":3,\"options\":["));
+
+        assert_eq!(Checkbox::builder().build().err(), Some(ComponentBuildError::MissingCustomId));
+        assert_eq!(Checkbox::builder().custom_id("").build().err(), Some(ComponentBuildError::MissingCustomId));
+        let plain = Checkbox::builder().custom_id("ok").build().unwrap();
+        assert_eq!(plain.component_type(), ComponentType::Checkbox);
+        assert!(!plain.default_checked());
+        assert_eq!(plain.to_json(), "{\"type\":23,\"custom_id\":\"ok\"}");
+        let checked = Checkbox::builder().custom_id("ok").default(true).build().unwrap();
+        assert!(checked.default_checked());
+        assert_eq!(checked.to_json(), "{\"type\":23,\"custom_id\":\"ok\",\"default\":true}");
+    }
+
+    #[test]
+    fn builds_file_upload_and_color_picker() {
+        assert_eq!(FileUpload::builder().build().err(), Some(ComponentBuildError::MissingCustomId));
+        assert_eq!(
+            FileUpload::builder().custom_id("f").min_values(5).max_values(2).build().err(),
+            Some(ComponentBuildError::InvalidMinMaxValues)
+        );
+        assert_eq!(
+            FileUpload::builder().custom_id("f").add_file_type("").build().err(),
+            Some(ComponentBuildError::EmptyFileType)
+        );
+        assert_eq!(
+            FileUpload::builder().custom_id("f").add_file_type("image").add_file_type("image").build().err(),
+            Some(ComponentBuildError::DuplicateFileType)
+        );
+        assert_eq!(
+            FileUpload::builder().custom_id("f").add_file_type("application/octet-stream").build().err(),
+            Some(ComponentBuildError::FileTypeTooLong)
+        );
+        let mut too_many = FileUpload::builder().custom_id("f");
+        let mut i: usize = 0;
+        while i < 11 {
+            let mut name = String::from("t");
+            name.push_str(i.to_string().as_str());
+            too_many = too_many.add_file_type(name.as_str());
+            i += 1;
+        }
+        assert_eq!(too_many.build().err(), Some(ComponentBuildError::TooManyFileTypes));
+
+        let upload = FileUpload::builder()
+            .custom_id("files")
+            .min_values(0)
+            .max_values(3)
+            .required(true)
+            .add_file_type("png")
+            .add_file_type("jpg")
+            .build()
+            .unwrap();
+        assert_eq!(upload.component_type(), ComponentType::FileUpload);
+        assert_eq!(upload.custom_id(), "files");
+        assert_eq!(upload.min_values(), Some(0));
+        assert_eq!(upload.max_values(), Some(3));
+        assert!(upload.required());
+        assert_eq!(upload.file_types().len(), 2);
+        assert_eq!(
+            upload.to_json(),
+            "{\"type\":19,\"custom_id\":\"files\",\"min_values\":0,\"max_values\":3,\"file_types\":[\"png\",\"jpg\"]}"
+        );
+        let optional = FileUpload::builder().custom_id("f").required(false).build().unwrap();
+        assert_eq!(optional.to_json(), "{\"type\":19,\"custom_id\":\"f\",\"required\":false}");
+
+        assert_eq!(ColorPicker::builder().build().err(), Some(ComponentBuildError::MissingCustomId));
+        assert_eq!(
+            ColorPicker::builder().custom_id("c").default_color(16777216).build().err(),
+            Some(ComponentBuildError::InvalidColor)
+        );
+        let picker = ColorPicker::builder().custom_id("color").default_color(5793522).required(false).build().unwrap();
+        assert_eq!(picker.component_type(), ComponentType::ColorPicker);
+        assert_eq!(picker.custom_id(), "color");
+        assert_eq!(picker.default_color(), Some(5793522));
+        assert!(!picker.required());
+        assert_eq!(picker.to_json(), "{\"type\":28,\"custom_id\":\"color\",\"default\":5793522,\"required\":false}");
+    }
+}

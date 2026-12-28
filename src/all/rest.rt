@@ -45,11 +45,18 @@ pub const MAX_RESPONSE_HEADERS: usize = 256;
 /// User agent sent with every request.
 pub const REST_USER_AGENT: &str = "DiscordBot (https://github.com/ry8h/discord.rt, 0.1.0)";
 
+/// Maximum number of files in one multipart message upload.
+pub const MAX_MULTIPART_FILES: usize = 10;
+
+/// Maximum number of parts (fields plus files) in a multipart form.
+pub const MAX_MULTIPART_PARTS: usize = 64;
+
 const ERR_OUT_OF_MEMORY: i32 = -1;
 const ERR_RESPONSE_TOO_LARGE: i32 = -2;
 const ERR_INVALID_ARGUMENT: i32 = -3;
 const ERR_INVALID_RESPONSE: i32 = -4;
 const ERR_HEADERS_TOO_LARGE: i32 = -5;
+const ERR_TOO_MANY_PARTS: i32 = -6;
 
 const HTTPS_PREFIX: &str = "https://";
 const LOOPBACK_V4_PREFIX: &str = "http://127.0.0.1:";
@@ -81,6 +88,35 @@ unsafe extern "C" {
     fn discord_rest_result_header_value(result: *mut c_void, index: usize) -> *const c_char;
     fn discord_rest_result_header_value_len(result: *mut c_void, index: usize) -> usize;
     fn discord_rest_result_free(result: *mut c_void);
+
+    fn discord_rest_multipart_new() -> *mut c_void;
+    fn discord_rest_multipart_add_field(
+        form: *mut c_void,
+        name: &[u8],
+        value: &[u8],
+    ) -> i32;
+    fn discord_rest_multipart_add_file(
+        form: *mut c_void,
+        name: &[u8],
+        filename: &[u8],
+        content_type: &[u8],
+        data: &[u8],
+    ) -> i32;
+    fn discord_rest_multipart_count(form: *mut c_void) -> usize;
+    fn discord_rest_multipart_free(form: *mut c_void);
+    fn discord_rest_perform_multipart(
+        method: &[u8],
+        url: &[u8],
+        token: &[u8],
+        user_agent: &[u8],
+        form: *mut c_void,
+        timeout_ms: u32,
+        max_response_bytes: usize,
+        max_header_bytes: usize,
+        max_header_count: usize,
+        allow_http: i32,
+        reason: &[u8],
+    ) -> *mut c_void;
 }
 
 /// Why a REST request failed at the transport layer.
@@ -112,6 +148,10 @@ pub enum RestError {
     ConnectionFailed,
     /// Another libcurl failure, as its CURLcode; negative values are internal errors.
     Transport(i32),
+    /// A multipart form was empty or contained an invalid part.
+    InvalidMultipart,
+    /// A multipart form exceeded the part or file limit.
+    TooManyParts,
 }
 
 /// One HTTP response header field, with its name and value trimmed.
@@ -173,6 +213,128 @@ impl RestResponse {
         }
         None
     }
+}
+
+/// One file attached to a multipart REST request.
+#[derive(Drop)]
+pub struct MultipartFile {
+    filename: String,
+    content_type: String,
+    data: Vec<u8>,
+}
+
+impl MultipartFile {
+    pub fn new(filename: &str, content_type: &str, data: Vec<u8>) -> MultipartFile {
+        MultipartFile {
+            filename: String::from(filename),
+            content_type: String::from(content_type),
+            data,
+        }
+    }
+
+    pub fn from_bytes(filename: &str, content_type: &str, bytes: &[u8]) -> MultipartFile {
+        let mut data: Vec<u8> = Vec::new();
+        let mut index: usize = 0;
+        while index < bytes.len() {
+            data.push(bytes[index]);
+            index += 1;
+        }
+        MultipartFile::new(filename, content_type, data)
+    }
+
+    pub fn filename(&self) -> &str { self.filename.as_str() }
+    pub fn content_type(&self) -> &str { self.content_type.as_str() }
+    pub fn data(&self) -> &[u8] { self.data.as_slice() }
+    pub fn size(&self) -> usize { self.data.len() }
+}
+
+/// A multipart/form-data body built incrementally for REST uploads.
+pub struct MultipartForm {
+    raw: *mut c_void,
+    parts: usize,
+}
+
+impl Drop for MultipartForm {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { discord_rest_multipart_free(self.raw) };
+            self.raw = core::ptr::null_mut();
+        }
+    }
+}
+
+impl MultipartForm {
+    pub fn new() -> Result<MultipartForm, RestError> {
+        let raw = unsafe { discord_rest_multipart_new() };
+        if raw.is_null() {
+            return Err(RestError::OutOfMemory);
+        }
+        Ok(MultipartForm { raw, parts: 0 })
+    }
+
+    pub fn len(&self) -> usize {
+        self.parts
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts == 0
+    }
+
+    pub fn add_field(&mut self, name: &str, value: &[u8]) -> Result<(), RestError> {
+        let code = unsafe { discord_rest_multipart_add_field(self.raw, name.as_bytes(), value) };
+        if code != 0 {
+            return Err(map_multipart_error(code));
+        }
+        self.parts += 1;
+        Ok(())
+    }
+
+    pub fn add_text(&mut self, name: &str, value: &str) -> Result<(), RestError> {
+        self.add_field(name, value.as_bytes())
+    }
+
+    pub fn add_file(&mut self, name: &str, filename: &str, content_type: &str, data: &[u8]) -> Result<(), RestError> {
+        let code = unsafe {
+            discord_rest_multipart_add_file(
+                self.raw,
+                name.as_bytes(),
+                filename.as_bytes(),
+                content_type.as_bytes(),
+                data,
+            )
+        };
+        if code != 0 {
+            return Err(map_multipart_error(code));
+        }
+        self.parts += 1;
+        Ok(())
+    }
+}
+
+fn map_multipart_error(code: i32) -> RestError {
+    if code == ERR_OUT_OF_MEMORY {
+        return RestError::OutOfMemory;
+    }
+    if code == ERR_TOO_MANY_PARTS {
+        return RestError::TooManyParts;
+    }
+    RestError::InvalidMultipart
+}
+
+fn build_message_form(payload_json: &str, files: &Vec<MultipartFile>) -> Result<MultipartForm, RestError> {
+    if files.len() > MAX_MULTIPART_FILES {
+        return Err(RestError::TooManyParts);
+    }
+    let mut form = MultipartForm::new()?;
+    form.add_text("payload_json", payload_json)?;
+    let mut index: usize = 0;
+    while index < files.len() {
+        let field = format!("files[{}]", index);
+        let file = &files[index];
+        form.add_file(field.as_str(), file.filename(), file.content_type(), file.data())?;
+        index += 1;
+    }
+    Ok(form)
 }
 
 #[derive(Drop)]
@@ -379,6 +541,50 @@ impl RestClient {
     /// Performs a DELETE request with X-Audit-Log-Reason.
     pub fn delete_with_reason(&self, route: &str, reason: &str) -> Result<RestResponse, RestError> {
         self.perform_with_reason("DELETE", route, "", reason)
+    }
+
+    /// Performs a POST multipart/form-data request.
+    pub fn post_multipart(&self, route: &str, form: &MultipartForm) -> Result<RestResponse, RestError> {
+        self.perform_multipart_with_reason("POST", route, form, "")
+    }
+
+    /// Performs a PATCH multipart/form-data request.
+    pub fn patch_multipart(&self, route: &str, form: &MultipartForm) -> Result<RestResponse, RestError> {
+        self.perform_multipart_with_reason("PATCH", route, form, "")
+    }
+
+    /// Performs a PUT multipart/form-data request.
+    pub fn put_multipart(&self, route: &str, form: &MultipartForm) -> Result<RestResponse, RestError> {
+        self.perform_multipart_with_reason("PUT", route, form, "")
+    }
+
+    /// Performs a POST multipart request with X-Audit-Log-Reason.
+    pub fn post_multipart_with_reason(&self, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
+        self.perform_multipart_with_reason("POST", route, form, reason)
+    }
+
+    /// Performs a PATCH multipart request with X-Audit-Log-Reason.
+    pub fn patch_multipart_with_reason(&self, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
+        self.perform_multipart_with_reason("PATCH", route, form, reason)
+    }
+
+    /// Performs a PUT multipart request with X-Audit-Log-Reason.
+    pub fn put_multipart_with_reason(&self, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
+        self.perform_multipart_with_reason("PUT", route, form, reason)
+    }
+
+    /// Posts a JSON payload with files to '/channels/{channel_id}/messages'.
+    pub fn create_message_files(&self, channel_id: Snowflake, payload_json: &str, files: &Vec<MultipartFile>) -> Result<RestResponse, RestError> {
+        let route = Routes::channel_messages(channel_id);
+        let form = build_message_form(payload_json, files)?;
+        self.post_multipart(route.as_str(), &form)
+    }
+
+    /// Edits a message with a JSON payload and files.
+    pub fn edit_message_files(&self, channel_id: Snowflake, message_id: Snowflake, payload_json: &str, files: &Vec<MultipartFile>) -> Result<RestResponse, RestError> {
+        let route = Routes::channel_message(channel_id, message_id);
+        let form = build_message_form(payload_json, files)?;
+        self.patch_multipart(route.as_str(), &form)
     }
 
     /// Posts a validated message payload to '/channels/{channel_id}/messages'.
@@ -695,6 +901,132 @@ impl RestClient {
         let code = unsafe { discord_rest_result_error(result) };
         if code != 0 {
             unsafe { discord_rest_result_free(result) };
+            return Err(map_error(code));
+        }
+
+        let status = unsafe { discord_rest_result_status(result) };
+        let len = unsafe { discord_rest_result_body_len(result) };
+        let pointer = unsafe { discord_rest_result_body(result) };
+        let body_text = copy_ffi_string(pointer, len);
+        let header_count = unsafe { discord_rest_result_header_count(result) };
+        let mut headers: Vec<RestHeader> = Vec::with_capacity(header_count);
+        let mut header_error: Option<RestError> = None;
+        let mut index: usize = 0;
+        while index < header_count {
+            let name_pointer = unsafe { discord_rest_result_header_name(result, index) };
+            let name_len = unsafe { discord_rest_result_header_name_len(result, index) };
+            let value_pointer = unsafe { discord_rest_result_header_value(result, index) };
+            let value_len = unsafe { discord_rest_result_header_value_len(result, index) };
+            let name_result = copy_ffi_string(name_pointer, name_len);
+            let value_result = copy_ffi_string(value_pointer, value_len);
+            match name_result {
+                Ok(name) => match value_result {
+                    Ok(value) => headers.push(RestHeader { name, value }),
+                    Err(error) => {
+                        header_error = Some(error);
+                        break;
+                    }
+                },
+                Err(error) => {
+                    header_error = Some(error);
+                    break;
+                }
+            }
+            index += 1;
+        }
+        unsafe { discord_rest_result_free(result) };
+
+        match header_error {
+            Some(error) => return Err(error),
+            None => {}
+        }
+        match body_text {
+            Ok(body) => Ok(RestResponse {
+                status,
+                body,
+                headers,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn perform_multipart_with_reason(&self, method: &str, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
+        if method != "POST" && method != "PATCH" && method != "PUT" {
+            return Err(RestError::InvalidMultipart);
+        }
+        if form.is_empty() {
+            return Err(RestError::InvalidMultipart);
+        }
+        validate_route(route)?;
+        let mut retries: u32 = 0;
+        loop {
+            let wait = self.wait_for_capacity(method, route);
+            if !wait.is_zero() {
+                thread::sleep(wait);
+                continue;
+            }
+
+            let response = self.perform_multipart_once(method, route, form, reason)?;
+            let status = response.status();
+            self.update_rate_limit_state(method, route, &response);
+
+            if status == 429 {
+                if retries >= self.max_retries {
+                    return Ok(response);
+                }
+                retries += 1;
+                continue;
+            }
+
+            if is_retryable_server_status(status) {
+                if retries >= self.max_retries {
+                    return Ok(response);
+                }
+                let retry_index = retries;
+                retries += 1;
+                let delay = self.retry_backoff(retry_index);
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                continue;
+            }
+
+            return Ok(response);
+        }
+    }
+
+    fn perform_multipart_once(&self, method: &str, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
+        let mut url = String::with_capacity(self.base_url.len() + route.len());
+        url.push_str(self.base_url.as_str());
+        url.push_str(route);
+
+        let allow_http = if self.allow_http { 1 } else { 0 };
+        let reason_bytes: &[u8] = reason.as_bytes();
+        let result = unsafe {
+            discord_rest_perform_multipart(
+                method.as_bytes(),
+                url.as_bytes(),
+                self.token.as_bytes(),
+                REST_USER_AGENT.as_bytes(),
+                form.raw,
+                self.timeout_ms,
+                self.max_response_bytes,
+                self.max_header_bytes,
+                self.max_header_count,
+                allow_http,
+                reason_bytes,
+            )
+        };
+        if result.is_null() {
+            return Err(RestError::OutOfMemory);
+        }
+
+        let code = unsafe { discord_rest_result_error(result) };
+        if code != 0 {
+            unsafe { discord_rest_result_free(result) };
+            if code == ERR_TOO_MANY_PARTS {
+                return Err(RestError::TooManyParts);
+            }
             return Err(map_error(code));
         }
 
@@ -1072,8 +1404,8 @@ fn map_error(code: i32) -> RestError {
 #[cfg(test)]
 mod tests {
     use super::{
-        major_parameter, parse_seconds_to_ms, parse_u64, RestClient, RestError,
-        MAX_RESPONSE_HEADERS,
+        major_parameter, parse_seconds_to_ms, parse_u64, MultipartFile, MultipartForm, RestClient,
+        RestError, MAX_MULTIPART_FILES, MAX_MULTIPART_PARTS, MAX_RESPONSE_HEADERS,
     };
     use crate::{MessageCreate, Snowflake};
     use core::str::from_utf8;
@@ -1802,4 +2134,99 @@ mod tests {
             Some(RestError::InvalidRoute)
         );
     }
+    #[test]
+    fn sends_multipart_forms_with_fields_and_files() {
+        let (port, handle) = spawn_server(json_response("200 OK", "{\"id\":\"42\"}"));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 4096).unwrap();
+        let mut form = MultipartForm::new().unwrap();
+        assert!(form.is_empty());
+        form.add_text("payload_json", "{\"content\":\"hi\"}").unwrap();
+        form.add_file("files[0]", "hello.txt", "text/plain", "hello file".as_bytes()).unwrap();
+        assert_eq!(form.len(), 2);
+        assert!(!form.is_empty());
+        let response = client.post_multipart("/channels/1/messages", &form).unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.body(), "{\"id\":\"42\"}");
+        let captured = handle.join().unwrap();
+        assert!(starts_with_text(captured.as_str(), "POST /channels/1/messages HTTP/1.1\r\n"));
+        assert!(contains_text(captured.as_str(), "Authorization: Bot test-token\r\n"));
+        assert!(contains_text(captured.as_str(), "Content-Type: multipart/form-data; boundary="));
+        assert!(contains_text(captured.as_str(), "name=\"payload_json\""));
+        assert!(contains_text(captured.as_str(), "{\"content\":\"hi\"}"));
+        assert!(contains_text(captured.as_str(), "name=\"files[0]\""));
+        assert!(contains_text(captured.as_str(), "filename=\"hello.txt\""));
+        assert!(contains_text(captured.as_str(), "Content-Type: text/plain"));
+        assert!(contains_text(captured.as_str(), "hello file"));
+    }
+
+    #[test]
+    fn sends_multipart_patch_with_reason() {
+        let (port, handle) = spawn_server(json_response("200 OK", "{}"));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 4096).unwrap();
+        let mut form = MultipartForm::new().unwrap();
+        form.add_text("payload_json", "{\"content\":\"edited\"}").unwrap();
+        form.add_file("files[0]", "pic.png", "image/png", "PNGDATA".as_bytes()).unwrap();
+        let response = client
+            .patch_multipart_with_reason("/channels/1/messages/2", &form, "cleanup")
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let captured = handle.join().unwrap();
+        assert!(starts_with_text(captured.as_str(), "PATCH /channels/1/messages/2 HTTP/1.1\r\n"));
+        assert!(contains_text(captured.as_str(), "X-Audit-Log-Reason: cleanup\r\n"));
+        assert!(contains_text(captured.as_str(), "filename=\"pic.png\""));
+        assert!(contains_text(captured.as_str(), "Content-Type: image/png"));
+        assert!(contains_text(captured.as_str(), "PNGDATA"));
+    }
+
+    #[test]
+    fn validates_multipart_forms_and_helpers() {
+        let mut form = MultipartForm::new().unwrap();
+        assert_eq!(form.add_text("bad\"name", "x").err(), Some(RestError::InvalidMultipart));
+        assert_eq!(
+            form.add_file("files[0]", "a/b.txt", "text/plain", "x".as_bytes()).err(),
+            Some(RestError::InvalidMultipart)
+        );
+        assert_eq!(form.len(), 0);
+        assert_eq!(form.add_text("payload_json", "{}").err(), Some(RestError::InvalidMultipart));
+
+        let mut valid = MultipartForm::new().unwrap();
+        valid.add_text("payload_json", "{}").unwrap();
+        assert_eq!(valid.add_file("files[0]", "a.txt", "bad\r\ntype", "x".as_bytes()).err(), Some(RestError::InvalidMultipart));
+
+        let client = RestClient::for_test("http://127.0.0.1:9", "test-token", 100, 64).unwrap();
+        let empty = MultipartForm::new().unwrap();
+        assert_eq!(client.post_multipart("/channels/1/messages", &empty).err(), Some(RestError::InvalidMultipart));
+        assert_eq!(client.patch_multipart("/channels/1/messages/2", &empty).err(), Some(RestError::InvalidMultipart));
+        assert_eq!(client.put_multipart("/channels/1/messages/2", &empty).err(), Some(RestError::InvalidMultipart));
+
+        let mut many = MultipartForm::new().unwrap();
+        let mut index: usize = 0;
+        while index < MAX_MULTIPART_PARTS {
+            many.add_text("f", "v").unwrap();
+            index += 1;
+        }
+        assert_eq!(many.len(), MAX_MULTIPART_PARTS);
+        assert_eq!(many.add_text("f", "v").err(), Some(RestError::TooManyParts));
+        assert_eq!(many.len(), MAX_MULTIPART_PARTS);
+
+        let file = MultipartFile::from_bytes("notes.txt", "text/plain", "abc".as_bytes());
+        assert_eq!(file.filename(), "notes.txt");
+        assert_eq!(file.content_type(), "text/plain");
+        assert_eq!(file.size(), 3);
+        assert_eq!(file.data().len(), 3);
+        let moved = MultipartFile::new("a.txt", "text/plain", Vec::new());
+        assert_eq!(moved.size(), 0);
+
+        let mut files: Vec<MultipartFile> = Vec::new();
+        let mut count: usize = 0;
+        while count <= MAX_MULTIPART_FILES {
+            files.push(MultipartFile::from_bytes("a.txt", "text/plain", "a".as_bytes()));
+            count += 1;
+        }
+        assert_eq!(client.create_message_files(Snowflake::new(1), "{}", &files).err(), Some(RestError::TooManyParts));
+        assert_eq!(client.edit_message_files(Snowflake::new(1), Snowflake::new(2), "{}", &files).err(), Some(RestError::TooManyParts));
+    }
+
 }

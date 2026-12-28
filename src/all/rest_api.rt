@@ -6,9 +6,9 @@
 
 use crate::{
     json::{parse, JsonError, JsonValue},
-    model::{Channel, DiscordApiError, GatewayBot, Guild, GuildMember, Message, ModelError, Role, User, VoiceRegion, VoiceState, Webhook},
+    model::{Channel, DiscordApiError, GatewayBot, Guild, GuildMember, EditMessageRequest, Message, ModelError, Role, User, VoiceRegion, VoiceState, Webhook},
     rest::{RestClient, RestError, RestResponse},
-    MessageCreate, Routes, Snowflake,
+    MessageCreate, MultipartFile, Routes, Snowflake,
 };
 use std::vec::Vec;
 use std::string::String;
@@ -195,6 +195,43 @@ impl DiscordRest {
         let route = Routes::channel_messages(channel_id);
         let body = message.to_json();
         let response = match self.client.post_json(route.as_str(), body.as_str()) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Message::from_json(&value) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    pub fn create_message_with_files(
+        &self,
+        channel_id: Snowflake,
+        message: &MessageCreate,
+        files: &Vec<MultipartFile>,
+    ) -> Result<Message, ApiFailure> {
+        let body = message.to_json();
+        let response = match self.client.create_message_files(channel_id, body.as_str(), files) {
+            Ok(response) => response,
+            Err(error) => return Err(ApiFailure::Transport(error)),
+        };
+        let value = decode_response(&response)?;
+        match Message::from_json(&value) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(ApiFailure::InvalidModel(error)),
+        }
+    }
+
+    pub fn edit_message_with_files(
+        &self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        request: &EditMessageRequest,
+        files: &Vec<MultipartFile>,
+    ) -> Result<Message, ApiFailure> {
+        let body = request.to_json();
+        let response = match self.client.edit_message_files(channel_id, message_id, body.as_str(), files) {
             Ok(response) => response,
             Err(error) => return Err(ApiFailure::Transport(error)),
         };
@@ -1236,4 +1273,37 @@ mod tests {
         assert_eq!(got[0].name(), "Moderator");
         assert!(handle.join().unwrap().starts_with("GET /guilds/42/roles HTTP/1.1\r\n"));
     }
+    #[test]
+    fn creates_and_edits_messages_with_files() {
+        let message = r#"{"id":"1","channel_id":"2","author":{"id":"3","username":"u","discriminator":"0"},"content":"hi","timestamp":"2026-01-01T00:00:00Z","mentions":[],"mention_roles":[]}"#;
+        let (port, handle) = spawn_server(http_response("200 OK", message));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        let payload = MessageCreate::builder().content("hi").build().unwrap();
+        let mut files: Vec<crate::MultipartFile> = Vec::new();
+        files.push(crate::MultipartFile::from_bytes("hello.txt", "text/plain", "hello file".as_bytes()));
+        let created = api.create_message_with_files(Snowflake::new(2), &payload, &files).unwrap();
+        assert_eq!(created.content(), "hi");
+        let captured = handle.join().unwrap();
+        assert!(captured.starts_with("POST /channels/2/messages HTTP/1.1\r\n"));
+        assert!(captured.contains("Content-Type: multipart/form-data; boundary="));
+        assert!(captured.contains("name=\"payload_json\""));
+        assert!(captured.contains("{\"content\":\"hi\"}"));
+        assert!(captured.contains("name=\"files[0]\""));
+        assert!(captured.contains("filename=\"hello.txt\""));
+        assert!(captured.contains("hello file"));
+
+        let (port, handle) = spawn_server(http_response("200 OK", message));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        let mut edit = crate::model::EditMessageRequest::new();
+        edit.set_content("edited");
+        let edited = api.edit_message_with_files(Snowflake::new(2), Snowflake::new(1), &edit, &files).unwrap();
+        assert_eq!(edited.id().get(), 1);
+        let captured = handle.join().unwrap();
+        assert!(captured.starts_with("PATCH /channels/2/messages/1 HTTP/1.1\r\n"));
+        assert!(captured.contains("{\"content\":\"edited\"}"));
+        assert!(captured.contains("filename=\"hello.txt\""));
+    }
+
 }

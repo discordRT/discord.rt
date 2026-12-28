@@ -630,3 +630,461 @@ void discord_rest_result_free(void *result) {
     free(owned->body);
     free(owned);
 }
+
+
+enum {
+    DISCORD_REST_ERR_TOO_MANY_PARTS = -6,
+};
+
+#define DISCORD_REST_MAX_MULTIPART_PARTS 64
+
+typedef struct {
+    char *name;
+    size_t name_len;
+    char *filename;
+    size_t filename_len;
+    char *content_type;
+    size_t content_type_len;
+    uint8_t *data;
+    size_t data_len;
+    bool is_file;
+} DiscordMultipartPart;
+
+typedef struct {
+    DiscordMultipartPart *parts;
+    size_t count;
+    size_t capacity;
+    int32_t error;
+} DiscordMultipartForm;
+
+static bool valid_part_name(const uint8_t *bytes, size_t len) {
+    if (bytes == NULL || len == 0 || len > 256) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = bytes[i];
+        if (b < 0x20 || b == 0x7f || b == '"' || b == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool valid_part_filename(const uint8_t *bytes, size_t len) {
+    if (bytes == NULL || len == 0 || len > 255) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = bytes[i];
+        if (b < 0x20 || b == 0x7f || b == '"' || b == '\\' || b == '/') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool valid_part_content_type(const uint8_t *bytes, size_t len) {
+    if (bytes == NULL || len == 0 || len > 128) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = bytes[i];
+        if (b < 0x20 || b > 0x7e || b == '"' || b == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool valid_part_value(const uint8_t *bytes, size_t len) {
+    return len == 0 || bytes != NULL;
+}
+
+static DiscordMultipartPart *multipart_reserve(DiscordMultipartForm *form) {
+    if (form->count >= DISCORD_REST_MAX_MULTIPART_PARTS) {
+        form->error = DISCORD_REST_ERR_TOO_MANY_PARTS;
+        return NULL;
+    }
+    if (form->count == form->capacity) {
+        size_t next = form->capacity == 0 ? 4 : form->capacity * 2;
+        if (next > DISCORD_REST_MAX_MULTIPART_PARTS) {
+            next = DISCORD_REST_MAX_MULTIPART_PARTS;
+        }
+        DiscordMultipartPart *grown = (DiscordMultipartPart *)realloc(
+            form->parts,
+            next * sizeof(DiscordMultipartPart)
+        );
+        if (grown == NULL) {
+            form->error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+            return NULL;
+        }
+        form->parts = grown;
+        form->capacity = next;
+    }
+    DiscordMultipartPart *part = &form->parts[form->count];
+    memset(part, 0, sizeof(*part));
+    form->count += 1;
+    return part;
+}
+
+static bool multipart_copy(const uint8_t *src, size_t len, char **out, size_t *out_len) {
+    *out = NULL;
+    *out_len = 0;
+    if (len == 0) {
+        return true;
+    }
+    char *copy = copy_bytes(src, len);
+    if (copy == NULL) {
+        return false;
+    }
+    *out = copy;
+    *out_len = len;
+    return true;
+}
+
+void *discord_rest_multipart_new(void) {
+    DiscordMultipartForm *form = (DiscordMultipartForm *)calloc(1, sizeof(DiscordMultipartForm));
+    if (form == NULL) {
+        return NULL;
+    }
+    form->error = DISCORD_REST_OK;
+    return form;
+}
+
+size_t discord_rest_multipart_count(const void *raw) {
+    if (raw == NULL) {
+        return 0;
+    }
+    return ((const DiscordMultipartForm *)raw)->count;
+}
+
+void discord_rest_multipart_free(void *raw) {
+    if (raw == NULL) {
+        return;
+    }
+    DiscordMultipartForm *form = (DiscordMultipartForm *)raw;
+    if (form->parts != NULL) {
+        for (size_t i = 0; i < form->count; i++) {
+            free(form->parts[i].name);
+            free(form->parts[i].filename);
+            free(form->parts[i].content_type);
+            free(form->parts[i].data);
+        }
+        free(form->parts);
+    }
+    free(form);
+}
+
+int32_t discord_rest_multipart_add_field(
+    void *raw,
+    const uint8_t *name,
+    size_t name_len,
+    const uint8_t *value,
+    size_t value_len
+) {
+    if (raw == NULL) {
+        return DISCORD_REST_ERR_INVALID_ARGUMENT;
+    }
+    DiscordMultipartForm *form = (DiscordMultipartForm *)raw;
+    if (form->error != DISCORD_REST_OK) {
+        return form->error;
+    }
+    if (!valid_part_name(name, name_len) || !valid_part_value(value, value_len)) {
+        form->error = DISCORD_REST_ERR_INVALID_ARGUMENT;
+        return form->error;
+    }
+    DiscordMultipartPart *part = multipart_reserve(form);
+    if (part == NULL) {
+        return form->error;
+    }
+    part->is_file = false;
+    if (!multipart_copy(name, name_len, &part->name, &part->name_len) ||
+        !multipart_copy(value, value_len, &part->data, &part->data_len)) {
+        form->error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+        return form->error;
+    }
+    return DISCORD_REST_OK;
+}
+
+int32_t discord_rest_multipart_add_file(
+    void *raw,
+    const uint8_t *name,
+    size_t name_len,
+    const uint8_t *filename,
+    size_t filename_len,
+    const uint8_t *content_type,
+    size_t content_type_len,
+    const uint8_t *data,
+    size_t data_len
+) {
+    if (raw == NULL) {
+        return DISCORD_REST_ERR_INVALID_ARGUMENT;
+    }
+    DiscordMultipartForm *form = (DiscordMultipartForm *)raw;
+    if (form->error != DISCORD_REST_OK) {
+        return form->error;
+    }
+    if (!valid_part_name(name, name_len) ||
+        !valid_part_filename(filename, filename_len) ||
+        !valid_part_content_type(content_type, content_type_len) ||
+        !valid_part_value(data, data_len)) {
+        form->error = DISCORD_REST_ERR_INVALID_ARGUMENT;
+        return form->error;
+    }
+    DiscordMultipartPart *part = multipart_reserve(form);
+    if (part == NULL) {
+        return form->error;
+    }
+    part->is_file = true;
+    if (!multipart_copy(name, name_len, &part->name, &part->name_len) ||
+        !multipart_copy(filename, filename_len, &part->filename, &part->filename_len) ||
+        !multipart_copy(content_type, content_type_len, &part->content_type, &part->content_type_len) ||
+        !multipart_copy(data, data_len, &part->data, &part->data_len)) {
+        form->error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+        return form->error;
+    }
+    return DISCORD_REST_OK;
+}
+
+void *discord_rest_perform_multipart(
+    const uint8_t *method,
+    size_t method_len,
+    const uint8_t *url,
+    size_t url_len,
+    const uint8_t *token,
+    size_t token_len,
+    const uint8_t *user_agent,
+    size_t user_agent_len,
+    void *form_ptr,
+    uint32_t timeout_ms,
+    size_t max_response_bytes,
+    size_t max_header_bytes,
+    size_t max_header_count,
+    int32_t allow_http,
+    const uint8_t *reason,
+    size_t reason_len
+) {
+    DiscordRestResult *result = (DiscordRestResult *)calloc(1, sizeof(DiscordRestResult));
+    if (result == NULL) {
+        return NULL;
+    }
+
+    int32_t error = DISCORD_REST_OK;
+    uint16_t status = 0;
+    CURL *curl = NULL;
+    CURLcode set_result = CURLE_OK;
+    struct curl_slist *headers = NULL;
+    curl_mime *mime = NULL;
+    char *url_text = NULL;
+    BodyBuffer buffer;
+    HeaderBuffer header_buffer;
+    memset(&buffer, 0, sizeof(buffer));
+    memset(&header_buffer, 0, sizeof(header_buffer));
+    buffer.max_bytes = max_response_bytes;
+    header_buffer.max_bytes = max_header_bytes;
+    header_buffer.max_count = max_header_count;
+
+    bool is_post = method != NULL && method_len == 4 && memcmp(method, "POST", 4) == 0;
+    bool is_patch = method != NULL && method_len == 5 && memcmp(method, "PATCH", 5) == 0;
+    bool is_put = method != NULL && method_len == 3 && memcmp(method, "PUT", 3) == 0;
+    bool known_method = is_post || is_patch || is_put;
+    bool valid_url = valid_url_bytes(url, url_len);
+    bool https = valid_url && has_prefix(url, url_len, "https://");
+    bool loopback_http = false;
+    if (allow_http != 0 && valid_url) {
+        loopback_http =
+            has_prefix(url, url_len, "http://127.0.0.1:") ||
+            has_prefix(url, url_len, "http://localhost:") ||
+            has_prefix(url, url_len, "http://[::1]:");
+    }
+    const DiscordMultipartForm *form = (const DiscordMultipartForm *)form_ptr;
+
+    if (!known_method ||
+        !valid_url ||
+        (!https && !loopback_http) ||
+        !valid_url_bytes(token, token_len) ||
+        !valid_header_value(user_agent, user_agent_len) ||
+        timeout_ms == 0 ||
+        max_response_bytes == 0 ||
+        max_header_bytes == 0 ||
+        max_header_count == 0 ||
+        form == NULL ||
+        form->error != DISCORD_REST_OK ||
+        form->count == 0 ||
+        form->parts == NULL) {
+        error = DISCORD_REST_ERR_INVALID_ARGUMENT;
+        goto cleanup;
+    }
+
+    url_text = copy_bytes(url, url_len);
+    if (url_text == NULL) {
+        error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+
+    if (!add_value_header(&headers, "Authorization: Bot ", token, token_len) ||
+        !add_value_header(&headers, "User-Agent: ", user_agent, user_agent_len) ||
+        !append_header(&headers, "Accept: application/json") ||
+        !append_header(&headers, "Expect:")) {
+        error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+    if (reason_len > 0) {
+        if (reason == NULL || !valid_header_value(reason, reason_len)) {
+            error = DISCORD_REST_ERR_INVALID_ARGUMENT;
+            goto cleanup;
+        }
+        if (!add_value_header(&headers, "X-Audit-Log-Reason: ", reason, reason_len)) {
+            error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+            goto cleanup;
+        }
+    }
+
+    curl = curl_easy_init();
+    if (curl == NULL) {
+        error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+    mime = curl_mime_init(curl);
+    if (mime == NULL) {
+        error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+    for (size_t i = 0; i < form->count; i++) {
+        const DiscordMultipartPart *part = &form->parts[i];
+        curl_mimepart *mp = curl_mime_addpart(mime);
+        if (mp == NULL) {
+            error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+            goto cleanup;
+        }
+        char *part_name = copy_bytes((const uint8_t *)part->name, part->name_len);
+        if (part_name == NULL) {
+            error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+            goto cleanup;
+        }
+        set_result = curl_mime_name(mp, part_name);
+        free(part_name);
+        if (set_result != CURLE_OK) {
+            error = (int32_t)set_result;
+            goto cleanup;
+        }
+        if (part->is_file) {
+            char *filename = copy_bytes((const uint8_t *)part->filename, part->filename_len);
+            if (filename == NULL) {
+                error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+                goto cleanup;
+            }
+            set_result = curl_mime_filename(mp, filename);
+            free(filename);
+            if (set_result != CURLE_OK) {
+                error = (int32_t)set_result;
+                goto cleanup;
+            }
+            char *content_type = copy_bytes((const uint8_t *)part->content_type, part->content_type_len);
+            if (content_type == NULL) {
+                error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+                goto cleanup;
+            }
+            set_result = curl_mime_type(mp, content_type);
+            free(content_type);
+            if (set_result != CURLE_OK) {
+                error = (int32_t)set_result;
+                goto cleanup;
+            }
+        }
+        const char *payload = part->data_len > 0 ? (const char *)part->data : "";
+        set_result = curl_mime_data(mp, payload, part->data_len);
+        if (set_result != CURLE_OK) {
+            error = (int32_t)set_result;
+            goto cleanup;
+        }
+    }
+
+#define DISCORD_REST_SETOPT(option, value)                      \
+    do {                                                        \
+        set_result = curl_easy_setopt(curl, (option), (value)); \
+        if (set_result != CURLE_OK) {                           \
+            error = (int32_t)set_result;                        \
+            goto cleanup;                                       \
+        }                                                       \
+    } while (0)
+
+    DISCORD_REST_SETOPT(CURLOPT_URL, url_text);
+    DISCORD_REST_SETOPT(CURLOPT_HTTPHEADER, headers);
+    DISCORD_REST_SETOPT(CURLOPT_WRITEFUNCTION, collect_body);
+    DISCORD_REST_SETOPT(CURLOPT_WRITEDATA, &buffer);
+    DISCORD_REST_SETOPT(CURLOPT_HEADERFUNCTION, collect_header);
+    DISCORD_REST_SETOPT(CURLOPT_HEADERDATA, &header_buffer);
+    DISCORD_REST_SETOPT(CURLOPT_TIMEOUT_MS, (long)timeout_ms);
+    DISCORD_REST_SETOPT(CURLOPT_CONNECTTIMEOUT_MS, (long)timeout_ms);
+    DISCORD_REST_SETOPT(CURLOPT_NOSIGNAL, 1L);
+    DISCORD_REST_SETOPT(CURLOPT_FOLLOWLOCATION, 0L);
+    DISCORD_REST_SETOPT(CURLOPT_PROTOCOLS_STR, https ? "https" : "http,https");
+    DISCORD_REST_SETOPT(CURLOPT_REDIR_PROTOCOLS_STR, https ? "https" : "http,https");
+    DISCORD_REST_SETOPT(CURLOPT_SSL_VERIFYPEER, 1L);
+    DISCORD_REST_SETOPT(CURLOPT_SSL_VERIFYHOST, 2L);
+    DISCORD_REST_SETOPT(CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)max_response_bytes);
+    if (is_post) {
+        DISCORD_REST_SETOPT(CURLOPT_POST, 1L);
+    } else {
+        DISCORD_REST_SETOPT(CURLOPT_CUSTOMREQUEST, is_patch ? "PATCH" : "PUT");
+    }
+    DISCORD_REST_SETOPT(CURLOPT_MIMEPOST, mime);
+
+#undef DISCORD_REST_SETOPT
+
+    {
+        CURLcode perform_result = curl_easy_perform(curl);
+        if (header_buffer.too_large) {
+            error = DISCORD_REST_ERR_HEADERS_TOO_LARGE;
+        } else if (header_buffer.allocation_failed) {
+            error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+        } else if (buffer.too_large) {
+            error = DISCORD_REST_ERR_RESPONSE_TOO_LARGE;
+        } else if (buffer.allocation_failed) {
+            error = DISCORD_REST_ERR_OUT_OF_MEMORY;
+        } else if (perform_result == CURLE_FILESIZE_EXCEEDED) {
+            error = DISCORD_REST_ERR_RESPONSE_TOO_LARGE;
+        } else if (perform_result != CURLE_OK) {
+            error = (int32_t)perform_result;
+        } else {
+            long response_code = 0;
+            CURLcode info_result = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response_code);
+            if (info_result != CURLE_OK) {
+                error = (int32_t)info_result;
+            } else if (response_code < 100 || response_code > 65535) {
+                error = DISCORD_REST_ERR_INVALID_RESPONSE;
+            } else {
+                status = (uint16_t)response_code;
+            }
+        }
+    }
+
+cleanup:
+    if (error == DISCORD_REST_OK) {
+        result->status = status;
+        result->body = buffer.body;
+        result->len = buffer.len;
+        buffer.body = NULL;
+        buffer.len = 0;
+        result->headers = header_buffer.entries;
+        result->header_count = header_buffer.count;
+        header_buffer.entries = NULL;
+        header_buffer.count = 0;
+        header_buffer.capacity = 0;
+    }
+    result->error = error;
+    if (curl != NULL) {
+        curl_easy_cleanup(curl);
+    }
+    if (mime != NULL) {
+        curl_mime_free(mime);
+    }
+    if (headers != NULL) {
+        curl_slist_free_all(headers);
+    }
+    free(url_text);
+    free(buffer.body);
+    free_header_buffer(&header_buffer);
+    return result;
+}

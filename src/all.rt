@@ -11,6 +11,7 @@ pub mod collection;
 pub mod channel_type;
 pub mod color;
 pub mod component_type;
+pub mod components_v2;
 pub mod embed;
 pub mod dave;
 pub mod gateway;
@@ -25,6 +26,7 @@ pub mod message_create;
 pub mod model;
 pub mod model_generated;
 pub mod modal;
+pub mod modal_components;
 pub mod rest_api;
 pub mod rest_resources;
 pub mod rest_resources_more;
@@ -63,6 +65,17 @@ pub use button_style::ButtonStyle;
 pub use collection::Collection;
 pub use channel_type::ChannelType;
 pub use color::Color;
+pub use components_v2::{
+    Collapsible, CollapsibleBuilder, CollapsibleItem, CollapsibleItemBuilder, ComponentBuildError,
+    ComponentV2, ComponentsV2, Container, ContainerBuilder, ContainerChild,
+    File, FileBuilder, Label, LabelBuilder, LabelComponent, MediaGallery, MediaGalleryBuilder,
+    MediaGalleryItem, MediaGalleryItemBuilder, MediaItem, Section, SectionAccessory, SectionBuilder,
+    Separator, SeparatorBuilder, SeparatorSpacing, TextDisplay, TextDisplayBuilder, Thumbnail,
+    ThumbnailBuilder, ThumbnailSize, MAX_ACCENT_COLOR, MAX_CONTAINER_CHILDREN,
+    MAX_LABEL_DESCRIPTION_LENGTH, MAX_LABEL_LENGTH, MAX_MEDIA_DESCRIPTION_LENGTH,
+    MAX_MEDIA_GALLERY_ITEMS, MAX_MEDIA_URL_LENGTH, MAX_MESSAGE_COMPONENTS,
+    MAX_SECTION_TEXT_COMPONENTS, MAX_TEXT_DISPLAY_LENGTH, MESSAGE_FLAG_IS_COMPONENTS_V2,
+};
 pub use component_type::ComponentType;
 pub use embed::{
     Embed, EmbedAuthor, EmbedBuildError, EmbedBuilder, EmbedField, EmbedFooter,
@@ -87,6 +100,12 @@ pub use message_create::{
     MessageCreateBuilder, MessageNonce, MessageReference, PollAnswerRequest, PollCreate,
     PollMediaRequest, MAX_MESSAGE_ACTION_ROWS, MAX_MESSAGE_CONTENT_LENGTH,
     MAX_MESSAGE_EMBED_TOTAL_LENGTH, MAX_MESSAGE_EMBEDS,
+};
+pub use modal_components::{
+    Checkbox, CheckboxBuilder, CheckboxGroup, CheckboxGroupBuilder, ChoiceOption,
+    ChoiceOptionBuilder, ColorPicker, ColorPickerBuilder, FileUpload, FileUploadBuilder,
+    RadioGroup, RadioGroupBuilder, MAX_CHOICE_OPTIONS, MAX_FILE_TYPES, MAX_FILE_TYPE_LENGTH,
+    MAX_OPTION_TEXT_LENGTH, MIN_RADIO_OPTIONS,
 };
 pub use modal::{
     Modal, ModalBuildError, ModalBuilder, MAX_MODAL_CUSTOM_ID_LENGTH,
@@ -128,9 +147,10 @@ pub use json::{JsonError, JsonValue, MAX_JSON_DEPTH};
 pub use message_type::MessageType;
 pub use permissions::Permissions;
 pub use rest::{
-    RestClient, RestError, RestHeader, RestResponse, API_BASE_URL, DEFAULT_MAX_RETRIES,
-    DEFAULT_RETRY_BASE_MS, DEFAULT_TIMEOUT_MS, MAX_RESPONSE_BYTES,
-    MAX_RESPONSE_HEADER_BYTES, MAX_RESPONSE_HEADERS, MAX_RETRY_DELAY_MS, REST_USER_AGENT,
+    RestClient, RestError, RestHeader, MultipartFile, MultipartForm, RestResponse, API_BASE_URL,
+    DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_TIMEOUT_MS, MAX_MULTIPART_FILES,
+    MAX_MULTIPART_PARTS, MAX_RESPONSE_BYTES, MAX_RESPONSE_HEADER_BYTES, MAX_RESPONSE_HEADERS,
+    MAX_RETRY_DELAY_MS, REST_USER_AGENT,
 };
 pub use routes::{
     ArchivedThreadType, Routes, ThreadMemberTarget, WebhookPlatform, API_VERSION,
