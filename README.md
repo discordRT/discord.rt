@@ -1,9 +1,6 @@
 <div align="center">
   <br />
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <img src="assets/logo-light.svg" width="520" alt="discord.rt">
-  </picture>
+  <img src="assets/banner-rt.png" width="100%" alt="discord.rt banner">
   <br />
   <br />
   <p>
