@@ -3,7 +3,7 @@
 - `src/lib.rt`: punto de entrada de la librería; reexporta `all`.
 - `src/all.rt`: declara módulos y la API pública.
 - `src/all/rest.rt`: transporte REST bloqueante (rate limits, reintentos, multipart).
-- `src/all/rest_api.rt`, `rest_resources*.rt`: endpoints tipados escritos a mano.
+- `src/all/rest_api.rt`, `rest_resources*.rt`, `rest_api_extra.rt`: endpoints tipados escritos a mano (incluye delegación a la capa generada para cubrir 250/250 operaciones).
 - `src/all/rest_generated.rt`, `model_generated.rt`, `typed_generated.rt`, `enums_generated.rt`: capa generada desde el OpenAPI oficial (no editar a mano).
 - `src/all/model.rt`: modelos de dominio con `from_json`.
 - `src/all/gateway*.rt`: protocolo Gateway v10, sesión, shards, WebSocket.

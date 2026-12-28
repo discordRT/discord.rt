@@ -1,0 +1,150 @@
+use crate::{ApiFailure, DiscordRest, JsonValue, Snowflake};
+use crate::typed_generated::*;
+use std::string::String;
+
+impl DiscordRest {
+    pub fn get_application(&self, application_id: Snowflake) -> Result<crate::model_generated::PrivateApplicationResponse, ApiFailure> {
+        self.api_get_application_typed(application_id)
+    }
+    pub fn update_application(&self, application_id: Snowflake, body: &ReqApplicationUpdateFormPartial) -> Result<crate::model_generated::PrivateApplicationResponse, ApiFailure> {
+        self.api_update_application_typed(application_id, body)
+    }
+    pub fn upload_application_attachment(&self, application_id: Snowflake, body: &ReqUploadApplicationAttachmentBody) -> Result<crate::model_generated::ActivitiesAttachmentResponse, ApiFailure> {
+        self.api_upload_application_attachment_typed(application_id, body)
+    }
+    pub fn get_channel_member_permissions(&self, channel_id: Snowflake, user_id: Snowflake, query: Option<&GetChannelMemberPermissionsQuery>) -> Result<crate::model_generated::PermissionsResponse, ApiFailure> {
+        self.api_get_channel_member_permissions_typed(channel_id, user_id, query)
+    }
+    pub fn get_channel_role_permissions(&self, channel_id: Snowflake, role_id: Snowflake, query: Option<&GetChannelRolePermissionsQuery>) -> Result<crate::model_generated::PermissionsResponse, ApiFailure> {
+        self.api_get_channel_role_permissions_typed(channel_id, role_id, query)
+    }
+    pub fn create_thread(&self, channel_id: Snowflake, body: &ReqUnionBody3) -> Result<crate::model_generated::CreatedThreadResponse, ApiFailure> {
+        self.api_create_thread_typed(channel_id, body)
+    }
+    pub fn thread_search(&self, channel_id: Snowflake, query: Option<&ThreadSearchQuery>) -> Result<crate::model_generated::ThreadSearchResponse, ApiFailure> {
+        self.api_thread_search_typed(channel_id, query)
+    }
+    pub fn get_guild_new_member_welcome(&self, guild_id: Snowflake) -> Result<crate::model_generated::GuildHomeSettingsResponse, ApiFailure> {
+        self.api_get_guild_new_member_welcome_typed(guild_id)
+    }
+    pub fn get_guild_member_permissions(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<crate::model_generated::PermissionsResponse, ApiFailure> {
+        self.api_get_guild_member_permissions_typed(guild_id, user_id)
+    }
+    pub fn get_guild_role_permissions(&self, guild_id: Snowflake, role_id: Snowflake) -> Result<crate::model_generated::PermissionsResponse, ApiFailure> {
+        self.api_get_guild_role_permissions_typed(guild_id, role_id)
+    }
+    pub fn get_guild_join_requests(&self, guild_id: Snowflake, query: Option<&GetGuildJoinRequestsQuery>) -> Result<crate::model_generated::GuildJoinRequestsListResponse, ApiFailure> {
+        self.api_get_guild_join_requests_typed(guild_id, query)
+    }
+    pub fn action_guild_join_request(&self, guild_id: Snowflake, request_id: Snowflake, body: &ReqActionGuildJoinRequestBody) -> Result<crate::model_generated::GuildJoinRequestResponse, ApiFailure> {
+        self.api_action_guild_join_request_typed(guild_id, request_id, body)
+    }
+    pub fn create_guild_scheduled_event_exception(&self, guild_id: Snowflake, guild_scheduled_event_id: Snowflake, body: &ReqGuildScheduledEventExceptionCreateRequest) -> Result<crate::model_generated::GuildScheduledEventExceptionResponse, ApiFailure> {
+        self.api_create_guild_scheduled_event_exception_typed(guild_id, guild_scheduled_event_id, body)
+    }
+    pub fn update_guild_scheduled_event_exception(&self, guild_id: Snowflake, guild_scheduled_event_id: Snowflake, exception_id: Snowflake, body: &ReqGuildScheduledEventExceptionPatchRequestPartial) -> Result<crate::model_generated::GuildScheduledEventExceptionResponse, ApiFailure> {
+        self.api_update_guild_scheduled_event_exception_typed(guild_id, guild_scheduled_event_id, exception_id, body)
+    }
+    pub fn delete_guild_scheduled_event_exception(&self, guild_id: Snowflake, guild_scheduled_event_id: Snowflake, exception_id: Snowflake) -> Result<(), ApiFailure> {
+        self.api_delete_guild_scheduled_event_exception_typed(guild_id, guild_scheduled_event_id, exception_id)
+    }
+    pub fn count_guild_scheduled_event_users(&self, guild_id: Snowflake, guild_scheduled_event_id: Snowflake, query: Option<&CountGuildScheduledEventUsersQuery>) -> Result<crate::model_generated::ScheduledEventUserCountResponse, ApiFailure> {
+        self.api_count_guild_scheduled_event_users_typed(guild_id, guild_scheduled_event_id, query)
+    }
+    pub fn list_guild_scheduled_event_exception_users(&self, guild_id: Snowflake, guild_scheduled_event_id: Snowflake, guild_scheduled_event_exception_id: Snowflake, query: Option<&ListGuildScheduledEventExceptionUsersQuery>) -> Result<Vec<crate::model_generated::ScheduledEventUserResponse>, ApiFailure> {
+        self.api_list_guild_scheduled_event_exception_users_typed(guild_id, guild_scheduled_event_id, guild_scheduled_event_exception_id, query)
+    }
+    pub fn get_guild_widget_png(&self, guild_id: Snowflake, query: Option<&GetGuildWidgetPngQuery>) -> Result<JsonValue, ApiFailure> {
+        self.api_get_guild_widget_png_typed(guild_id, query)
+    }
+    pub fn get_invite_target_users(&self, code: &str) -> Result<JsonValue, ApiFailure> {
+        self.api_get_invite_target_users_typed(code)
+    }
+    pub fn bulk_add_invite_target_users(&self, code: &str, body: &ReqBulkAddInviteTargetUsersBody) -> Result<(), ApiFailure> {
+        self.api_bulk_add_invite_target_users_typed(code, body)
+    }
+    pub fn bulk_remove_invite_target_users(&self, code: &str, body: &ReqBulkRemoveInviteTargetUsersBody) -> Result<(), ApiFailure> {
+        self.api_bulk_remove_invite_target_users_typed(code, body)
+    }
+    pub fn add_invite_target_user(&self, code: &str, user_id: Snowflake) -> Result<(), ApiFailure> {
+        self.api_add_invite_target_user_typed(code, user_id)
+    }
+    pub fn remove_invite_target_user(&self, code: &str, user_id: Snowflake) -> Result<(), ApiFailure> {
+        self.api_remove_invite_target_user_typed(code, user_id)
+    }
+    pub fn create_lobby(&self, body: &ReqCreateLobbyBody) -> Result<crate::model_generated::LobbyResponse, ApiFailure> {
+        self.api_create_lobby_typed(body)
+    }
+    pub fn create_or_join_lobby(&self, body: &ReqCreateOrJoinLobbyBody) -> Result<crate::model_generated::LobbyResponse, ApiFailure> {
+        self.api_create_or_join_lobby_typed(body)
+    }
+    pub fn get_lobby(&self, lobby_id: Snowflake) -> Result<crate::model_generated::LobbyResponse, ApiFailure> {
+        self.api_get_lobby_typed(lobby_id)
+    }
+    pub fn edit_lobby(&self, lobby_id: Snowflake, body: &ReqEditLobbyBody) -> Result<crate::model_generated::LobbyResponse, ApiFailure> {
+        self.api_edit_lobby_typed(lobby_id, body)
+    }
+    pub fn delete_lobby(&self, lobby_id: Snowflake) -> Result<(), ApiFailure> {
+        self.api_delete_lobby_typed(lobby_id)
+    }
+    pub fn edit_lobby_channel_link(&self, lobby_id: Snowflake, body: &ReqEditLobbyChannelLinkBody) -> Result<crate::model_generated::LobbyResponse, ApiFailure> {
+        self.api_edit_lobby_channel_link_typed(lobby_id, body)
+    }
+    pub fn leave_lobby(&self, lobby_id: Snowflake) -> Result<(), ApiFailure> {
+        self.api_leave_lobby_typed(lobby_id)
+    }
+    pub fn create_linked_lobby_guild_invite_for_self(&self, lobby_id: Snowflake) -> Result<crate::model_generated::LobbyGuildInviteResponse, ApiFailure> {
+        self.api_create_linked_lobby_guild_invite_for_self_typed(lobby_id)
+    }
+    pub fn bulk_update_lobby_members(&self, lobby_id: Snowflake, body: &Vec<ReqBulkLobbyMemberRequest>) -> Result<Vec<crate::model_generated::LobbyMemberResponse>, ApiFailure> {
+        self.api_bulk_update_lobby_members_typed(lobby_id, body)
+    }
+    pub fn add_lobby_member(&self, lobby_id: Snowflake, user_id: Snowflake, body: &ReqAddLobbyMemberBody) -> Result<crate::model_generated::LobbyMemberResponse, ApiFailure> {
+        self.api_add_lobby_member_typed(lobby_id, user_id, body)
+    }
+    pub fn delete_lobby_member(&self, lobby_id: Snowflake, user_id: Snowflake) -> Result<(), ApiFailure> {
+        self.api_delete_lobby_member_typed(lobby_id, user_id)
+    }
+    pub fn create_linked_lobby_guild_invite_for_user(&self, lobby_id: Snowflake, user_id: Snowflake) -> Result<crate::model_generated::LobbyGuildInviteResponse, ApiFailure> {
+        self.api_create_linked_lobby_guild_invite_for_user_typed(lobby_id, user_id)
+    }
+    pub fn get_lobby_messages(&self, lobby_id: Snowflake, query: Option<&GetLobbyMessagesQuery>) -> Result<Vec<crate::model_generated::LobbyMessageResponse>, ApiFailure> {
+        self.api_get_lobby_messages_typed(lobby_id, query)
+    }
+    pub fn create_lobby_message(&self, lobby_id: Snowflake, body: &ReqSDKMessageRequest) -> Result<crate::model_generated::LobbyMessageResponse, ApiFailure> {
+        self.api_create_lobby_message_typed(lobby_id, body)
+    }
+    pub fn update_lobby_message_external_moderation_metadata(&self, lobby_id: Snowflake, message_id: Snowflake, body: &Vec<(String, String)>) -> Result<(), ApiFailure> {
+        self.api_update_lobby_message_external_moderation_metadata_typed(lobby_id, message_id, body)
+    }
+    pub fn get_public_keys(&self) -> Result<crate::model_generated::OAuth2GetKeys, ApiFailure> {
+        self.api_get_public_keys_typed()
+    }
+    pub fn get_openid_connect_userinfo(&self) -> Result<crate::model_generated::OAuth2GetOpenIDConnectUserInfoResponse, ApiFailure> {
+        self.api_get_openid_connect_userinfo_typed()
+    }
+    pub fn update_user_message_external_moderation_metadata(&self, user_id_1: &str, user_id_2: &str, message_id: Snowflake, body: &Vec<(String, String)>) -> Result<(), ApiFailure> {
+        self.api_update_user_message_external_moderation_metadata_typed(user_id_1, user_id_2, message_id, body)
+    }
+    pub fn partner_sdk_unmerge_provisional_account(&self, body: &ReqPartnerSdkUnmergeProvisionalAccountBody) -> Result<(), ApiFailure> {
+        self.api_partner_sdk_unmerge_provisional_account_typed(body)
+    }
+    pub fn bot_partner_sdk_unmerge_provisional_account(&self, body: &ReqBotPartnerSdkUnmergeProvisionalAccountBody) -> Result<(), ApiFailure> {
+        self.api_bot_partner_sdk_unmerge_provisional_account_typed(body)
+    }
+    pub fn partner_sdk_token(&self, body: &ReqPartnerSdkTokenBody) -> Result<crate::model_generated::ProvisionalTokenResponse, ApiFailure> {
+        self.api_partner_sdk_token_typed(body)
+    }
+    pub fn bot_partner_sdk_token(&self, body: &ReqBotPartnerSdkTokenBody) -> Result<crate::model_generated::ProvisionalTokenResponse, ApiFailure> {
+        self.api_bot_partner_sdk_token_typed(body)
+    }
+    pub fn get_current_user_application_entitlements(&self, application_id: Snowflake, query: Option<&GetCurrentUserApplicationEntitlementsQuery>) -> Result<Vec<crate::model_generated::EntitlementResponse>, ApiFailure> {
+        self.api_get_current_user_application_entitlements_typed(application_id, query)
+    }
+    pub fn delete_application_user_role_connection(&self, application_id: Snowflake) -> Result<(), ApiFailure> {
+        self.api_delete_application_user_role_connection_typed(application_id)
+    }
+    pub fn update_webhook(&self, webhook_id: Snowflake, body: &ReqUpdateWebhookBody) -> Result<JsonValue, ApiFailure> {
+        self.api_update_webhook_typed(webhook_id, body)
+    }
+}

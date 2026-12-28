@@ -41,6 +41,7 @@ pub mod modal_components;
 pub mod rest_api;
 pub mod rest_resources;
 pub mod rest_resources_more;
+pub mod rest_api_extra;
 pub mod rest_generated;
 pub mod guild_requests;
 pub mod intents;
