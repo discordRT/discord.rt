@@ -36,4 +36,4 @@ CI also checks that the generated files match the pinned spec. The [Kickstart](d
 4. Run the build and tests, and say in the pull request what you ran.
 5. Update docs if the public API changes.
 
-Never commit bot tokens or other secrets. Contributions are licensed under the [MIT License](LICENSE).
+Never commit bot tokens or other secrets. Contributions are licensed under the [Apache License 2.0](LICENSE).
