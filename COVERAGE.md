@@ -6,7 +6,7 @@ From the socket to the slash command, everything lives in this repository: TLS 1
 
 This page says what the library covers, where its limits are and how each part was checked. The 250 REST operations are listed at the end.
 
-Status at version 0.4.1: 78 modules, 514 tests, 4 example programs.
+Status at version 0.4.2: 78 modules, 524 tests, 4 example programs.
 
 To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [examples](docs/EXAMPLES.md) are complete programs, and every build compiles them. [Architecture](docs/ARCHITECTURE.md) maps the modules.
 
@@ -14,10 +14,10 @@ To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [examples](docs/E
 
 | Area | Status | What it does |
 |---|---|---|
-| REST | 247 of 250 operations | Messages, channels, guilds, roles, webhooks, commands and the rest. The other three take a file, see [Limits](#limits). |
+| REST | 247 of 250 operations | Messages, channels, guilds, roles, webhooks, commands and the rest, with the reason Discord writes in the audit log. The other three take a file, see [Limits](#limits). |
 | Rate limits | Complete | Follows Discord's limits by itself: the bucket of each channel, guild and webhook, the global limit and a ceiling of 50 requests per second. A limit longer than a minute comes back as an error with the time left. |
 | Files | Messages in channels | Sends attachments when a message is created or edited, and downloads binary answers. |
-| Gateway | Waiting for its first live run | Connects, keeps the heartbeat, reconnects and resumes by itself. Delivers the 79 official events already typed. |
+| Gateway | Checked on Discord | Connects, keeps the heartbeat, reconnects and resumes by itself. Delivers the 79 official events already typed. |
 | Sharding | Complete | Splits the bot into as many connections as Discord asks for. |
 | Gateway compression | Complete | Payload compression and `zlib-stream`. |
 | Commands and interactions | Complete | Registers commands, answers interactions and verifies the signature of HTTP interactions. |
@@ -29,10 +29,9 @@ To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [examples](docs/E
 
 ## Limits
 
-- **The gateway loop has yet to run with a real bot.** `GatewayRuntime` passes a simulated Discord: servers of up to 2 MB, reconnections, resumes and every close code. A run on Discord comes next.
+- **Half of the live check is done.** With a real bot on Discord, the gateway connects, receives events with and without compression and resumes after a cut. REST creates and changes channels and roles, registers and deletes commands and reads the audit log. Messages, files, webhooks and answers to interactions come next.
 - **Voice has yet to meet a real call.** Since March 2026 Discord only accepts calls with end-to-end encryption (DAVE). The library passes the MLS vectors and a whole call against a simulated voice gateway, and a call with a Discord client comes next. Until then, treat voice as unconfirmed.
 - **Files travel with channel messages.** Answers to interactions, webhooks and forum posts send theirs through `RestClient::post_multipart`. So do `create_guild_sticker`, `upload_application_attachment` and `update_invite_target_users`, which Discord only accepts as a form.
-- **Audit log reasons go through `RestClient`.** `delete_with_reason` and its siblings send them.
 - **Voice takes Opus frames.** The [opus](https://github.com/discordRT/opus) library reads them from Ogg Opus files. Encoding and decoding audio are its next steps.
 - **It builds on x86-64 Linux with AVX2, with Bazel.** The [Kickstart](docs/KICKSTART.md) shows how to work from Windows and macOS.
 - **31 typed functions return `JsonValue`.** Discord's specification gives their answer several shapes or leaves it open. Channels, webhooks, invites and scheduled events have a helper that returns a model, such as `get_channel`.
@@ -40,9 +39,10 @@ To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [examples](docs/E
 
 ## How it was checked
 
-- **Every push** runs the 514 tests and the test of the code generator in GitHub Actions.
+- **Every push** runs the 524 tests and the test of the code generator in GitHub Actions.
 - **REST:** generated from Discord's specification (`discord/discord-api-spec`, commit `860a2708`: 157 routes, 250 operations, 552 schemas). CI generates the files again and fails when they differ from the committed ones.
-- **Connections:** simulated servers that go silent, refuse the token, split their messages, answer late or close with each kind of code.
+- **Models:** 1,066 answers built from Discord's specification, with the fewest and the most fields each one allows.
+- **Connections:** a real bot on Discord, and simulated servers that go silent, refuse the token, split their messages, answer late or close with each kind of code.
 - **Cryptography:** official vectors from FIPS 180, NIST GCM and RFC 4231, 5869, 5903, 6979, 7748, 8032, 8439 and 9180.
 - **MLS:** the working group's interoperability vectors for cipher suites 1 and 2, from the primitives to clients that join a group and follow every commit.
 - **DAVE:** published answers for the key ratchet and the privacy code, and a call negotiated over a simulated voice gateway.
@@ -50,8 +50,8 @@ To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [examples](docs/E
 
 ## Next
 
-1. A run with a real bot, and a live call with a Discord client.
-2. Files and audit log reasons in every operation that takes them.
+1. The rest of the live check, and a live call with a Discord client.
+2. Files in every operation that takes them.
 3. A model for each function that returns `JsonValue`.
 4. `permessage-deflate`, a WebSocket extension the Gateway leaves optional.
 

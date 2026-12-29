@@ -4,6 +4,10 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-29
+
+This version comes out of the first run with a real bot on Discord. The gateway connects, receives events with and without compression, and resumes after a cut. REST creates channels, roles and commands and reads the audit log. The run and 1,066 sample answers built from Discord's specification found the decoding faults listed below.
+
 ### Added
 
 - `RestClient` and `DiscordRest` can be cloned and shared between threads. Every copy follows the same limits.
@@ -16,6 +20,9 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ### Fixed
 
+- Ids that Discord writes as text are read as text: `VoiceRegionResponse::id`, `VoiceStateResponse::session_id`, `MessageActivityResponse::party_id`, `ConnectedAccountResponse::id`, `WidgetMember::id` and those of activity instances now give `&str`. They used to be read as numbers, so voice regions and voice states always failed, and one invitation to listen on Spotify made a whole list of messages fail. `api_applications_get_activity_instance` takes the instance id as text for the same reason.
+- A user whose flags go past 32 bits is read. `flags` and `public_flags` give the lower 32.
+- Integrations, connections and sticker packs without a name or a description are read, and give an empty text. So are the stickers that come without `format_type`, which gives 0.
 - Threads that share a client stay inside a limit that has just renewed. They used to send everything at once and run into 429 answers.
 
 ## [0.4.1] - 2026-12-29
@@ -183,7 +190,8 @@ loop {
 - A catalog of Discord REST routes.
 - A REST transport with rate-limit handling and retries.
 
-[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/discordRT/discord.rt/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/discordRT/discord.rt/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/discordRT/discord.rt/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/discordRT/discord.rt/compare/v0.3.0...v0.3.1
