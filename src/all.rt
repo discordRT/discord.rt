@@ -21,6 +21,8 @@ pub mod component_type;
 pub mod components_v2;
 pub mod embed;
 pub mod dave;
+pub mod dave_frame;
+pub mod dave_session;
 pub mod gateway;
 pub mod gateway_events;
 pub mod gateway_session;

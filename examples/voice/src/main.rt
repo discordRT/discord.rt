@@ -82,7 +82,7 @@ fn main() {
                             Some(user) => {
                                 bot_user = Some(String::from(user));
                                 if join.is_none() {
-                                    join = Some(VoiceJoin::new(guild_text.as_str(), user));
+                                    join = Some(VoiceJoin::new(guild_text.as_str(), channel_text.as_str(), user));
                                     if runtime.update_voice_state(
                                         guild_id,
                                         Some(channel_id),
@@ -166,6 +166,10 @@ fn main() {
                         VoiceEvent::Reconnecting(resumable) => {
                             println!("voice reconnecting (resume {})", resumable);
                         }
+                        VoiceEvent::Encryption(encrypted) => match active.privacy_code() {
+                            Some(code) if *encrypted => println!("end-to-end encrypted, privacy code {}", code),
+                            _ => println!("end-to-end encryption off"),
+                        },
                         VoiceEvent::Closed(code) => {
                             println!("voice closed with code {}", code);
                             clock.stop();

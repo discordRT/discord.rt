@@ -1,10 +1,13 @@
+use crate::dave_frame::DaveFrameError;
+use crate::dave_session::{DaveMessage, DaveSession};
 use crate::gateway_ws::{GatewaySocket, GatewaySocketError};
 use crate::voice_crypto::VoiceCryptoError;
 use crate::voice_gateway::{
-    speaking_json, VoiceGatewayAction, VoiceGatewayError, VoiceGatewayPayload, VoiceGatewayState,
+    speaking_json, VoiceBinaryMessage, VoiceGatewayAction, VoiceGatewayError, VoiceGatewayPayload,
+    VoiceGatewayState,
 };
 use crate::voice_media::VoiceMediaSession;
-use crate::voice_rtp::RtpHeader;
+use crate::voice_rtp::{RtpHeader, RTP_PAYLOAD_TYPE_OPUS};
 use crate::voice_udp::{
     ip_discovery_request, parse_ip_discovery_response, VoiceUdpError, VoiceUdpSocket,
 };
@@ -23,6 +26,7 @@ pub const DEFAULT_VOICE_TIMEOUT_MS: u32 = 10_000;
 pub const DEFAULT_VOICE_POLL_TIMEOUT_MS: u32 = 100;
 pub const DEFAULT_RECONNECT_DELAY_MS: u64 = 1_000;
 pub const MAX_RECONNECT_DELAY_MS: u64 = 30_000;
+pub const CLOSE_ENCRYPTION_REQUIRED: u16 = 4017;
 
 pub fn voice_gateway_url(endpoint: &str) -> String {
     let bytes = endpoint.as_bytes();
@@ -64,6 +68,7 @@ pub enum VoiceRuntimeError {
     Gateway(VoiceGatewayError),
     Udp(VoiceUdpError),
     Crypto(VoiceCryptoError),
+    Dave(DaveFrameError),
     NotReady,
 }
 
@@ -82,11 +87,34 @@ pub enum VoiceEvent {
     Resumed,
     Reconnecting(bool),
     Closed(u16),
+    Encryption(bool),
+}
+
+#[derive(Drop, Clone, Copy)]
+struct Speaker {
+    user_id: u64,
+    ssrc: u32,
+}
+
+fn new_dave_session(user_id: &str, channel_id: &str) -> Option<DaveSession> {
+    let user = match user_id.parse::<u64>() {
+        Ok(value) => value,
+        Err(_) => return None,
+    };
+    let channel = match channel_id.parse::<u64>() {
+        Ok(value) => value,
+        Err(_) => return None,
+    };
+    match DaveSession::new(user, channel) {
+        Ok(session) => Some(session),
+        Err(_) => None,
+    }
 }
 
 #[derive(Drop)]
 pub struct VoiceJoin {
     guild_id: String,
+    channel_id: String,
     user_id: String,
     session_id: Option<String>,
     token: Option<String>,
@@ -94,14 +122,23 @@ pub struct VoiceJoin {
 }
 
 impl VoiceJoin {
-    pub fn new(guild_id: &str, user_id: &str) -> VoiceJoin {
+    pub fn new(guild_id: &str, channel_id: &str, user_id: &str) -> VoiceJoin {
         VoiceJoin {
             guild_id: String::from(guild_id),
+            channel_id: String::from(channel_id),
             user_id: String::from(user_id),
             session_id: None,
             token: None,
             endpoint: None,
         }
+    }
+
+    pub fn move_to(&mut self, channel_id: &str) {
+        self.channel_id = String::from(channel_id);
+    }
+
+    pub fn channel_id(&self) -> &str {
+        self.channel_id.as_str()
     }
 
     pub fn on_voice_state(&mut self, session_id: &str) {
@@ -136,6 +173,7 @@ impl VoiceJoin {
         };
         Some(VoiceRuntime::new(
             self.guild_id.as_str(),
+            self.channel_id.as_str(),
             self.user_id.as_str(),
             session,
             token,
@@ -211,9 +249,17 @@ impl AudioClock {
     }
 }
 
+fn parse_text(data: &[u8]) -> Result<VoiceGatewayPayload, VoiceGatewayError> {
+    match core::str::from_utf8(data) {
+        Ok(text) => VoiceGatewayPayload::parse(text),
+        Err(_) => Err(VoiceGatewayError::InvalidPayload),
+    }
+}
+
 #[derive(Drop)]
 pub struct VoiceRuntime {
     server_id: String,
+    channel_id: String,
     user_id: String,
     session_id: String,
     token: String,
@@ -230,22 +276,28 @@ pub struct VoiceRuntime {
     recv_timeout_ms: u32,
     reconnect_at: Option<u64>,
     backoff_ms: u64,
+    dave: Option<DaveSession>,
+    speakers: Vec<Speaker>,
+    encrypted: bool,
+    now_ms: u64,
 }
 
 impl VoiceRuntime {
     pub fn new(
         server_id: &str,
+        channel_id: &str,
         user_id: &str,
         session_id: &str,
         token: &str,
         endpoint: &str,
     ) -> VoiceRuntime {
         let url = voice_gateway_url(endpoint);
-        VoiceRuntime::with_url(server_id, user_id, session_id, token, url.as_str(), false)
+        VoiceRuntime::with_url(server_id, channel_id, user_id, session_id, token, url.as_str(), false)
     }
 
     pub fn with_url(
         server_id: &str,
+        channel_id: &str,
         user_id: &str,
         session_id: &str,
         token: &str,
@@ -254,6 +306,7 @@ impl VoiceRuntime {
     ) -> VoiceRuntime {
         VoiceRuntime {
             server_id: String::from(server_id),
+            channel_id: String::from(channel_id),
             user_id: String::from(user_id),
             session_id: String::from(session_id),
             token: String::from(token),
@@ -270,6 +323,10 @@ impl VoiceRuntime {
             recv_timeout_ms: DEFAULT_VOICE_POLL_TIMEOUT_MS,
             reconnect_at: None,
             backoff_ms: DEFAULT_RECONNECT_DELAY_MS,
+            dave: new_dave_session(user_id, channel_id),
+            speakers: Vec::new(),
+            encrypted: false,
+            now_ms: 0,
         }
     }
 
@@ -326,6 +383,7 @@ impl VoiceRuntime {
 
     pub fn poll(&mut self, now_ms: u64) -> Vec<VoiceEvent> {
         let mut out: Vec<VoiceEvent> = Vec::new();
+        self.now_ms = now_ms;
         if self.ws.is_none() {
             let due = match self.reconnect_at {
                 Some(at) => now_ms >= at,
@@ -352,11 +410,12 @@ impl VoiceRuntime {
         }
         if self.ws.is_some() {
             let received = match &mut self.ws {
-                Some(socket) => socket.recv_message(self.recv_timeout_ms),
+                Some(socket) => socket.recv_raw(self.recv_timeout_ms),
                 None => Err(GatewaySocketError::Closed),
             };
             match received {
-                Ok(text) => match VoiceGatewayPayload::parse(text.as_str()) {
+                Ok(message) if message.is_binary() => self.on_binary(message.data(), now_ms, &mut out),
+                Ok(message) => match parse_text(message.data()) {
                     Ok(payload) => {
                         let action = match self.state.handle(&payload, now_ms) {
                             Ok(action) => action,
@@ -444,8 +503,29 @@ impl VoiceRuntime {
         if self.phase != VoicePhase::Ready {
             return Err(VoiceRuntimeError::NotReady);
         }
+        let sealed = match &mut self.dave {
+            Some(session) => match session.encrypt(opus) {
+                Ok(value) => value,
+                Err(error) => return Err(VoiceRuntimeError::Dave(error)),
+            },
+            None => {
+                let mut plain: Vec<u8> = Vec::new();
+                plain.extend_from_slice(opus);
+                Some(plain)
+            }
+        };
+        let payload = match sealed {
+            Some(value) => value,
+            None => {
+                match &mut self.media {
+                    Some(media) => media.skip_frame(samples),
+                    None => {}
+                }
+                return Ok(());
+            }
+        };
         let packet = match &mut self.media {
-            Some(media) => match media.encrypt_opus_frame(opus, samples) {
+            Some(media) => match media.encrypt_opus_frame(payload.as_slice(), samples) {
                 Ok(value) => value,
                 Err(error) => return Err(VoiceRuntimeError::Crypto(error)),
             },
@@ -487,12 +567,106 @@ impl VoiceRuntime {
             },
             None => return Err(VoiceRuntimeError::NotReady),
         };
-        match &self.media {
+        if packet.len() < 2 || packet[1] & 0x7f != RTP_PAYLOAD_TYPE_OPUS {
+            return Ok(None);
+        }
+        let opened = match &self.media {
             Some(media) => match media.decrypt_packet(packet.as_slice()) {
-                Ok(pair) => Ok(Some(pair)),
-                Err(error) => Err(VoiceRuntimeError::Crypto(error)),
+                Ok(pair) => pair,
+                Err(error) => return Err(VoiceRuntimeError::Crypto(error)),
             },
-            None => Err(VoiceRuntimeError::NotReady),
+            None => return Err(VoiceRuntimeError::NotReady),
+        };
+        let (header, payload) = opened;
+        let user_id = self.user_for_ssrc(header.ssrc);
+        let now_ms = self.now_ms;
+        match &mut self.dave {
+            Some(session) => match session.decrypt(user_id, payload.as_slice(), now_ms) {
+                Ok(frame) => Ok(Some((header, frame))),
+                Err(_) => Ok(None),
+            },
+            None => Ok(Some((header, payload))),
+        }
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        match &self.dave {
+            Some(session) => session.is_encrypting(),
+            None => false,
+        }
+    }
+
+    pub fn privacy_code(&self) -> Option<String> {
+        match &self.dave {
+            Some(session) => session.privacy_code(),
+            None => None,
+        }
+    }
+
+    pub fn user_for_ssrc(&self, ssrc: u32) -> Option<u64> {
+        let mut index: usize = 0;
+        while index < self.speakers.len() {
+            if self.speakers[index].ssrc == ssrc {
+                return Some(self.speakers[index].user_id);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn forget_speaker(&mut self, user_id: Option<u64>, ssrc: Option<u32>) {
+        let mut kept: Vec<Speaker> = Vec::new();
+        let mut index: usize = 0;
+        while index < self.speakers.len() {
+            let entry = self.speakers[index];
+            if user_id != Some(entry.user_id) && ssrc != Some(entry.ssrc) {
+                kept.push(entry);
+            }
+            index += 1;
+        }
+        self.speakers = kept;
+    }
+
+    fn send_dave(&mut self, messages: Vec<DaveMessage>, now_ms: u64, out: &mut Vec<VoiceEvent>) {
+        let mut index: usize = 0;
+        while index < messages.len() {
+            let sent = match &self.ws {
+                Some(socket) => match &messages[index] {
+                    DaveMessage::Text(text) => socket.send_text(text.as_str(), self.send_timeout_ms).is_ok(),
+                    DaveMessage::Binary(data) => socket.send_binary(data.as_slice(), self.send_timeout_ms).is_ok(),
+                },
+                None => false,
+            };
+            if !sent {
+                self.begin_reconnect(true, now_ms, out);
+                return;
+            }
+            index += 1;
+        }
+        self.report_encryption(out);
+    }
+
+    fn report_encryption(&mut self, out: &mut Vec<VoiceEvent>) {
+        let active = self.is_encrypted();
+        if active != self.encrypted {
+            self.encrypted = active;
+            out.push(VoiceEvent::Encryption(active));
+        }
+    }
+
+    fn on_binary(&mut self, data: &[u8], now_ms: u64, out: &mut Vec<VoiceEvent>) {
+        let message = match VoiceBinaryMessage::parse(data) {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        self.state.note_sequence(message.sequence() as u32);
+        let answer = match &mut self.dave {
+            Some(session) => session.handle_binary(message.op(), message.payload(), now_ms),
+            None => return,
+        };
+        match answer {
+            Ok(messages) => self.send_dave(messages, now_ms, out),
+            Err(_) => {}
         }
     }
 
@@ -543,10 +717,29 @@ impl VoiceRuntime {
             VoiceGatewayAction::SessionDescription(description) => {
                 match VoiceMediaSession::from_session_description(&description, self.ssrc) {
                     Ok(media) => {
+                        let version = match description.dave_protocol_version() {
+                            Some(value) => value,
+                            None => 0,
+                        };
+                        let started = match &mut self.dave {
+                            Some(session) => session.start(version),
+                            None => {
+                                if version > 0 {
+                                    self.shutdown();
+                                    out.push(VoiceEvent::Closed(CLOSE_ENCRYPTION_REQUIRED));
+                                    return;
+                                }
+                                Ok(Vec::new())
+                            }
+                        };
                         self.media = Some(media);
                         self.phase = VoicePhase::Ready;
                         self.backoff_ms = DEFAULT_RECONNECT_DELAY_MS;
                         out.push(VoiceEvent::Connected(String::from(description.mode())));
+                        match started {
+                            Ok(messages) => self.send_dave(messages, now_ms, out),
+                            Err(_) => self.begin_reconnect(false, now_ms, out),
+                        }
                     }
                     Err(_) => {
                         self.begin_reconnect(true, now_ms, out);
@@ -559,7 +752,40 @@ impl VoiceRuntime {
                 }
                 out.push(VoiceEvent::Resumed);
             }
-            VoiceGatewayAction::Dave(_) => {}
+            VoiceGatewayAction::Dave(message) => {
+                let answer = match &mut self.dave {
+                    Some(session) => match message.data_json() {
+                        Some(text) => session.handle_text(message.op(), text, now_ms),
+                        None => return,
+                    },
+                    None => return,
+                };
+                match answer {
+                    Ok(messages) => self.send_dave(messages, now_ms, out),
+                    Err(_) => {}
+                }
+            }
+            VoiceGatewayAction::UsersConnected(users) => match &mut self.dave {
+                Some(session) => {
+                    let mut index: usize = 0;
+                    while index < users.len() {
+                        session.user_connected(users[index]);
+                        index += 1;
+                    }
+                }
+                None => {}
+            },
+            VoiceGatewayAction::UserDisconnected(user_id) => {
+                self.forget_speaker(Some(user_id), None);
+                match &mut self.dave {
+                    Some(session) => session.user_disconnected(user_id),
+                    None => {}
+                }
+            }
+            VoiceGatewayAction::UserSpeaking { user_id, ssrc } => {
+                self.forget_speaker(None, Some(ssrc));
+                self.speakers.push(Speaker { user_id, ssrc });
+            }
             VoiceGatewayAction::Reconnect(resumable) => {
                 self.begin_reconnect(resumable, now_ms, out);
             }
@@ -575,6 +801,9 @@ impl VoiceRuntime {
         if !resumable {
             self.udp = None;
             self.media = None;
+            self.speakers = Vec::new();
+            self.dave = new_dave_session(self.user_id.as_str(), self.channel_id.as_str());
+            self.report_encryption(out);
             self.state = VoiceGatewayState::new(
                 self.server_id.as_str(),
                 self.user_id.as_str(),
@@ -611,6 +840,14 @@ mod tests {
     };
     use crate::base64::encode_base64;
     use crate::crypto_hash::sha1_bytes;
+    use crate::dave_session::{DaveMessage, DaveSession};
+    use crate::mls::write_vec_varint;
+    use crate::mls_crypto::{generate_signature_key_pair, MlsCipherSuite};
+    use crate::mls_group::MlsExternalSender;
+    use crate::mls_wire::{
+        WireCredential, WireFramedContent, WireFramedContentBody, WireKeyPackage, WireMlsMessage, WireProposal,
+        WirePublicMessage, WireSender,
+    };
     use crate::voice_media::open_voice_packet;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -835,7 +1072,8 @@ mod tests {
             voice_gateway_url("gateway.discord.media").as_str(),
             "wss://gateway.discord.media/?v=8"
         );
-        let mut join = VoiceJoin::new("1", "2");
+        let mut join = VoiceJoin::new("1", "3", "2");
+        assert_eq!(join.channel_id(), "3");
         assert_eq!(join.guild_id(), "1");
         assert!(!join.is_complete());
         join.on_voice_state("session");
@@ -961,7 +1199,7 @@ mod tests {
 
         let url = format!("ws://127.0.0.1:{}/", ws_port);
         let mut runtime =
-            VoiceRuntime::with_url("guild", "user", "session", "token", url.as_str(), true);
+            VoiceRuntime::with_url("guild", "55", "user", "session", "token", url.as_str(), true);
         runtime.set_recv_timeout_ms(200);
         runtime.connect().unwrap();
 
@@ -1014,6 +1252,209 @@ mod tests {
                 .unwrap();
         assert_eq!(header.ssrc, 7);
         assert_eq!(opus.as_slice(), b"fake-opus");
+        runtime.disconnect();
+    }
+
+    fn read_client_message(stream: &mut TcpStream) -> Vec<u8> {
+        read_client_text(stream)
+    }
+
+    fn write_binary_frame(stream: &mut TcpStream, payload: &[u8]) -> bool {
+        let mut frame: Vec<u8> = Vec::new();
+        frame.push(0x82);
+        let len = payload.len();
+        if len <= 125 {
+            frame.push(len as u8);
+        } else {
+            frame.push(126u8);
+            frame.push(((len >> 8) & 0xff) as u8);
+            frame.push((len & 0xff) as u8);
+        }
+        frame.extend_from_slice(payload);
+        stream.write_all(frame.as_slice()).is_ok()
+    }
+
+    fn description_with_dave() -> String {
+        let mut description = String::from(
+            "{\"op\":4,\"seq\":4,\"d\":{\"mode\":\"aead_aes256_gcm_rtpsize\",\"dave_protocol_version\":1,\"secret_key\":[",
+        );
+        let mut k: u32 = 0;
+        while k < 32 {
+            if k > 0 {
+                description.push(',');
+            }
+            description.push_str("9");
+            k += 1;
+        }
+        description.push_str("]}}");
+        description
+    }
+
+    #[test]
+    fn an_encrypted_call_is_negotiated_over_the_voice_gateway() {
+        let udp_server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_server.local_addr().unwrap().port();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_port = listener.local_addr().unwrap().port();
+        let service = generate_signature_key_pair(MlsCipherSuite::P256).unwrap();
+        let mut guest = DaveSession::new(22, 55).unwrap();
+        let mut sender: Vec<u8> = Vec::new();
+        let mut public_key: Vec<u8> = Vec::new();
+        public_key.extend_from_slice(service.public_key());
+        MlsExternalSender::new(public_key, WireCredential::basic(b"gateway")).encode(&mut sender);
+        let _ = guest.handle_binary(25, sender.as_slice(), 0).unwrap();
+        guest.user_connected(11);
+        let package = match &guest.start(1).unwrap()[0] {
+            DaveMessage::Binary(data) => WireKeyPackage::from_bytes(&data[1..data.len()]).unwrap(),
+            DaveMessage::Text(_) => panic!("expected a key package"),
+        };
+        let content = WireFramedContent::new(
+            vec![0u8, 0, 0, 0, 0, 0, 0, 55],
+            0,
+            WireSender::external(0),
+            Vec::new(),
+            WireFramedContentBody::Proposal(WireProposal::Add(package)),
+        );
+        let signature = content.sign(MlsCipherSuite::P256, service.secret_key(), 1, &[]).unwrap();
+        let proposal = WirePublicMessage::assemble(content, signature, None, None, &[]).unwrap();
+        let proposal_bytes = WireMlsMessage::from_public(proposal).to_bytes();
+
+        let ws_handle = thread::spawn(move || {
+            let mut captured: Vec<Vec<u8>> = Vec::new();
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+                    assert!(perform_server_handshake(&mut stream));
+                    assert!(write_text_frame(&mut stream, b"{\"op\":8,\"d\":{\"heartbeat_interval\":45000}}"));
+                    captured.push(read_client_message(&mut stream));
+                    let mut ready = String::from("{\"op\":2,\"seq\":1,\"d\":{\"ssrc\":7,\"ip\":\"127.0.0.1\",\"port\":");
+                    ready.push_str(udp_port.to_string().as_str());
+                    ready.push_str(",\"modes\":[\"aead_aes256_gcm_rtpsize\"]}}");
+                    assert!(write_text_frame(&mut stream, ready.as_bytes()));
+                    captured.push(read_client_message(&mut stream));
+                    assert!(write_text_frame(&mut stream, b"{\"op\":11,\"seq\":2,\"d\":{\"user_ids\":[\"22\"]}}"));
+                    let mut external: Vec<u8> = Vec::new();
+                    external.push(0);
+                    external.push(3);
+                    external.push(25);
+                    external.extend_from_slice(sender.as_slice());
+                    assert!(write_binary_frame(&mut stream, external.as_slice()));
+                    assert!(write_text_frame(&mut stream, description_with_dave().as_bytes()));
+                    captured.push(read_client_message(&mut stream));
+                    let mut add: Vec<u8> = Vec::new();
+                    add.push(0);
+                    add.push(5);
+                    add.push(27);
+                    add.push(0);
+                    write_vec_varint(&mut add, proposal_bytes.as_slice());
+                    assert!(write_binary_frame(&mut stream, add.as_slice()));
+                    let answer = read_client_message(&mut stream);
+                    let mut at: usize = 1;
+                    let _ = WireMlsMessage::decode(answer.as_slice(), &mut at).unwrap();
+                    let mut announce: Vec<u8> = Vec::new();
+                    announce.push(0);
+                    announce.push(6);
+                    announce.push(29);
+                    announce.push(0);
+                    announce.push(3);
+                    announce.extend_from_slice(&answer[1..at]);
+                    assert!(write_binary_frame(&mut stream, announce.as_slice()));
+                    captured.push(answer);
+                    captured.push(read_client_message(&mut stream));
+                    assert!(write_text_frame(
+                        &mut stream,
+                        b"{\"op\":5,\"seq\":7,\"d\":{\"user_id\":\"22\",\"ssrc\":70,\"speaking\":1}}"
+                    ));
+                    assert!(write_text_frame(&mut stream, b"{\"op\":22,\"seq\":8,\"d\":{\"transition_id\":3}}"));
+                    captured.push(read_client_message(&mut stream));
+                }
+                Err(_) => {}
+            }
+            captured
+        });
+
+        let udp_handle = thread::spawn(move || {
+            let mut result: Vec<u8> = Vec::new();
+            let _ = udp_server.set_read_timeout(Some(Duration::from_secs(20)));
+            let mut buf = [0u8; 4096];
+            match udp_server.recv_from(&mut buf) {
+                Ok((_, peer)) => {
+                    let mut response: Vec<u8> = Vec::new();
+                    response.extend_from_slice(&[0u8, 2, 0, 70, 0, 0, 0, 7]);
+                    response.extend_from_slice(b"127.0.0.1");
+                    while response.len() < 72 {
+                        response.push(0);
+                    }
+                    response.push(0xc3);
+                    response.push(0x50);
+                    let _ = udp_server.send_to(response.as_slice(), peer);
+                    match udp_server.recv_from(&mut buf) {
+                        Ok((count, _)) => {
+                            result.extend_from_slice(&buf[0..count]);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => {}
+            }
+            result
+        });
+
+        let url = format!("ws://127.0.0.1:{}/", ws_port);
+        let mut runtime = VoiceRuntime::with_url("33", "55", "11", "session", "token", url.as_str(), true);
+        runtime.set_recv_timeout_ms(200);
+        runtime.connect().unwrap();
+        let mut now: u64 = 10;
+        let mut iterations: u32 = 0;
+        let mut encrypted = false;
+        while iterations < 300 && !encrypted {
+            let events = runtime.poll(now);
+            let mut index: usize = 0;
+            while index < events.len() {
+                match &events[index] {
+                    VoiceEvent::Encryption(on) => {
+                        encrypted = *on;
+                    }
+                    VoiceEvent::Connected(_) => {
+                        assert!(!runtime.is_encrypted());
+                        runtime.send_opus_frame(b"held back", OPUS_SAMPLES_PER_FRAME).unwrap();
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            now += 50;
+            iterations += 1;
+        }
+        assert!(encrypted);
+        assert!(runtime.is_encrypted());
+        assert_eq!(runtime.user_for_ssrc(70), Some(22));
+        let code = runtime.privacy_code().unwrap();
+        runtime.send_opus_frame(b"secret opus", OPUS_SAMPLES_PER_FRAME).unwrap();
+        runtime.set_speaking(SPEAKING_MICROPHONE).unwrap();
+
+        let captured = ws_handle.join().unwrap();
+        assert_eq!(captured.len(), 6);
+        assert_eq!(captured[2][0], 26u8);
+        assert!(WireKeyPackage::from_bytes(&captured[2][1..captured[2].len()]).unwrap().verify());
+        assert_eq!(captured[3][0], 28u8);
+        assert_eq!(captured[4].as_slice(), b"{\"op\":23,\"d\":{\"transition_id\":3}}");
+        let mut at: usize = 1;
+        let _ = WireMlsMessage::decode(captured[3].as_slice(), &mut at).unwrap();
+        let mut welcome: Vec<u8> = Vec::new();
+        welcome.push(0);
+        welcome.push(3);
+        welcome.extend_from_slice(&captured[3][at..captured[3].len()]);
+        assert_eq!(guest.handle_binary(30, welcome.as_slice(), 0).unwrap().len(), 1);
+        assert_eq!(guest.privacy_code().unwrap().as_str(), code.as_str());
+
+        let packet = udp_handle.join().unwrap();
+        let (header, frame) =
+            open_voice_packet("aead_aes256_gcm_rtpsize", &[9u8; 32], packet.as_slice()).unwrap();
+        assert_eq!(header.ssrc, 7);
+        assert_eq!(header.timestamp, OPUS_SAMPLES_PER_FRAME);
+        assert_eq!(guest.decrypt(Some(11), frame.as_slice(), 0).unwrap().as_slice(), b"secret opus");
         runtime.disconnect();
     }
 }

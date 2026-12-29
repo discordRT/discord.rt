@@ -1,0 +1,1289 @@
+use std::string::String;
+use std::vec::Vec;
+
+use super::dave_frame::{is_dave_frame, DaveDecryptor, DaveEncryptor, DaveFrameError, DaveKeyRatchet, DAVE_KEY_BYTES, DAVE_KEY_RETENTION_MS};
+use super::json::{parse, JsonValue};
+use super::mls::{read_vec_varint, MlsError};
+use super::mls_crypto::{generate_signature_key_pair, MlsCipherSuite};
+use super::mls_group::{external_senders_extension, MlsCommitOutcome, MlsExternalSender, MlsGroup, MlsMember, MlsPskStore};
+use super::mls_wire::{
+    WireCapabilities, WireCredential, WireFramedContentBody, WireLifetime, WireMlsMessage, WireProposal,
+    WireProposalOrRef, WireWelcome,
+};
+
+pub const DAVE_PROTOCOL_VERSION: u16 = 1;
+
+const OP_PREPARE_TRANSITION: u8 = 21;
+const OP_EXECUTE_TRANSITION: u8 = 22;
+const OP_TRANSITION_READY: u8 = 23;
+const OP_PREPARE_EPOCH: u8 = 24;
+const OP_EXTERNAL_SENDER: u8 = 25;
+const OP_KEY_PACKAGE: u8 = 26;
+const OP_PROPOSALS: u8 = 27;
+const OP_COMMIT_WELCOME: u8 = 28;
+const OP_ANNOUNCE_COMMIT: u8 = 29;
+const OP_WELCOME: u8 = 30;
+const OP_INVALID_COMMIT_WELCOME: u8 = 31;
+
+const SENDER_KEY_LABEL: &str = "Discord Secure Frames v0";
+const MAX_OUTBOUND_COMMITS: usize = 16;
+const PRIVACY_CODE_DIGITS: usize = 30;
+const PRIVACY_CODE_GROUP: usize = 5;
+const ALWAYS: u64 = 0xffff_ffff_ffff_ffff;
+
+#[derive(Drop, Clone, Debug, PartialEq, Eq)]
+pub enum DaveMessage {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+#[derive(Drop, Clone)]
+struct OutboundCommit {
+    message: Vec<u8>,
+    group: MlsGroup,
+}
+
+#[derive(Drop)]
+struct Transition {
+    id: u16,
+    version: u16,
+    ratchet: Option<DaveKeyRatchet>,
+}
+
+#[derive(Drop)]
+struct UserKeys {
+    user_id: u64,
+    decryptor: DaveDecryptor,
+}
+
+fn copy(input: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < input.len() {
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn big_endian(value: u64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: u32 = 0;
+    while i < 8 {
+        out.push(((value >> (56 - 8 * i)) & 0xff) as u8);
+        i += 1;
+    }
+    out
+}
+
+fn little_endian(value: u64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: u32 = 0;
+    while i < 8 {
+        out.push(((value >> (8 * i)) & 0xff) as u8);
+        i += 1;
+    }
+    out
+}
+
+fn user_of(credential: &WireCredential) -> Option<u64> {
+    let identity = match credential.identity() {
+        Some(value) => value,
+        None => return None,
+    };
+    if identity.len() != 8 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        value = (value << 8) | (identity[i] as u64);
+        i += 1;
+    }
+    Some(value)
+}
+
+fn credential_bytes(group: &MlsGroup, leaf_index: u32) -> Option<Vec<u8>> {
+    match group.tree().leaf(leaf_index) {
+        Some(leaf) => {
+            let mut out: Vec<u8> = Vec::new();
+            leaf.credential().encode(&mut out);
+            Some(out)
+        }
+        None => None,
+    }
+}
+
+fn number_field(data: &JsonValue, name: &str) -> Option<u64> {
+    match data.get(name) {
+        Some(JsonValue::Number(number)) => match number.as_str().parse::<u64>() {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        },
+        _ => None,
+    }
+}
+
+fn short_field(data: &JsonValue, name: &str) -> Option<u16> {
+    match number_field(data, name) {
+        Some(value) if value <= 0xffff => Some(value as u16),
+        _ => None,
+    }
+}
+
+fn transition_message(op: u8, transition_id: u16) -> DaveMessage {
+    let mut body = String::from("{\"op\":");
+    body.push_str(op.to_string().as_str());
+    body.push_str(",\"d\":{\"transition_id\":");
+    body.push_str(transition_id.to_string().as_str());
+    body.push_str("}}");
+    DaveMessage::Text(body)
+}
+
+fn binary_message(op: u8, body: &[u8]) -> DaveMessage {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(op);
+    out.extend_from_slice(body);
+    DaveMessage::Binary(out)
+}
+
+pub fn displayable_code(data: &[u8], length: usize, group_size: usize) -> Option<String> {
+    if group_size == 0 || group_size >= 8 || length > data.len() || length % group_size != 0 {
+        return None;
+    }
+    let mut modulus: u64 = 1;
+    let mut g: usize = 0;
+    while g < group_size {
+        modulus *= 10;
+        g += 1;
+    }
+    let mut out = String::new();
+    let mut at: usize = 0;
+    while at < length {
+        let mut value: u64 = 0;
+        let end = at + group_size;
+        while at < end {
+            value = (value << 8) | (data[at] as u64);
+            at += 1;
+        }
+        value = value % modulus;
+        let mut scale = modulus / 10;
+        while scale > 0 {
+            out.push((b'0' + ((value / scale) % 10) as u8) as char);
+            scale = scale / 10;
+        }
+    }
+    Some(out)
+}
+
+#[derive(Drop)]
+pub struct DaveSession {
+    user_id: u64,
+    channel_id: u64,
+    version: u16,
+    group_version: u16,
+    signature_secret: Vec<u8>,
+    external_sender: Option<MlsExternalSender>,
+    member: Option<MlsMember>,
+    pending: Option<MlsGroup>,
+    group: Option<MlsGroup>,
+    outbound: Vec<OutboundCommit>,
+    connected: Vec<u64>,
+    transitions: Vec<Transition>,
+    encryptor: DaveEncryptor,
+    encrypting: bool,
+    receivers: Vec<UserKeys>,
+    plain_until: u64,
+}
+
+impl DaveSession {
+    pub fn new(user_id: u64, channel_id: u64) -> Result<DaveSession, MlsError> {
+        let signer = match generate_signature_key_pair(MlsCipherSuite::P256) {
+            Ok(value) => value,
+            Err(_) => return Err(MlsError::Crypto),
+        };
+        Ok(DaveSession {
+            user_id,
+            channel_id,
+            version: 0,
+            group_version: 0,
+            signature_secret: copy(signer.secret_key()),
+            external_sender: None,
+            member: None,
+            pending: None,
+            group: None,
+            outbound: Vec::new(),
+            connected: Vec::new(),
+            transitions: Vec::new(),
+            encryptor: DaveEncryptor::new(),
+            encrypting: false,
+            receivers: Vec::new(),
+            plain_until: ALWAYS,
+        })
+    }
+
+    pub fn protocol_version(&self) -> u16 {
+        self.version
+    }
+
+    pub fn is_encrypting(&self) -> bool {
+        self.encrypting && self.encryptor.has_key()
+    }
+
+    pub fn epoch(&self) -> Option<u64> {
+        match &self.group {
+            Some(group) => Some(group.epoch()),
+            None => None,
+        }
+    }
+
+    pub fn epoch_authenticator(&self) -> Option<Vec<u8>> {
+        match &self.group {
+            Some(group) => Some(copy(group.epoch_authenticator())),
+            None => None,
+        }
+    }
+
+    pub fn privacy_code(&self) -> Option<String> {
+        let digits = match &self.group {
+            Some(group) => match displayable_code(group.epoch_authenticator(), PRIVACY_CODE_DIGITS, PRIVACY_CODE_GROUP) {
+                Some(value) => value,
+                None => return None,
+            },
+            None => return None,
+        };
+        let mut out = String::new();
+        let bytes = digits.as_bytes();
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            if i > 0 && i % PRIVACY_CODE_GROUP == 0 {
+                out.push(' ');
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        Some(out)
+    }
+
+    pub fn start(&mut self, version: u16) -> Result<Vec<DaveMessage>, MlsError> {
+        self.version = version;
+        self.group_version = version;
+        self.encrypting = version > 0;
+        self.plain_until = if version > 0 { 0 } else { ALWAYS };
+        self.reset_group()
+    }
+
+    pub fn user_connected(&mut self, user_id: u64) {
+        if user_id != self.user_id && !self.is_known(user_id) {
+            self.connected.push(user_id);
+        }
+    }
+
+    pub fn user_disconnected(&mut self, user_id: u64) {
+        let mut connected: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.connected.len() {
+            if self.connected[i] != user_id {
+                connected.push(self.connected[i]);
+            }
+            i += 1;
+        }
+        self.connected = connected;
+    }
+
+    fn is_known(&self, user_id: u64) -> bool {
+        if user_id == self.user_id {
+            return true;
+        }
+        let mut i: usize = 0;
+        while i < self.connected.len() {
+            if self.connected[i] == user_id {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn new_member(&self) -> Result<MlsMember, MlsError> {
+        let versions = [1u16];
+        let suites = [2u16];
+        let credentials = [1u16];
+        MlsMember::with_signature_secret(
+            MlsCipherSuite::P256,
+            self.signature_secret.as_slice(),
+            WireCredential::basic(big_endian(self.user_id).as_slice()),
+            WireCapabilities::new(&versions, &suites, &[], &[], &credentials),
+            WireLifetime::new(0, ALWAYS),
+        )
+    }
+
+    fn reset_group(&mut self) -> Result<Vec<DaveMessage>, MlsError> {
+        let mut out: Vec<DaveMessage> = Vec::new();
+        self.member = None;
+        self.pending = None;
+        self.group = None;
+        self.outbound = Vec::new();
+        self.transitions = Vec::new();
+        if self.group_version == 0 {
+            return Ok(out);
+        }
+        let member = self.new_member()?;
+        out.push(binary_message(OP_KEY_PACKAGE, member.key_package().to_bytes().as_slice()));
+        self.member = Some(member);
+        self.create_pending()?;
+        Ok(out)
+    }
+
+    fn create_pending(&mut self) -> Result<(), MlsError> {
+        self.outbound = Vec::new();
+        let created = match &self.member {
+            Some(member) => match &self.external_sender {
+                Some(sender) => Some(MlsGroup::create(
+                    member,
+                    big_endian(self.channel_id).as_slice(),
+                    &[external_senders_extension(&[sender.clone()])],
+                )?),
+                None => None,
+            },
+            None => None,
+        };
+        self.pending = created;
+        Ok(())
+    }
+
+    fn reject(&mut self, transition_id: u16) -> Result<Vec<DaveMessage>, MlsError> {
+        let mut out: Vec<DaveMessage> = Vec::new();
+        out.push(transition_message(OP_INVALID_COMMIT_WELCOME, transition_id));
+        let restart = self.reset_group()?;
+        let mut i: usize = 0;
+        while i < restart.len() {
+            out.push(restart[i].clone());
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    pub fn handle_text(&mut self, op: u8, data: &str, now_ms: u64) -> Result<Vec<DaveMessage>, MlsError> {
+        let mut out: Vec<DaveMessage> = Vec::new();
+        let value = match parse(data) {
+            Ok(value) => value,
+            Err(_) => return Err(MlsError::InvalidEncoding),
+        };
+        if op == OP_PREPARE_TRANSITION {
+            let id = match short_field(&value, "transition_id") {
+                Some(id) => id,
+                None => return Err(MlsError::InvalidEncoding),
+            };
+            let version = match short_field(&value, "protocol_version") {
+                Some(version) => version,
+                None => return Err(MlsError::InvalidEncoding),
+            };
+            if version == 0 {
+                self.plain_until = ALWAYS;
+            }
+            return self.prepare(id, version, now_ms);
+        }
+        if op == OP_EXECUTE_TRANSITION {
+            match short_field(&value, "transition_id") {
+                Some(id) => self.execute(id, now_ms),
+                None => return Err(MlsError::InvalidEncoding),
+            }
+            return Ok(out);
+        }
+        if op == OP_PREPARE_EPOCH {
+            let version = match short_field(&value, "protocol_version") {
+                Some(version) => version,
+                None => return Err(MlsError::InvalidEncoding),
+            };
+            if number_field(&value, "epoch") == Some(1) {
+                self.group_version = version;
+                out = self.reset_group()?;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn handle_binary(&mut self, op: u8, payload: &[u8], now_ms: u64) -> Result<Vec<DaveMessage>, MlsError> {
+        if op == OP_EXTERNAL_SENDER {
+            self.set_external_sender(payload)?;
+            return Ok(Vec::new());
+        }
+        if op == OP_PROPOSALS {
+            return self.on_proposals(payload);
+        }
+        if op != OP_ANNOUNCE_COMMIT && op != OP_WELCOME {
+            return Ok(Vec::new());
+        }
+        if payload.len() < 2 {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let transition_id = ((payload[0] as u16) << 8) | (payload[1] as u16);
+        let body = &payload[2..payload.len()];
+        let next = if op == OP_WELCOME {
+            self.accept_welcome(body)
+        } else {
+            if !self.has_proposals() && self.group.is_none() {
+                return Ok(Vec::new());
+            }
+            self.accept_commit(body)
+        };
+        match next {
+            Ok(group) => {
+                self.group = Some(group);
+                self.pending = None;
+                self.member = None;
+                self.outbound = Vec::new();
+                self.install_receivers(now_ms)?;
+                self.prepare(transition_id, self.group_version, now_ms)
+            }
+            Err(_) => self.reject(transition_id),
+        }
+    }
+
+    fn set_external_sender(&mut self, payload: &[u8]) -> Result<(), MlsError> {
+        let sender = MlsExternalSender::from_bytes(payload)?;
+        if self.group.is_some() {
+            return Err(MlsError::InvalidState);
+        }
+        let unchanged = match &self.external_sender {
+            Some(current) => {
+                let mut before: Vec<u8> = Vec::new();
+                current.encode(&mut before);
+                same(before.as_slice(), payload)
+            }
+            None => false,
+        };
+        if unchanged && self.pending.is_some() {
+            return Ok(());
+        }
+        self.external_sender = Some(sender);
+        self.create_pending()
+    }
+
+    fn base_group(&self) -> Option<&MlsGroup> {
+        match &self.group {
+            Some(group) => Some(group),
+            None => match &self.pending {
+                Some(group) => Some(group),
+                None => None,
+            },
+        }
+    }
+
+    fn has_proposals(&self) -> bool {
+        match self.base_group() {
+            Some(group) => group.pending_proposals() > 0,
+            None => false,
+        }
+    }
+
+    fn check_proposal(&self, proposal: &WireProposal) -> Result<(), MlsError> {
+        match proposal {
+            WireProposal::Add(package) => match user_of(package.leaf_node().credential()) {
+                Some(user_id) => {
+                    if self.is_known(user_id) {
+                        Ok(())
+                    } else {
+                        Err(MlsError::UnknownMember)
+                    }
+                }
+                None => Err(MlsError::ProposalInvalid),
+            },
+            WireProposal::Remove(_) => Ok(()),
+            _ => Err(MlsError::ProposalInvalid),
+        }
+    }
+
+    fn check_queue(&self, group: &MlsGroup) -> Result<(), MlsError> {
+        let mut i: usize = 0;
+        while i < group.pending_proposals() {
+            match group.proposal(i) {
+                Some(proposal) => self.check_proposal(proposal)?,
+                None => return Err(MlsError::InvalidState),
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn on_proposals(&mut self, payload: &[u8]) -> Result<Vec<DaveMessage>, MlsError> {
+        let mut out: Vec<DaveMessage> = Vec::new();
+        let mut group = match self.base_group() {
+            Some(value) => value.clone(),
+            None => return Ok(out),
+        };
+        if payload.is_empty() {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let mut pos: usize = 1;
+        let list = read_vec_varint(payload, &mut pos)?;
+        if pos != payload.len() {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let mut at: usize = 0;
+        if payload[0] == 0 {
+            while at < list.len() {
+                let message = WireMlsMessage::decode(list.as_slice(), &mut at)?;
+                let public = match message.public_message() {
+                    Some(value) => value,
+                    None => return Err(MlsError::ProposalInvalid),
+                };
+                if public.content().sender().sender_type() != 2 {
+                    return Err(MlsError::ProposalInvalid);
+                }
+                let before = group.pending_proposals();
+                let _ = group.process_proposal(public)?;
+                if group.pending_proposals() == before {
+                    return Err(MlsError::ProposalInvalid);
+                }
+            }
+        } else if payload[0] == 1 {
+            while at < list.len() {
+                let reference = read_vec_varint(list.as_slice(), &mut at)?;
+                if !group.revoke_proposal(reference.as_slice()) {
+                    return Err(MlsError::ProposalInvalid);
+                }
+            }
+        } else {
+            return Err(MlsError::InvalidEncoding);
+        }
+        self.check_queue(&group)?;
+        if group.pending_proposals() > 0 {
+            match group.create_commit() {
+                Ok(pending) => {
+                    let message = pending.commit().to_bytes();
+                    let mut body = copy(message.as_slice());
+                    match pending.welcome() {
+                        Some(welcome) => {
+                            body.extend_from_slice(welcome.to_bytes().as_slice());
+                        }
+                        None => {}
+                    }
+                    out.push(binary_message(OP_COMMIT_WELCOME, body.as_slice()));
+                    if self.outbound.len() >= MAX_OUTBOUND_COMMITS {
+                        let _ = self.outbound.remove(0);
+                    }
+                    self.outbound.push(OutboundCommit {
+                        message,
+                        group: pending.group().clone(),
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        if self.group.is_some() {
+            self.group = Some(group);
+        } else {
+            self.pending = Some(group);
+        }
+        Ok(out)
+    }
+
+    fn check_members(&self, group: &MlsGroup) -> Result<(), MlsError> {
+        let members = group.members();
+        let mut seen: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < members.len() {
+            let user_id = match group.tree().leaf(members[i]) {
+                Some(leaf) => match user_of(leaf.credential()) {
+                    Some(value) => value,
+                    None => return Err(MlsError::TreeInvalid),
+                },
+                None => return Err(MlsError::TreeInvalid),
+            };
+            let mut j: usize = 0;
+            while j < seen.len() {
+                if seen[j] == user_id {
+                    return Err(MlsError::TreeInvalid);
+                }
+                j += 1;
+            }
+            seen.push(user_id);
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn accept_commit(&self, body: &[u8]) -> Result<MlsGroup, MlsError> {
+        let current = match self.base_group() {
+            Some(value) => value,
+            None => return Err(MlsError::InvalidState),
+        };
+        let message = WireMlsMessage::from_bytes(body)?;
+        let public = match message.public_message() {
+            Some(value) => value,
+            None => return Err(MlsError::InvalidEncoding),
+        };
+        let commit = match public.content().body() {
+            WireFramedContentBody::Commit(value) => value,
+            _ => return Err(MlsError::InvalidEncoding),
+        };
+        let listed = commit.proposals();
+        if listed.is_empty() || listed.len() != current.pending_proposals() {
+            return Err(MlsError::ProposalInvalid);
+        }
+        let mut p: usize = 0;
+        while p < listed.len() {
+            let mut q: usize = 0;
+            while q < p {
+                if same(listed[p].to_bytes().as_slice(), listed[q].to_bytes().as_slice()) {
+                    return Err(MlsError::ProposalInvalid);
+                }
+                q += 1;
+            }
+            let queued = match &listed[p] {
+                WireProposalOrRef::Reference(reference) => current.has_proposal(reference.as_slice()),
+                WireProposalOrRef::Proposal(_) => false,
+            };
+            if !queued {
+                return Err(MlsError::ProposalInvalid);
+            }
+            p += 1;
+        }
+        self.check_queue(current)?;
+        let mut i: usize = 0;
+        while i < self.outbound.len() {
+            if same(self.outbound[i].message.as_slice(), body) {
+                let ours = self.outbound[i].group.clone();
+                self.check_members(&ours)?;
+                return Ok(ours);
+            }
+            i += 1;
+        }
+        if self.group.is_none() {
+            return Err(MlsError::InvalidState);
+        }
+        let committer = public.content().sender().index();
+        let mut next = current.clone();
+        if next.process_commit(public)? != MlsCommitOutcome::Advanced {
+            return Err(MlsError::InvalidState);
+        }
+        let before = credential_bytes(current, committer);
+        let after = credential_bytes(&next, committer);
+        let unchanged = match &before {
+            Some(old) => match &after {
+                Some(new) => same(old.as_slice(), new.as_slice()),
+                None => false,
+            },
+            None => false,
+        };
+        if !unchanged {
+            return Err(MlsError::ProposalInvalid);
+        }
+        self.check_members(&next)?;
+        Ok(next)
+    }
+
+    fn accept_welcome(&self, body: &[u8]) -> Result<MlsGroup, MlsError> {
+        if self.group.is_some() {
+            return Err(MlsError::InvalidState);
+        }
+        let member = match &self.member {
+            Some(value) => value,
+            None => return Err(MlsError::InvalidState),
+        };
+        let expected = match &self.external_sender {
+            Some(value) => value,
+            None => return Err(MlsError::InvalidState),
+        };
+        let welcome = WireWelcome::from_bytes(body)?;
+        let group = MlsGroup::join(member, &welcome, None, &MlsPskStore::new())?;
+        if !same(group.group_id(), big_endian(self.channel_id).as_slice()) {
+            return Err(MlsError::WelcomeInvalid);
+        }
+        let senders = group.external_senders()?;
+        if senders.len() != 1 {
+            return Err(MlsError::WelcomeInvalid);
+        }
+        let mut ours: Vec<u8> = Vec::new();
+        expected.encode(&mut ours);
+        let mut theirs: Vec<u8> = Vec::new();
+        senders[0].encode(&mut theirs);
+        if !same(ours.as_slice(), theirs.as_slice()) {
+            return Err(MlsError::WelcomeInvalid);
+        }
+        self.check_members(&group)?;
+        let members = group.members();
+        let mut i: usize = 0;
+        while i < members.len() {
+            let known = match group.tree().leaf(members[i]) {
+                Some(leaf) => match user_of(leaf.credential()) {
+                    Some(user_id) => self.is_known(user_id),
+                    None => false,
+                },
+                None => false,
+            };
+            if !known {
+                return Err(MlsError::UnknownMember);
+            }
+            i += 1;
+        }
+        Ok(group)
+    }
+
+    fn ratchet_for(group: &MlsGroup, user_id: u64) -> Result<DaveKeyRatchet, MlsError> {
+        let secret = group.export(SENDER_KEY_LABEL, little_endian(user_id).as_slice(), DAVE_KEY_BYTES)?;
+        Ok(DaveKeyRatchet::new(secret.as_slice()))
+    }
+
+    fn receiver_position(&self, user_id: u64) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.receivers.len() {
+            if self.receivers[i].user_id == user_id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn install_receivers(&mut self, now_ms: u64) -> Result<(), MlsError> {
+        let mut users: Vec<u64> = Vec::new();
+        let mut ratchets: Vec<DaveKeyRatchet> = Vec::new();
+        match &self.group {
+            Some(group) => {
+                let members = group.members();
+                let mut i: usize = 0;
+                while i < members.len() {
+                    let user = match group.tree().leaf(members[i]) {
+                        Some(leaf) => user_of(leaf.credential()),
+                        None => None,
+                    };
+                    match user {
+                        Some(user_id) => {
+                            if user_id != self.user_id {
+                                users.push(user_id);
+                                ratchets.push(DaveSession::ratchet_for(group, user_id)?);
+                            }
+                        }
+                        None => {}
+                    }
+                    i += 1;
+                }
+            }
+            None => {}
+        }
+        let mut r: usize = 0;
+        while r < self.receivers.len() {
+            self.receivers[r].decryptor.retire(now_ms);
+            self.receivers[r].decryptor.drop_expired(now_ms);
+            if self.receivers[r].decryptor.key_count() == 0 {
+                let _ = self.receivers.remove(r);
+            } else {
+                r += 1;
+            }
+        }
+        let mut u: usize = 0;
+        while u < users.len() {
+            let position = match self.receiver_position(users[u]) {
+                Some(value) => value,
+                None => {
+                    self.receivers.push(UserKeys {
+                        user_id: users[u],
+                        decryptor: DaveDecryptor::new(),
+                    });
+                    self.receivers.len() - 1
+                }
+            };
+            self.receivers[position].decryptor.install(ratchets[u].clone(), now_ms);
+            u += 1;
+        }
+        Ok(())
+    }
+
+    fn take_transition(&mut self, id: u16) -> Option<Transition> {
+        let mut i: usize = 0;
+        while i < self.transitions.len() {
+            if self.transitions[i].id == id {
+                return Some(self.transitions.remove(i));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn prepare(&mut self, id: u16, version: u16, now_ms: u64) -> Result<Vec<DaveMessage>, MlsError> {
+        let mut out: Vec<DaveMessage> = Vec::new();
+        let ratchet = match &self.group {
+            Some(group) => {
+                if version > 0 {
+                    Some(DaveSession::ratchet_for(group, self.user_id)?)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let _ = self.take_transition(id);
+        let transition = Transition { id, version, ratchet };
+        if id == 0 {
+            self.apply(transition, now_ms);
+        } else {
+            self.transitions.push(transition);
+            out.push(transition_message(OP_TRANSITION_READY, id));
+        }
+        Ok(out)
+    }
+
+    fn execute(&mut self, id: u16, now_ms: u64) {
+        match self.take_transition(id) {
+            Some(transition) => self.apply(transition, now_ms),
+            None => {}
+        }
+    }
+
+    fn apply(&mut self, transition: Transition, now_ms: u64) {
+        self.version = transition.version;
+        if transition.version == 0 {
+            self.encrypting = false;
+            self.plain_until = ALWAYS;
+            self.encryptor.clear();
+            self.member = None;
+            self.pending = None;
+            self.group = None;
+            self.outbound = Vec::new();
+            let mut i: usize = 0;
+            while i < self.receivers.len() {
+                self.receivers[i].decryptor.retire(now_ms);
+                i += 1;
+            }
+            return;
+        }
+        self.encrypting = true;
+        if self.plain_until == ALWAYS {
+            self.plain_until = now_ms + DAVE_KEY_RETENTION_MS;
+        }
+        match transition.ratchet {
+            Some(ratchet) => self.encryptor.install(ratchet),
+            None => self.encryptor.clear(),
+        }
+    }
+
+    pub fn encrypt(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>, DaveFrameError> {
+        if !self.encrypting {
+            return Ok(Some(copy(frame)));
+        }
+        if !self.encryptor.has_key() {
+            return Ok(None);
+        }
+        Ok(Some(self.encryptor.encrypt(frame)?))
+    }
+
+    pub fn decrypt(&mut self, user_id: Option<u64>, frame: &[u8], now_ms: u64) -> Result<Vec<u8>, DaveFrameError> {
+        if same(frame, &[0xf8u8, 0xffu8, 0xfeu8]) {
+            return Ok(copy(frame));
+        }
+        if !is_dave_frame(frame) {
+            if now_ms < self.plain_until {
+                return Ok(copy(frame));
+            }
+            return Err(DaveFrameError::NotEncrypted);
+        }
+        let position = match user_id {
+            Some(value) => self.receiver_position(value),
+            None => None,
+        };
+        match position {
+            Some(index) => self.receivers[index].decryptor.decrypt(frame, now_ms),
+            None => Err(DaveFrameError::MissingKey),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{big_endian, binary_message, displayable_code, transition_message, DaveMessage, DaveSession};
+    use crate::dave_frame::DaveFrameError;
+    use crate::mls::write_vec_varint;
+    use crate::mls_crypto::{generate_signature_key_pair, MlsCipherSuite, MlsSignatureKeyPair};
+    use crate::mls_group::MlsExternalSender;
+    use crate::mls_wire::{
+        WireCredential, WireFramedContent, WireFramedContentBody, WireKeyPackage, WireMlsMessage, WireProposal,
+        WirePublicMessage, WireSender,
+    };
+    use std::string::String;
+    use std::vec::Vec;
+
+    const CHANNEL: u64 = 900;
+
+    fn bytes(input: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(input);
+        out
+    }
+
+    fn sender_payload(service: &MlsSignatureKeyPair) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        MlsExternalSender::new(bytes(service.public_key()), WireCredential::basic(b"gateway")).encode(&mut out);
+        out
+    }
+
+    fn body_of(message: &DaveMessage, op: u8) -> Vec<u8> {
+        match message {
+            DaveMessage::Binary(data) => {
+                assert_eq!(data[0], op);
+                bytes(&data[1..data.len()])
+            }
+            DaveMessage::Text(_) => panic!("expected a binary message"),
+        }
+    }
+
+    fn package_of(messages: &Vec<DaveMessage>) -> WireKeyPackage {
+        let last = messages.len() - 1;
+        let package = WireKeyPackage::from_bytes(body_of(&messages[last], 26).as_slice()).unwrap();
+        assert!(package.verify());
+        assert_eq!(package.leaf_node().lifetime().unwrap().not_before(), 0);
+        package
+    }
+
+    fn proposal_message(service: &MlsSignatureKeyPair, epoch: u64, item: WireProposal) -> WirePublicMessage {
+        let content = WireFramedContent::new(
+            big_endian(CHANNEL),
+            epoch,
+            WireSender::external(0),
+            Vec::new(),
+            WireFramedContentBody::Proposal(item),
+        );
+        let signature = content.sign(MlsCipherSuite::P256, service.secret_key(), 1, &[]).unwrap();
+        WirePublicMessage::assemble(content, signature, None, None, &[]).unwrap()
+    }
+
+    fn append(messages: &Vec<WirePublicMessage>) -> Vec<u8> {
+        let mut inner: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < messages.len() {
+            inner.extend_from_slice(WireMlsMessage::from_public(messages[i].clone()).to_bytes().as_slice());
+            i += 1;
+        }
+        let mut out: Vec<u8> = Vec::new();
+        out.push(0);
+        write_vec_varint(&mut out, inner.as_slice());
+        out
+    }
+
+    fn one_message(message: WirePublicMessage) -> Vec<WirePublicMessage> {
+        let mut out: Vec<WirePublicMessage> = Vec::new();
+        out.push(message);
+        out
+    }
+
+    fn proposals(service: &MlsSignatureKeyPair, epoch: u64, items: Vec<WireProposal>) -> Vec<u8> {
+        let mut messages: Vec<WirePublicMessage> = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() {
+            messages.push(proposal_message(service, epoch, items[i].clone()));
+            i += 1;
+        }
+        append(&messages)
+    }
+
+    fn one(item: WireProposal) -> Vec<WireProposal> {
+        let mut out: Vec<WireProposal> = Vec::new();
+        out.push(item);
+        out
+    }
+
+    fn split(messages: &Vec<DaveMessage>) -> (Vec<u8>, Vec<u8>) {
+        assert_eq!(messages.len(), 1);
+        let body = body_of(&messages[0], 28);
+        let mut at: usize = 0;
+        let _ = WireMlsMessage::decode(body.as_slice(), &mut at).unwrap();
+        (bytes(&body[0..at]), bytes(&body[at..body.len()]))
+    }
+
+    fn with_transition(id: u16, body: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.push((id >> 8) as u8);
+        out.push((id & 0xff) as u8);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn transition_body(id: u16, version: u16) -> String {
+        let mut out = String::from("{\"protocol_version\":");
+        out.push_str(version.to_string().as_str());
+        out.push_str(",\"transition_id\":");
+        out.push_str(id.to_string().as_str());
+        out.push_str(",\"epoch\":1}");
+        out
+    }
+
+    fn hears(from: &mut DaveSession, from_id: u64, to: &mut DaveSession, now: u64) {
+        let frame = from.encrypt(b"opus packet").unwrap().unwrap();
+        assert!(frame.len() > 11);
+        let plain = to.decrypt(Some(from_id), frame.as_slice(), now).unwrap();
+        assert_eq!(plain.as_slice(), b"opus packet");
+    }
+
+    fn call_of_two(service: &MlsSignatureKeyPair) -> (DaveSession, DaveSession) {
+        let mut first = DaveSession::new(1, CHANNEL).unwrap();
+        let mut second = DaveSession::new(2, CHANNEL).unwrap();
+        let sender = sender_payload(service);
+        assert!(first.handle_binary(25, sender.as_slice(), 0).unwrap().is_empty());
+        let _ = package_of(&first.start(1).unwrap());
+        let package = package_of(&second.start(1).unwrap());
+        assert!(second.handle_binary(25, sender.as_slice(), 0).unwrap().is_empty());
+        assert!(first.encrypt(b"nobody can hear this").unwrap().is_none());
+        let add = proposals(service, 0, one(WireProposal::Add(package)));
+        assert!(first.handle_binary(27, add.as_slice(), 0).is_err());
+        first.user_connected(2);
+        second.user_connected(1);
+        let (commit, welcome) = split(&first.handle_binary(27, add.as_slice(), 0).unwrap());
+        assert!(!welcome.is_empty());
+        assert!(first.handle_binary(29, with_transition(0, commit.as_slice()).as_slice(), 0).unwrap().is_empty());
+        assert!(second.handle_binary(30, with_transition(0, welcome.as_slice()).as_slice(), 0).unwrap().is_empty());
+        assert!(first.is_encrypting());
+        assert!(second.is_encrypting());
+        assert_eq!(first.epoch(), Some(1));
+        assert_eq!(first.epoch_authenticator(), second.epoch_authenticator());
+        (first, second)
+    }
+
+    #[test]
+    fn messages_have_the_documented_shape() {
+        assert_eq!(
+            transition_message(23, 10),
+            DaveMessage::Text(String::from("{\"op\":23,\"d\":{\"transition_id\":10}}"))
+        );
+        assert_eq!(binary_message(26, b"xy"), DaveMessage::Binary(bytes(&[26u8, b'x', b'y'])));
+    }
+
+    #[test]
+    fn a_call_stays_private_while_people_come_and_go() {
+        let service = generate_signature_key_pair(MlsCipherSuite::P256).unwrap();
+        let (mut first, mut second) = call_of_two(&service);
+        hears(&mut first, 1, &mut second, 0);
+        hears(&mut second, 2, &mut first, 0);
+
+        let mut third = DaveSession::new(3, CHANNEL).unwrap();
+        let _ = third.handle_binary(25, sender_payload(&service).as_slice(), 0).unwrap();
+        let package = package_of(&third.start(1).unwrap());
+        third.user_connected(1);
+        third.user_connected(2);
+        first.user_connected(3);
+        second.user_connected(3);
+        let add = proposals(&service, 1, one(WireProposal::Add(package)));
+        let _ = first.handle_binary(27, add.as_slice(), 100).unwrap();
+        let (commit, welcome) = split(&second.handle_binary(27, add.as_slice(), 100).unwrap());
+        let announced = with_transition(7, commit.as_slice());
+        let ready = first.handle_binary(29, announced.as_slice(), 100).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0], transition_message(23, 7));
+        assert_eq!(second.handle_binary(29, announced.as_slice(), 100).unwrap().len(), 1);
+        let welcomed = third.handle_binary(30, with_transition(7, welcome.as_slice()).as_slice(), 100).unwrap();
+        assert_eq!(welcomed[0], transition_message(23, 7));
+        assert_eq!(first.epoch_authenticator(), third.epoch_authenticator());
+        hears(&mut first, 1, &mut second, 200);
+        assert!(third.encrypt(b"too early").unwrap().is_none());
+        let execute = transition_body(7, 1);
+        assert!(first.handle_text(22, execute.as_str(), 300).unwrap().is_empty());
+        assert!(second.handle_text(22, execute.as_str(), 300).unwrap().is_empty());
+        assert!(third.handle_text(22, execute.as_str(), 300).unwrap().is_empty());
+        hears(&mut first, 1, &mut second, 400);
+        hears(&mut first, 1, &mut third, 400);
+        hears(&mut third, 3, &mut first, 400);
+
+        let removal = proposals(&service, 2, one(WireProposal::Remove(1)));
+        let _ = third.handle_binary(27, removal.as_slice(), 500).unwrap();
+        let (removal_commit, no_welcome) = split(&first.handle_binary(27, removal.as_slice(), 500).unwrap());
+        assert!(no_welcome.is_empty());
+        let gone = with_transition(8, removal_commit.as_slice());
+        let _ = first.handle_binary(29, gone.as_slice(), 500).unwrap();
+        let _ = third.handle_binary(29, gone.as_slice(), 500).unwrap();
+        let after = transition_body(8, 1);
+        let _ = first.handle_text(22, after.as_str(), 600).unwrap();
+        let _ = third.handle_text(22, after.as_str(), 600).unwrap();
+        hears(&mut first, 1, &mut third, 700);
+        let secret = first.encrypt(b"opus packet").unwrap().unwrap();
+        assert!(second.decrypt(Some(1), secret.as_slice(), 700).is_err());
+    }
+
+    #[test]
+    fn an_unusable_commit_asks_for_a_fresh_start() {
+        let service = generate_signature_key_pair(MlsCipherSuite::P256).unwrap();
+        let (mut first, _) = call_of_two(&service);
+        let answer = first.handle_binary(29, with_transition(9, b"garbage").as_slice(), 0).unwrap();
+        assert_eq!(answer.len(), 2);
+        assert_eq!(answer[0], transition_message(31, 9));
+        let _ = package_of(&answer);
+        assert_eq!(first.epoch(), None);
+        let ignored = first.handle_binary(29, with_transition(9, b"garbage").as_slice(), 0).unwrap();
+        assert!(ignored.is_empty());
+    }
+
+    #[test]
+    fn a_welcome_from_the_wrong_place_is_refused() {
+        let service = generate_signature_key_pair(MlsCipherSuite::P256).unwrap();
+        let mut first = DaveSession::new(1, CHANNEL).unwrap();
+        let mut second = DaveSession::new(2, CHANNEL + 1).unwrap();
+        let sender = sender_payload(&service);
+        let _ = first.handle_binary(25, sender.as_slice(), 0).unwrap();
+        let _ = second.handle_binary(25, sender.as_slice(), 0).unwrap();
+        let _ = first.start(1).unwrap();
+        let package = package_of(&second.start(1).unwrap());
+        first.user_connected(2);
+        second.user_connected(1);
+        let add = proposals(&service, 0, one(WireProposal::Add(package)));
+        let (_, welcome) = split(&first.handle_binary(27, add.as_slice(), 0).unwrap());
+        let answer = second.handle_binary(30, with_transition(4, welcome.as_slice()).as_slice(), 0).unwrap();
+        assert_eq!(answer[0], transition_message(31, 4));
+        assert_eq!(second.epoch(), None);
+    }
+
+    #[test]
+    fn the_call_can_drop_to_transport_encryption_and_come_back() {
+        let service = generate_signature_key_pair(MlsCipherSuite::P256).unwrap();
+        let (mut first, mut second) = call_of_two(&service);
+        assert_eq!(first.decrypt(Some(2), b"plain", 0), Err(DaveFrameError::NotEncrypted));
+        let down = transition_body(5, 0);
+        assert_eq!(first.handle_text(21, down.as_str(), 0).unwrap()[0], transition_message(23, 5));
+        let _ = second.handle_text(21, down.as_str(), 0).unwrap();
+        hears(&mut second, 2, &mut first, 10);
+        assert_eq!(first.decrypt(Some(2), b"plain", 10).unwrap().as_slice(), b"plain");
+        let _ = first.handle_text(22, down.as_str(), 20).unwrap();
+        assert!(!first.is_encrypting());
+        assert_eq!(first.encrypt(b"plain").unwrap().unwrap().as_slice(), b"plain");
+        let up = transition_body(0, 1);
+        let restarted = first.handle_text(24, up.as_str(), 30).unwrap();
+        let _ = package_of(&restarted);
+        assert_eq!(first.encrypt(b"plain").unwrap().unwrap().as_slice(), b"plain");
+        assert_eq!(first.protocol_version(), 0);
+        assert!(first.handle_text(21, up.as_str(), 40).unwrap().is_empty());
+        assert_eq!(first.protocol_version(), 1);
+        assert!(first.encrypt(b"alone").unwrap().is_none());
+        assert_eq!(first.decrypt(Some(2), b"plain", 10_039).unwrap().as_slice(), b"plain");
+        assert_eq!(first.decrypt(Some(2), b"plain", 10_040), Err(DaveFrameError::NotEncrypted));
+        assert_eq!(first.decrypt(None, &[0xf8u8, 0xffu8, 0xfeu8], 20_000).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn displayable_codes_match_the_official_vectors() {
+        assert_eq!(
+            displayable_code(&[0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8], 5, 5).unwrap().as_str(),
+            "05870"
+        );
+        let long = [
+            0xaau8, 0xbb, 0xcc, 0xdd, 0xee, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0xcc, 0xdd, 0xee, 0xff, 0xaa, 0xdd, 0xee, 0xff,
+            0xaa, 0xbb, 0xee, 0xff, 0xaa, 0xbb, 0xcc, 0xff, 0xaa, 0xbb, 0xcc, 0xdd,
+        ];
+        assert_eq!(
+            displayable_code(&long, 30, 5).unwrap().as_str(),
+            "058708105556138052119572494877"
+        );
+        assert!(displayable_code(&long[0..4], 5, 5).is_none());
+        assert!(displayable_code(&long, 7, 5).is_none());
+        assert!(displayable_code(&long, 16, 8).is_none());
+    }
+
+    #[test]
+    fn both_sides_show_the_same_privacy_code() {
+        let service = generate_signature_key_pair(MlsCipherSuite::P256).unwrap();
+        let (first, second) = call_of_two(&service);
+        let code = first.privacy_code().unwrap();
+        assert_eq!(code.len(), 35);
+        assert_eq!(code.as_bytes()[5], b' ');
+        assert_eq!(second.privacy_code().unwrap().as_str(), code.as_str());
+        assert!(DaveSession::new(5, CHANNEL).unwrap().privacy_code().is_none());
+    }
+
+    #[test]
+    fn only_a_commit_that_covers_the_queue_is_accepted() {
+        let service = generate_signature_key_pair(MlsCipherSuite::P256).unwrap();
+        let (mut first, _) = call_of_two(&service);
+        let mut third = DaveSession::new(3, CHANNEL).unwrap();
+        let package = package_of(&third.start(1).unwrap());
+        first.user_connected(3);
+        let add = proposals(&service, 1, one(WireProposal::Add(package)));
+        let (partial, _) = split(&first.handle_binary(27, add.as_slice(), 0).unwrap());
+        assert!(first.handle_binary(27, add.as_slice(), 0).is_err());
+        let removal = proposal_message(&service, 1, WireProposal::Remove(1));
+        let reference = removal.proposal_reference().unwrap();
+        let queued = append(&one_message(removal));
+        let _ = split(&first.handle_binary(27, queued.as_slice(), 0).unwrap());
+        assert!(first.accept_commit(partial.as_slice()).is_err());
+        let mut inner: Vec<u8> = Vec::new();
+        write_vec_varint(&mut inner, reference.as_slice());
+        let mut revoke: Vec<u8> = Vec::new();
+        revoke.push(1);
+        write_vec_varint(&mut revoke, inner.as_slice());
+        let _ = split(&first.handle_binary(27, revoke.as_slice(), 0).unwrap());
+        assert!(first.handle_binary(27, revoke.as_slice(), 0).is_err());
+        assert!(first.accept_commit(partial.as_slice()).is_ok());
+        first.user_disconnected(3);
+        assert!(first.accept_commit(partial.as_slice()).is_err());
+        assert!(first.handle_binary(27, &[0u8, 0u8], 0).is_err());
+        first.user_connected(3);
+        let _ = split(&first.handle_binary(27, &[0u8, 0u8], 0).unwrap());
+        assert_eq!(
+            first.handle_binary(29, with_transition(6, partial.as_slice()).as_slice(), 0).unwrap()[0],
+            transition_message(23, 6)
+        );
+        assert_eq!(first.epoch(), Some(2));
+    }
+
+    #[test]
+    fn each_transition_keeps_the_key_it_was_prepared_with() {
+        let service = generate_signature_key_pair(MlsCipherSuite::P256).unwrap();
+        let (mut first, mut second) = call_of_two(&service);
+        let mut third = DaveSession::new(3, CHANNEL).unwrap();
+        let package = package_of(&third.start(1).unwrap());
+        first.user_connected(3);
+        second.user_connected(3);
+        let add = proposals(&service, 1, one(WireProposal::Add(package)));
+        let (grow, _) = split(&first.handle_binary(27, add.as_slice(), 0).unwrap());
+        let _ = second.handle_binary(27, add.as_slice(), 0).unwrap();
+        let grown = with_transition(7, grow.as_slice());
+        let _ = first.handle_binary(29, grown.as_slice(), 0).unwrap();
+        let _ = second.handle_binary(29, grown.as_slice(), 0).unwrap();
+        let removal = proposals(&service, 2, one(WireProposal::Remove(2)));
+        let (shrink, _) = split(&first.handle_binary(27, removal.as_slice(), 0).unwrap());
+        let _ = first.handle_binary(29, with_transition(8, shrink.as_slice()).as_slice(), 0).unwrap();
+        assert_eq!(first.epoch(), Some(3));
+        assert_eq!(second.epoch(), Some(2));
+        let _ = first.handle_text(22, transition_body(7, 1).as_str(), 0).unwrap();
+        hears(&mut first, 1, &mut second, 0);
+        let answer = first.handle_binary(29, with_transition(9, b"garbage").as_slice(), 0).unwrap();
+        assert_eq!(answer[0], transition_message(31, 9));
+        let _ = first.handle_text(22, transition_body(8, 1).as_str(), 0).unwrap();
+        hears(&mut first, 1, &mut second, 0);
+    }
+
+    #[test]
+    fn a_member_left_alone_waits_for_the_next_group() {
+        let service = generate_signature_key_pair(MlsCipherSuite::P256).unwrap();
+        let (mut first, _) = call_of_two(&service);
+        first.user_disconnected(2);
+        let _ = package_of(&first.handle_text(24, transition_body(0, 1).as_str(), 0).unwrap());
+        assert!(first.is_encrypting());
+        assert!(first.handle_text(21, transition_body(0, 1).as_str(), 0).unwrap().is_empty());
+        assert!(!first.is_encrypting());
+        assert!(first.encrypt(b"nobody can hear this").unwrap().is_none());
+        assert_eq!(first.privacy_code(), None);
+        let mut next = DaveSession::new(4, CHANNEL).unwrap();
+        let _ = next.handle_binary(25, sender_payload(&service).as_slice(), 0).unwrap();
+        next.user_connected(1);
+        first.user_connected(4);
+        let package = package_of(&next.start(1).unwrap());
+        let add = proposals(&service, 0, one(WireProposal::Add(package)));
+        let (commit, welcome) = split(&first.handle_binary(27, add.as_slice(), 0).unwrap());
+        let _ = first.handle_binary(29, with_transition(0, commit.as_slice()).as_slice(), 0).unwrap();
+        let _ = next.handle_binary(30, with_transition(0, welcome.as_slice()).as_slice(), 0).unwrap();
+        hears(&mut first, 1, &mut next, 0);
+        hears(&mut next, 4, &mut first, 0);
+    }
+}

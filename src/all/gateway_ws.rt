@@ -4,7 +4,7 @@ use crate::inflate::{ends_with_zlib_suffix, zlib_decompress, ZlibStream};
 use std::vec::Vec;
 use std::sync::Mutex;
 
-use crate::websocket::{WebSocketConnection, WebSocketError};
+use crate::websocket::{WebSocketConnection, WebSocketError, WebSocketMessage};
 
 pub const MAX_GATEWAY_MESSAGE_BYTES: usize = 1024 * 1024;
 
@@ -76,6 +76,28 @@ impl GatewaySocket {
         match connection.send_text(payload, timeout_ms) {
             Ok(_) => Ok(()),
             Err(error) => Err(map_send_error(error)),
+        }
+    }
+
+    pub fn send_binary(&self, payload: &[u8], timeout_ms: u32) -> Result<(), GatewaySocketError> {
+        let mut connection = match self.connection.lock() {
+            Ok(value) => value,
+            Err(_) => return Err(GatewaySocketError::SendFailed),
+        };
+        match connection.send_binary(payload, timeout_ms) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(map_send_error(error)),
+        }
+    }
+
+    pub fn recv_raw(&mut self, timeout_ms: u32) -> Result<WebSocketMessage, GatewaySocketError> {
+        let mut connection = match self.connection.lock() {
+            Ok(value) => value,
+            Err(_) => return Err(GatewaySocketError::RecvFailed),
+        };
+        match connection.recv_message(timeout_ms, MAX_GATEWAY_MESSAGE_BYTES) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(map_recv_error(error)),
         }
     }
 

@@ -578,6 +578,18 @@ impl MlsGroup {
         self.proposals.len()
     }
 
+    pub fn proposal(&self, index: usize) -> Option<&WireProposal> {
+        if index < self.proposals.len() {
+            Some(&self.proposals[index].proposal)
+        } else {
+            None
+        }
+    }
+
+    pub fn has_proposal(&self, reference: &[u8]) -> bool {
+        self.position_of(reference).is_some()
+    }
+
     pub fn external_senders(&self) -> Result<Vec<MlsExternalSender>, MlsError> {
         external_senders_of(self.context.extensions())
     }

@@ -230,7 +230,39 @@ impl VoiceDaveMessage {
     }
 }
 
-/// What the voice connection loop should do after processing a payload.
+#[derive(Drop, PartialEq, Eq)]
+pub struct VoiceBinaryMessage {
+    sequence: u16,
+    op: u8,
+    payload: Vec<u8>,
+}
+
+impl VoiceBinaryMessage {
+    pub fn parse(data: &[u8]) -> Result<VoiceBinaryMessage, VoiceGatewayError> {
+        if data.len() < 3 {
+            return Err(VoiceGatewayError::InvalidPayload);
+        }
+        let mut payload: Vec<u8> = Vec::new();
+        payload.extend_from_slice(&data[3..data.len()]);
+        Ok(VoiceBinaryMessage {
+            sequence: ((data[0] as u16) << 8) | (data[1] as u16),
+            op: data[2],
+            payload,
+        })
+    }
+
+    pub fn sequence(&self) -> u16 { self.sequence }
+    pub fn op(&self) -> u8 { self.op }
+    pub fn payload(&self) -> &[u8] { self.payload.as_slice() }
+}
+
+fn user_id_field(data: &JsonValue, name: &str) -> Option<u64> {
+    match data.get(name) {
+        Some(JsonValue::String(text)) => parse_u64(text.as_str()),
+        _ => None,
+    }
+}
+
 #[derive(Drop)]
 pub enum VoiceGatewayAction {
     None,
@@ -244,6 +276,9 @@ pub enum VoiceGatewayAction {
     Resumed,
     /// DAVE E2EE protocol message (opcodes 21-31) to pass to the MLS layer.
     Dave(VoiceDaveMessage),
+    UsersConnected(Vec<u64>),
+    UserDisconnected(u64),
+    UserSpeaking { user_id: u64, ssrc: u32 },
     /// Close and reconnect; true means a Resume is possible.
     Reconnect(bool),
     /// Fatal close code; do not reconnect.
@@ -293,6 +328,7 @@ impl VoiceGatewayState {
     pub fn heartbeat_interval_ms(&self) -> Option<u64> { self.heartbeat_interval_ms }
     pub fn last_seq_ack(&self) -> Option<u32> { self.last_seq_ack }
     pub fn is_identified(&self) -> bool { self.identified }
+    pub fn note_sequence(&mut self, sequence: u32) { self.last_seq_ack = Some(sequence); }
 
     /// Produces a Heartbeat payload when the official interval has elapsed.
     pub fn heartbeat_due(&mut self, now_ms: u64) -> Result<VoiceGatewayAction, VoiceGatewayError> {
@@ -470,6 +506,44 @@ impl VoiceGatewayState {
                     data_json,
                     sequence: payload.sequence,
                 }))
+            }
+            OP_CLIENTS_CONNECT | OP_CLIENT_DISCONNECT | OP_SPEAKING => {
+                let data = match payload.data_json {
+                    Some(ref text) => match parse(text.as_str()) {
+                        Ok(value) => value,
+                        Err(error) => return Err(VoiceGatewayError::InvalidJson(error)),
+                    },
+                    None => return Ok(VoiceGatewayAction::None),
+                };
+                if payload.op == OP_CLIENTS_CONNECT {
+                    let mut users: Vec<u64> = Vec::new();
+                    match data.get("user_ids") {
+                        Some(JsonValue::Array(items)) => {
+                            for i in 0..items.len() {
+                                match &items[i] {
+                                    JsonValue::String(text) => match parse_u64(text.as_str()) {
+                                        Some(user_id) => users.push(user_id),
+                                        None => {}
+                                    },
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Ok(VoiceGatewayAction::UsersConnected(users));
+                }
+                let user_id = match user_id_field(&data, "user_id") {
+                    Some(value) => value,
+                    None => return Ok(VoiceGatewayAction::None),
+                };
+                if payload.op == OP_CLIENT_DISCONNECT {
+                    return Ok(VoiceGatewayAction::UserDisconnected(user_id));
+                }
+                match require_u32(&data, "ssrc") {
+                    Ok(ssrc) => Ok(VoiceGatewayAction::UserSpeaking { user_id, ssrc }),
+                    Err(_) => Ok(VoiceGatewayAction::None),
+                }
             }
             _ => Ok(VoiceGatewayAction::None),
         }

@@ -14,6 +14,17 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 - MLS update paths in `mls_tree`: creating, sealing, merging and opening them, checked against the official TreeKEM vectors.
 - MLS public messages can be signed, tagged and verified, and transcript hashes and confirmation tags are computed, checked against the official vectors.
 - MLS groups in `mls_group`: creating a group, joining from a Welcome, external senders, proposals, pre-shared keys, and creating and processing commits, checked against the official passive client vectors.
+- End-to-end encrypted voice (DAVE): `VoiceRuntime` negotiates key packages, proposals, commits, Welcomes and transitions over the voice gateway and encrypts every Opus frame. `VoiceEvent::Encryption` and `is_encrypted` report the state, and `privacy_code` returns the 30 digits to compare in the call.
+- `VoiceRuntime::user_for_ssrc` maps an audio stream to the user who is speaking.
+- `GatewaySocket::send_binary` and `recv_raw` for binary WebSocket messages.
+
+### Changed
+
+- `VoiceJoin::new`, `VoiceRuntime::new` and `VoiceRuntime::with_url` take the voice channel id after the guild id. It identifies the encrypted group.
+
+### Fixed
+
+- Voice packets with RTP header extensions, contributing sources or padding are decoded correctly.
 
 ## [0.3.1] - 2026-12-29
 

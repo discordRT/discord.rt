@@ -1401,6 +1401,11 @@ pub enum WireProposalOrRef {
 }
 
 impl WireProposalOrRef {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode(&mut out);
+        out
+    }
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
             WireProposalOrRef::Proposal(proposal) => {
@@ -2096,54 +2101,54 @@ impl WireMlsMessage {
             body: WireMlsMessageBody::KeyPackage(package),
         }
     }
-    pub fn from_bytes(data: &[u8]) -> Result<WireMlsMessage, MlsError> {
-        let mut pos: usize = 0;
-        let version = read_u16(data, &mut pos)?;
+    pub fn decode(data: &[u8], pos: &mut usize) -> Result<WireMlsMessage, MlsError> {
+        let version = read_u16(data, pos)?;
         if version != 1 {
             return Err(MlsError::InvalidEncoding);
         }
-        let wire_format = read_u16(data, &mut pos)?;
+        let wire_format = read_u16(data, pos)?;
         if wire_format == 1 {
-            let message = WirePublicMessage::decode(data, &mut pos)?;
-            expect_end(data, pos)?;
+            let message = WirePublicMessage::decode(data, pos)?;
             return Ok(WireMlsMessage {
                 version,
                 body: WireMlsMessageBody::Public(message),
             });
         }
         if wire_format == 2 {
-            let message = WirePrivateMessage::decode(data, &mut pos)?;
-            expect_end(data, pos)?;
+            let message = WirePrivateMessage::decode(data, pos)?;
             return Ok(WireMlsMessage {
                 version,
                 body: WireMlsMessageBody::Private(message),
             });
         }
         if wire_format == 3 {
-            let welcome = WireWelcome::decode(data, &mut pos)?;
-            expect_end(data, pos)?;
+            let welcome = WireWelcome::decode(data, pos)?;
             return Ok(WireMlsMessage {
                 version,
                 body: WireMlsMessageBody::Welcome(welcome),
             });
         }
         if wire_format == 4 {
-            let info = WireGroupInfo::decode(data, &mut pos)?;
-            expect_end(data, pos)?;
+            let info = WireGroupInfo::decode(data, pos)?;
             return Ok(WireMlsMessage {
                 version,
                 body: WireMlsMessageBody::GroupInfo(info),
             });
         }
         if wire_format == 5 {
-            let package = WireKeyPackage::decode(data, &mut pos)?;
-            expect_end(data, pos)?;
+            let package = WireKeyPackage::decode(data, pos)?;
             return Ok(WireMlsMessage {
                 version,
                 body: WireMlsMessageBody::KeyPackage(package),
             });
         }
         Err(MlsError::InvalidEncoding)
+    }
+    pub fn from_bytes(data: &[u8]) -> Result<WireMlsMessage, MlsError> {
+        let mut pos: usize = 0;
+        let message = WireMlsMessage::decode(data, &mut pos)?;
+        expect_end(data, pos)?;
+        Ok(message)
     }
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();

@@ -1,0 +1,699 @@
+use std::vec::Vec;
+
+use super::mls_crypto::derive_tree_secret;
+use super::voice_crypto::{aes128_gcm_decrypt, aes128_gcm_encrypt};
+
+pub const DAVE_KEY_BYTES: usize = 16;
+pub const DAVE_TAG_BYTES: usize = 8;
+pub const DAVE_KEY_RETENTION_MS: u64 = 10_000;
+
+const FOOTER_BYTES: usize = 3;
+const MIN_SUPPLEMENTAL_BYTES: usize = 12;
+const MAX_GENERATION_GAP: u32 = 250;
+const MAX_MISSING_NONCES: usize = 1000;
+const GENERATION_SHIFT: u32 = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaveFrameError {
+    NotEncrypted,
+    MissingKey,
+    Replayed,
+    Failed,
+}
+
+fn copy(input: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < input.len() {
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut difference: u8 = 0;
+    let mut i: usize = 0;
+    while i < a.len() {
+        difference |= a[i] ^ b[i];
+        i += 1;
+    }
+    difference == 0
+}
+
+fn write_leb128(out: &mut Vec<u8>, value: u32) {
+    let mut rest = value;
+    while rest >= 0x80 {
+        out.push(((rest & 0x7f) as u8) | 0x80);
+        rest = rest >> 7;
+    }
+    out.push(rest as u8);
+}
+
+fn read_leb128(data: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut value: u64 = 0;
+    let mut shift: u32 = 0;
+    while *pos < data.len() && shift < 35 {
+        let byte = data[*pos];
+        *pos += 1;
+        value |= ((byte & 0x7f) as u64) << shift;
+        if byte & 0x80 == 0 {
+            if value > 0xffff_ffffu64 {
+                return None;
+            }
+            return Some(value as u32);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn expand_nonce(truncated: u32) -> Vec<u8> {
+    let mut nonce: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 8 {
+        nonce.push(0);
+        i += 1;
+    }
+    nonce.push((truncated & 0xff) as u8);
+    nonce.push(((truncated >> 8) & 0xff) as u8);
+    nonce.push(((truncated >> 16) & 0xff) as u8);
+    nonce.push(((truncated >> 24) & 0xff) as u8);
+    nonce
+}
+
+#[derive(Drop, Clone)]
+pub struct DaveKeyRatchet {
+    base: Vec<u8>,
+    secret: Vec<u8>,
+    next_generation: u32,
+    generations: Vec<u32>,
+    keys: Vec<Vec<u8>>,
+}
+
+impl DaveKeyRatchet {
+    pub fn new(base_secret: &[u8]) -> DaveKeyRatchet {
+        DaveKeyRatchet {
+            base: copy(base_secret),
+            secret: copy(base_secret),
+            next_generation: 0,
+            generations: Vec::new(),
+            keys: Vec::new(),
+        }
+    }
+
+    pub fn shares_secret_with(&self, other: &DaveKeyRatchet) -> bool {
+        same(self.base.as_slice(), other.base.as_slice())
+    }
+
+    fn cached(&self, generation: u32) -> Option<Vec<u8>> {
+        let mut i: usize = 0;
+        while i < self.generations.len() {
+            if self.generations[i] == generation {
+                return Some(copy(self.keys[i].as_slice()));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn key(&mut self, generation: u32) -> Option<Vec<u8>> {
+        if generation < self.next_generation {
+            return self.cached(generation);
+        }
+        if generation - self.next_generation > MAX_GENERATION_GAP {
+            return None;
+        }
+        while self.next_generation <= generation {
+            let current = self.next_generation;
+            let key = match derive_tree_secret(self.secret.as_slice(), "key", current, DAVE_KEY_BYTES) {
+                Ok(value) => value,
+                Err(_) => return None,
+            };
+            let secret = match derive_tree_secret(self.secret.as_slice(), "secret", current, 32) {
+                Ok(value) => value,
+                Err(_) => return None,
+            };
+            self.generations.push(current);
+            self.keys.push(key);
+            self.secret = secret;
+            self.next_generation = current + 1;
+        }
+        self.cached(generation)
+    }
+
+    pub fn forget_before(&mut self, generation: u32) {
+        let mut generations: Vec<u32> = Vec::new();
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.generations.len() {
+            if self.generations[i] >= generation {
+                generations.push(self.generations[i]);
+                keys.push(copy(self.keys[i].as_slice()));
+            }
+            i += 1;
+        }
+        self.generations = generations;
+        self.keys = keys;
+    }
+}
+
+#[derive(Drop)]
+pub struct DaveEncryptor {
+    ratchet: Option<DaveKeyRatchet>,
+    counter: u64,
+}
+
+impl DaveEncryptor {
+    pub fn new() -> DaveEncryptor {
+        DaveEncryptor {
+            ratchet: None,
+            counter: 0,
+        }
+    }
+
+    pub fn has_key(&self) -> bool {
+        self.ratchet.is_some()
+    }
+
+    pub fn install(&mut self, ratchet: DaveKeyRatchet) {
+        let unchanged = match &self.ratchet {
+            Some(current) => current.shares_secret_with(&ratchet),
+            None => false,
+        };
+        if !unchanged {
+            self.ratchet = Some(ratchet);
+            self.counter = 0;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.ratchet = None;
+        self.counter = 0;
+    }
+
+    pub fn encrypt(&mut self, frame: &[u8]) -> Result<Vec<u8>, DaveFrameError> {
+        let ratchet = match &mut self.ratchet {
+            Some(value) => value,
+            None => return Err(DaveFrameError::MissingKey),
+        };
+        self.counter += 1;
+        let truncated = (self.counter & 0xffff_ffffu64) as u32;
+        let generation = (self.counter >> GENERATION_SHIFT) as u32;
+        let key = match ratchet.key(generation) {
+            Some(value) => value,
+            None => return Err(DaveFrameError::MissingKey),
+        };
+        ratchet.forget_before(generation);
+        let nonce = expand_nonce(truncated);
+        let sealed = match aes128_gcm_encrypt(key.as_slice(), nonce.as_slice(), &[], frame) {
+            Ok(value) => value,
+            Err(_) => return Err(DaveFrameError::Failed),
+        };
+        let mut out: Vec<u8> = copy(&sealed[0..frame.len() + DAVE_TAG_BYTES]);
+        let before = out.len();
+        write_leb128(&mut out, truncated);
+        let supplemental = DAVE_TAG_BYTES + (out.len() - before) + FOOTER_BYTES;
+        out.push(supplemental as u8);
+        out.push(0xfa);
+        out.push(0xfa);
+        Ok(out)
+    }
+}
+
+#[derive(Drop)]
+struct ParsedFrame {
+    nonce: u32,
+    tag: Vec<u8>,
+    ciphertext: Vec<u8>,
+    additional_data: Vec<u8>,
+    offsets: Vec<usize>,
+    sizes: Vec<usize>,
+    media_len: usize,
+}
+
+fn parse_frame(frame: &[u8]) -> Option<ParsedFrame> {
+    let total = frame.len();
+    if total < MIN_SUPPLEMENTAL_BYTES || frame[total - 1] != 0xfa || frame[total - 2] != 0xfa {
+        return None;
+    }
+    let supplemental = frame[total - 3] as usize;
+    if supplemental < MIN_SUPPLEMENTAL_BYTES || supplemental > total {
+        return None;
+    }
+    let media_len = total - supplemental;
+    let fields = &frame[media_len + DAVE_TAG_BYTES..total - FOOTER_BYTES];
+    let mut pos: usize = 0;
+    let nonce = match read_leb128(fields, &mut pos) {
+        Some(value) => value,
+        None => return None,
+    };
+    let mut offsets: Vec<usize> = Vec::new();
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut ciphertext: Vec<u8> = Vec::new();
+    let mut additional_data: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    while pos < fields.len() {
+        let offset = match read_leb128(fields, &mut pos) {
+            Some(value) => value as usize,
+            None => return None,
+        };
+        let size = match read_leb128(fields, &mut pos) {
+            Some(value) => value as usize,
+            None => return None,
+        };
+        if offset < at || offset > media_len || size > media_len - offset {
+            return None;
+        }
+        while at < offset {
+            ciphertext.push(frame[at]);
+            at += 1;
+        }
+        while at < offset + size {
+            additional_data.push(frame[at]);
+            at += 1;
+        }
+        offsets.push(offset);
+        sizes.push(size);
+    }
+    while at < media_len {
+        ciphertext.push(frame[at]);
+        at += 1;
+    }
+    Some(ParsedFrame {
+        nonce,
+        tag: copy(&frame[media_len..media_len + DAVE_TAG_BYTES]),
+        ciphertext,
+        additional_data,
+        offsets,
+        sizes,
+        media_len,
+    })
+}
+
+fn rebuild(parsed: &ParsedFrame, plaintext: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut secret_at: usize = 0;
+    let mut open_at: usize = 0;
+    let mut range: usize = 0;
+    while out.len() < parsed.media_len {
+        if range < parsed.offsets.len() && out.len() == parsed.offsets[range] {
+            let mut i: usize = 0;
+            while i < parsed.sizes[range] {
+                out.push(parsed.additional_data[open_at]);
+                open_at += 1;
+                i += 1;
+            }
+            range += 1;
+        } else {
+            out.push(plaintext[secret_at]);
+            secret_at += 1;
+        }
+    }
+    out
+}
+
+pub fn is_dave_frame(frame: &[u8]) -> bool {
+    parse_frame(frame).is_some()
+}
+
+#[derive(Drop)]
+struct KeySlot {
+    ratchet: DaveKeyRatchet,
+    expires_at: Option<u64>,
+    newest: Option<u64>,
+    missing: Vec<u64>,
+}
+
+impl KeySlot {
+    fn expired(&self, now_ms: u64) -> bool {
+        match self.expires_at {
+            Some(at) => now_ms >= at,
+            None => false,
+        }
+    }
+
+    fn full_nonce(&self, truncated: u32) -> u64 {
+        let newest_generation = match self.newest {
+            Some(value) => (value >> GENERATION_SHIFT) as u32,
+            None => 0,
+        };
+        let oldest = if newest_generation > 0 { newest_generation - 1 } else { 0 };
+        let low = truncated >> GENERATION_SHIFT;
+        let mut generation = (oldest & 0xffff_ff00) | low;
+        if generation < oldest {
+            generation += 256;
+        }
+        ((generation as u64) << GENERATION_SHIFT) | ((truncated & 0x00ff_ffff) as u64)
+    }
+
+    fn is_fresh(&self, nonce: u64) -> bool {
+        match self.newest {
+            Some(newest) => {
+                if nonce > newest {
+                    return true;
+                }
+                let mut i: usize = self.missing.len();
+                while i > 0 {
+                    i -= 1;
+                    if self.missing[i] == nonce {
+                        return true;
+                    }
+                }
+                false
+            }
+            None => true,
+        }
+    }
+
+    fn remember(&mut self, nonce: u64) {
+        let expected = match self.newest {
+            Some(newest) => newest + 1,
+            None => 0,
+        };
+        let mut missing: Vec<u64> = Vec::new();
+        if nonce < expected {
+            let mut i: usize = 0;
+            while i < self.missing.len() {
+                if self.missing[i] != nonce {
+                    missing.push(self.missing[i]);
+                }
+                i += 1;
+            }
+            self.missing = missing;
+            return;
+        }
+        let skipped = nonce - expected;
+        let added: usize = if skipped > MAX_MISSING_NONCES as u64 {
+            MAX_MISSING_NONCES
+        } else {
+            skipped as usize
+        };
+        if added > 0 {
+            let mut start: usize = 0;
+            if self.missing.len() + added > MAX_MISSING_NONCES {
+                start = self.missing.len() + added - MAX_MISSING_NONCES;
+            }
+            while start < self.missing.len() {
+                missing.push(self.missing[start]);
+                start += 1;
+            }
+            let mut value = nonce - added as u64;
+            while value < nonce {
+                missing.push(value);
+                value += 1;
+            }
+            self.missing = missing;
+        }
+        self.newest = Some(nonce);
+        let generation = (nonce >> GENERATION_SHIFT) as u32;
+        if generation > 1 {
+            self.ratchet.forget_before(generation - 1);
+        }
+    }
+
+    fn open(&mut self, parsed: &ParsedFrame) -> Result<Vec<u8>, DaveFrameError> {
+        let full = self.full_nonce(parsed.nonce);
+        if !self.is_fresh(full) {
+            return Err(DaveFrameError::Replayed);
+        }
+        let key = match self.ratchet.key((full >> GENERATION_SHIFT) as u32) {
+            Some(value) => value,
+            None => return Err(DaveFrameError::MissingKey),
+        };
+        let nonce = expand_nonce(parsed.nonce);
+        let plaintext = match aes128_gcm_decrypt(
+            key.as_slice(),
+            nonce.as_slice(),
+            parsed.additional_data.as_slice(),
+            parsed.ciphertext.as_slice(),
+            parsed.tag.as_slice(),
+        ) {
+            Ok(value) => value,
+            Err(_) => return Err(DaveFrameError::Failed),
+        };
+        self.remember(full);
+        Ok(rebuild(parsed, plaintext.as_slice()))
+    }
+}
+
+#[derive(Drop)]
+pub struct DaveDecryptor {
+    slots: Vec<KeySlot>,
+}
+
+impl DaveDecryptor {
+    pub fn new() -> DaveDecryptor {
+        DaveDecryptor { slots: Vec::new() }
+    }
+
+    pub fn key_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn drop_expired(&mut self, now_ms: u64) {
+        let mut index: usize = 0;
+        while index < self.slots.len() {
+            if self.slots[index].expired(now_ms) {
+                let _ = self.slots.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    pub fn install(&mut self, ratchet: DaveKeyRatchet, now_ms: u64) {
+        self.drop_expired(now_ms);
+        let mut i: usize = 0;
+        while i < self.slots.len() {
+            if self.slots[i].ratchet.shares_secret_with(&ratchet) {
+                return;
+            }
+            i += 1;
+        }
+        self.retire(now_ms);
+        self.slots.push(KeySlot {
+            ratchet,
+            expires_at: None,
+            newest: None,
+            missing: Vec::new(),
+        });
+    }
+
+    pub fn retire(&mut self, now_ms: u64) {
+        let deadline = now_ms + DAVE_KEY_RETENTION_MS;
+        let mut i: usize = 0;
+        while i < self.slots.len() {
+            let sooner = match self.slots[i].expires_at {
+                Some(at) => at < deadline,
+                None => false,
+            };
+            if !sooner {
+                self.slots[i].expires_at = Some(deadline);
+            }
+            i += 1;
+        }
+    }
+
+    pub fn decrypt(&mut self, frame: &[u8], now_ms: u64) -> Result<Vec<u8>, DaveFrameError> {
+        let parsed = match parse_frame(frame) {
+            Some(value) => value,
+            None => return Err(DaveFrameError::NotEncrypted),
+        };
+        self.drop_expired(now_ms);
+        let mut result: Result<Vec<u8>, DaveFrameError> = Err(DaveFrameError::MissingKey);
+        let mut i: usize = self.slots.len();
+        while i > 0 {
+            i -= 1;
+            result = self.slots[i].open(&parsed);
+            if result.is_ok() {
+                return result;
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_dave_frame, read_leb128, write_leb128, DaveDecryptor, DaveEncryptor, DaveFrameError, DaveKeyRatchet};
+    use crate::mls_crypto::derive_tree_secret;
+    use crate::voice_crypto::aes128_gcm_encrypt;
+    use std::vec::Vec;
+
+    fn ratchet(byte: u8) -> DaveKeyRatchet {
+        DaveKeyRatchet::new(&[byte; 16])
+    }
+
+    fn sealed(byte: u8, nonce: u32, open: &[u8], secret: &[u8], ranges: &[u32]) -> Vec<u8> {
+        let mut keys = ratchet(byte);
+        let key = keys.key(nonce >> 24).unwrap();
+        let full = [
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            (nonce & 0xff) as u8,
+            ((nonce >> 8) & 0xff) as u8,
+            ((nonce >> 16) & 0xff) as u8,
+            ((nonce >> 24) & 0xff) as u8,
+        ];
+        let cipher = aes128_gcm_encrypt(key.as_slice(), &full, open, secret).unwrap();
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(open);
+        out.extend_from_slice(&cipher[0..secret.len() + 8]);
+        let start = out.len();
+        write_leb128(&mut out, nonce);
+        let mut i: usize = 0;
+        while i < ranges.len() {
+            write_leb128(&mut out, ranges[i]);
+            i += 1;
+        }
+        let supplemental = 8 + out.len() - start + 3;
+        out.push(supplemental as u8);
+        out.push(0xfa);
+        out.push(0xfa);
+        out
+    }
+
+    #[test]
+    fn numbers_survive_leb128() {
+        let values = [0u32, 1, 127, 128, 16383, 16384, 0x00ff_ffff, 0xffff_ffff];
+        let mut i: usize = 0;
+        while i < values.len() {
+            let mut out: Vec<u8> = Vec::new();
+            write_leb128(&mut out, values[i]);
+            let mut pos: usize = 0;
+            assert_eq!(read_leb128(out.as_slice(), &mut pos), Some(values[i]));
+            assert_eq!(pos, out.len());
+            i += 1;
+        }
+        let mut pos: usize = 0;
+        assert_eq!(read_leb128(&[0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8], &mut pos), None);
+        pos = 0;
+        assert_eq!(read_leb128(&[0x80u8], &mut pos), None);
+    }
+
+    #[test]
+    fn the_ratchet_follows_the_mls_sender_ratchet() {
+        let base = [7u8; 16];
+        let first = derive_tree_secret(&base, "key", 0, 16).unwrap();
+        let next = derive_tree_secret(&base, "secret", 0, 32).unwrap();
+        let second = derive_tree_secret(next.as_slice(), "key", 1, 16).unwrap();
+        let mut keys = ratchet(7);
+        assert_eq!(keys.key(1).unwrap().as_slice(), second.as_slice());
+        assert_eq!(keys.key(0).unwrap().as_slice(), first.as_slice());
+        keys.forget_before(1);
+        assert!(keys.key(0).is_none());
+        assert!(keys.key(1).is_some());
+        assert!(keys.key(400).is_none());
+    }
+
+    #[test]
+    fn the_first_key_matches_a_published_answer() {
+        let base = [206u8, 221, 97, 177, 184, 161, 202, 105, 4, 101, 84, 40, 44, 247, 11, 123];
+        let expected = [117u8, 48, 249, 169, 148, 94, 45, 46, 6, 208, 101, 31, 123, 42, 134, 75];
+        assert_eq!(DaveKeyRatchet::new(&base).key(0).unwrap().as_slice(), &expected);
+    }
+
+    #[test]
+    fn a_frame_has_the_documented_layout() {
+        let mut encryptor = DaveEncryptor::new();
+        assert_eq!(encryptor.encrypt(b"opus"), Err(DaveFrameError::MissingKey));
+        encryptor.install(ratchet(3));
+        let frame = encryptor.encrypt(b"opus audio").unwrap();
+        let expected = sealed(3, 1, &[], b"opus audio", &[]);
+        assert_eq!(frame.as_slice(), expected.as_slice());
+        assert_eq!(frame.len(), 10 + 8 + 1 + 3);
+        assert_eq!(frame[frame.len() - 3], 12u8);
+        encryptor.install(ratchet(3));
+        let second = encryptor.encrypt(b"opus audio").unwrap();
+        assert_eq!(second[second.len() - 4], 2u8);
+        encryptor.install(ratchet(4));
+        let fresh = encryptor.encrypt(b"opus audio").unwrap();
+        assert_eq!(fresh[fresh.len() - 4], 1u8);
+        encryptor.clear();
+        assert!(!encryptor.has_key());
+    }
+
+    #[test]
+    fn frames_open_once_and_out_of_order() {
+        let mut encryptor = DaveEncryptor::new();
+        encryptor.install(ratchet(5));
+        let one = encryptor.encrypt(b"one").unwrap();
+        let two = encryptor.encrypt(b"two").unwrap();
+        let three = encryptor.encrypt(b"three").unwrap();
+        let mut decryptor = DaveDecryptor::new();
+        assert_eq!(decryptor.decrypt(one.as_slice(), 0), Err(DaveFrameError::MissingKey));
+        decryptor.install(ratchet(5), 0);
+        assert_eq!(decryptor.decrypt(three.as_slice(), 0).unwrap().as_slice(), b"three");
+        assert_eq!(decryptor.decrypt(one.as_slice(), 0).unwrap().as_slice(), b"one");
+        assert_eq!(decryptor.decrypt(one.as_slice(), 0), Err(DaveFrameError::Replayed));
+        assert_eq!(decryptor.decrypt(two.as_slice(), 0).unwrap().as_slice(), b"two");
+        assert_eq!(decryptor.decrypt(three.as_slice(), 0), Err(DaveFrameError::Replayed));
+        let mut damaged = encryptor.encrypt(b"four").unwrap();
+        damaged[0] ^= 1;
+        assert_eq!(decryptor.decrypt(damaged.as_slice(), 0), Err(DaveFrameError::Failed));
+        damaged[0] ^= 1;
+        assert_eq!(decryptor.decrypt(damaged.as_slice(), 0).unwrap().as_slice(), b"four");
+    }
+
+    #[test]
+    fn generations_advance_and_wrap() {
+        let mut decryptor = DaveDecryptor::new();
+        decryptor.install(ratchet(6), 0);
+        let early = sealed(6, 5, &[], b"early", &[]);
+        let later = sealed(6, (2 << 24) | 9, &[], b"later", &[]);
+        assert_eq!(decryptor.decrypt(early.as_slice(), 0).unwrap().as_slice(), b"early");
+        assert_eq!(decryptor.decrypt(later.as_slice(), 0).unwrap().as_slice(), b"later");
+        let previous = sealed(6, (1 << 24) | 3, &[], b"previous", &[]);
+        assert_eq!(decryptor.decrypt(previous.as_slice(), 0), Err(DaveFrameError::Replayed));
+        let last = sealed(6, (200 << 24) | 1, &[], b"last", &[]);
+        assert_eq!(decryptor.decrypt(last.as_slice(), 0).unwrap().as_slice(), b"last");
+    }
+
+    #[test]
+    fn open_ranges_are_authenticated_and_put_back() {
+        let mut decryptor = DaveDecryptor::new();
+        decryptor.install(ratchet(8), 0);
+        let mut frame = sealed(8, 1, b"head", b"video payload", &[0, 4]);
+        assert!(is_dave_frame(frame.as_slice()));
+        assert_eq!(decryptor.decrypt(frame.as_slice(), 0).unwrap().as_slice(), b"headvideo payload");
+        frame = sealed(8, 2, b"head", b"video payload", &[0, 4]);
+        frame[0] ^= 1;
+        assert_eq!(decryptor.decrypt(frame.as_slice(), 0), Err(DaveFrameError::Failed));
+        let overflow = sealed(8, 3, b"head", b"video", &[0, 200]);
+        assert!(!is_dave_frame(overflow.as_slice()));
+        let overlapping = sealed(8, 3, b"head", b"video", &[0, 4, 2, 1]);
+        assert!(!is_dave_frame(overlapping.as_slice()));
+        assert!(!is_dave_frame(&[0xfau8, 0xfau8]));
+        assert!(!is_dave_frame(b"plain opus frame"));
+    }
+
+    #[test]
+    fn old_keys_last_ten_seconds() {
+        let mut before = DaveEncryptor::new();
+        before.install(ratchet(1));
+        let mut after = DaveEncryptor::new();
+        after.install(ratchet(2));
+        let mut decryptor = DaveDecryptor::new();
+        decryptor.install(ratchet(1), 0);
+        decryptor.install(ratchet(2), 1000);
+        decryptor.install(ratchet(2), 5000);
+        assert_eq!(decryptor.key_count(), 2);
+        let late = before.encrypt(b"late").unwrap();
+        let new = after.encrypt(b"new").unwrap();
+        assert_eq!(decryptor.decrypt(late.as_slice(), 10_999).unwrap().as_slice(), b"late");
+        assert_eq!(decryptor.decrypt(new.as_slice(), 10_999).unwrap().as_slice(), b"new");
+        let too_late = before.encrypt(b"too late").unwrap();
+        assert!(decryptor.decrypt(too_late.as_slice(), 11_000).is_err());
+        assert_eq!(decryptor.key_count(), 1);
+    }
+}

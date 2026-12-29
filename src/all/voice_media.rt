@@ -31,14 +31,55 @@ pub fn open_voice_packet(
         Some(h) => h,
         None => return Err(VoiceCryptoError::InvalidArgument),
     };
-    let plaintext = decrypt_voice_packet(mode, key, RTP_HEADER_BYTES, packet)?;
-    Ok((header, plaintext))
+    let has_extension = packet[0] & 0x10 != 0;
+    let has_padding = packet[0] & 0x20 != 0;
+    let mut header_len = RTP_HEADER_BYTES + 4 * (packet[0] & 0x0f) as usize;
+    let mut extension_len: usize = 0;
+    if has_extension {
+        if packet.len() < header_len + 4 {
+            return Err(VoiceCryptoError::InvalidArgument);
+        }
+        extension_len = 4 * (((packet[header_len + 2] as usize) << 8) | (packet[header_len + 3] as usize));
+        header_len += 4;
+    }
+    let plaintext = decrypt_voice_packet(mode, key, header_len, packet)?;
+    let mut end = plaintext.len();
+    if has_padding && end > 0 {
+        let padding = plaintext[end - 1] as usize;
+        if padding == 0 || padding > end {
+            return Err(VoiceCryptoError::InvalidArgument);
+        }
+        end -= padding;
+    }
+    if extension_len > end {
+        return Err(VoiceCryptoError::InvalidArgument);
+    }
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&plaintext[extension_len..end]);
+    Ok((header, payload))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{build_voice_packet, open_voice_packet};
+    use crate::voice_crypto::encrypt_voice_packet;
     use crate::voice_rtp::RtpHeader;
+
+    #[test]
+    fn header_extensions_and_padding_are_removed() {
+        let key = [5u8; 32];
+        let nonce4 = [0u8, 0u8, 0u8, 1u8];
+        let header = [
+            0xb1u8, 120, 0, 7, 0, 0, 3, 192, 0, 0, 0, 42, 0, 0, 0, 9, 0xbe, 0xde, 0, 2,
+        ];
+        let plain = b"extlong!opus\x00\x00\x03";
+        let packet = encrypt_voice_packet("aead_aes256_gcm_rtpsize", &key, &nonce4, &header, plain).unwrap();
+        let (h, payload) = open_voice_packet("aead_aes256_gcm_rtpsize", &key, packet.as_slice()).unwrap();
+        assert_eq!(h.sequence, 7);
+        assert_eq!(h.ssrc, 42);
+        assert_eq!(payload.as_slice(), b"opus");
+        assert!(open_voice_packet("aead_aes256_gcm_rtpsize", &key, &packet[0..18]).is_err());
+    }
 
     #[test]
     fn round_trips_voice_packet_aes256_gcm() {
@@ -110,6 +151,10 @@ impl VoiceMediaSession {
         self.timestamp = self.timestamp.wrapping_add(samples);
         self.nonce = self.nonce.wrapping_add(1);
         Ok(packet)
+    }
+
+    pub fn skip_frame(&mut self, samples: u32) {
+        self.timestamp = self.timestamp.wrapping_add(samples);
     }
 
     /// Decrypts a received voice packet.
