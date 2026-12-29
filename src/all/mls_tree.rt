@@ -274,6 +274,18 @@ impl TreePrivate {
         self.keys = keys;
     }
 
+    pub fn keep_only_present(&mut self, tree: &RatchetTree) {
+        let mut gone: Vec<u32> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.nodes.len() {
+            if tree.is_blank(self.nodes[i]) {
+                gone.push(self.nodes[i]);
+            }
+            i += 1;
+        }
+        self.forget(gone.as_slice());
+    }
+
     pub fn consistent_with(&self, suite: MlsCipherSuite, tree: &RatchetTree) -> bool {
         let mut i: usize = 0;
         while i < self.nodes.len() {
@@ -757,7 +769,7 @@ impl RatchetTree {
         true
     }
 
-    fn keys_unique(&self) -> bool {
+    pub fn keys_unique(&self) -> bool {
         let mut encryption_keys: Vec<Vec<u8>> = Vec::new();
         let mut signature_keys: Vec<Vec<u8>> = Vec::new();
         let mut x: usize = 0;
@@ -1068,6 +1080,52 @@ impl RatchetTree {
             i += 1;
         }
         Ok(WireUpdatePath::new(pending.leaf_node.clone(), nodes))
+    }
+
+    pub fn install_path_secret(
+        &self,
+        suite: MlsCipherSuite,
+        private: &mut TreePrivate,
+        signer: u32,
+        path_secret: &[u8],
+    ) -> Result<(), MlsError> {
+        let me = 2 * private.leaf_index();
+        let filtered = self.filtered_direct_path(signer);
+        let mut start: usize = 0;
+        while start < filtered.len() && !is_under(filtered[start], me) {
+            start += 1;
+        }
+        if start == filtered.len() {
+            return Err(MlsError::TreeInvalid);
+        }
+        let mut secret = copy(path_secret);
+        let mut k: usize = start;
+        while k < filtered.len() {
+            let pair = node_key_pair(suite, secret.as_slice()).map_err(crypto_error)?;
+            let matches = match self.node_public_key(filtered[k]) {
+                Some(expected) => same(expected, pair.public_key()),
+                None => false,
+            };
+            if !matches {
+                return Err(MlsError::TreeInvalid);
+            }
+            private.set_key(filtered[k], copy(pair.secret_key()));
+            secret = derive_secret(secret.as_slice(), "path").map_err(crypto_error)?;
+            k += 1;
+        }
+        Ok(())
+    }
+
+    pub fn members(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        let mut leaf_index: u32 = 0;
+        while leaf_index < self.leaf_count() {
+            if !self.is_blank(2 * leaf_index) {
+                out.push(leaf_index);
+            }
+            leaf_index += 1;
+        }
+        out
     }
 
     fn blank_direct_path(&mut self, x: u32) {

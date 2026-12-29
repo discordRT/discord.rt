@@ -13,6 +13,7 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 - Key packages and leaf nodes can be built, signed and verified.
 - MLS update paths in `mls_tree`: creating, sealing, merging and opening them, checked against the official TreeKEM vectors.
 - MLS public messages can be signed, tagged and verified, and transcript hashes and confirmation tags are computed, checked against the official vectors.
+- MLS groups in `mls_group`: creating a group, joining from a Welcome, external senders, proposals, pre-shared keys, and creating and processing commits, checked against the official passive client vectors.
 
 ## [0.3.1] - 2026-12-29
 

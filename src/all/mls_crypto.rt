@@ -278,6 +278,33 @@ pub fn decrypt_with_label(
     hpke_open(suite.kem(), kem_output, secret_key, info.as_slice(), &[], ciphertext).map_err(hpke_error)
 }
 
+pub fn welcome_secret_for(joiner_secret: &[u8], psk_secret: &[u8]) -> Result<Vec<u8>, MlsCryptoError> {
+    let member = extract(joiner_secret, psk_secret);
+    derive_secret(member.as_slice(), "welcome")
+}
+
+pub fn combine_psks(ids: &Vec<Vec<u8>>, secrets: &Vec<Vec<u8>>) -> Result<Vec<u8>, MlsCryptoError> {
+    if ids.len() != secrets.len() || ids.len() > 65535 {
+        return Err(MlsCryptoError::InvalidArgument);
+    }
+    let zeros = [0u8; MLS_HASH_LEN];
+    let mut combined = copy(&zeros);
+    let count = ids.len();
+    let mut i: usize = 0;
+    while i < count {
+        let extracted = extract(&zeros, secrets[i].as_slice());
+        let mut label = copy(ids[i].as_slice());
+        label.push((i >> 8) as u8);
+        label.push((i & 255) as u8);
+        label.push((count >> 8) as u8);
+        label.push((count & 255) as u8);
+        let input = expand_with_label(extracted.as_slice(), "derived psk", label.as_slice(), MLS_HASH_LEN)?;
+        combined = extract(input.as_slice(), combined.as_slice());
+        i += 1;
+    }
+    Ok(combined)
+}
+
 #[derive(Drop, Clone, PartialEq, Eq)]
 pub struct MlsEpochSecrets {
     joiner_secret: Vec<u8>,

@@ -3,9 +3,10 @@ use super::mls::{
     HpkeCiphertext, MlsError,
 };
 use super::mls_crypto::{
-    decrypt_with_label, hash, mac, sign_with_label, verify_with_label, MlsCipherSuite, MlsCryptoError,
+    decrypt_with_label, hash, mac, sign_with_label, verify_with_label, welcome_secret_for, MlsCipherSuite,
+    MlsCryptoError,
 };
-use super::voice_crypto::{aes128_gcm_decrypt, hkdf_extract, VoiceCryptoError};
+use super::voice_crypto::{aes128_gcm_decrypt, aes128_gcm_encrypt, hkdf_extract, VoiceCryptoError};
 use std::vec::Vec;
 
 fn wire_crypto(error: VoiceCryptoError) -> MlsError {
@@ -136,6 +137,65 @@ fn expect_end(data: &[u8], pos: usize) -> Result<(), MlsError> {
 }
 
 #[derive(Drop, Clone)]
+pub struct WireExtension {
+    extension_type: u16,
+    data: Vec<u8>,
+}
+
+impl WireExtension {
+    pub fn new(extension_type: u16, data: Vec<u8>) -> WireExtension {
+        WireExtension { extension_type, data }
+    }
+    pub fn extension_type(&self) -> u16 {
+        self.extension_type
+    }
+    pub fn data(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+}
+
+pub fn read_extensions(list: &[u8]) -> Result<Vec<WireExtension>, MlsError> {
+    let mut out: Vec<WireExtension> = Vec::new();
+    let mut pos: usize = 0;
+    while pos < list.len() {
+        let extension_type = read_u16(list, &mut pos)?;
+        let data = read_vec_varint(list, &mut pos)?;
+        let mut index: usize = 0;
+        while index < out.len() {
+            if out[index].extension_type == extension_type {
+                return Err(MlsError::InvalidEncoding);
+            }
+            index += 1;
+        }
+        out.push(WireExtension { extension_type, data });
+    }
+    Ok(out)
+}
+
+pub fn write_extensions(extensions: &[WireExtension]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut index: usize = 0;
+    while index < extensions.len() {
+        write_u16(&mut out, extensions[index].extension_type);
+        write_vec_varint(&mut out, extensions[index].data.as_slice());
+        index += 1;
+    }
+    out
+}
+
+pub fn find_extension(list: &[u8], extension_type: u16) -> Result<Option<Vec<u8>>, MlsError> {
+    let extensions = read_extensions(list)?;
+    let mut index: usize = 0;
+    while index < extensions.len() {
+        if extensions[index].extension_type == extension_type {
+            return Ok(Some(clone_bytes(extensions[index].data.as_slice())));
+        }
+        index += 1;
+    }
+    Ok(None)
+}
+
+#[derive(Drop, Clone)]
 pub enum WireCredential {
     Basic(Vec<u8>),
     X509(Vec<Vec<u8>>),
@@ -176,6 +236,12 @@ impl WireCredential {
             return Ok(WireCredential::X509(certificates));
         }
         Err(MlsError::InvalidEncoding)
+    }
+    pub fn credential_type(&self) -> u16 {
+        match self {
+            WireCredential::Basic(_) => 1,
+            WireCredential::X509(_) => 2,
+        }
     }
     pub fn basic(identity: &[u8]) -> WireCredential {
         WireCredential::Basic(clone_bytes(identity))
@@ -221,6 +287,38 @@ impl WireCapabilities {
     }
     pub fn supports_credential(&self, credential_type: u16) -> bool {
         u16_list_contains(self.credentials.as_slice(), credential_type)
+    }
+    pub fn supports_extension(&self, extension_type: u16) -> bool {
+        (extension_type >= 1 && extension_type <= 5) || u16_list_contains(self.extensions.as_slice(), extension_type)
+    }
+    pub fn supports_proposal(&self, proposal_type: u16) -> bool {
+        (proposal_type >= 1 && proposal_type <= 7) || u16_list_contains(self.proposals.as_slice(), proposal_type)
+    }
+    pub fn satisfies(&self, required_capabilities: &[u8]) -> Result<bool, MlsError> {
+        let mut pos: usize = 0;
+        let extensions = read_vec_varint(required_capabilities, &mut pos)?;
+        let proposals = read_vec_varint(required_capabilities, &mut pos)?;
+        let credentials = read_vec_varint(required_capabilities, &mut pos)?;
+        expect_end(required_capabilities, pos)?;
+        let mut inner: usize = 0;
+        while inner < extensions.len() {
+            if !self.supports_extension(read_u16(extensions.as_slice(), &mut inner)?) {
+                return Ok(false);
+            }
+        }
+        inner = 0;
+        while inner < proposals.len() {
+            if !self.supports_proposal(read_u16(proposals.as_slice(), &mut inner)?) {
+                return Ok(false);
+            }
+        }
+        inner = 0;
+        while inner < credentials.len() {
+            if !self.supports_credential(read_u16(credentials.as_slice(), &mut inner)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     pub fn encode(&self, out: &mut Vec<u8>) {
         write_vec_varint(out, self.versions.as_slice());
@@ -277,6 +375,17 @@ pub struct WireLeafNode {
 }
 
 impl WireLeafNode {
+    pub fn extensions_supported(&self) -> Result<bool, MlsError> {
+        let extensions = read_extensions(self.extensions.as_slice())?;
+        let mut index: usize = 0;
+        while index < extensions.len() {
+            if !self.capabilities.supports_extension(extensions[index].extension_type) {
+                return Ok(false);
+            }
+            index += 1;
+        }
+        Ok(true)
+    }
     fn encode_unsigned(&self, out: &mut Vec<u8>) {
         write_vec_varint(out, self.encryption_key.as_slice());
         write_vec_varint(out, self.signature_key.as_slice());
@@ -808,6 +917,32 @@ pub struct WireGroupInfo {
 }
 
 impl WireGroupInfo {
+    pub fn new_signed(
+        suite: MlsCipherSuite,
+        signature_secret: &[u8],
+        group_context: WireGroupContext,
+        extensions: Vec<u8>,
+        confirmation_tag: Vec<u8>,
+        signer: u32,
+    ) -> Result<WireGroupInfo, MlsError> {
+        let mut info = WireGroupInfo {
+            group_context,
+            extensions,
+            confirmation_tag,
+            signer,
+            signature: Vec::new(),
+        };
+        let tbs = info.tbs();
+        let signature = match sign_with_label(suite, signature_secret, "GroupInfoTBS", tbs.as_slice()) {
+            Ok(value) => value,
+            Err(error) => return Err(suite_crypto(error)),
+        };
+        info.signature = signature;
+        Ok(info)
+    }
+    pub fn extensions(&self) -> &[u8] {
+        self.extensions.as_slice()
+    }
     pub fn encode(&self, out: &mut Vec<u8>) {
         self.group_context.encode(out);
         write_vec_varint(out, self.extensions.as_slice());
@@ -881,6 +1016,33 @@ pub struct WirePreSharedKeyId {
 }
 
 impl WirePreSharedKeyId {
+    pub fn external(psk_id: Vec<u8>, psk_nonce: Vec<u8>) -> WirePreSharedKeyId {
+        WirePreSharedKeyId {
+            psk_type: 1,
+            psk_id,
+            usage: 0,
+            psk_group_id: Vec::new(),
+            psk_epoch: 0,
+            psk_nonce,
+        }
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+    pub fn psk_id(&self) -> &[u8] {
+        self.psk_id.as_slice()
+    }
+    pub fn usage(&self) -> u8 {
+        self.usage
+    }
+    pub fn psk_group_id(&self) -> &[u8] {
+        self.psk_group_id.as_slice()
+    }
+    pub fn psk_epoch(&self) -> u64 {
+        self.psk_epoch
+    }
     pub fn encode(&self, out: &mut Vec<u8>) {
         write_u8(out, self.psk_type);
         if self.psk_type == 1 {
@@ -938,6 +1100,16 @@ pub struct WireGroupSecrets {
 }
 
 impl WireGroupSecrets {
+    pub fn new(joiner_secret: Vec<u8>, path_secret: Option<Vec<u8>>, psks: Vec<WirePreSharedKeyId>) -> WireGroupSecrets {
+        WireGroupSecrets {
+            joiner_secret,
+            path_secret,
+            psks,
+        }
+    }
+    pub fn psks(&self) -> &[WirePreSharedKeyId] {
+        self.psks.as_slice()
+    }
     pub fn from_bytes(data: &[u8]) -> Result<WireGroupSecrets, MlsError> {
         let mut pos: usize = 0;
         let joiner_secret = read_vec_varint(data, &mut pos)?;
@@ -1005,6 +1177,13 @@ pub struct WireEncryptedGroupSecrets {
 }
 
 impl WireEncryptedGroupSecrets {
+    pub fn new(new_member: Vec<u8>, kem_output: Vec<u8>, ciphertext: Vec<u8>) -> WireEncryptedGroupSecrets {
+        WireEncryptedGroupSecrets {
+            new_member,
+            kem_output,
+            ciphertext,
+        }
+    }
     pub fn new_member(&self) -> &[u8] {
         self.new_member.as_slice()
     }
@@ -1024,6 +1203,28 @@ pub struct WireWelcome {
 }
 
 impl WireWelcome {
+    pub fn new(
+        cipher_suite: u16,
+        secrets: Vec<WireEncryptedGroupSecrets>,
+        encrypted_group_info: Vec<u8>,
+    ) -> WireWelcome {
+        WireWelcome {
+            cipher_suite,
+            secrets,
+            encrypted_group_info,
+        }
+    }
+    pub fn from_bytes(data: &[u8]) -> Result<WireWelcome, MlsError> {
+        let mut pos: usize = 0;
+        let welcome = WireWelcome::decode(data, &mut pos)?;
+        expect_end(data, pos)?;
+        Ok(welcome)
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode(&mut out);
+        out
+    }
     pub fn encode(&self, out: &mut Vec<u8>) {
         write_u16(out, self.cipher_suite);
         let mut inner: Vec<u8> = Vec::new();
@@ -1512,6 +1713,13 @@ impl WireFramedContent {
             Err(error) => Err(suite_crypto(error)),
         }
     }
+    pub fn confirmed_transcript_input(&self, wire_format: u16, signature: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, wire_format);
+        self.encode(&mut out);
+        write_vec_varint(&mut out, signature);
+        out
+    }
     pub fn authenticated_data(&self) -> &[u8] {
         self.authenticated_data.as_slice()
     }
@@ -1870,6 +2078,18 @@ pub struct WireMlsMessage {
 }
 
 impl WireMlsMessage {
+    pub fn from_public(message: WirePublicMessage) -> WireMlsMessage {
+        WireMlsMessage {
+            version: 1,
+            body: WireMlsMessageBody::Public(message),
+        }
+    }
+    pub fn from_welcome(welcome: WireWelcome) -> WireMlsMessage {
+        WireMlsMessage {
+            version: 1,
+            body: WireMlsMessageBody::Welcome(welcome),
+        }
+    }
     pub fn from_key_package(package: WireKeyPackage) -> WireMlsMessage {
         WireMlsMessage {
             version: 1,
@@ -2019,8 +2239,20 @@ pub fn welcome_secret_from_joiner(joiner_secret: &[u8]) -> Result<Vec<u8>, MlsEr
     derive_secret_exact(extracted.as_slice(), "welcome")
 }
 
-fn decrypt_group_info(welcome: &WireWelcome, joiner_secret: &[u8]) -> Result<Vec<u8>, MlsError> {
-    let welcome_secret = welcome_secret_from_joiner(joiner_secret)?;
+pub fn seal_group_info(welcome_secret: &[u8], group_info: &[u8]) -> Result<Vec<u8>, MlsError> {
+    let key = expand_with_label_exact(welcome_secret, "key", b"", 16)?;
+    let nonce = expand_with_label_exact(welcome_secret, "nonce", b"", 12)?;
+    match aes128_gcm_encrypt(key.as_slice(), nonce.as_slice(), b"", group_info) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(wire_crypto(error)),
+    }
+}
+
+pub fn open_group_info(welcome: &WireWelcome, joiner_secret: &[u8], psk_secret: &[u8]) -> Result<WireGroupInfo, MlsError> {
+    let welcome_secret = match welcome_secret_for(joiner_secret, psk_secret) {
+        Ok(value) => value,
+        Err(error) => return Err(suite_crypto(error)),
+    };
     let key = expand_with_label_exact(welcome_secret.as_slice(), "key", b"", 16)?;
     let nonce = expand_with_label_exact(welcome_secret.as_slice(), "nonce", b"", 12)?;
     let data = welcome.encrypted_group_info.as_slice();
@@ -2032,8 +2264,35 @@ fn decrypt_group_info(welcome: &WireWelcome, joiner_secret: &[u8]) -> Result<Vec
     let ciphertext = &data[0..split];
     let tag = &data[split..end];
     match aes128_gcm_decrypt(key.as_slice(), nonce.as_slice(), b"", ciphertext, tag) {
-        Ok(value) => Ok(value),
+        Ok(value) => WireGroupInfo::from_bytes(value.as_slice()),
         Err(error) => Err(wire_crypto(error)),
+    }
+}
+
+pub fn open_group_secrets(
+    welcome: &WireWelcome,
+    key_package: &WireKeyPackage,
+    init_secret_key: &[u8],
+) -> Result<WireGroupSecrets, MlsError> {
+    if welcome.cipher_suite != key_package.cipher_suite {
+        return Err(MlsError::WelcomeInvalid);
+    }
+    let reference = key_package.reference()?;
+    let secret = match welcome.secret_for(reference.as_slice()) {
+        Some(value) => value,
+        None => return Err(MlsError::UnknownMember),
+    };
+    let suite = suite_of(welcome.cipher_suite)?;
+    match decrypt_with_label(
+        suite,
+        init_secret_key,
+        "Welcome",
+        welcome.encrypted_group_info.as_slice(),
+        secret.kem_output.as_slice(),
+        secret.ciphertext.as_slice(),
+    ) {
+        Ok(value) => WireGroupSecrets::from_bytes(value.as_slice()),
+        Err(error) => Err(suite_crypto(error)),
     }
 }
 
@@ -2042,26 +2301,9 @@ pub fn open_welcome(
     key_package: &WireKeyPackage,
     init_secret_key: &[u8],
 ) -> Result<WireWelcomeJoin, MlsError> {
-    let reference = key_package.reference()?;
-    let secret = match welcome.secret_for(reference.as_slice()) {
-        Some(value) => value,
-        None => return Err(MlsError::UnknownMember),
-    };
-    let suite = suite_of(welcome.cipher_suite)?;
-    let group_secrets_bytes = match decrypt_with_label(
-        suite,
-        init_secret_key,
-        "Welcome",
-        welcome.encrypted_group_info.as_slice(),
-        secret.kem_output.as_slice(),
-        secret.ciphertext.as_slice(),
-    ) {
-        Ok(value) => value,
-        Err(error) => return Err(suite_crypto(error)),
-    };
-    let group_secrets = WireGroupSecrets::from_bytes(group_secrets_bytes.as_slice())?;
-    let group_info_bytes = decrypt_group_info(welcome, group_secrets.joiner_secret())?;
-    let group_info = WireGroupInfo::from_bytes(group_info_bytes.as_slice())?;
+    let group_secrets = open_group_secrets(welcome, key_package, init_secret_key)?;
+    let no_psk = [0u8; 32];
+    let group_info = open_group_info(welcome, group_secrets.joiner_secret(), &no_psk)?;
     Ok(WireWelcomeJoin {
         group_secrets,
         group_info,
