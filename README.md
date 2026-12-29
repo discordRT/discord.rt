@@ -21,6 +21,23 @@ discord.rt is a [Rattle](https://github.com/anthropics/rattle) library for the [
 
 > **Official repository:** [discordRT/discord.rt](https://github.com/discordRT/discord.rt) is the only official home of discord.rt, maintained by the `discordRT` organization. Other organizations, repositories, forks or packages using the discord.rt name are unofficial and not affiliated with this project.
 
+## Modules
+
+Everything ships in one crate, `discord`. These are its parts:
+
+- [`client`](src/all/client.rt) - The entry point: connects, receives typed events and sends messages
+- [`rest`](src/all/rest.rt) - REST client with rate limiting, retries, file uploads and binary responses
+- [`rest_generated`](src/all/rest_generated.rt) - All 250 REST operations, generated from Discord's OpenAPI specification
+- [`gateway_runtime`](src/all/gateway_runtime.rt) - Gateway connection with heartbeats, resume and automatic sharding
+- [`gateway_events`](src/all/gateway_events.rt) - The 79 gateway events as typed values
+- [`cache`](src/all/cache.rt) - Optional cache for guilds, channels, roles, members and messages
+- [`app_commands`](src/all/app_commands.rt) - Slash command definitions and interaction option parsing
+- [`components_v2`](src/all/components_v2.rt) - Builders for message components and modals
+- [`voice_runtime`](src/all/voice_runtime.rt) - Voice connection: gateway v8, UDP and packet encryption
+- [`dave`](src/all/dave.rt) - DAVE protocol and MLS for end-to-end encrypted voice
+- [`tls`](src/all/tls.rt) - TLS 1.3, HTTP and WebSocket, written in Rattle
+- [`codegen`](codegen) - The generator that produces the REST layer from the specification
+
 ## Links
 
 - [Discord Server](https://discord.gg/dnyfmZaqFa)
