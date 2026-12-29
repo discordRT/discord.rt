@@ -1,0 +1,148 @@
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlsError {
+    InvalidEncoding,
+    InvalidArgument,
+    Crypto,
+    SignatureInvalid,
+    InvalidState,
+    UnknownMember,
+    HpkeFailure,
+    DecryptionFailed,
+    ProposalInvalid,
+    WelcomeInvalid,
+    TreeInvalid,
+    UnknownLeaf,
+}
+
+pub fn write_varint(out: &mut Vec<u8>, value: usize) {
+    if value < 64 {
+        out.push(value as u8);
+    } else if value < 16384 {
+        out.push((0x40 | (value >> 8)) as u8);
+        out.push((value & 0xff) as u8);
+    } else {
+        out.push((0x80 | ((value >> 24) & 0x3f)) as u8);
+        out.push(((value >> 16) & 0xff) as u8);
+        out.push(((value >> 8) & 0xff) as u8);
+        out.push((value & 0xff) as u8);
+    }
+}
+
+pub fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize, MlsError> {
+    let start = *pos;
+    if start >= data.len() {
+        return Err(MlsError::InvalidEncoding);
+    }
+    let first = data[start];
+    let (size, smallest): (usize, usize) = match first >> 6 {
+        0 => (1, 0),
+        1 => (2, 64),
+        2 => (4, 16384),
+        _ => return Err(MlsError::InvalidEncoding),
+    };
+    if size > data.len() - start {
+        return Err(MlsError::InvalidEncoding);
+    }
+    let mut value = (first & 0x3f) as usize;
+    let mut index: usize = 1;
+    while index < size {
+        value = (value << 8) | (data[start + index] as usize);
+        index += 1;
+    }
+    if value < smallest {
+        return Err(MlsError::InvalidEncoding);
+    }
+    *pos = start + size;
+    Ok(value)
+}
+
+pub fn write_vec_varint(out: &mut Vec<u8>, data: &[u8]) {
+    write_varint(out, data.len());
+    out.extend_from_slice(data);
+}
+
+pub fn read_vec_varint(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, MlsError> {
+    let mut start = *pos;
+    let length = read_varint(data, &mut start)?;
+    if length > data.len() - start {
+        return Err(MlsError::InvalidEncoding);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&data[start..start + length]);
+    *pos = start + length;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_varint, read_vec_varint, write_varint, write_vec_varint, MlsError};
+    use std::vec::Vec;
+
+    fn check(header: &[u8], length: usize) {
+        let mut pos: usize = 0;
+        assert_eq!(read_varint(header, &mut pos).unwrap(), length);
+        assert_eq!(pos, header.len());
+        let mut out: Vec<u8> = Vec::new();
+        write_varint(&mut out, length);
+        assert_eq!(out.as_slice(), header);
+    }
+
+    fn refused(header: &[u8]) -> bool {
+        let mut pos: usize = 0;
+        match read_varint(header, &mut pos) {
+            Err(MlsError::InvalidEncoding) => pos == 0,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn lengths_match_the_official_vectors() {
+        check(&[0x00], 0);
+        check(&[0x0d], 13);
+        check(&[0x36], 54);
+        check(&[0x3f], 63);
+        check(&[0x40, 0x40], 64);
+        check(&[0x40, 0xff], 255);
+        check(&[0x41, 0x85], 389);
+        check(&[0x4a, 0xaa], 2730);
+        check(&[0x4f, 0xff], 4095);
+        check(&[0x7f, 0xff], 16383);
+        check(&[0x80, 0x00, 0x40, 0x00], 16384);
+        check(&[0x80, 0x00, 0xbe, 0xef], 48879);
+        check(&[0x80, 0x00, 0xde, 0xad], 57005);
+        check(&[0xbf, 0xff, 0xff, 0xff], 1073741823);
+    }
+
+    #[test]
+    fn a_length_must_use_its_shortest_form() {
+        assert!(refused(&[0x40, 0x00]));
+        assert!(refused(&[0x40, 0x3f]));
+        assert!(refused(&[0x80, 0x00, 0x00, 0x00]));
+        assert!(refused(&[0x80, 0x00, 0x3f, 0xff]));
+    }
+
+    #[test]
+    fn reserved_and_truncated_lengths_are_refused() {
+        assert!(refused(&[]));
+        assert!(refused(&[0x40]));
+        assert!(refused(&[0x80, 0x00, 0x40]));
+        assert!(refused(&[0xc0, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00]));
+        assert!(refused(&[0xff]));
+    }
+
+    #[test]
+    fn a_vector_cannot_be_longer_than_its_data() {
+        let mut out: Vec<u8> = Vec::new();
+        write_vec_varint(&mut out, b"abc");
+        let mut pos: usize = 0;
+        assert_eq!(read_vec_varint(out.as_slice(), &mut pos).unwrap().as_slice(), b"abc");
+        assert_eq!(pos, 4);
+        let mut short: usize = 0;
+        assert!(read_vec_varint(&out[0..3], &mut short).is_err());
+        assert_eq!(short, 0);
+        let mut huge: usize = 0;
+        assert!(read_vec_varint(&[0xbf, 0xff, 0xff, 0xff, 1], &mut huge).is_err());
+    }
+}

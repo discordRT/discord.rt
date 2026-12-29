@@ -1,6 +1,6 @@
 use std::vec::Vec;
 
-use super::mls::{read_vec_varint, write_vec_varint, MlsError};
+use super::mls_codec::{read_vec_varint, write_vec_varint, MlsError};
 use super::mls_crypto::{
     combine_psks, encrypt_with_label, generate_hpke_key_pair, generate_signature_key_pair, hpke_public_key_of,
     signature_public_key, MlsCipherSuite, MlsCryptoError, MlsEpochSecrets,
@@ -1198,7 +1198,7 @@ mod tests {
         external_senders_extension, external_senders_of, MlsCommitOutcome, MlsExternalSender, MlsGroup, MlsMember,
         MlsPskStore,
     };
-    use crate::mls::MlsError;
+    use crate::mls_codec::MlsError;
     use crate::mls_crypto::{combine_psks, generate_signature_key_pair, MlsCipherSuite, MlsSignatureKeyPair};
     use crate::mls_wire::{
         write_extensions, WireCapabilities, WireCredential, WireFramedContent, WireFramedContentBody, WireKeyPackage,

@@ -198,36 +198,6 @@ impl VoiceDaveMessage {
     pub fn op(&self) -> u8 { self.op }
     pub fn data_json(&self) -> Option<&str> { option_str(&self.data_json) }
     pub fn sequence(&self) -> Option<u32> { self.sequence }
-
-    /// Applies this DAVE message to a DaveSession (protocol-level state only).
-    pub fn apply_to(&self, session: &mut crate::dave::DaveSession) -> crate::dave::DaveAction {
-        let mut transition_id: Option<u16> = None;
-        let mut protocol_version: u16 = 1;
-        match self.data_json() {
-            Some(text) => {
-                match crate::json::parse(text) {
-                    Ok(value) => {
-                        match value.get("transition_id") {
-                            Some(crate::JsonValue::Number(n)) => transition_id = n.as_str().parse::<u16>().ok(),
-                            _ => {}
-                        }
-                        match value.get("protocol_version") {
-                            Some(crate::JsonValue::Number(n)) => {
-                                match n.as_str().parse::<u16>() {
-                                    Ok(v) => protocol_version = v,
-                                    Err(_) => {}
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Err(_) => {}
-                }
-            }
-            None => {}
-        }
-        crate::dave::apply_opcode_with_version(session, self.op as u16, transition_id, protocol_version)
-    }
 }
 
 #[derive(Drop, PartialEq, Eq)]
@@ -818,24 +788,6 @@ mod tests {
             VoiceGatewayAction::Dave(msg) => {
                 assert_eq!(msg.op(), 21);
                 assert!(msg.data_json().unwrap().contains("transition_id"));
-            }
-            _ => panic!("expected dave message"),
-        }
-    }
-
-    #[test]
-    fn apply_to_updates_dave_session() {
-        let mut state = VoiceGatewayState::new("1", "2", "sess", "tok");
-        let hello = VoiceGatewayPayload::parse(r#"{"op":8,"d":{"heartbeat_interval":1000}}"#).unwrap();
-        let _ = state.handle(&hello, 0).unwrap();
-        let prepare = VoiceGatewayPayload::parse(r#"{"op":21,"d":{"transition_id":7,"protocol_version":1}}"#).unwrap();
-        match state.handle(&prepare, 1).unwrap() {
-            VoiceGatewayAction::Dave(msg) => {
-                let mut dave = crate::dave::DaveSession::new();
-                let action = msg.apply_to(&mut dave);
-                assert_eq!(action, crate::dave::DaveAction::SendTransitionReady(7));
-                assert_eq!(dave.state(), crate::dave::DaveState::PendingTransition);
-                assert_eq!(dave.pending_transition_id(), Some(7));
             }
             _ => panic!("expected dave message"),
         }

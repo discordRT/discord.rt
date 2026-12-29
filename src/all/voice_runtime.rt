@@ -1,7 +1,7 @@
 use crate::dave_frame::DaveFrameError;
-use crate::dave_session::{DaveMessage, DaveSession};
+use crate::dave::{DaveMessage, DaveSession};
 use crate::gateway_ws::{GatewaySocket, GatewaySocketError};
-use crate::mls::MlsError;
+use crate::mls_codec::MlsError;
 use crate::voice_crypto::VoiceCryptoError;
 use crate::voice_gateway::{
     is_resumable_close, speaking_json, VoiceBinaryMessage, VoiceGatewayAction, VoiceGatewayError, VoiceGatewayPayload,
@@ -908,8 +908,8 @@ mod tests {
     };
     use crate::base64::encode_base64;
     use crate::crypto_hash::sha1_bytes;
-    use crate::dave_session::{DaveMessage, DaveSession};
-    use crate::mls::write_vec_varint;
+    use crate::dave::{DaveMessage, DaveSession};
+    use crate::mls_codec::write_vec_varint;
     use crate::mls_crypto::{generate_signature_key_pair, MlsCipherSuite};
     use crate::mls_group::MlsExternalSender;
     use crate::mls_wire::{

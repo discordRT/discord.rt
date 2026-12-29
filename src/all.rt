@@ -22,7 +22,6 @@ pub mod components_v2;
 pub mod embed;
 pub mod dave;
 pub mod dave_frame;
-pub mod dave_session;
 pub mod gateway;
 pub mod gateway_events;
 pub mod gateway_session;
@@ -38,7 +37,7 @@ pub mod message_create;
 pub mod model;
 pub mod model_generated;
 pub mod hpke;
-pub mod mls;
+pub mod mls_codec;
 pub mod mls_crypto;
 pub mod mls_group;
 pub mod mls_tree;
@@ -49,7 +48,6 @@ pub mod app_commands;
 pub mod interaction_http;
 pub mod modal;
 pub mod permissions_calc;
-pub mod voice_e2ee;
 pub mod modal_components;
 pub mod rest_api;
 pub mod rest_resources;
@@ -137,27 +135,14 @@ pub use modal_components::{
     MAX_OPTION_TEXT_LENGTH, MIN_RADIO_OPTIONS,
 };
 pub use mls_wire::{
-    open_welcome, welcome_secret_from_joiner, WireCapabilities, WireCommit, WireCredential,
+    open_welcome, WireCapabilities, WireCommit, WireCredential,
     WireEncryptedGroupSecrets, WireFramedContent, WireFramedContentBody, WireGroupContext,
     WireGroupInfo, WireGroupSecrets, WireKeyPackage, WireLeafNode, WireLifetime, WireMlsMessage,
     WireMlsMessageBody, WireNode, WireParentNode, WirePreSharedKeyId, WirePrivateMessage,
     WireProposal, WireProposalOrRef, WirePublicMessage, WireRatchetTree, WireReInit, WireSender,
     WireUpdatePath, WireUpdatePathNode, WireWelcome, WireWelcomeJoin,
 };
-pub use mls::{
-    decode_proposals, derive_secret_exact, derive_tree_secret_exact, encrypt_context_bytes,
-    encrypt_with_label, decrypt_with_label, encode_proposals, expand_with_label_exact,
-    hpke_derive_keypair, hpke_open_base, hpke_seal_base, read_varint, read_vec_varint, ref_hash,
-    sign_with_label, tree_left_child, tree_level_of, tree_node_count, tree_parent_of,
-    tree_right_child, tree_root, tree_sibling_of, verify_with_label, write_varint, write_vec_varint,
-    DaveMlsJoinResult, DaveMlsRuntime, HpkeCiphertext, HpkeContext, MlsCiphertext, MlsCommit,
-    MlsCommitResult, MlsCredential, MlsEncryptedGroupSecret, MlsError, MlsGroup, MlsGroupContext,
-    MlsKeyPackage, MlsKeyPackageBundle, MlsKeySchedule, MlsLeafNode, MlsParentNode, MlsProposal,
-    MlsRatchetTree, MlsUpdatePath, MlsUpdatePathNode, MlsWelcome, MLS_CIPHER_SUITE,
-    MLS_LEAF_SOURCE_COMMIT, MLS_LEAF_SOURCE_KEY_PACKAGE, MLS_LEAF_SOURCE_UPDATE,
-    MLS_MAX_TREE_LEAVES, MLS_PROTOCOL_VERSION, MLS_PROPOSAL_ADD, MLS_PROPOSAL_EXTERNAL_INIT,
-    MLS_PROPOSAL_REMOVE, MLS_PROPOSAL_UPDATE,
-};
+pub use mls_codec::MlsError;
 pub use client::{Client, ClientError, ClientEvent};
 pub use markdown::{
     block_quote, bold, code_block, custom_emoji, escape_markdown, inline_code, italic,
@@ -182,10 +167,6 @@ pub use permissions_calc::{
     all_permissions, apply_channel_overwrites, channel_permissions, compute_base_permissions,
     has_channel_permission, parse_permission_bits, role_permissions, PermissionError,
     PermissionOverwrite, OVERWRITE_MEMBER, OVERWRITE_ROLE,
-};
-pub use voice_e2ee::{
-    decode_commit_welcome_payload, encode_commit_welcome_payload, encode_welcome_payload,
-    VoiceE2eeAction, VoiceE2eeBridge,
 };
 pub use modal::{
     Modal, ModalBuildError, ModalBuilder, MAX_MODAL_CUSTOM_ID_LENGTH,

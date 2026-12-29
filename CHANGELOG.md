@@ -23,6 +23,12 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 ### Changed
 
 - `VoiceJoin::new`, `VoiceRuntime::new` and `VoiceRuntime::with_url` take the voice channel id after the guild id. It identifies the encrypted group.
+- MLS lengths in a reserved form, or longer than they need to be, are refused as RFC 9420 asks. Checked against the official deserialization vectors.
+
+### Removed
+
+- The `mls` and `voice_e2ee` modules and the first version of `dave`. The `mls_*` modules and the new `dave` take their place.
+- `VoiceDaveMessage::apply_to`, and the SHA-256, HKDF and X25519 helpers in `voice_crypto`. `crypto_hash` and `crypto_curve` have the same functions.
 
 ### Fixed
 

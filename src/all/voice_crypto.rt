@@ -2,11 +2,7 @@ use crate::crypto_aead::{
     aes_gcm_decrypt, aes_gcm_encrypt, xchacha20_poly1305_decrypt, xchacha20_poly1305_encrypt,
     xsalsa20_poly1305_decrypt, xsalsa20_poly1305_encrypt,
 };
-use crate::crypto_curve::{
-    ed25519_public_key, ed25519_sign_detached, ed25519_verify_detached, x25519_public_bytes,
-    x25519_shared_bytes,
-};
-use crate::crypto_hash::{hkdf_expand_bytes, hkdf_extract_bytes, sha256_bytes};
+use crate::crypto_curve::{ed25519_public_key, ed25519_sign_detached, ed25519_verify_detached};
 use std::fs::File;
 use std::fs::logged::Logged;
 use std::string::String;
@@ -263,65 +259,6 @@ pub fn decrypt_xsalsa20_poly1305_suffix(key: &[u8], header_len: usize, packet: &
     }
 }
 
-pub fn sha256(data: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
-    let digest = sha256_bytes(data);
-    Ok(vec_from(&digest))
-}
-
-pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
-    let prk = hkdf_extract_bytes(salt, ikm);
-    Ok(vec_from(&prk))
-}
-
-pub fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Result<Vec<u8>, VoiceCryptoError> {
-    if prk.is_empty() || len == 0 {
-        return Err(VoiceCryptoError::InvalidArgument);
-    }
-    Ok(hkdf_expand_bytes(prk, info, len))
-}
-
-#[derive(Drop)]
-pub struct X25519KeyPair {
-    public_key: Vec<u8>,
-    secret_key: Vec<u8>,
-}
-
-impl X25519KeyPair {
-    pub fn new(public_key: Vec<u8>, secret_key: Vec<u8>) -> X25519KeyPair {
-        X25519KeyPair { public_key, secret_key }
-    }
-    pub fn public_key(&self) -> &[u8] {
-        self.public_key.as_slice()
-    }
-    pub fn secret_key(&self) -> &[u8] {
-        self.secret_key.as_slice()
-    }
-}
-
-pub fn x25519_keypair() -> Result<X25519KeyPair, VoiceCryptoError> {
-    let secret_key = random_bytes(32)?;
-    let public_key = x25519_public(secret_key.as_slice())?;
-    Ok(X25519KeyPair::new(public_key, secret_key))
-}
-
-pub fn x25519_public(secret: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
-    if secret.len() != 32 {
-        return Err(VoiceCryptoError::InvalidArgument);
-    }
-    let public = x25519_public_bytes(secret);
-    Ok(vec_from(&public))
-}
-
-pub fn x25519_shared(secret: &[u8], public: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
-    if secret.len() != 32 || public.len() != 32 {
-        return Err(VoiceCryptoError::InvalidArgument);
-    }
-    match x25519_shared_bytes(secret, public) {
-        Some(shared) => Ok(shared),
-        None => Err(VoiceCryptoError::Decrypt),
-    }
-}
-
 pub fn aes128_gcm_encrypt(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, VoiceCryptoError> {
     if key.len() != 16 || nonce.len() != 12 {
         return Err(VoiceCryptoError::InvalidArgument);
@@ -472,10 +409,9 @@ mod tests {
 }
 
 #[cfg(test)]
-mod mls_primitive_tests {
+mod primitive_tests {
     use super::{
         aes128_gcm_decrypt, aes128_gcm_encrypt, ed25519_keypair, ed25519_sign, ed25519_verify,
-        hkdf_expand, hkdf_extract, sha256, x25519_keypair, x25519_shared,
     };
 
     fn bytes_from(list: &[u8]) -> Vec<u8> {
@@ -486,30 +422,6 @@ mod mls_primitive_tests {
             i += 1;
         }
         out
-    }
-
-    #[test]
-    fn sha256_abc_vector() {
-        let digest = sha256(b"abc").unwrap();
-        let expected = bytes_from(&[186u8, 120u8, 22u8, 191u8, 143u8, 1u8, 207u8, 234u8, 65u8, 65u8, 64u8, 222u8, 93u8, 174u8, 34u8, 35u8, 176u8, 3u8, 97u8, 163u8, 150u8, 23u8, 122u8, 156u8, 180u8, 16u8, 255u8, 97u8, 242u8, 0u8, 21u8, 173u8]);
-        assert_eq!(digest.as_slice(), expected.as_slice());
-    }
-
-    #[test]
-    fn hkdf_extract_expand_properties() {
-        let ikm = bytes_from(&[11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8]);
-        let salt = bytes_from(&[0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]);
-        let info = bytes_from(&[240u8, 241u8, 242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8]);
-        let prk = hkdf_extract(salt.as_slice(), ikm.as_slice()).unwrap();
-        assert_eq!(prk.len(), 32);
-        let prk2 = hkdf_extract(salt.as_slice(), ikm.as_slice()).unwrap();
-        assert_eq!(prk.as_slice(), prk2.as_slice());
-        let okm = hkdf_expand(prk.as_slice(), info.as_slice(), 42).unwrap();
-        assert_eq!(okm.len(), 42);
-        let okm2 = hkdf_expand(prk.as_slice(), info.as_slice(), 42).unwrap();
-        assert_eq!(okm.as_slice(), okm2.as_slice());
-        let other = hkdf_expand(prk.as_slice(), b"other", 42).unwrap();
-        assert!(okm.as_slice() != other.as_slice());
     }
 
     #[test]
@@ -526,13 +438,7 @@ mod mls_primitive_tests {
     }
 
     #[test]
-    fn x25519_and_ed25519_round_trips() {
-        let alice = x25519_keypair().unwrap();
-        let bob = x25519_keypair().unwrap();
-        assert_eq!(alice.public_key().len(), 32);
-        let shared_a = x25519_shared(alice.secret_key(), bob.public_key()).unwrap();
-        let shared_b = x25519_shared(bob.secret_key(), alice.public_key()).unwrap();
-        assert_eq!(shared_a.as_slice(), shared_b.as_slice());
+    fn ed25519_round_trip_and_tamper_detection() {
         let signing = ed25519_keypair().unwrap();
         assert_eq!(signing.public_key().len(), 32);
         assert_eq!(signing.secret_key().len(), 64);

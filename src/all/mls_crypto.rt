@@ -8,6 +8,7 @@ use crate::hpke::{
     hpke_derive_key_pair, hpke_generate_key_pair, hpke_open, hpke_public_key, hpke_seal, HpkeError, HpkeKem,
     HpkeKeyPair, HpkeSealed,
 };
+use crate::mls_codec::write_vec_varint;
 use crate::voice_crypto::random_bytes;
 
 pub const MLS_SUITE_X25519_ED25519: u16 = 0x0001;
@@ -81,25 +82,6 @@ fn copy(input: &[u8]) -> Vec<u8> {
     out
 }
 
-fn write_length(out: &mut Vec<u8>, value: usize) {
-    if value < 64 {
-        out.push(value as u8);
-    } else if value < 16384 {
-        out.push((0x40 | (value >> 8)) as u8);
-        out.push((value & 0xff) as u8);
-    } else {
-        out.push((0x80 | ((value >> 24) & 0x3f)) as u8);
-        out.push(((value >> 16) & 0xff) as u8);
-        out.push(((value >> 8) & 0xff) as u8);
-        out.push((value & 0xff) as u8);
-    }
-}
-
-fn write_opaque(out: &mut Vec<u8>, data: &[u8]) {
-    write_length(out, data.len());
-    append(out, data);
-}
-
 fn prefixed_label(label: &str) -> String {
     let mut full = String::from("MLS 1.0 ");
     full.push_str(label);
@@ -109,8 +91,8 @@ fn prefixed_label(label: &str) -> String {
 fn labeled_content(label: &str, content: &[u8]) -> Vec<u8> {
     let full = prefixed_label(label);
     let mut out: Vec<u8> = Vec::new();
-    write_opaque(&mut out, full.as_bytes());
-    write_opaque(&mut out, content);
+    write_vec_varint(&mut out, full.as_bytes());
+    write_vec_varint(&mut out, content);
     out
 }
 
@@ -137,8 +119,8 @@ pub fn expand_with_label(secret: &[u8], label: &str, context: &[u8], length: usi
     let mut info: Vec<u8> = Vec::new();
     info.push(((length >> 8) & 0xff) as u8);
     info.push((length & 0xff) as u8);
-    write_opaque(&mut info, full.as_bytes());
-    write_opaque(&mut info, context);
+    write_vec_varint(&mut info, full.as_bytes());
+    write_vec_varint(&mut info, context);
     Ok(hkdf_expand_bytes(secret, info.as_slice(), length))
 }
 
@@ -157,8 +139,8 @@ pub fn derive_tree_secret(secret: &[u8], label: &str, generation: u32, length: u
 
 pub fn ref_hash(label: &str, value: &[u8]) -> Vec<u8> {
     let mut input: Vec<u8> = Vec::new();
-    write_opaque(&mut input, label.as_bytes());
-    write_opaque(&mut input, value);
+    write_vec_varint(&mut input, label.as_bytes());
+    write_vec_varint(&mut input, value);
     hash(input.as_slice())
 }
 

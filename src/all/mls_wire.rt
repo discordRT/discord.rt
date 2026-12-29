@@ -1,12 +1,10 @@
-use super::mls::{
-    derive_secret_exact, expand_with_label_exact, read_vec_varint, ref_hash, write_vec_varint,
-    HpkeCiphertext, MlsError,
-};
+use super::hpke::HpkeSealed;
+use super::mls_codec::{read_vec_varint, write_vec_varint, MlsError};
 use super::mls_crypto::{
-    decrypt_with_label, hash, mac, sign_with_label, verify_with_label, welcome_secret_for, MlsCipherSuite,
-    MlsCryptoError,
+    decrypt_with_label, expand_with_label, hash, mac, ref_hash, sign_with_label, verify_with_label,
+    welcome_secret_for, MlsCipherSuite, MlsCryptoError,
 };
-use super::voice_crypto::{aes128_gcm_decrypt, aes128_gcm_encrypt, hkdf_extract, VoiceCryptoError};
+use super::voice_crypto::{aes128_gcm_decrypt, aes128_gcm_encrypt, VoiceCryptoError};
 use std::vec::Vec;
 
 fn wire_crypto(error: VoiceCryptoError) -> MlsError {
@@ -672,7 +670,7 @@ impl WireKeyPackage {
     }
     pub fn reference(&self) -> Result<Vec<u8>, MlsError> {
         let encoded = self.to_bytes();
-        ref_hash("MLS 1.0 KeyPackage Reference", encoded.as_slice())
+        Ok(ref_hash("MLS 1.0 KeyPackage Reference", encoded.as_slice()))
     }
 }
 
@@ -1433,11 +1431,11 @@ impl WireProposalOrRef {
 #[derive(Drop, Clone)]
 pub struct WireUpdatePathNode {
     encryption_key: Vec<u8>,
-    encrypted_path_secrets: Vec<HpkeCiphertext>,
+    encrypted_path_secrets: Vec<HpkeSealed>,
 }
 
 impl WireUpdatePathNode {
-    pub fn new(encryption_key: Vec<u8>, encrypted_path_secrets: Vec<HpkeCiphertext>) -> WireUpdatePathNode {
+    pub fn new(encryption_key: Vec<u8>, encrypted_path_secrets: Vec<HpkeSealed>) -> WireUpdatePathNode {
         WireUpdatePathNode {
             encryption_key,
             encrypted_path_secrets,
@@ -1446,7 +1444,7 @@ impl WireUpdatePathNode {
     pub fn encryption_key(&self) -> &[u8] {
         self.encryption_key.as_slice()
     }
-    pub fn encrypted_path_secrets(&self) -> &[HpkeCiphertext] {
+    pub fn encrypted_path_secrets(&self) -> &[HpkeSealed] {
         self.encrypted_path_secrets.as_slice()
     }
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -1463,12 +1461,12 @@ impl WireUpdatePathNode {
     pub fn decode(data: &[u8], pos: &mut usize) -> Result<WireUpdatePathNode, MlsError> {
         let encryption_key = read_vec_varint(data, pos)?;
         let chain = read_vec_varint(data, pos)?;
-        let mut encrypted_path_secrets: Vec<HpkeCiphertext> = Vec::new();
+        let mut encrypted_path_secrets: Vec<HpkeSealed> = Vec::new();
         let mut inner: usize = 0;
         while inner < chain.len() {
             let enc = read_vec_varint(chain.as_slice(), &mut inner)?;
             let ciphertext = read_vec_varint(chain.as_slice(), &mut inner)?;
-            encrypted_path_secrets.push(HpkeCiphertext::new(enc, ciphertext));
+            encrypted_path_secrets.push(HpkeSealed::new(enc, ciphertext));
         }
         Ok(WireUpdatePathNode {
             encryption_key,
@@ -1882,7 +1880,7 @@ impl WirePublicMessage {
     }
     pub fn proposal_reference(&self) -> Result<Vec<u8>, MlsError> {
         let encoded = self.authenticated_content();
-        ref_hash("MLS 1.0 Proposal Reference", encoded.as_slice())
+        Ok(ref_hash("MLS 1.0 Proposal Reference", encoded.as_slice()))
     }
     pub fn confirmed_transcript_input(&self) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
@@ -2235,18 +2233,9 @@ impl WireWelcomeJoin {
     }
 }
 
-pub fn welcome_secret_from_joiner(joiner_secret: &[u8]) -> Result<Vec<u8>, MlsError> {
-    let zeros: Vec<u8> = clone_bytes(&[0u8; 32]);
-    let extracted = match hkdf_extract(joiner_secret, zeros.as_slice()) {
-        Ok(value) => value,
-        Err(error) => return Err(wire_crypto(error)),
-    };
-    derive_secret_exact(extracted.as_slice(), "welcome")
-}
-
 pub fn seal_group_info(welcome_secret: &[u8], group_info: &[u8]) -> Result<Vec<u8>, MlsError> {
-    let key = expand_with_label_exact(welcome_secret, "key", b"", 16)?;
-    let nonce = expand_with_label_exact(welcome_secret, "nonce", b"", 12)?;
+    let key = expand_with_label(welcome_secret, "key", b"", 16).map_err(suite_crypto)?;
+    let nonce = expand_with_label(welcome_secret, "nonce", b"", 12).map_err(suite_crypto)?;
     match aes128_gcm_encrypt(key.as_slice(), nonce.as_slice(), b"", group_info) {
         Ok(value) => Ok(value),
         Err(error) => Err(wire_crypto(error)),
@@ -2258,8 +2247,8 @@ pub fn open_group_info(welcome: &WireWelcome, joiner_secret: &[u8], psk_secret: 
         Ok(value) => value,
         Err(error) => return Err(suite_crypto(error)),
     };
-    let key = expand_with_label_exact(welcome_secret.as_slice(), "key", b"", 16)?;
-    let nonce = expand_with_label_exact(welcome_secret.as_slice(), "nonce", b"", 12)?;
+    let key = expand_with_label(welcome_secret.as_slice(), "key", b"", 16).map_err(suite_crypto)?;
+    let nonce = expand_with_label(welcome_secret.as_slice(), "nonce", b"", 12).map_err(suite_crypto)?;
     let data = welcome.encrypted_group_info.as_slice();
     if data.len() < 16 {
         return Err(MlsError::WelcomeInvalid);
@@ -2325,7 +2314,6 @@ mod tests {
         WireProposalOrRef, WirePublicMessage, WireRatchetTree, WireReInit, WireSender,
     };
     use crate::crypto_hash::hmac_sha256_bytes;
-    use crate::mls::{MlsGroupContext, MlsKeySchedule};
     use crate::mls_crypto::{
         generate_hpke_key_pair, generate_signature_key_pair, MlsCipherSuite, MlsEpochSecrets,
     };
@@ -2531,19 +2519,20 @@ mod tests {
         let join = open_welcome(welcome, package, init_priv.as_slice()).unwrap();
         let signer_pub = hex_decode(W1_SIGNER_PUB);
         assert!(join.group_info().verify(signer_pub.as_slice()));
-        let context_bytes = join.group_info().group_context().to_bytes();
-        let context = MlsGroupContext::decode(context_bytes.as_slice()).unwrap();
-        assert_eq!(context.epoch(), join.group_info().group_context().epoch());
-        let schedule =
-            MlsKeySchedule::from_joiner_secret(join.group_secrets().joiner_secret(), &context)
-                .unwrap();
-        let tag = schedule
-            .confirmation_tag(join.group_info().group_context().confirmed_transcript_hash())
-            .unwrap();
-        assert_eq!(
-            hex_encode(tag.as_slice()),
-            hex_encode(join.group_info().confirmation_tag())
+        let context = join.group_info().group_context().to_bytes();
+        let no_psk = filled(0, 32);
+        let secrets = MlsEpochSecrets::from_joiner_secret(
+            MlsCipherSuite::X25519Ed25519,
+            join.group_secrets().joiner_secret(),
+            no_psk.as_slice(),
+            context.as_slice(),
+        )
+        .unwrap();
+        let tag = hmac_sha256_bytes(
+            secrets.confirmation_key(),
+            join.group_info().group_context().confirmed_transcript_hash(),
         );
+        assert_eq!(hex_encode(tag.as_slice()), hex_encode(join.group_info().confirmation_tag()));
     }
 
     fn sample_capabilities() -> WireCapabilities {

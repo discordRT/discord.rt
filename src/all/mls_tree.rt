@@ -1,6 +1,7 @@
 use std::vec::Vec;
 
-use super::mls::{read_vec_varint, write_vec_varint, HpkeCiphertext, MlsError};
+use super::hpke::HpkeSealed;
+use super::mls_codec::{read_vec_varint, write_vec_varint, MlsError};
 use super::mls_crypto::{
     decrypt_with_label, derive_secret, encrypt_with_label, generate_hpke_key_pair, hash, hpke_public_key_of,
     node_key_pair, MlsCipherSuite, MlsCryptoError,
@@ -1054,7 +1055,7 @@ impl RatchetTree {
                 None => return Err(MlsError::TreeInvalid),
             };
             let resolution = self.resolution(child);
-            let mut sealed: Vec<HpkeCiphertext> = Vec::new();
+            let mut sealed: Vec<HpkeSealed> = Vec::new();
             let mut r: usize = 0;
             while r < resolution.len() {
                 let target = resolution[r];
@@ -1072,7 +1073,7 @@ impl RatchetTree {
                         pending.path_secrets[i].as_slice(),
                     )
                     .map_err(crypto_error)?;
-                    sealed.push(HpkeCiphertext::new(copy(ciphertext.enc()), copy(ciphertext.ciphertext())));
+                    sealed.push(ciphertext);
                 }
                 r += 1;
             }
@@ -1254,7 +1255,7 @@ mod tests {
         copath, direct_path, node_left, node_parent, node_right, node_sibling, root_node, RatchetTree,
         TreePrivate,
     };
-    use crate::mls::MlsError;
+    use crate::mls_codec::MlsError;
     use crate::mls_crypto::{generate_hpke_key_pair, generate_signature_key_pair, MlsCipherSuite};
     use crate::mls_wire::{
         WireCapabilities, WireCredential, WireGroupContext, WireLeafNode, WireLifetime, WireProposal,
