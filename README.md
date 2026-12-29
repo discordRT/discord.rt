@@ -1,6 +1,6 @@
 <div align="center">
   <br />
-  <img src="assets/banner-rt.png" width="100%" alt="discord.rt banner">
+  <img src="assets/banner-rt.png" width="546" alt="discord.rt banner">
   <br />
   <br />
   <p>
