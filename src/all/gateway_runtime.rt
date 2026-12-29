@@ -1,10 +1,10 @@
-use crate::gateway::GatewayDispatch;
+use crate::gateway::{voice_state_update_json, GatewayDispatch};
 use crate::gateway_events::TypedDispatch;
 use crate::gateway_session::connect_url;
 use crate::gateway_shard::{ShardConnect, ShardError, ShardEvent, ShardManager, ShardPhase};
 use crate::gateway_ws::{GatewaySocket, GatewaySocketError};
 use crate::model::GatewayBot;
-use crate::{ApiFailure, DiscordRest, Intents};
+use crate::{ApiFailure, DiscordRest, Intents, Snowflake};
 use std::string::String;
 use std::vec::Vec;
 
@@ -129,6 +129,42 @@ impl GatewayRuntime {
 
     pub fn manager(&self) -> &ShardManager {
         &self.manager
+    }
+
+    pub fn shard_for_guild(&self, guild_id: Snowflake) -> u32 {
+        let count = self.manager.shard_count();
+        if count == 0 {
+            return 0;
+        }
+        ((guild_id.get() >> 22) % (count as u64)) as u32
+    }
+
+    pub fn send_raw(&self, shard_id: u32, text: &str) -> bool {
+        if (shard_id as usize) >= self.sockets.len() {
+            return false;
+        }
+        match &self.sockets[shard_id as usize] {
+            Some(socket) => match socket.send_text(text, self.send_timeout_ms) {
+                Ok(_) => true,
+                Err(_) => false,
+            },
+            None => false,
+        }
+    }
+
+    pub fn update_voice_state(
+        &self,
+        guild_id: Snowflake,
+        channel_id: Option<Snowflake>,
+        self_mute: bool,
+        self_deaf: bool,
+    ) -> bool {
+        let payload = match voice_state_update_json(guild_id, channel_id, self_mute, self_deaf) {
+            Ok(text) => text,
+            Err(_) => return false,
+        };
+        let shard = self.shard_for_guild(guild_id);
+        self.send_raw(shard, payload.as_str())
     }
 
     pub fn close(&mut self) {
@@ -319,7 +355,7 @@ mod tests {
     use crate::crypto_hash::sha1_bytes;
     use crate::gateway_events::TypedDispatch;
     use crate::gateway_shard::{ShardError, ShardPhase};
-    use crate::Intents;
+    use crate::{Intents, Snowflake};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::string::String;
@@ -536,6 +572,12 @@ mod tests {
         assert!(!runtime.all_ready());
         assert_eq!(runtime.shard_phase(0), Some(ShardPhase::Disconnected));
         assert_eq!(runtime.shard_phase(9), None);
+        assert_eq!(runtime.shard_for_guild(Snowflake::new(0)), 0);
+        assert_eq!(runtime.shard_for_guild(Snowflake::new(1u64 << 22)), 1);
+        assert_eq!(runtime.shard_for_guild(Snowflake::new(2u64 << 22)), 0);
+        assert!(!runtime.send_raw(0, "{}"));
+        assert!(!runtime.send_raw(9, "{}"));
+        assert!(!runtime.update_voice_state(Snowflake::new(5), None, false, true));
         assert_eq!(DEFAULT_POLL_TIMEOUT_MS, 100);
     }
 

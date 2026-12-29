@@ -1,0 +1,195 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use discord::{
+    AudioClock, Client, Intents, RuntimeEvent, Snowflake, TypedDispatch, VoiceEvent, VoiceJoin,
+    VoiceRuntime, OPUS_SAMPLES_PER_FRAME, OPUS_SILENCE_FRAME, SPEAKING_MICROPHONE,
+};
+use std::string::String;
+use std::thread;
+use std::time::Duration;
+
+fn die(message: &str) -> ! {
+    println!("error: {}", message);
+    std::process::exit(1)
+}
+
+fn env_or_die(name: &str) -> String {
+    match std::env::var(name) {
+        Ok(value) => {
+            if value.len() == 0 {
+                die(name);
+            }
+            value
+        }
+        Err(_) => die(name),
+    }
+}
+
+fn parse_u64(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        if bytes[index] < b'0' || bytes[index] > b'9' {
+            return None;
+        }
+        value = value * 10 + ((bytes[index] - b'0') as u64);
+        index += 1;
+    }
+    Some(value)
+}
+
+fn main() {
+    let token = env_or_die("DISCORD_TOKEN");
+    let guild_text = env_or_die("DISCORD_GUILD_ID");
+    let channel_text = env_or_die("DISCORD_CHANNEL_ID");
+    let guild_value = match parse_u64(guild_text.as_str()) {
+        Some(value) => value,
+        None => die("DISCORD_GUILD_ID must be a snowflake"),
+    };
+    let channel_value = match parse_u64(channel_text.as_str()) {
+        Some(value) => value,
+        None => die("DISCORD_CHANNEL_ID must be a snowflake"),
+    };
+    let guild_id = Snowflake::new(guild_value);
+    let channel_id = Snowflake::new(channel_value);
+    let client = match Client::new(token.as_str(), Intents::DEFAULT) {
+        Ok(value) => value,
+        Err(_) => die("invalid token"),
+    };
+    let mut runtime = match client.auto_runtime() {
+        Ok(value) => value,
+        Err(_) => die("could not start the gateway runtime"),
+    };
+    let mut bot_user: Option<String> = None;
+    let mut join: Option<VoiceJoin> = None;
+    let mut voice: Option<VoiceRuntime> = None;
+    let mut clock = AudioClock::new();
+    let mut now: u64 = 0;
+    loop {
+        let events = runtime.poll(now);
+        let mut index: usize = 0;
+        while index < events.len() {
+            match &events[index] {
+                RuntimeEvent::Event(shard, typed) => match typed {
+                    TypedDispatch::Ready(ready) => {
+                        println!("shard {} ready", shard);
+                        match ready.user_id() {
+                            Some(user) => {
+                                bot_user = Some(String::from(user));
+                                if join.is_none() {
+                                    join = Some(VoiceJoin::new(guild_text.as_str(), user));
+                                    if runtime.update_voice_state(
+                                        guild_id,
+                                        Some(channel_id),
+                                        false,
+                                        false,
+                                    ) {
+                                        println!("joining voice channel {}", channel_id);
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    TypedDispatch::VoiceStateUpdate(state) => {
+                        let is_me = match &bot_user {
+                            Some(user) => {
+                                let mut id_text = String::new();
+                                id_text.push_str(state.user_id().to_string().as_str());
+                                id_text == *user
+                            }
+                            None => false,
+                        };
+                        if is_me {
+                            match &mut join {
+                                Some(pending) => pending.on_voice_state(state.session_id()),
+                                None => {}
+                            }
+                        }
+                    }
+                    TypedDispatch::VoiceServerUpdate(update) => match update.endpoint() {
+                        Some(endpoint) => match &mut join {
+                            Some(pending) => pending.on_voice_server(update.token(), endpoint),
+                            None => {}
+                        },
+                        None => {}
+                    },
+                    _ => {}
+                },
+                _ => {}
+            }
+            index += 1;
+        }
+        if voice.is_none() {
+            let pending_ready = match &join {
+                Some(pending) => pending.is_complete(),
+                None => false,
+            };
+            if pending_ready {
+                let built = match &join {
+                    Some(pending) => pending.runtime(),
+                    None => None,
+                };
+                match built {
+                    Some(mut created) => {
+                        match created.connect() {
+                            Ok(_) => {
+                                println!("voice gateway connecting");
+                                voice = Some(created);
+                            }
+                            Err(_) => println!("voice gateway connection failed"),
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        match &mut voice {
+            Some(active) => {
+                let voice_events = active.poll(now);
+                let mut v: usize = 0;
+                while v < voice_events.len() {
+                    match &voice_events[v] {
+                        VoiceEvent::Connected(mode) => {
+                            println!("voice connected with mode {}", mode);
+                            match active.set_speaking(SPEAKING_MICROPHONE) {
+                                Ok(_) => clock.start(now),
+                                Err(_) => println!("failed to send speaking"),
+                            }
+                        }
+                        VoiceEvent::Resumed => println!("voice session resumed"),
+                        VoiceEvent::Reconnecting(resumable) => {
+                            println!("voice reconnecting (resume {})", resumable);
+                        }
+                        VoiceEvent::Closed(code) => {
+                            println!("voice closed with code {}", code);
+                            clock.stop();
+                        }
+                    }
+                    v += 1;
+                }
+                if active.is_connected() && clock.is_running() {
+                    let mut due = clock.frames_due(now);
+                    while due > 0 {
+                        match active.send_opus_frame(OPUS_SILENCE_FRAME, OPUS_SAMPLES_PER_FRAME) {
+                            Ok(_) => clock.mark_sent(),
+                            Err(_) => {
+                                clock.stop();
+                                break;
+                            }
+                        }
+                        due -= 1;
+                    }
+                }
+            }
+            None => {}
+        }
+        thread::sleep(Duration::from_millis(20));
+        now += 20;
+    }
+}

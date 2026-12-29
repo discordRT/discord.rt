@@ -1,0 +1,79 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use discord::{Client, Intents, MessageCreate, RuntimeEvent, TypedDispatch};
+use std::string::String;
+use std::thread;
+use std::time::Duration;
+
+fn die(message: &str) -> ! {
+    println!("error: {}", message);
+    std::process::exit(1)
+}
+
+fn env_or_die(name: &str) -> String {
+    match std::env::var(name) {
+        Ok(value) => {
+            if value.len() == 0 {
+                die(name);
+            }
+            value
+        }
+        Err(_) => die(name),
+    }
+}
+
+fn main() {
+    let token = env_or_die("DISCORD_TOKEN");
+    let client = match Client::new(token.as_str(), Intents::DEFAULT | Intents::MESSAGE_CONTENT) {
+        Ok(value) => value,
+        Err(_) => die("invalid token"),
+    };
+    let mut runtime = match client.auto_runtime() {
+        Ok(value) => value,
+        Err(_) => die("could not start the gateway runtime"),
+    };
+    println!("starting with {} shard(s)", runtime.shard_count());
+    let mut now: u64 = 0;
+    loop {
+        let events = runtime.poll(now);
+        let mut index: usize = 0;
+        while index < events.len() {
+            match &events[index] {
+                RuntimeEvent::Event(shard, typed) => match typed {
+                    TypedDispatch::Ready(ready) => {
+                        println!("shard {} ready, session {}", shard, ready.session_id());
+                    }
+                    TypedDispatch::MessageCreate(message) => {
+                        if !message.author().bot() && message.content() == "!ping" {
+                            let reply = match MessageCreate::builder().content("pong").build() {
+                                Ok(value) => value,
+                                Err(_) => {
+                                    index += 1;
+                                    continue;
+                                }
+                            };
+                            match client.send_message(message.channel_id(), &reply) {
+                                Ok(_) => println!("pong sent to channel {}", message.channel_id()),
+                                Err(_) => println!("failed to send pong"),
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                RuntimeEvent::Raw(shard, dispatch) => {
+                    println!("shard {} raw event {}", shard, dispatch.name());
+                }
+                RuntimeEvent::Reconnecting(shard, resumable, delay_ms) => {
+                    println!("shard {} reconnecting (resume {}) in {} ms", shard, resumable, delay_ms);
+                }
+                RuntimeEvent::Closed(shard, code) => {
+                    println!("shard {} closed with code {}", shard, code);
+                }
+            }
+            index += 1;
+        }
+        thread::sleep(Duration::from_millis(50));
+        now += 50;
+    }
+}

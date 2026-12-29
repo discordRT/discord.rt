@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use discord::app_commands::{string_option, AppCommand, AppCommandSet};
+use discord::{Client, Intents, RuntimeEvent, Snowflake, TypedDispatch};
+use std::string::String;
+use std::thread;
+use std::time::Duration;
+
+fn die(message: &str) -> ! {
+    println!("error: {}", message);
+    std::process::exit(1)
+}
+
+fn env_or_die(name: &str) -> String {
+    match std::env::var(name) {
+        Ok(value) => {
+            if value.len() == 0 {
+                die(name);
+            }
+            value
+        }
+        Err(_) => die(name),
+    }
+}
+
+fn parse_u64(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        if bytes[index] < b'0' || bytes[index] > b'9' {
+            return None;
+        }
+        value = value * 10 + ((bytes[index] - b'0') as u64);
+        index += 1;
+    }
+    Some(value)
+}
+
+fn build_commands() -> AppCommandSet {
+    let mut commands = AppCommandSet::new();
+    let ping = AppCommand::new("ping", "Replies with pong")
+        .add_option(string_option("text", "Optional text to echo back", false));
+    match commands.add(ping) {
+        Ok(_) => {}
+        Err(_) => die("invalid command definition"),
+    }
+    commands
+}
+
+fn main() {
+    let token = env_or_die("DISCORD_TOKEN");
+    let client = match Client::new(token.as_str(), Intents::DEFAULT) {
+        Ok(value) => value,
+        Err(_) => die("invalid token"),
+    };
+    let mut runtime = match client.auto_runtime() {
+        Ok(value) => value,
+        Err(_) => die("could not start the gateway runtime"),
+    };
+    let commands = build_commands();
+    let mut registered = false;
+    let mut now: u64 = 0;
+    loop {
+        let events = runtime.poll(now);
+        let mut index: usize = 0;
+        while index < events.len() {
+            match &events[index] {
+                RuntimeEvent::Event(shard, typed) => match typed {
+                    TypedDispatch::Ready(ready) => {
+                        println!("shard {} ready", shard);
+                        if !registered {
+                            let application_id = match ready.application_id() {
+                                Some(text) => match parse_u64(text) {
+                                    Some(value) => value,
+                                    None => 0,
+                                },
+                                None => 0,
+                            };
+                            if application_id > 0 {
+                                match client.sync_global_commands(
+                                    Snowflake::new(application_id),
+                                    &commands,
+                                ) {
+                                    Ok(_) => {
+                                        registered = true;
+                                        println!("slash commands registered");
+                                    }
+                                    Err(_) => println!("failed to register slash commands"),
+                                }
+                            }
+                        }
+                    }
+                    TypedDispatch::InteractionCreate(interaction) => {
+                        if interaction.kind() == 2 {
+                            let body =
+                                String::from("{\"type\":4,\"data\":{\"content\":\"pong\"}}");
+                            match client.rest().api_create_interaction_response(
+                                interaction.id(),
+                                interaction.token(),
+                                "",
+                                Some(body.as_str()),
+                            ) {
+                                Ok(_) => println!("interaction answered"),
+                                Err(_) => println!("failed to answer interaction"),
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            index += 1;
+        }
+        thread::sleep(Duration::from_millis(50));
+        now += 50;
+    }
+}

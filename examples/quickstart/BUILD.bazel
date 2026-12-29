@@ -6,6 +6,5 @@ rattle_binary(
         "//:discord",
         "@rattle//library/std",
     ],
-    cc_deps = [],
     proved = False,
 )

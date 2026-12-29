@@ -548,7 +548,7 @@ Total REST listado: 250 operaciones.
 - [hecho] `interaction_http.rt`: verificación de firmas Ed25519 de interacciones HTTP (timestamp + body) y parseo, con tests.
 - [hecho] `client.rt`: `Client`, `ClientEvent` (decode de `MESSAGE_CREATE`/interacciones), `poll` con tick de heartbeat y helpers REST de mensajes; `GatewaySession::tick`.
 - [hecho] `voice_e2ee.rt`: puente de opcodes 21–31 entre gateway de voz, `DaveSession` y `DaveMlsRuntime`, con cifrado/descifrado de frames E2EE entre pares y tests.
-- [hecho/parcial] Capa de alto nivel: `gateway_runtime.rt` con sharding automático integrado (sockets reales por shard, identify limiter oficial, heartbeats, reconexión con backoff, eventos tipados por shard vía `TypedDispatch`), `ClientEvent::typed()` y registro de comandos contra REST (`sync_global_commands`, `sync_guild_commands`, `auto_runtime`). Falta: rate limit global compartido entre shards.
+- [hecho/parcial] Capa de alto nivel: `gateway_runtime.rt` con sharding automático integrado (sockets reales por shard, identify limiter oficial, heartbeats, reconexión con backoff, eventos tipados por shard vía `TypedDispatch`), `ClientEvent::typed()` y registro de comandos contra REST (`sync_global_commands`, `sync_guild_commands`, `auto_runtime`). Falta: rate limit global compartido entre shards. Ejemplos ejecutables en `examples/` (ping, slash, voice) con `update_voice_state`/`shard_for_guild` en el runtime.
 
 ## Infraestructura / FFI / Codegen
 - [hecho] Capa generada desde OpenAPI: `rest_generated.rt` (250), `typed_generated.rt` (250 typed + 230 requests + 45 query builders + 22 uniones), `model_generated.rt` (486 decoders), `enums_generated.rt` (93 namespaces) desde `discord/discord-api-spec`.
