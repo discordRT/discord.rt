@@ -1,6 +1,7 @@
 use std::vec::Vec;
 
 use crate::crypto_bigint::{big_from_u32, big_from_hex, BigUint, Montgomery};
+use crate::crypto_hash::hmac_sha256_bytes;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EcCurve {
@@ -284,6 +285,100 @@ impl Curve {
         r
     }
 
+    fn scalar_len(&self) -> usize {
+        (self.bit_len + 7) / 8
+    }
+
+    fn scalar_in_range(&self, k: &BigUint) -> bool {
+        !k.is_zero() && k.cmp_big(&self.n) < 0
+    }
+
+    fn scalar_mult_fixed(&self, px: &BigUint, py: &BigUint, k: &BigUint) -> JPoint {
+        let mut padded = k.add(&self.n);
+        if padded.bit_len() <= self.bit_len {
+            padded = padded.add(&self.n);
+        }
+        let mut result = self.infinity();
+        let mut i = self.bit_len + 1;
+        while i > 0 {
+            i -= 1;
+            let doubled = self.jac_double(&result);
+            let added = self.jac_add_affine(&doubled, px, py);
+            if padded.bit(i) {
+                result = added;
+            } else {
+                result = doubled;
+            }
+        }
+        result
+    }
+
+    fn hash_scalar(&self, hash: &[u8]) -> BigUint {
+        let mut z_bytes = hash;
+        let max_bytes = self.scalar_len();
+        if z_bytes.len() > max_bytes {
+            z_bytes = &z_bytes[0..max_bytes];
+        }
+        let z = BigUint::from_be_bytes(z_bytes);
+        self.reduce_mod_order(&z)
+    }
+
+    fn secret_scalar(&self, secret: &[u8]) -> Option<BigUint> {
+        if secret.len() != self.scalar_len() {
+            return None;
+        }
+        let k = BigUint::from_be_bytes(secret);
+        if !self.scalar_in_range(&k) {
+            return None;
+        }
+        Some(k)
+    }
+
+    fn encode_point(&self, x: &BigUint, y: &BigUint) -> Vec<u8> {
+        let len = self.scalar_len();
+        let mut out: Vec<u8> = Vec::new();
+        out.push(0x04);
+        let xb = x.to_be_bytes_fixed(len);
+        let yb = y.to_be_bytes_fixed(len);
+        append_bytes(&mut out, xb.as_slice());
+        append_bytes(&mut out, yb.as_slice());
+        out
+    }
+
+    pub fn public_key(&self, secret: &[u8]) -> Option<Vec<u8>> {
+        let k = self.secret_scalar(secret)?;
+        let point = self.scalar_mult_fixed(&self.gx, &self.gy, &k);
+        let affine = self.to_affine(&point)?;
+        Some(self.encode_point(&affine.0, &affine.1))
+    }
+
+    pub fn shared_secret(&self, secret: &[u8], qx: &BigUint, qy: &BigUint) -> Option<Vec<u8>> {
+        let k = self.secret_scalar(secret)?;
+        if !self.is_on_curve(qx, qy) {
+            return None;
+        }
+        let point = self.scalar_mult_fixed(qx, qy, &k);
+        let affine = self.to_affine(&point)?;
+        Some(affine.0.to_be_bytes_fixed(self.scalar_len()))
+    }
+
+    fn sign_with_nonce(&self, d: &BigUint, hash: &[u8], k: &BigUint) -> Option<(BigUint, BigUint)> {
+        let point = self.scalar_mult_fixed(&self.gx, &self.gy, k);
+        let affine = self.to_affine(&point)?;
+        let r = self.reduce_mod_order(&affine.0);
+        if r.is_zero() {
+            return None;
+        }
+        let z = self.hash_scalar(hash);
+        let rd = self.order.mod_mul(&r, d);
+        let sum = self.order.mod_add(&z, &rd);
+        let k_inv = self.order.pow(k, self.n_minus_2.as_slice());
+        let s = self.order.mod_mul(&k_inv, &sum);
+        if s.is_zero() {
+            return None;
+        }
+        Some((r, s))
+    }
     pub fn verify(
         &self,
         qx: &BigUint,
@@ -456,10 +551,113 @@ pub fn ecdsa_verify_der_with_sha(
     }
 }
 
+fn append_bytes(out: &mut Vec<u8>, input: &[u8]) {
+    let mut i: usize = 0;
+    while i < input.len() {
+        out.push(input[i]);
+        i += 1;
+    }
+}
+
+pub fn p256_secret_is_valid(secret: &[u8]) -> bool {
+    match curve_params(EcCurve::P256) {
+        Some(curve) => curve.secret_scalar(secret).is_some(),
+        None => false,
+    }
+}
+
+pub fn p256_public_key(secret: &[u8]) -> Option<Vec<u8>> {
+    let curve = curve_params(EcCurve::P256)?;
+    curve.public_key(secret)
+}
+
+pub fn p256_shared_secret(secret: &[u8], peer_public_uncompressed: &[u8]) -> Option<Vec<u8>> {
+    if peer_public_uncompressed.len() != 65 {
+        return None;
+    }
+    let curve = curve_params(EcCurve::P256)?;
+    let (x, y) = parse_ec_public_key(peer_public_uncompressed)?;
+    curve.shared_secret(secret, &x, &y)
+}
+
+fn rfc6979_input(v: &[u8], marker: u8, secret: &[u8], hash: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    append_bytes(&mut out, v);
+    out.push(marker);
+    append_bytes(&mut out, secret);
+    append_bytes(&mut out, hash);
+    out
+}
+
+pub fn p256_sign(secret: &[u8], message_hash: &[u8]) -> Option<(BigUint, BigUint)> {
+    let curve = curve_params(EcCurve::P256)?;
+    let d = curve.secret_scalar(secret)?;
+    let reduced = curve.hash_scalar(message_hash).to_be_bytes_fixed(32);
+    let mut v = [1u8; 32];
+    let mut key = [0u8; 32];
+    let first = rfc6979_input(&v, 0x00, secret, reduced.as_slice());
+    key = hmac_sha256_bytes(&key, first.as_slice());
+    v = hmac_sha256_bytes(&key, &v);
+    let second = rfc6979_input(&v, 0x01, secret, reduced.as_slice());
+    key = hmac_sha256_bytes(&key, second.as_slice());
+    v = hmac_sha256_bytes(&key, &v);
+    let mut attempts: usize = 0;
+    while attempts < 64 {
+        v = hmac_sha256_bytes(&key, &v);
+        let k = BigUint::from_be_bytes(&v);
+        if curve.scalar_in_range(&k) {
+            match curve.sign_with_nonce(&d, message_hash, &k) {
+                Some(signature) => return Some(signature),
+                None => {}
+            }
+        }
+        let mut retry: Vec<u8> = Vec::new();
+        append_bytes(&mut retry, &v);
+        retry.push(0x00);
+        key = hmac_sha256_bytes(&key, retry.as_slice());
+        v = hmac_sha256_bytes(&key, &v);
+        attempts += 1;
+    }
+    None
+}
+
+fn push_der_integer(out: &mut Vec<u8>, value: &BigUint) {
+    let bytes = value.to_be_bytes();
+    let pad = (bytes[0] & 0x80) != 0;
+    let len = if pad { bytes.len() + 1 } else { bytes.len() };
+    out.push(0x02);
+    out.push(len as u8);
+    if pad {
+        out.push(0x00);
+    }
+    append_bytes(out, bytes.as_slice());
+}
+
+pub fn encode_der_signature(r: &BigUint, s: &BigUint) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_der_integer(&mut body, r);
+    push_der_integer(&mut body, s);
+    let mut out: Vec<u8> = Vec::new();
+    out.push(0x30);
+    if body.len() >= 128 {
+        out.push(0x81);
+    }
+    out.push(body.len() as u8);
+    append_bytes(&mut out, body.as_slice());
+    out
+}
+
+pub fn p256_sign_der_with_sha(secret: &[u8], message: &[u8]) -> Option<Vec<u8>> {
+    let hash = crate::crypto_hash::sha256_bytes(message);
+    let (r, s) = p256_sign(secret, hash.as_slice())?;
+    Some(encode_der_signature(&r, &s))
+}
 #[cfg(test)]
 mod tests {
     use super::{
-        curve_params, ecdsa_verify, ecdsa_verify_der, parse_der_signature, EcCurve,
+        curve_params, ecdsa_verify, ecdsa_verify_der, ecdsa_verify_der_with_sha, encode_der_signature,
+        p256_public_key, p256_secret_is_valid, p256_shared_secret, p256_sign, p256_sign_der_with_sha,
+        parse_der_signature, EcCurve,
     };
     use crate::crypto_bigint::big_from_hex;
     use crate::crypto_hash::sha256_bytes;
@@ -588,5 +786,93 @@ mod tests {
         let zero384 = p384.scalar_mult(&p384.gx, &p384.gy, &p384.n);
         assert!(p384.to_affine(&zero384).is_none());
         assert!(p384.is_on_curve(&p384.gx, &p384.gy));
+    }
+
+    fn same(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn rfc6979_secret() -> Vec<u8> {
+        hex_to_bytes("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    }
+
+    #[test]
+    fn p256_public_key_matches_rfc6979() {
+        let public = p256_public_key(rfc6979_secret().as_slice()).unwrap();
+        let expected = hex_to_bytes("0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299");
+        assert!(same(public.as_slice(), expected.as_slice()));
+    }
+
+    #[test]
+    fn p256_signatures_match_rfc6979() {
+        let secret = rfc6979_secret();
+        let sample = sha256_bytes(b"sample");
+        let signed_sample = p256_sign(secret.as_slice(), sample.as_slice()).unwrap();
+        assert_eq!(signed_sample.0, h("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"));
+        assert_eq!(signed_sample.1, h("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"));
+        let test = sha256_bytes(b"test");
+        let signed_test = p256_sign(secret.as_slice(), test.as_slice()).unwrap();
+        assert_eq!(signed_test.0, h("f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367"));
+        assert_eq!(signed_test.1, h("019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083"));
+    }
+
+    #[test]
+    fn p256_der_signature_verifies_and_parses_back() {
+        let secret = rfc6979_secret();
+        let public = p256_public_key(secret.as_slice()).unwrap();
+        let der = p256_sign_der_with_sha(secret.as_slice(), b"sample").unwrap();
+        assert!(ecdsa_verify_der_with_sha(EcCurve::P256, public.as_slice(), b"sample", der.as_slice()));
+        assert!(!ecdsa_verify_der_with_sha(EcCurve::P256, public.as_slice(), b"simple", der.as_slice()));
+        let parsed = parse_der_signature(der.as_slice()).unwrap();
+        assert_eq!(parsed.0, h("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"));
+        assert_eq!(parsed.1, h("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"));
+        let again = encode_der_signature(&parsed.0, &parsed.1);
+        assert!(same(again.as_slice(), der.as_slice()));
+    }
+
+    #[test]
+    fn p256_shared_secret_matches_rfc5903() {
+        let i = hex_to_bytes("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433");
+        let r = hex_to_bytes("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53");
+        let gi = p256_public_key(i.as_slice()).unwrap();
+        let gr = p256_public_key(r.as_slice()).unwrap();
+        let expected_gi = hex_to_bytes("04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3");
+        let expected_gr = hex_to_bytes("04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab");
+        assert!(same(gi.as_slice(), expected_gi.as_slice()));
+        assert!(same(gr.as_slice(), expected_gr.as_slice()));
+        let expected = hex_to_bytes("d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de");
+        let from_i = p256_shared_secret(i.as_slice(), gr.as_slice()).unwrap();
+        let from_r = p256_shared_secret(r.as_slice(), gi.as_slice()).unwrap();
+        assert!(same(from_i.as_slice(), expected.as_slice()));
+        assert!(same(from_r.as_slice(), expected.as_slice()));
+    }
+
+    #[test]
+    fn p256_rejects_keys_outside_the_curve() {
+        let zero = hex_to_bytes("0000000000000000000000000000000000000000000000000000000000000000");
+        let order = hex_to_bytes("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+        let short = hex_to_bytes("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f67");
+        assert!(!p256_secret_is_valid(zero.as_slice()));
+        assert!(!p256_secret_is_valid(order.as_slice()));
+        assert!(!p256_secret_is_valid(short.as_slice()));
+        assert!(p256_secret_is_valid(rfc6979_secret().as_slice()));
+        assert!(p256_public_key(zero.as_slice()).is_none());
+        assert!(p256_public_key(order.as_slice()).is_none());
+        let hash = sha256_bytes(b"sample");
+        assert!(p256_sign(zero.as_slice(), hash.as_slice()).is_none());
+        let off_curve = hex_to_bytes("0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d446229a");
+        assert!(p256_shared_secret(rfc6979_secret().as_slice(), off_curve.as_slice()).is_none());
+        let compressed = hex_to_bytes("0360fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6");
+        assert!(p256_shared_secret(rfc6979_secret().as_slice(), compressed.as_slice()).is_none());
     }
 }

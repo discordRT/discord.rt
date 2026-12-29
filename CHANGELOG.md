@@ -2,6 +2,14 @@
 
 All notable changes to discord.rt are recorded here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+
+- P-256 key agreement and ECDSA signing with deterministic nonces (RFC 6979), checked against the RFC 6979 and RFC 5903 vectors.
+- HPKE base mode (RFC 9180) over P-256 and X25519 with HKDF-SHA256 and AES-128-GCM, checked against the RFC 9180 vectors.
+- MLS cipher suite 2 (`MLS_128_DHKEMP256_AES128GCM_SHA256_P256`) in `mls_crypto`: labelled signing, labelled encryption and the key schedule, checked against the official interoperability vectors for suites 1 and 2.
+
 ## [0.3.1] - 2026-12-29
 
 ### Fixed
@@ -70,6 +78,7 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 - A catalog of Discord REST routes.
 - A REST transport with rate-limit handling and retries.
 
+[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.3.1...HEAD
 [0.3.1]: https://github.com/discordRT/discord.rt/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/discordRT/discord.rt/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/discordRT/discord.rt/compare/v0.1.0...v0.2.0

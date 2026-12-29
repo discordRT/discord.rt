@@ -1,0 +1,532 @@
+use std::vec::Vec;
+
+use crate::crypto_aead::{aes_gcm_decrypt, aes_gcm_encrypt};
+use crate::crypto_curve::{x25519_public_bytes, x25519_shared_bytes};
+use crate::crypto_ecdsa::{p256_public_key, p256_secret_is_valid, p256_shared_secret};
+use crate::crypto_hash::{hkdf_expand_bytes, hkdf_extract_bytes};
+use crate::voice_crypto::random_bytes;
+
+pub const HPKE_KEM_P256: u16 = 0x0010;
+pub const HPKE_KEM_X25519: u16 = 0x0020;
+pub const HPKE_KDF_HKDF_SHA256: u16 = 0x0001;
+pub const HPKE_AEAD_AES128_GCM: u16 = 0x0001;
+
+const SECRET_LEN: usize = 32;
+const KEY_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HpkeKem {
+    P256,
+    X25519,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HpkeError {
+    InvalidKey,
+    InvalidCiphertext,
+    Random,
+    OpenFailed,
+}
+
+impl HpkeKem {
+    pub fn from_id(id: u16) -> Option<HpkeKem> {
+        if id == HPKE_KEM_P256 {
+            return Some(HpkeKem::P256);
+        }
+        if id == HPKE_KEM_X25519 {
+            return Some(HpkeKem::X25519);
+        }
+        None
+    }
+
+    pub fn id(&self) -> u16 {
+        match self {
+            HpkeKem::P256 => HPKE_KEM_P256,
+            HpkeKem::X25519 => HPKE_KEM_X25519,
+        }
+    }
+
+    pub fn public_key_len(&self) -> usize {
+        match self {
+            HpkeKem::P256 => 65,
+            HpkeKem::X25519 => 32,
+        }
+    }
+
+    pub fn secret_key_len(&self) -> usize {
+        SECRET_LEN
+    }
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct HpkeKeyPair {
+    public_key: Vec<u8>,
+    secret_key: Vec<u8>,
+}
+
+impl HpkeKeyPair {
+    pub fn public_key(&self) -> &[u8] {
+        self.public_key.as_slice()
+    }
+
+    pub fn secret_key(&self) -> &[u8] {
+        self.secret_key.as_slice()
+    }
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct HpkeSealed {
+    enc: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+impl HpkeSealed {
+    pub fn new(enc: Vec<u8>, ciphertext: Vec<u8>) -> HpkeSealed {
+        HpkeSealed { enc, ciphertext }
+    }
+
+    pub fn enc(&self) -> &[u8] {
+        self.enc.as_slice()
+    }
+
+    pub fn ciphertext(&self) -> &[u8] {
+        self.ciphertext.as_slice()
+    }
+}
+
+#[derive(Drop)]
+struct HpkeContext {
+    key: Vec<u8>,
+    base_nonce: Vec<u8>,
+}
+
+fn append(out: &mut Vec<u8>, input: &[u8]) {
+    let mut i: usize = 0;
+    while i < input.len() {
+        out.push(input[i]);
+        i += 1;
+    }
+}
+
+fn copy(input: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    append(&mut out, input);
+    out
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.push(((value >> 8) & 0xff) as u8);
+    out.push((value & 0xff) as u8);
+}
+
+fn kem_suite(kem: HpkeKem) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    append(&mut out, b"KEM");
+    push_u16(&mut out, kem.id());
+    out
+}
+
+fn hpke_suite(kem: HpkeKem) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    append(&mut out, b"HPKE");
+    push_u16(&mut out, kem.id());
+    push_u16(&mut out, HPKE_KDF_HKDF_SHA256);
+    push_u16(&mut out, HPKE_AEAD_AES128_GCM);
+    out
+}
+
+fn labeled_extract(salt: &[u8], suite: &[u8], label: &[u8], ikm: &[u8]) -> Vec<u8> {
+    let mut labeled: Vec<u8> = Vec::new();
+    append(&mut labeled, b"HPKE-v1");
+    append(&mut labeled, suite);
+    append(&mut labeled, label);
+    append(&mut labeled, ikm);
+    let prk = hkdf_extract_bytes(salt, labeled.as_slice());
+    copy(&prk)
+}
+
+fn labeled_expand(prk: &[u8], suite: &[u8], label: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+    let mut labeled: Vec<u8> = Vec::new();
+    push_u16(&mut labeled, len as u16);
+    append(&mut labeled, b"HPKE-v1");
+    append(&mut labeled, suite);
+    append(&mut labeled, label);
+    append(&mut labeled, info);
+    hkdf_expand_bytes(prk, labeled.as_slice(), len)
+}
+
+fn public_from_secret(kem: HpkeKem, secret: &[u8]) -> Result<Vec<u8>, HpkeError> {
+    if secret.len() != SECRET_LEN {
+        return Err(HpkeError::InvalidKey);
+    }
+    match kem {
+        HpkeKem::P256 => match p256_public_key(secret) {
+            Some(public) => Ok(public),
+            None => Err(HpkeError::InvalidKey),
+        },
+        HpkeKem::X25519 => {
+            let public = x25519_public_bytes(secret);
+            Ok(copy(&public))
+        }
+    }
+}
+
+fn diffie_hellman(kem: HpkeKem, secret: &[u8], public: &[u8]) -> Result<Vec<u8>, HpkeError> {
+    if secret.len() != SECRET_LEN || public.len() != kem.public_key_len() {
+        return Err(HpkeError::InvalidKey);
+    }
+    let shared = match kem {
+        HpkeKem::P256 => p256_shared_secret(secret, public),
+        HpkeKem::X25519 => x25519_shared_bytes(secret, public),
+    };
+    match shared {
+        Some(value) => Ok(value),
+        None => Err(HpkeError::InvalidKey),
+    }
+}
+
+pub fn hpke_public_key(kem: HpkeKem, secret: &[u8]) -> Result<Vec<u8>, HpkeError> {
+    public_from_secret(kem, secret)
+}
+
+pub fn hpke_derive_key_pair(kem: HpkeKem, ikm: &[u8]) -> Result<HpkeKeyPair, HpkeError> {
+    let suite = kem_suite(kem);
+    let prk = labeled_extract(&[], suite.as_slice(), b"dkp_prk", ikm);
+    match kem {
+        HpkeKem::X25519 => {
+            let secret = labeled_expand(prk.as_slice(), suite.as_slice(), b"sk", &[], SECRET_LEN);
+            let public = public_from_secret(kem, secret.as_slice())?;
+            Ok(HpkeKeyPair { public_key: public, secret_key: secret })
+        }
+        HpkeKem::P256 => {
+            let mut counter: usize = 0;
+            while counter < 256 {
+                let mut index: Vec<u8> = Vec::new();
+                index.push(counter as u8);
+                let candidate = labeled_expand(prk.as_slice(), suite.as_slice(), b"candidate", index.as_slice(), SECRET_LEN);
+                if p256_secret_is_valid(candidate.as_slice()) {
+                    let public = public_from_secret(kem, candidate.as_slice())?;
+                    return Ok(HpkeKeyPair { public_key: public, secret_key: candidate });
+                }
+                counter += 1;
+            }
+            Err(HpkeError::InvalidKey)
+        }
+    }
+}
+
+pub fn hpke_generate_key_pair(kem: HpkeKem) -> Result<HpkeKeyPair, HpkeError> {
+    let ikm = match random_bytes(SECRET_LEN) {
+        Ok(value) => value,
+        Err(_) => return Err(HpkeError::Random),
+    };
+    hpke_derive_key_pair(kem, ikm.as_slice())
+}
+
+fn extract_and_expand(kem: HpkeKem, dh: &[u8], kem_context: &[u8]) -> Vec<u8> {
+    let suite = kem_suite(kem);
+    let prk = labeled_extract(&[], suite.as_slice(), b"eae_prk", dh);
+    labeled_expand(prk.as_slice(), suite.as_slice(), b"shared_secret", kem_context, SECRET_LEN)
+}
+
+fn encap(kem: HpkeKem, recipient_public: &[u8], ephemeral: &HpkeKeyPair) -> Result<Vec<u8>, HpkeError> {
+    let dh = diffie_hellman(kem, ephemeral.secret_key(), recipient_public)?;
+    let mut kem_context: Vec<u8> = Vec::new();
+    append(&mut kem_context, ephemeral.public_key());
+    append(&mut kem_context, recipient_public);
+    Ok(extract_and_expand(kem, dh.as_slice(), kem_context.as_slice()))
+}
+
+fn decap(kem: HpkeKem, enc: &[u8], recipient_secret: &[u8]) -> Result<Vec<u8>, HpkeError> {
+    let recipient_public = public_from_secret(kem, recipient_secret)?;
+    let dh = diffie_hellman(kem, recipient_secret, enc)?;
+    let mut kem_context: Vec<u8> = Vec::new();
+    append(&mut kem_context, enc);
+    append(&mut kem_context, recipient_public.as_slice());
+    Ok(extract_and_expand(kem, dh.as_slice(), kem_context.as_slice()))
+}
+
+fn key_schedule(kem: HpkeKem, shared_secret: &[u8], info: &[u8]) -> HpkeContext {
+    let suite = hpke_suite(kem);
+    let psk_id_hash = labeled_extract(&[], suite.as_slice(), b"psk_id_hash", &[]);
+    let info_hash = labeled_extract(&[], suite.as_slice(), b"info_hash", info);
+    let mut context: Vec<u8> = Vec::new();
+    context.push(0x00);
+    append(&mut context, psk_id_hash.as_slice());
+    append(&mut context, info_hash.as_slice());
+    let secret = labeled_extract(shared_secret, suite.as_slice(), b"secret", &[]);
+    let key = labeled_expand(secret.as_slice(), suite.as_slice(), b"key", context.as_slice(), KEY_LEN);
+    let base_nonce = labeled_expand(secret.as_slice(), suite.as_slice(), b"base_nonce", context.as_slice(), NONCE_LEN);
+    HpkeContext { key, base_nonce }
+}
+
+fn seal_with_key_pair(
+    kem: HpkeKem,
+    recipient_public: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    ephemeral: &HpkeKeyPair,
+) -> Result<HpkeSealed, HpkeError> {
+    let shared_secret = encap(kem, recipient_public, ephemeral)?;
+    let context = key_schedule(kem, shared_secret.as_slice(), info);
+    let ciphertext = aes_gcm_encrypt(context.key.as_slice(), context.base_nonce.as_slice(), aad, plaintext);
+    Ok(HpkeSealed { enc: copy(ephemeral.public_key()), ciphertext })
+}
+
+pub fn hpke_seal(
+    kem: HpkeKem,
+    recipient_public: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<HpkeSealed, HpkeError> {
+    let ephemeral = hpke_generate_key_pair(kem)?;
+    seal_with_key_pair(kem, recipient_public, info, aad, plaintext, &ephemeral)
+}
+
+pub fn hpke_open(
+    kem: HpkeKem,
+    enc: &[u8],
+    recipient_secret: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, HpkeError> {
+    if ciphertext.len() < TAG_LEN {
+        return Err(HpkeError::InvalidCiphertext);
+    }
+    let shared_secret = decap(kem, enc, recipient_secret)?;
+    let context = key_schedule(kem, shared_secret.as_slice(), info);
+    let body_len = ciphertext.len() - TAG_LEN;
+    let opened = aes_gcm_decrypt(
+        context.key.as_slice(),
+        context.base_nonce.as_slice(),
+        aad,
+        &ciphertext[0..body_len],
+        &ciphertext[body_len..],
+    );
+    match opened {
+        Some(plaintext) => Ok(plaintext),
+        None => Err(HpkeError::OpenFailed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        decap, encap, hpke_derive_key_pair, hpke_generate_key_pair, hpke_open, hpke_public_key, hpke_seal,
+        key_schedule, seal_with_key_pair, HpkeError, HpkeKem,
+    };
+    use std::vec::Vec;
+
+    fn nibble(c: u8) -> u8 {
+        if c >= b'0' && c <= b'9' {
+            c - b'0'
+        } else {
+            c - b'a' + 10
+        }
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i + 1 < bytes.len() {
+            out.push((nibble(bytes[i]) << 4) | nibble(bytes[i + 1]));
+            i += 2;
+        }
+        out
+    }
+
+    fn same(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn is_hex(actual: &[u8], expected: &str) -> bool {
+        let wanted = hex(expected);
+        same(actual, wanted.as_slice())
+    }
+
+    fn failed_with(result: Result<Vec<u8>, HpkeError>, expected: HpkeError) -> bool {
+        match result {
+            Ok(_) => false,
+            Err(error) => error == expected,
+        }
+    }
+
+    fn check_rfc9180_vector(
+        kem: HpkeKem,
+        ikm_e: &str,
+        pk_e: &str,
+        sk_e: &str,
+        ikm_r: &str,
+        pk_r: &str,
+        sk_r: &str,
+        info: &str,
+        shared_secret: &str,
+        key: &str,
+        base_nonce: &str,
+        aad: &str,
+        plaintext: &str,
+        ciphertext: &str,
+    ) {
+        let ephemeral = hpke_derive_key_pair(kem, hex(ikm_e).as_slice()).unwrap();
+        assert!(is_hex(ephemeral.public_key(), pk_e));
+        assert!(is_hex(ephemeral.secret_key(), sk_e));
+        let recipient = hpke_derive_key_pair(kem, hex(ikm_r).as_slice()).unwrap();
+        assert!(is_hex(recipient.public_key(), pk_r));
+        assert!(is_hex(recipient.secret_key(), sk_r));
+        let derived_public = hpke_public_key(kem, recipient.secret_key()).unwrap();
+        assert!(is_hex(derived_public.as_slice(), pk_r));
+
+        let sent = encap(kem, recipient.public_key(), &ephemeral).unwrap();
+        assert!(is_hex(sent.as_slice(), shared_secret));
+        let received = decap(kem, ephemeral.public_key(), recipient.secret_key()).unwrap();
+        assert!(is_hex(received.as_slice(), shared_secret));
+
+        let info_bytes = hex(info);
+        let context = key_schedule(kem, sent.as_slice(), info_bytes.as_slice());
+        assert!(is_hex(context.key.as_slice(), key));
+        assert!(is_hex(context.base_nonce.as_slice(), base_nonce));
+
+        let aad_bytes = hex(aad);
+        let plain = hex(plaintext);
+        let sealed = seal_with_key_pair(
+            kem,
+            recipient.public_key(),
+            info_bytes.as_slice(),
+            aad_bytes.as_slice(),
+            plain.as_slice(),
+            &ephemeral,
+        )
+        .unwrap();
+        assert!(is_hex(sealed.enc(), pk_e));
+        assert!(is_hex(sealed.ciphertext(), ciphertext));
+
+        let opened = hpke_open(
+            kem,
+            sealed.enc(),
+            recipient.secret_key(),
+            info_bytes.as_slice(),
+            aad_bytes.as_slice(),
+            sealed.ciphertext(),
+        )
+        .unwrap();
+        assert!(same(opened.as_slice(), plain.as_slice()));
+
+        let wrong_aad = hpke_open(
+            kem,
+            sealed.enc(),
+            recipient.secret_key(),
+            info_bytes.as_slice(),
+            plain.as_slice(),
+            sealed.ciphertext(),
+        );
+        assert!(failed_with(wrong_aad, HpkeError::OpenFailed));
+    }
+
+    fn check_fresh_round_trip(kem: HpkeKem) {
+        let recipient = hpke_generate_key_pair(kem).unwrap();
+        assert_eq!(recipient.public_key().len(), kem.public_key_len());
+        assert_eq!(recipient.secret_key().len(), kem.secret_key_len());
+        let first = hpke_seal(kem, recipient.public_key(), b"info", b"aad", b"voice key").unwrap();
+        let second = hpke_seal(kem, recipient.public_key(), b"info", b"aad", b"voice key").unwrap();
+        assert!(!same(first.enc(), second.enc()));
+        let opened = hpke_open(kem, first.enc(), recipient.secret_key(), b"info", b"aad", first.ciphertext()).unwrap();
+        assert!(same(opened.as_slice(), b"voice key"));
+        let other = hpke_generate_key_pair(kem).unwrap();
+        let stolen = hpke_open(kem, first.enc(), other.secret_key(), b"info", b"aad", first.ciphertext());
+        assert!(failed_with(stolen, HpkeError::OpenFailed));
+        let short = hpke_open(kem, first.enc(), recipient.secret_key(), b"info", b"aad", b"short");
+        assert!(failed_with(short, HpkeError::InvalidCiphertext));
+    }
+
+    #[test]
+    fn x25519_matches_rfc9180_base_mode() {
+        check_rfc9180_vector(
+            HpkeKem::X25519,
+            "7268600d403fce431561aef583ee1613527cff655c1343f29812e66706df3234",
+            "37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431",
+            "52c4a758a802cd8b936eceea314432798d5baf2d7e9235dc084ab1b9cfa2f736",
+            "6db9df30aa07dd42ee5e8181afdb977e538f5e1fec8a06223f33f7013e525037",
+            "3948cfe0ad1ddb695d780e59077195da6c56506b027329794ab02bca80815c4d",
+            "4612c550263fc8ad58375df3f557aac531d26850903e55a9f23f21d8534e8ac8",
+            "4f6465206f6e2061204772656369616e2055726e",
+            "fe0e18c9f024ce43799ae393c7e8fe8fce9d218875e8227b0187c04e7d2ea1fc",
+            "4531685d41d65f03dc48f6b8302c05b0",
+            "56d890e5accaaf011cff4b7d",
+            "436f756e742d30",
+            "4265617574792069732074727574682c20747275746820626561757479",
+            "f938558b5d72f1a23810b4be2ab4f84331acc02fc97babc53a52ae8218a355a96d8770ac83d07bea87e13c512a",
+        );
+    }
+
+    #[test]
+    fn p256_matches_rfc9180_base_mode() {
+        check_rfc9180_vector(
+            HpkeKem::P256,
+            "4270e54ffd08d79d5928020af4686d8f6b7d35dbe470265f1f5aa22816ce860e",
+            "04a92719c6195d5085104f469a8b9814d5838ff72b60501e2c4466e5e67b325ac98536d7b61a1af4b78e5b7f951c0900be863c403ce65c9bfcb9382657222d18c4",
+            "4995788ef4b9d6132b249ce59a77281493eb39af373d236a1fe415cb0c2d7beb",
+            "668b37171f1072f3cf12ea8a236a45df23fc13b82af3609ad1e354f6ef817550",
+            "04fe8c19ce0905191ebc298a9245792531f26f0cece2460639e8bc39cb7f706a826a779b4cf969b8a0e539c7f62fb3d30ad6aa8f80e30f1d128aafd68a2ce72ea0",
+            "f3ce7fdae57e1a310d87f1ebbde6f328be0a99cdbcadf4d6589cf29de4b8ffd2",
+            "4f6465206f6e2061204772656369616e2055726e",
+            "c0d26aeab536609a572b07695d933b589dcf363ff9d93c93adea537aeabb8cb8",
+            "868c066ef58aae6dc589b6cfdd18f97e",
+            "4e0bc5018beba4bf004cca59",
+            "436f756e742d30",
+            "4265617574792069732074727574682c20747275746820626561757479",
+            "5ad590bb8baa577f8619db35a36311226a896e7342a6d836d8b7bcd2f20b6c7f9076ac232e3ab2523f39513434",
+        );
+    }
+
+    #[test]
+    fn p256_seals_and_opens_with_fresh_keys() {
+        check_fresh_round_trip(HpkeKem::P256);
+    }
+
+    #[test]
+    fn x25519_seals_and_opens_with_fresh_keys() {
+        check_fresh_round_trip(HpkeKem::X25519);
+    }
+
+    #[test]
+    fn kem_ids_round_trip() {
+        assert!(HpkeKem::from_id(0x0010).unwrap() == HpkeKem::P256);
+        assert!(HpkeKem::from_id(0x0020).unwrap() == HpkeKem::X25519);
+        assert!(HpkeKem::from_id(0x0011).is_none());
+        assert_eq!(HpkeKem::P256.id(), 0x0010);
+        assert_eq!(HpkeKem::X25519.id(), 0x0020);
+    }
+
+    #[test]
+    fn p256_rejects_a_point_outside_the_curve() {
+        let recipient = hpke_generate_key_pair(HpkeKem::P256).unwrap();
+        let mut bad: Vec<u8> = Vec::new();
+        let public = recipient.public_key();
+        let mut i: usize = 0;
+        while i < public.len() {
+            bad.push(public[i]);
+            i += 1;
+        }
+        bad[64] = bad[64] ^ 0x01;
+        let sealed = hpke_seal(HpkeKem::P256, bad.as_slice(), b"", b"", b"x");
+        assert!(sealed.is_err());
+        let opened = hpke_open(HpkeKem::P256, bad.as_slice(), recipient.secret_key(), b"", b"", b"0123456789abcdef0");
+        assert!(failed_with(opened, HpkeError::InvalidKey));
+    }
+}
