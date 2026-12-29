@@ -82,11 +82,19 @@ pub fn curve_params(which: EcCurve) -> Option<Curve> {
 
 impl Curve {
     fn mul(&self, a: &BigUint, b: &BigUint) -> BigUint {
-        self.field.mod_mul(a, b)
+        self.field.mont_mul(a, b)
     }
 
     fn sq(&self, a: &BigUint) -> BigUint {
-        self.field.mod_mul(a, a)
+        self.field.mont_mul(a, a)
+    }
+
+    fn to_field(&self, a: &BigUint) -> BigUint {
+        self.field.to_mont(a)
+    }
+
+    fn from_field(&self, a: &BigUint) -> BigUint {
+        self.field.from_mont(a)
     }
 
     fn add(&self, a: &BigUint, b: &BigUint) -> BigUint {
@@ -118,7 +126,7 @@ impl Curve {
         JPoint {
             x,
             y,
-            z: big_from_u32(1),
+            z: self.field.one(),
         }
     }
 
@@ -239,6 +247,8 @@ impl Curve {
     }
 
     fn scalar_mult(&self, px: &BigUint, py: &BigUint, k: &BigUint) -> JPoint {
+        let mx = self.to_field(px);
+        let my = self.to_field(py);
         let mut result = self.infinity();
         let bits = k.bit_len();
         let mut i = bits;
@@ -246,7 +256,7 @@ impl Curve {
             i -= 1;
             result = self.jac_double(&result);
             if k.bit(i) {
-                result = self.jac_add_affine(&result, px, py);
+                result = self.jac_add_affine(&result, &mx, &my);
             }
         }
         result
@@ -256,24 +266,27 @@ impl Curve {
         if self.is_infinity(p) {
             return None;
         }
-        let zinv = self.field.pow(&p.z, self.p_minus_2.as_slice());
+        let z = self.from_field(&p.z);
+        let zinv = self.to_field(&self.field.pow(&z, self.p_minus_2.as_slice()));
         let zinv2 = self.sq(&zinv);
         let zinv3 = self.mul(&zinv2, &zinv);
         let x = self.mul(&p.x, &zinv2);
         let y = self.mul(&p.y, &zinv3);
-        Some((x, y))
+        Some((self.from_field(&x), self.from_field(&y)))
     }
 
     fn is_on_curve(&self, x: &BigUint, y: &BigUint) -> bool {
         if x.cmp_big(&self.p) >= 0 || y.cmp_big(&self.p) >= 0 {
             return false;
         }
-        let lhs = self.sq(y);
-        let x2 = self.sq(x);
-        let x3 = self.mul(&x2, x);
-        let two_x = self.add(x, x);
-        let three_x = self.add(&two_x, x);
-        let rhs = self.add(&self.sub(&x3, &three_x), &self.b);
+        let mx = self.to_field(x);
+        let my = self.to_field(y);
+        let lhs = self.sq(&my);
+        let x2 = self.sq(&mx);
+        let x3 = self.mul(&x2, &mx);
+        let two_x = self.add(&mx, &mx);
+        let three_x = self.add(&two_x, &mx);
+        let rhs = self.add(&self.sub(&x3, &three_x), &self.to_field(&self.b));
         lhs == rhs
     }
 
@@ -298,12 +311,14 @@ impl Curve {
         if padded.bit_len() <= self.bit_len {
             padded = padded.add(&self.n);
         }
+        let mx = self.to_field(px);
+        let my = self.to_field(py);
         let mut result = self.infinity();
         let mut i = self.bit_len + 1;
         while i > 0 {
             i -= 1;
             let doubled = self.jac_double(&result);
-            let added = self.jac_add_affine(&doubled, px, py);
+            let added = self.jac_add_affine(&doubled, &mx, &my);
             if padded.bit(i) {
                 result = added;
             } else {
