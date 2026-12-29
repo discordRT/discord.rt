@@ -118,19 +118,19 @@ where
 /// Generated from OpenAPI schema AccountResponse.
 #[derive(Drop)]
 pub struct AccountResponse {
-    id: Snowflake,
+    id: String,
     name: Option<String>,
 }
 impl AccountResponse {
     pub fn from_json(root: &JsonValue) -> Result<AccountResponse, ModelError> {
-        let id = req_decode(root, "id", |v| d_snow(v, "id"))?;
+        let id = req_decode(root, "id", |v| d_str(v, "id"))?;
         let name = opt_decode(root, "name", |v| d_str(v, "name"))?;
         Ok(AccountResponse {
             id,
             name,
         })
     }
-    pub fn id(&self) -> Snowflake { self.id }
+    pub fn id(&self) -> &str { self.id.as_str() }
     pub fn name(&self) -> Option<&str> { match &self.name { Some(v) => Some(v.as_str()), None => None } }
 }
 
@@ -221,16 +221,16 @@ impl ActivitiesAttachmentResponse {
 /// Generated from OpenAPI schema ActivityInstanceCallbackResponse.
 #[derive(Drop)]
 pub struct ActivityInstanceCallbackResponse {
-    id: Snowflake,
+    id: String,
 }
 impl ActivityInstanceCallbackResponse {
     pub fn from_json(root: &JsonValue) -> Result<ActivityInstanceCallbackResponse, ModelError> {
-        let id = req_decode(root, "id", |v| d_snow(v, "id"))?;
+        let id = req_decode(root, "id", |v| d_str(v, "id"))?;
         Ok(ActivityInstanceCallbackResponse {
             id,
         })
     }
-    pub fn id(&self) -> Snowflake { self.id }
+    pub fn id(&self) -> &str { self.id.as_str() }
 }
 
 /// Generated from OpenAPI schema ApplicationCommandAttachmentOption.
@@ -3521,14 +3521,14 @@ impl ConnectedAccountGuildResponse {
 /// Generated from OpenAPI schema ConnectedAccountIntegrationResponse.
 #[derive(Drop)]
 pub struct ConnectedAccountIntegrationResponse {
-    id: Snowflake,
+    id: String,
     type_: String,
     account: AccountResponse,
     guild: ConnectedAccountGuildResponse,
 }
 impl ConnectedAccountIntegrationResponse {
     pub fn from_json(root: &JsonValue) -> Result<ConnectedAccountIntegrationResponse, ModelError> {
-        let id = req_decode(root, "id", |v| d_snow(v, "id"))?;
+        let id = req_decode(root, "id", |v| d_str(v, "id"))?;
         let type_ = req_decode(root, "type", |v| d_str(v, "type"))?;
         let account = req_decode(root, "account", |v| AccountResponse::from_json(v))?;
         let guild = req_decode(root, "guild", |v| ConnectedAccountGuildResponse::from_json(v))?;
@@ -3539,7 +3539,7 @@ impl ConnectedAccountIntegrationResponse {
             guild,
         })
     }
-    pub fn id(&self) -> Snowflake { self.id }
+    pub fn id(&self) -> &str { self.id.as_str() }
     pub fn type_(&self) -> &str { self.type_.as_str() }
     pub fn account(&self) -> &AccountResponse { &self.account }
     pub fn guild(&self) -> &ConnectedAccountGuildResponse { &self.guild }
@@ -3548,7 +3548,7 @@ impl ConnectedAccountIntegrationResponse {
 /// Generated from OpenAPI schema ConnectedAccountResponse.
 #[derive(Drop)]
 pub struct ConnectedAccountResponse {
-    id: Snowflake,
+    id: String,
     name: Option<String>,
     type_: String,
     friend_sync: bool,
@@ -3561,7 +3561,7 @@ pub struct ConnectedAccountResponse {
 }
 impl ConnectedAccountResponse {
     pub fn from_json(root: &JsonValue) -> Result<ConnectedAccountResponse, ModelError> {
-        let id = req_decode(root, "id", |v| d_snow(v, "id"))?;
+        let id = req_decode(root, "id", |v| d_str(v, "id"))?;
         let name = opt_decode(root, "name", |v| d_str(v, "name"))?;
         let type_ = req_decode(root, "type", |v| d_str(v, "type"))?;
         let friend_sync = req_decode(root, "friend_sync", |v| d_bool(v, "friend_sync"))?;
@@ -3584,7 +3584,7 @@ impl ConnectedAccountResponse {
             revoked,
         })
     }
-    pub fn id(&self) -> Snowflake { self.id }
+    pub fn id(&self) -> &str { self.id.as_str() }
     pub fn name(&self) -> Option<&str> { match &self.name { Some(v) => Some(v.as_str()), None => None } }
     pub fn type_(&self) -> &str { self.type_.as_str() }
     pub fn friend_sync(&self) -> bool { self.friend_sync }
@@ -4455,16 +4455,16 @@ impl DiscordIntegrationResponse {
 #[derive(Drop)]
 pub struct EmbeddedActivityInstance {
     application_id: Snowflake,
-    instance_id: Snowflake,
-    launch_id: Snowflake,
+    instance_id: String,
+    launch_id: String,
     location: ModelUnionLocation,
     users: Vec<String>,
 }
 impl EmbeddedActivityInstance {
     pub fn from_json(root: &JsonValue) -> Result<EmbeddedActivityInstance, ModelError> {
         let application_id = req_decode(root, "application_id", |v| d_snow(v, "application_id"))?;
-        let instance_id = req_decode(root, "instance_id", |v| d_snow(v, "instance_id"))?;
-        let launch_id = req_decode(root, "launch_id", |v| d_snow(v, "launch_id"))?;
+        let instance_id = req_decode(root, "instance_id", |v| d_str(v, "instance_id"))?;
+        let launch_id = req_decode(root, "launch_id", |v| d_str(v, "launch_id"))?;
         let location = req_decode(root, "location", |v| ModelUnionLocation::from_json(v))?;
         let users = req_decode(root, "users", |v| d_arr(v, "users", |item| d_str(item, "users")))?;
         Ok(EmbeddedActivityInstance {
@@ -4476,8 +4476,8 @@ impl EmbeddedActivityInstance {
         })
     }
     pub fn application_id(&self) -> Snowflake { self.application_id }
-    pub fn instance_id(&self) -> Snowflake { self.instance_id }
-    pub fn launch_id(&self) -> Snowflake { self.launch_id }
+    pub fn instance_id(&self) -> &str { self.instance_id.as_str() }
+    pub fn launch_id(&self) -> &str { self.launch_id.as_str() }
     pub fn location(&self) -> &ModelUnionLocation { &self.location }
     pub fn users(&self) -> &[String] { self.users.as_slice() }
 }
@@ -4681,7 +4681,7 @@ pub struct ExternalConnectionIntegrationResponse {
     name: Option<String>,
     account: AccountResponse,
     enabled: bool,
-    id: Snowflake,
+    id: String,
     user: UserResponse,
     revoked: Option<bool>,
     expire_behavior: Option<i64>,
@@ -4698,7 +4698,7 @@ impl ExternalConnectionIntegrationResponse {
         let name = opt_decode(root, "name", |v| d_str(v, "name"))?;
         let account = req_decode(root, "account", |v| AccountResponse::from_json(v))?;
         let enabled = req_decode(root, "enabled", |v| d_bool(v, "enabled"))?;
-        let id = req_decode(root, "id", |v| d_snow(v, "id"))?;
+        let id = req_decode(root, "id", |v| d_str(v, "id"))?;
         let user = req_decode(root, "user", |v| UserResponse::from_json(v))?;
         let revoked = opt_decode(root, "revoked", |v| d_bool(v, "revoked"))?;
         let expire_behavior = opt_decode(root, "expire_behavior", |v| d_i64(v, "expire_behavior"))?;
@@ -4729,7 +4729,7 @@ impl ExternalConnectionIntegrationResponse {
     pub fn name(&self) -> Option<&str> { match &self.name { Some(v) => Some(v.as_str()), None => None } }
     pub fn account(&self) -> &AccountResponse { &self.account }
     pub fn enabled(&self) -> bool { self.enabled }
-    pub fn id(&self) -> Snowflake { self.id }
+    pub fn id(&self) -> &str { self.id.as_str() }
     pub fn user(&self) -> &UserResponse { &self.user }
     pub fn revoked(&self) -> Option<bool> { self.revoked }
     pub fn expire_behavior(&self) -> Option<i64> { self.expire_behavior }
@@ -5402,7 +5402,7 @@ pub struct GithubComment {
     id: i64,
     html_url: String,
     user: GithubUser,
-    commit_id: Option<Snowflake>,
+    commit_id: Option<String>,
     body: String,
 }
 impl GithubComment {
@@ -5410,7 +5410,7 @@ impl GithubComment {
         let id = req_decode(root, "id", |v| d_i64(v, "id"))?;
         let html_url = req_decode(root, "html_url", |v| d_str(v, "html_url"))?;
         let user = req_decode(root, "user", |v| GithubUser::from_json(v))?;
-        let commit_id = opt_decode(root, "commit_id", |v| d_snow(v, "commit_id"))?;
+        let commit_id = opt_decode(root, "commit_id", |v| d_str(v, "commit_id"))?;
         let body = req_decode(root, "body", |v| d_str(v, "body"))?;
         Ok(GithubComment {
             id,
@@ -5423,21 +5423,21 @@ impl GithubComment {
     pub fn id(&self) -> i64 { self.id }
     pub fn html_url(&self) -> &str { self.html_url.as_str() }
     pub fn user(&self) -> &GithubUser { &self.user }
-    pub fn commit_id(&self) -> Option<Snowflake> { self.commit_id }
+    pub fn commit_id(&self) -> Option<&str> { match &self.commit_id { Some(v) => Some(v.as_str()), None => None } }
     pub fn body(&self) -> &str { self.body.as_str() }
 }
 
 /// Generated from OpenAPI schema GithubCommit.
 #[derive(Drop)]
 pub struct GithubCommit {
-    id: Snowflake,
+    id: String,
     url: String,
     message: String,
     author: GithubAuthor,
 }
 impl GithubCommit {
     pub fn from_json(root: &JsonValue) -> Result<GithubCommit, ModelError> {
-        let id = req_decode(root, "id", |v| d_snow(v, "id"))?;
+        let id = req_decode(root, "id", |v| d_str(v, "id"))?;
         let url = req_decode(root, "url", |v| d_str(v, "url"))?;
         let message = req_decode(root, "message", |v| d_str(v, "message"))?;
         let author = req_decode(root, "author", |v| GithubAuthor::from_json(v))?;
@@ -5448,7 +5448,7 @@ impl GithubCommit {
             author,
         })
     }
-    pub fn id(&self) -> Snowflake { self.id }
+    pub fn id(&self) -> &str { self.id.as_str() }
     pub fn url(&self) -> &str { self.url.as_str() }
     pub fn message(&self) -> &str { self.message.as_str() }
     pub fn author(&self) -> &GithubAuthor { &self.author }
@@ -5835,14 +5835,14 @@ impl GuildBanResponse {
 /// Generated from OpenAPI schema GuildChannelLocation.
 #[derive(Drop)]
 pub struct GuildChannelLocation {
-    id: Snowflake,
+    id: String,
     kind: String,
     channel_id: Snowflake,
     guild_id: Snowflake,
 }
 impl GuildChannelLocation {
     pub fn from_json(root: &JsonValue) -> Result<GuildChannelLocation, ModelError> {
-        let id = req_decode(root, "id", |v| d_snow(v, "id"))?;
+        let id = req_decode(root, "id", |v| d_str(v, "id"))?;
         let kind = req_decode(root, "kind", |v| d_str(v, "kind"))?;
         let channel_id = req_decode(root, "channel_id", |v| d_snow(v, "channel_id"))?;
         let guild_id = req_decode(root, "guild_id", |v| d_snow(v, "guild_id"))?;
@@ -5853,7 +5853,7 @@ impl GuildChannelLocation {
             guild_id,
         })
     }
-    pub fn id(&self) -> Snowflake { self.id }
+    pub fn id(&self) -> &str { self.id.as_str() }
     pub fn kind(&self) -> &str { self.kind.as_str() }
     pub fn channel_id(&self) -> Snowflake { self.channel_id }
     pub fn guild_id(&self) -> Snowflake { self.guild_id }
@@ -7909,7 +7909,7 @@ impl InteractionCallbackResponse {
 pub struct InteractionResponse {
     id: Snowflake,
     type_: i64,
-    activity_instance_id: Option<Snowflake>,
+    activity_instance_id: Option<String>,
     response_message_id: Option<Snowflake>,
     response_message_loading: Option<bool>,
     response_message_ephemeral: Option<bool>,
@@ -7920,7 +7920,7 @@ impl InteractionResponse {
     pub fn from_json(root: &JsonValue) -> Result<InteractionResponse, ModelError> {
         let id = req_decode(root, "id", |v| d_snow(v, "id"))?;
         let type_ = req_decode(root, "type", |v| d_i64(v, "type"))?;
-        let activity_instance_id = opt_decode(root, "activity_instance_id", |v| d_snow(v, "activity_instance_id"))?;
+        let activity_instance_id = opt_decode(root, "activity_instance_id", |v| d_str(v, "activity_instance_id"))?;
         let response_message_id = opt_decode(root, "response_message_id", |v| d_snow(v, "response_message_id"))?;
         let response_message_loading = opt_decode(root, "response_message_loading", |v| d_bool(v, "response_message_loading"))?;
         let response_message_ephemeral = opt_decode(root, "response_message_ephemeral", |v| d_bool(v, "response_message_ephemeral"))?;
@@ -7939,7 +7939,7 @@ impl InteractionResponse {
     }
     pub fn id(&self) -> Snowflake { self.id }
     pub fn type_(&self) -> i64 { self.type_ }
-    pub fn activity_instance_id(&self) -> Option<Snowflake> { self.activity_instance_id }
+    pub fn activity_instance_id(&self) -> Option<&str> { match &self.activity_instance_id { Some(v) => Some(v.as_str()), None => None } }
     pub fn response_message_id(&self) -> Option<Snowflake> { self.response_message_id }
     pub fn response_message_loading(&self) -> Option<bool> { self.response_message_loading }
     pub fn response_message_ephemeral(&self) -> Option<bool> { self.response_message_ephemeral }
@@ -9285,19 +9285,19 @@ impl MenuActionItemComponentForMessageRequest {
 #[derive(Drop)]
 pub struct MessageActivityResponse {
     type_: i64,
-    party_id: Option<Snowflake>,
+    party_id: Option<String>,
 }
 impl MessageActivityResponse {
     pub fn from_json(root: &JsonValue) -> Result<MessageActivityResponse, ModelError> {
         let type_ = req_decode(root, "type", |v| d_i64(v, "type"))?;
-        let party_id = opt_decode(root, "party_id", |v| d_snow(v, "party_id"))?;
+        let party_id = opt_decode(root, "party_id", |v| d_str(v, "party_id"))?;
         Ok(MessageActivityResponse {
             type_,
             party_id,
         })
     }
     pub fn type_(&self) -> i64 { self.type_ }
-    pub fn party_id(&self) -> Option<Snowflake> { self.party_id }
+    pub fn party_id(&self) -> Option<&str> { match &self.party_id { Some(v) => Some(v.as_str()), None => None } }
 }
 
 /// Generated from OpenAPI schema MessageAllowedMentionsRequest.
@@ -11475,13 +11475,13 @@ impl PrivateApplicationResponse {
 /// Generated from OpenAPI schema PrivateChannelLocation.
 #[derive(Drop)]
 pub struct PrivateChannelLocation {
-    id: Snowflake,
+    id: String,
     kind: String,
     channel_id: Snowflake,
 }
 impl PrivateChannelLocation {
     pub fn from_json(root: &JsonValue) -> Result<PrivateChannelLocation, ModelError> {
-        let id = req_decode(root, "id", |v| d_snow(v, "id"))?;
+        let id = req_decode(root, "id", |v| d_str(v, "id"))?;
         let kind = req_decode(root, "kind", |v| d_str(v, "kind"))?;
         let channel_id = req_decode(root, "channel_id", |v| d_snow(v, "channel_id"))?;
         Ok(PrivateChannelLocation {
@@ -11490,7 +11490,7 @@ impl PrivateChannelLocation {
             channel_id,
         })
     }
-    pub fn id(&self) -> Snowflake { self.id }
+    pub fn id(&self) -> &str { self.id.as_str() }
     pub fn kind(&self) -> &str { self.kind.as_str() }
     pub fn channel_id(&self) -> Snowflake { self.channel_id }
 }
@@ -15772,7 +15772,7 @@ impl VanityURLResponse {
 /// Generated from OpenAPI schema VoiceRegionResponse.
 #[derive(Drop)]
 pub struct VoiceRegionResponse {
-    id: Snowflake,
+    id: String,
     name: String,
     custom: bool,
     deprecated: bool,
@@ -15780,7 +15780,7 @@ pub struct VoiceRegionResponse {
 }
 impl VoiceRegionResponse {
     pub fn from_json(root: &JsonValue) -> Result<VoiceRegionResponse, ModelError> {
-        let id = req_decode(root, "id", |v| d_snow(v, "id"))?;
+        let id = req_decode(root, "id", |v| d_str(v, "id"))?;
         let name = req_decode(root, "name", |v| d_str(v, "name"))?;
         let custom = req_decode(root, "custom", |v| d_bool(v, "custom"))?;
         let deprecated = req_decode(root, "deprecated", |v| d_bool(v, "deprecated"))?;
@@ -15793,7 +15793,7 @@ impl VoiceRegionResponse {
             optimal,
         })
     }
-    pub fn id(&self) -> Snowflake { self.id }
+    pub fn id(&self) -> &str { self.id.as_str() }
     pub fn name(&self) -> &str { self.name.as_str() }
     pub fn custom(&self) -> bool { self.custom }
     pub fn deprecated(&self) -> bool { self.deprecated }
@@ -16007,7 +16007,7 @@ pub struct VoiceStateResponse {
     self_deaf: bool,
     self_mute: bool,
     self_video: bool,
-    session_id: Snowflake,
+    session_id: String,
     user_id: Snowflake,
 }
 impl VoiceStateResponse {
@@ -16023,7 +16023,7 @@ impl VoiceStateResponse {
         let self_deaf = req_decode(root, "self_deaf", |v| d_bool(v, "self_deaf"))?;
         let self_mute = req_decode(root, "self_mute", |v| d_bool(v, "self_mute"))?;
         let self_video = req_decode(root, "self_video", |v| d_bool(v, "self_video"))?;
-        let session_id = req_decode(root, "session_id", |v| d_snow(v, "session_id"))?;
+        let session_id = req_decode(root, "session_id", |v| d_str(v, "session_id"))?;
         let user_id = req_decode(root, "user_id", |v| d_snow(v, "user_id"))?;
         Ok(VoiceStateResponse {
             channel_id,
@@ -16052,7 +16052,7 @@ impl VoiceStateResponse {
     pub fn self_deaf(&self) -> bool { self.self_deaf }
     pub fn self_mute(&self) -> bool { self.self_mute }
     pub fn self_video(&self) -> bool { self.self_video }
-    pub fn session_id(&self) -> Snowflake { self.session_id }
+    pub fn session_id(&self) -> &str { self.session_id.as_str() }
     pub fn user_id(&self) -> Snowflake { self.user_id }
 }
 
@@ -16271,7 +16271,7 @@ impl WidgetChannel {
 /// Generated from OpenAPI schema WidgetMember.
 #[derive(Drop)]
 pub struct WidgetMember {
-    id: Snowflake,
+    id: String,
     username: String,
     discriminator: JsonValue,
     avatar: JsonValue,
@@ -16287,7 +16287,7 @@ pub struct WidgetMember {
 }
 impl WidgetMember {
     pub fn from_json(root: &JsonValue) -> Result<WidgetMember, ModelError> {
-        let id = req_decode(root, "id", |v| d_snow(v, "id"))?;
+        let id = req_decode(root, "id", |v| d_str(v, "id"))?;
         let username = req_decode(root, "username", |v| d_str(v, "username"))?;
         let discriminator = req_decode(root, "discriminator", |v| d_json(v, "discriminator"))?;
         let avatar = req_decode(root, "avatar", |v| d_json(v, "avatar"))?;
@@ -16316,7 +16316,7 @@ impl WidgetMember {
             channel_id,
         })
     }
-    pub fn id(&self) -> Snowflake { self.id }
+    pub fn id(&self) -> &str { self.id.as_str() }
     pub fn username(&self) -> &str { self.username.as_str() }
     pub fn discriminator(&self) -> &JsonValue { &self.discriminator }
     pub fn avatar(&self) -> &JsonValue { &self.avatar }

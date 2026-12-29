@@ -110,7 +110,7 @@ fn snow_hint(name: &str) -> bool {
 }
 
 fn param_type(name: &str) -> String {
-    if name == "code" || name.ends_with("_token") { return String::from("&str"); }
+    if name == "code" || name == "instance_id" || name.ends_with("_token") { return String::from("&str"); }
     if snow_hint(name) { return String::from("Snowflake"); }
     String::from("&str")
 }

@@ -7794,7 +7794,7 @@ pub struct ReqGithubComment {
     id: Option<i64>,
     html_url: Option<String>,
     user: Option<ReqGithubUser>,
-    commit_id: Option<Snowflake>,
+    commit_id: Option<String>,
     body: Option<String>,
 }
 impl ReqGithubComment {
@@ -7813,8 +7813,8 @@ impl ReqGithubComment {
     pub fn html_url(&self) -> Option<&str> { match &self.html_url { Some(v) => Some(v.as_str()), None => None } }
     pub fn set_user(&mut self, value: ReqGithubUser) { self.user = Some(value); }
     pub fn user(&self) -> Option<&ReqGithubUser> { match &self.user { Some(v) => Some(v), None => None } }
-    pub fn set_commit_id(&mut self, value: Snowflake) { self.commit_id = Some(value); }
-    pub fn commit_id(&self) -> Option<Snowflake> { match &self.commit_id { Some(v) => Some(*v), None => None } }
+    pub fn set_commit_id(&mut self, value: &str) { self.commit_id = Some(String::from(value)); }
+    pub fn commit_id(&self) -> Option<&str> { match &self.commit_id { Some(v) => Some(v.as_str()), None => None } }
     pub fn set_body(&mut self, value: &str) { self.body = Some(String::from(value)); }
     pub fn body(&self) -> Option<&str> { match &self.body { Some(v) => Some(v.as_str()), None => None } }
     pub fn to_json(&self) -> String {
@@ -7844,7 +7844,7 @@ impl ReqGithubComment {
         match &self.commit_id {
             Some(v) => {
                 super::json::key(&mut out, "commit_id", &mut first);
-                super::json::string(&mut out, v.to_string().as_str());
+                super::json::string(&mut out, v.as_str());
             }
             None => {}
         }
@@ -7862,7 +7862,7 @@ impl ReqGithubComment {
         let id = opt_decode(root, "id", |v| d_i64(v, "id"))?;
         let html_url = opt_decode(root, "html_url", |v| d_str(v, "html_url"))?;
         let user = opt_decode(root, "user", |v| ReqGithubUser::from_json(v))?;
-        let commit_id = opt_decode(root, "commit_id", |v| d_snow(v, "commit_id"))?;
+        let commit_id = opt_decode(root, "commit_id", |v| d_str(v, "commit_id"))?;
         let body = opt_decode(root, "body", |v| d_str(v, "body"))?;
         Ok(ReqGithubComment {
             id,
@@ -7876,7 +7876,7 @@ impl ReqGithubComment {
 
 #[derive(Drop)]
 pub struct ReqGithubCommit {
-    id: Option<Snowflake>,
+    id: Option<String>,
     url: Option<String>,
     message: Option<String>,
     author: Option<ReqGithubAuthor>,
@@ -7890,8 +7890,8 @@ impl ReqGithubCommit {
             author: None,
         }
     }
-    pub fn set_id(&mut self, value: Snowflake) { self.id = Some(value); }
-    pub fn id(&self) -> Option<Snowflake> { match &self.id { Some(v) => Some(*v), None => None } }
+    pub fn set_id(&mut self, value: &str) { self.id = Some(String::from(value)); }
+    pub fn id(&self) -> Option<&str> { match &self.id { Some(v) => Some(v.as_str()), None => None } }
     pub fn set_url(&mut self, value: &str) { self.url = Some(String::from(value)); }
     pub fn url(&self) -> Option<&str> { match &self.url { Some(v) => Some(v.as_str()), None => None } }
     pub fn set_message(&mut self, value: &str) { self.message = Some(String::from(value)); }
@@ -7904,7 +7904,7 @@ impl ReqGithubCommit {
         match &self.id {
             Some(v) => {
                 super::json::key(&mut out, "id", &mut first);
-                super::json::string(&mut out, v.to_string().as_str());
+                super::json::string(&mut out, v.as_str());
             }
             None => {}
         }
@@ -7933,7 +7933,7 @@ impl ReqGithubCommit {
         out
     }
     pub fn from_json(root: &JsonValue) -> Result<ReqGithubCommit, ModelError> {
-        let id = opt_decode(root, "id", |v| d_snow(v, "id"))?;
+        let id = opt_decode(root, "id", |v| d_str(v, "id"))?;
         let url = opt_decode(root, "url", |v| d_str(v, "url"))?;
         let message = opt_decode(root, "message", |v| d_str(v, "message"))?;
         let author = opt_decode(root, "author", |v| ReqGithubAuthor::from_json(v))?;
@@ -21315,7 +21315,7 @@ impl ReqPartnerSdkUnmergeProvisionalAccountBody {
 
 #[derive(Drop)]
 pub struct ReqBotPartnerSdkUnmergeProvisionalAccountBody {
-    external_user_id: Option<Snowflake>,
+    external_user_id: Option<String>,
 }
 impl ReqBotPartnerSdkUnmergeProvisionalAccountBody {
     pub fn new() -> ReqBotPartnerSdkUnmergeProvisionalAccountBody {
@@ -21323,15 +21323,15 @@ impl ReqBotPartnerSdkUnmergeProvisionalAccountBody {
             external_user_id: None,
         }
     }
-    pub fn set_external_user_id(&mut self, value: Snowflake) { self.external_user_id = Some(value); }
-    pub fn external_user_id(&self) -> Option<Snowflake> { match &self.external_user_id { Some(v) => Some(*v), None => None } }
+    pub fn set_external_user_id(&mut self, value: &str) { self.external_user_id = Some(String::from(value)); }
+    pub fn external_user_id(&self) -> Option<&str> { match &self.external_user_id { Some(v) => Some(v.as_str()), None => None } }
     pub fn to_json(&self) -> String {
         let mut out = String::from("{");
         let mut first = true;
         match &self.external_user_id {
             Some(v) => {
                 super::json::key(&mut out, "external_user_id", &mut first);
-                super::json::string(&mut out, v.to_string().as_str());
+                super::json::string(&mut out, v.as_str());
             }
             None => {}
         }
@@ -21339,7 +21339,7 @@ impl ReqBotPartnerSdkUnmergeProvisionalAccountBody {
         out
     }
     pub fn from_json(root: &JsonValue) -> Result<ReqBotPartnerSdkUnmergeProvisionalAccountBody, ModelError> {
-        let external_user_id = opt_decode(root, "external_user_id", |v| d_snow(v, "external_user_id"))?;
+        let external_user_id = opt_decode(root, "external_user_id", |v| d_str(v, "external_user_id"))?;
         Ok(ReqBotPartnerSdkUnmergeProvisionalAccountBody {
             external_user_id,
         })
@@ -21421,7 +21421,7 @@ impl ReqPartnerSdkTokenBody {
 #[derive(Drop)]
 pub struct ReqBotPartnerSdkTokenBody {
     provisional_user_id: Option<Snowflake>,
-    external_user_id: Option<Snowflake>,
+    external_user_id: Option<String>,
     preferred_global_name: Option<String>,
 }
 impl ReqBotPartnerSdkTokenBody {
@@ -21434,8 +21434,8 @@ impl ReqBotPartnerSdkTokenBody {
     }
     pub fn set_provisional_user_id(&mut self, value: Snowflake) { self.provisional_user_id = Some(value); }
     pub fn provisional_user_id(&self) -> Option<Snowflake> { match &self.provisional_user_id { Some(v) => Some(*v), None => None } }
-    pub fn set_external_user_id(&mut self, value: Snowflake) { self.external_user_id = Some(value); }
-    pub fn external_user_id(&self) -> Option<Snowflake> { match &self.external_user_id { Some(v) => Some(*v), None => None } }
+    pub fn set_external_user_id(&mut self, value: &str) { self.external_user_id = Some(String::from(value)); }
+    pub fn external_user_id(&self) -> Option<&str> { match &self.external_user_id { Some(v) => Some(v.as_str()), None => None } }
     pub fn set_preferred_global_name(&mut self, value: &str) { self.preferred_global_name = Some(String::from(value)); }
     pub fn preferred_global_name(&self) -> Option<&str> { match &self.preferred_global_name { Some(v) => Some(v.as_str()), None => None } }
     pub fn to_json(&self) -> String {
@@ -21451,7 +21451,7 @@ impl ReqBotPartnerSdkTokenBody {
         match &self.external_user_id {
             Some(v) => {
                 super::json::key(&mut out, "external_user_id", &mut first);
-                super::json::string(&mut out, v.to_string().as_str());
+                super::json::string(&mut out, v.as_str());
             }
             None => {}
         }
@@ -21467,7 +21467,7 @@ impl ReqBotPartnerSdkTokenBody {
     }
     pub fn from_json(root: &JsonValue) -> Result<ReqBotPartnerSdkTokenBody, ModelError> {
         let provisional_user_id = opt_decode(root, "provisional_user_id", |v| d_snow(v, "provisional_user_id"))?;
-        let external_user_id = opt_decode(root, "external_user_id", |v| d_snow(v, "external_user_id"))?;
+        let external_user_id = opt_decode(root, "external_user_id", |v| d_str(v, "external_user_id"))?;
         let preferred_global_name = opt_decode(root, "preferred_global_name", |v| d_str(v, "preferred_global_name"))?;
         Ok(ReqBotPartnerSdkTokenBody {
             provisional_user_id,
@@ -24563,7 +24563,7 @@ impl DiscordRest {
         }
     }
 
-    pub fn api_applications_get_activity_instance_typed(&self, application_id: Snowflake, instance_id: Snowflake) -> Result<crate::model_generated::EmbeddedActivityInstance, ApiFailure> {
+    pub fn api_applications_get_activity_instance_typed(&self, application_id: Snowflake, instance_id: &str) -> Result<crate::model_generated::EmbeddedActivityInstance, ApiFailure> {
         let value = self.api_applications_get_activity_instance(application_id, instance_id)?;
         match crate::model_generated::EmbeddedActivityInstance::from_json(&value) {
             Ok(v) => Ok(v),

@@ -35,8 +35,8 @@ impl DiscordRest {
     }
 
     /// GET /applications/{application_id}/activity-instances/{instance_id} - applications_get_activity_instance (generated from official OpenAPI).
-    pub fn api_applications_get_activity_instance(&self, application_id: Snowflake, instance_id: Snowflake) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/applications/{}/activity-instances/{}", application_id, instance_id);
+    pub fn api_applications_get_activity_instance(&self, application_id: Snowflake, instance_id: &str) -> Result<JsonValue, ApiFailure> {
+        let route = format!("/applications/{}/activity-instances/{}", application_id, encode_path_segment(instance_id));
         self.request_json("GET", route.as_str(), None)
     }
 

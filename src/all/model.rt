@@ -154,9 +154,9 @@ impl User {
             locale: optional_string(value, "locale")?,
             verified: optional_bool_or(value, "verified", false)?,
             email: optional_string(value, "email")?,
-            flags: optional_u32(value, "flags")?,
+            flags: optional_flags(value, "flags")?,
             premium_type: optional_u32(value, "premium_type")?,
-            public_flags: optional_u32(value, "public_flags")?,
+            public_flags: optional_flags(value, "public_flags")?,
         })
     }
 
@@ -423,7 +423,7 @@ impl Sticker {
             description: optional_string(value, "description")?,
             tags: optional_string(value, "tags")?,
             kind: require_u16(value, "type")?,
-            format_type: require_u16(value, "format_type")?,
+            format_type: optional_u16(value, "format_type")?.unwrap_or(0),
             available: optional_bool_or(value, "available", true)?,
             guild_id: optional_snowflake(value, "guild_id")?,
             sort_value: optional_u32(value, "sort_value")?,
@@ -603,7 +603,7 @@ impl ThreadMember {
             id: optional_snowflake(value, "id")?,
             user_id: optional_snowflake(value, "user_id")?,
             join_timestamp: optional_string(value, "join_timestamp")?,
-            flags: optional_u32(value, "flags")?.unwrap_or(0),
+            flags: optional_flags(value, "flags")?.unwrap_or(0),
         })
     }
     pub fn id(&self) -> Option<Snowflake> { self.id }
@@ -714,6 +714,16 @@ fn require_u32(value: &JsonValue, name: &str) -> Result<u32, ModelError> {
 fn optional_u32(value: &JsonValue, name: &str) -> Result<Option<u32>, ModelError> {
     match integer_text(value, name)? {
         Some(text) => Ok(Some(parse_u32_text(text.as_str(), name)?)),
+        None => Ok(None),
+    }
+}
+
+fn optional_flags(value: &JsonValue, name: &str) -> Result<Option<u32>, ModelError> {
+    match integer_text(value, name)? {
+        Some(text) => match text.as_str().parse::<u64>() {
+            Ok(bits) => Ok(Some(bits as u32)),
+            Err(_) => Err(ModelError::InvalidInteger(String::from(name))),
+        },
         None => Ok(None),
     }
 }
@@ -937,7 +947,7 @@ impl GuildMember {
             joined_at: optional_string(value, "joined_at")?,
             deaf: optional_bool_or(value, "deaf", false)?,
             mute: optional_bool_or(value, "mute", false)?,
-            flags: optional_u32(value, "flags")?.unwrap_or(0),
+            flags: optional_flags(value, "flags")?.unwrap_or(0),
             pending: optional_bool_or(value, "pending", false)?,
             permissions: optional_string(value, "permissions")?,
         })
@@ -983,7 +993,7 @@ impl Role {
             permissions: require_string(value, "permissions")?,
             managed: optional_bool_or(value, "managed", false)?,
             mentionable: optional_bool_or(value, "mentionable", false)?,
-            flags: optional_u32(value, "flags")?.unwrap_or(0),
+            flags: optional_flags(value, "flags")?.unwrap_or(0),
         })
     }
 
@@ -1370,7 +1380,7 @@ impl Application {
         let bot_public = optional_bool(value, "bot_public")?;
         let bot_require_code_grant = optional_bool(value, "bot_require_code_grant")?;
         let verify_key = optional_string(value, "verify_key")?;
-        let flags = optional_u32(value, "flags")?;
+        let flags = optional_flags(value, "flags")?;
         Ok(Application { id, name, icon, description, bot_public, bot_require_code_grant, verify_key, flags })
     }
     pub fn id(&self) -> Snowflake { self.id }
@@ -1621,7 +1631,7 @@ pub struct IntegrationAccount {
 impl IntegrationAccount {
     pub fn from_json(value: &JsonValue) -> Result<IntegrationAccount, ModelError> {
         let id = require_string(value, "id")?;
-        let name = require_string(value, "name")?;
+        let name = optional_string(value, "name")?.unwrap_or(String::new());
         Ok(IntegrationAccount { id, name })
     }
     pub fn id(&self) -> &str { self.id.as_str() }
@@ -1642,7 +1652,7 @@ pub struct Integration {
 impl Integration {
     pub fn from_json(value: &JsonValue) -> Result<Integration, ModelError> {
         let id = require_snowflake(value, "id")?;
-        let name = require_string(value, "name")?;
+        let name = optional_string(value, "name")?.unwrap_or(String::new());
         let type_ = require_string(value, "type")?;
         let enabled = optional_bool(value, "enabled")?;
         let account = match value.get("account") {
@@ -3999,7 +4009,7 @@ pub struct Connection {
 impl Connection {
     pub fn from_json(value: &JsonValue) -> Result<Connection, ModelError> {
         let id = require_string(value, "id")?;
-        let name = require_string(value, "name")?;
+        let name = optional_string(value, "name")?.unwrap_or(String::new());
         let type_ = require_string(value, "type")?;
         let verified = optional_bool(value, "verified")?;
         Ok(Connection { id, name, type_, verified })
@@ -4111,7 +4121,7 @@ impl StickerPack {
     pub fn from_json(value: &JsonValue) -> Result<StickerPack, ModelError> {
         let id = require_snowflake(value, "id")?;
         let name = require_string(value, "name")?;
-        let description = require_string(value, "description")?;
+        let description = optional_string(value, "description")?.unwrap_or(String::new());
         Ok(StickerPack { id, name, description })
     }
     pub fn id(&self) -> Snowflake { self.id }
@@ -5768,5 +5778,29 @@ mod pins_reactions_polls_tests {
         let v = PollAnswerVotersResponse::from_json(&crate::json::parse(voters).unwrap()).unwrap();
         assert_eq!(v.users().len(), 1);
         assert_eq!(v.users()[0].username(), "a");
+    }
+
+    #[test]
+    fn reads_flags_past_32_bits() {
+        let value = crate::json::parse("{\"id\":\"3\",\"username\":\"ana\",\"discriminator\":\"0\",\"flags\":17592186044480,\"public_flags\":17592186044416}").unwrap();
+        let user = super::User::from_json(&value).unwrap();
+        assert_eq!(user.flags(), Some(64));
+        assert_eq!(user.public_flags(), Some(0));
+        let value = crate::json::parse("{\"id\":\"3\",\"username\":\"ana\",\"discriminator\":\"0\",\"flags\":-1}").unwrap();
+        assert!(super::User::from_json(&value).is_err());
+    }
+
+    #[test]
+    fn reads_names_that_discord_leaves_empty() {
+        let value = crate::json::parse("{\"id\":\"33590653072239123\",\"name\":null,\"type\":\"twitch\",\"account\":{\"id\":\"UC-9\",\"name\":null}}").unwrap();
+        let integration = super::Integration::from_json(&value).unwrap();
+        assert_eq!(integration.name(), "");
+        assert_eq!(integration.account().unwrap().id(), "UC-9");
+        let value = crate::json::parse("{\"id\":\"steam-1\",\"name\":null,\"type\":\"steam\"}").unwrap();
+        assert_eq!(super::Connection::from_json(&value).unwrap().name(), "");
+        let value = crate::json::parse("{\"id\":\"5\",\"name\":\"Wumpus\",\"description\":null}").unwrap();
+        assert_eq!(super::StickerPack::from_json(&value).unwrap().description(), "");
+        let value = crate::json::parse("{\"id\":\"5\",\"name\":\"wave\",\"type\":2}").unwrap();
+        assert_eq!(super::Sticker::from_json(&value).unwrap().format_type(), 0);
     }
 }

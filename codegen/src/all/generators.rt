@@ -230,6 +230,10 @@ fn snow_hint(name: &str) -> bool {
     name == "id" || name.ends_with("_id") || name.ends_with("_ids")
 }
 
+fn is_snowflake(schema: &JsonValue) -> bool {
+    jget_str(schema, "format").unwrap_or(String::new()).as_str() == "snowflake"
+}
+
 fn is_null_branch(b: &JsonValue) -> bool {
     if !is_dict(b) {
         return false;
@@ -426,7 +430,7 @@ fn const_name(title: Option<&str>, value: &str) -> String {
 }
 
 fn param_type(name: &str) -> String {
-    if name == "code" || name.ends_with("_token") {
+    if name == "code" || name == "instance_id" || name.ends_with("_token") {
         return String::from("&str");
     }
     if snow_hint(name) {
@@ -1062,7 +1066,7 @@ impl Gen {
         }
         let t = jget_str(schema, "type").unwrap_or(String::new());
         if t.as_str() == "string" {
-            if snow_hint(prop) {
+            if snow_hint(prop) && is_snowflake(schema) {
                 return (String::from("Snowflake"), dec_of("snow"));
             }
             return (String::from("String"), dec_of("str"));
@@ -2362,7 +2366,7 @@ impl TypedGen {
         }
         let t = jget_str(sch, "type").unwrap_or(String::new());
         if t.as_str() == "string" {
-            if jget_str(sch, "format").unwrap_or(String::new()).as_str() == "snowflake" || snow_hint(prop) {
+            if is_snowflake(sch) {
                 return tprim("snow");
             }
             return tprim("str");
@@ -2535,7 +2539,7 @@ impl TypedGen {
             return String::from("bool");
         }
         if t.as_str() == "string" {
-            if jget_str(sch, "format").unwrap_or(String::new()).as_str() == "snowflake" || snow_hint(pname) {
+            if is_snowflake(sch) {
                 return String::from("snow");
             }
             return String::from("str");
