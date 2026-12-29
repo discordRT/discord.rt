@@ -1,24 +1,118 @@
 # COVERAGE.md
 
-Inventario de cobertura de `discord.rt` frente a la API oficial de Discord, contrastado con la especificación OpenAPI (`discord/discord-api-spec`, `specs/openapi.json`, commit `860a270`, 2026-12-22; 157 paths, 250 operaciones, 552 schemas). También cubre Gateway v10, Voice y DAVE/MLS, que no están descritos por ese OpenAPI.
+## ¿Qué es esto?
 
-Estado: `[gen]` operación cubierta por la capa generada desde OpenAPI (`api_*` raw + `api_*_typed` con request/query/response tipados cuando aplica). `[hand]` además existe helper hand-written de dominio. `[ ]` no hay wrapper específico (solo aplica fuera de REST/OpenAPI). Las filas REST se generan contra la spec, no a mano.
+**Sí: `discord.rt` ya es una librería.** Sirve para escribir bots de Discord en Rattle, igual que `discord.js` sirve para escribirlos en JavaScript. No es un bot ni una app: es el código que tu bot importa para hablar con Discord.
 
-## Resumen
-- OpenAPI oficial: 157 paths, 250 operaciones, 552 schemas.
-- REST generado (`rest_generated.rt`): 250/250 `api_*` (cobertura raw completa de la spec).
-- REST tipado generado (`typed_generated.rt`): 250/250 `api_*_typed`, 230 structs de request, 45 query builders, 22 uniones de request, 252 `to_json`/`from_json` de request.
-- Modelos generados (`model_generated.rt`): 486 decoders `from_json` (454 structs + 32 enums de unión).
-- Constantes generadas (`enums_generated.rt`): 93 namespaces de valores de uniones const.
-- Helpers hand-written de dominio (rest_api/rest_resources/rest_resources_more/rest_api_extra/guild_requests/webhooks_layer/interactions_layer): 250/250 operaciones con wrapper adicional.
-- Gateway: payloads, sesión, dispatch tipado, caché, sharding/reconnect (ver sección Gateway).
-- Voice/DAVE/MLS: transporte UDP puro Rattle, crypto pura Rattle, sesión de voz, DAVE/MLS runtime propio (ver secciones Voice y DAVE/MLS).
-- Tests: 349 pasando en `bazel test //:discord_test` (Codespace) al último bloque.
+Este archivo responde tres preguntas: qué puede hacer la librería hoy, qué no hace, y cómo se comprobó. El listado completo de las 250 operaciones REST está al final, como apéndice.
 
-## REST (OpenAPI oficial)
+Estado al commit `b7a29c8`: 74 módulos, 380 tests pasando, 4 bots de ejemplo que compilan.
 
-Cada operación lista método, ruta, `operationId`, y capas disponibles. `gen` = `api_<operationId>` + `api_<operationId>_typed`.
+## Cómo se usa
 
+Tu bot depende de `//:discord` en Bazel e importa desde `discord::`:
+
+```rust
+use discord::{Client, Intents, MessageCreate, RuntimeEvent, TypedDispatch};
+
+let client = Client::new(token, Intents::DEFAULT | Intents::MESSAGE_CONTENT)?;
+let mut runtime = client.auto_runtime()?;
+loop {
+    for event in runtime.poll(now) {
+        // RuntimeEvent::Event(shard, TypedDispatch::MessageCreate(message)) => ...
+        // client.send_message(message.channel_id(), &reply)
+    }
+}
+```
+
+El fragmento está resumido; los programas completos y ejecutables están en `examples/` (`ping`, `slash`, `voice`, `quickstart`) y se explican en `docs/EXAMPLES.md`. Se corren con `DISCORD_TOKEN=... bazel run //examples/ping`.
+
+## Qué puede hacer hoy
+
+| Área | Estado | En palabras simples |
+|---|---|---|
+| REST (la API HTTP) | Completo | Las 250 operaciones oficiales tienen función: mensajes, canales, guilds, roles, webhooks, comandos, etc. |
+| Rate limits | Completo | Respeta los límites de Discord sola: buckets por ruta, 429, límite global y freno de 50 req/s. |
+| Archivos | Completo | Sube adjuntos (multipart) y descarga respuestas binarias como el PNG del widget. |
+| Gateway (eventos en vivo) | Completo | Se conecta, mantiene el heartbeat, reconecta y reanuda sola. Entrega los 79 eventos oficiales ya tipados. |
+| Sharding | Completo | Reparte el bot en varias conexiones automáticamente según lo que pida Discord. |
+| Compresión del gateway | Completo | Soporta compresión por mensaje y `zlib-stream`. |
+| Slash commands e interacciones | Completo | Registra comandos, responde interacciones, verifica firmas de interacciones HTTP. |
+| Componentes y modales | Completo | Botones, selects, Components V2 y componentes de modal, con validación de límites. |
+| Caché | Completo | Guarda guilds, canales, roles, miembros y mensajes si la activas. |
+| Voz | Completo sin códec | Se une a un canal, negocia el cifrado y envía audio. Tú le entregas tramas Opus ya codificadas. |
+| Voz cifrada extremo a extremo (DAVE/MLS) | Implementado, sin probar en vivo | Los formatos y la criptografía pasan los vectores oficiales. Falta una llamada real contra un cliente de Discord. |
+| Red y criptografía | Completo | TLS 1.3, HTTP, WebSocket, UDP y toda la criptografía están escritos en Rattle. No hay código C ni librerías externas. |
+
+## Qué no hace
+
+- **No codifica ni decodifica audio.** No trae Opus ni MP3. Para sonar en un canal de voz hay que darle tramas Opus hechas por otro lado. Es una decisión de alcance: el núcleo de discord.js tampoco lo trae.
+- **DAVE no se ha probado contra Discord real.** Está verificado contra los vectores oficiales del estándar MLS (RFC 9420), pero nadie lo ha corrido todavía en una llamada de voz con personas conectadas. Hasta entonces, trátalo como no confirmado.
+- **Solo Linux x86_64, solo con Bazel.** No hay paquete publicado ni otro sistema de build.
+- **Tres funciones devuelven JSON sin tipar.** `get_invite_target_users` y `update_webhook` devuelven `JsonValue` porque la especificación oficial no define la forma de su respuesta.
+- **No soporta `permessage-deflate`.** Es una extensión de WebSocket que el gateway de Discord no exige.
+- **Los ejemplos compilan en cada build, pero un bot corriendo con token real es una prueba que te toca a ti.** Los tests sí abren una conexión TLS real al gateway de Discord, sin autenticarse.
+
+## Cómo se comprobó
+
+- **380 tests** en `bazel test //:discord_test`, más el test del generador de código. Corren en el Codespace y en GitHub Actions en cada push.
+- **REST:** las funciones se generan desde la especificación OpenAPI oficial de Discord (`discord/discord-api-spec`, commit `860a270`: 157 rutas, 250 operaciones, 552 schemas). Un test comprueba que el código generado coincide byte a byte con el versionado.
+- **Criptografía:** vectores oficiales de FIPS 180, RFC 4231, RFC 5869, NIST GCM, RFC 8439, RFC 7748 y RFC 8032.
+- **MLS:** vectores oficiales del grupo de trabajo MLS (`crypto-basics`, `key-schedule`, `tree-math`, `messages.json`, `welcome.json`).
+- **Compresión:** datos comprimidos con zlib real y con .NET, descomprimidos por la librería.
+- **Red:** servidores locales de prueba para HTTP, WebSocket, UDP y voz, más una conexión real al gateway.
+
+## Detalle por área
+
+### REST
+- `rest_generated.rt`: 250 funciones `api_*` que devuelven JSON crudo.
+- `typed_generated.rt`: 250 funciones `api_*_typed` con 230 structs de request y 45 constructores de query.
+- `model_generated.rt`: 486 decodificadores de respuesta. `enums_generated.rt`: 93 grupos de constantes.
+- Helpers escritos a mano con nombres cortos (`rest_api.rt`, `rest_resources.rt`, `rest_resources_more.rt`, `rest_api_extra.rt`, `guild_requests.rt`, `webhooks_layer.rt`, `interactions_layer.rt`): cubren las 250 operaciones.
+- `rest.rt`: cliente con rate limiting, reintentos de 429 y 5xx, multipart (`MultipartForm`, `MultipartFile`) y respuestas binarias (`get_binary`, `RestBinaryResponse`).
+
+### Gateway
+- `gateway.rt`, `gateway_session.rt`: identify, resume, heartbeat con detección de conexión muerta, Invalid Session, y envío de presence, voice state, request guild members y soundboard.
+- `gateway_events.rt`: 79 eventos oficiales tipados (`TypedDispatch`).
+- `gateway_shard.rt`, `gateway_runtime.rt`: sharding automático con sockets reales, límite de identify, reconexión con backoff.
+- `gateway_ws.rt`, `websocket.rt`, `inflate.rt`: WebSocket (RFC 6455) y descompresión DEFLATE/zlib, incluido `zlib-stream`.
+- `cache.rt`: caché opcional actualizada por los eventos.
+- Pendiente menor: no todos los eventos tienen un modelo de dominio propio, y no se valida en tiempo de ejecución qué intents privilegiados exige cada evento.
+
+### Voz
+- `voice_gateway.rt`: handshake completo del gateway de voz v8, heartbeat y resume.
+- `voice_udp.rt`, `voice_rtp.rt`: descubrimiento de IP, envío y recepción UDP, paquetes RTP.
+- `voice_crypto.rt`: los cinco modos de cifrado de Discord (`aead_aes256_gcm_rtpsize`, `aead_xchacha20_poly1305_rtpsize` y los tres `xsalsa20`).
+- `voice_runtime.rt`: `VoiceRuntime`, `VoiceJoin` y `AudioClock`, con un test que conecta y transmite contra un servidor local.
+- Fuera de alcance: códec Opus/MP3, mezcla y decodificación del audio recibido.
+
+### DAVE / MLS
+- `dave.rt`: opcodes 21 a 31, transiciones de época, exporter y cifrado de tramas.
+- `mls.rt`: grupo MLS propio (HPKE, ratchet tree, key schedule, commits, welcomes, mensajes de aplicación), probado con grupos de 2 a 4 miembros.
+- `mls_wire.rt`: formato binario exacto del RFC 9420. Las 17 estructuras de `messages.json` se releen y reescriben idénticas, y `open_welcome` procesa el Welcome oficial de `welcome.json` verificando firma y confirmation tag.
+- `voice_e2ee.rt`: conecta el gateway de voz con la sesión DAVE y el grupo MLS.
+- Pendiente: el grupo MLS interno todavía usa su propio formato al intercambiar mensajes; el formato exacto está disponible en `mls_wire.rt` pero no está conectado al runtime. Eso, y la prueba en una llamada real, es lo que falta para confirmar DAVE.
+
+### Capa de aplicación
+- `client.rt`: `Client`, `auto_runtime`, `sync_global_commands`, `sync_guild_commands`, envío de mensajes.
+- `app_commands.rt`, `interaction_http.rt`: definición de comandos y verificación Ed25519 de interacciones HTTP.
+- `components_v2.rt`, `modal_components.rt`, `action_row.rt`, `button.rt`, `string_select.rt`, `entity_select.rt`, `text_input.rt`, `modal.rt`, `embed.rt`: constructores con validación de límites oficiales.
+- `markdown.rt`, `permissions_calc.rt`: formato de mensajes y cálculo de permisos con overwrites.
+
+### Infraestructura
+- `tls.rt`, `http.rt`, `x509.rt` y los módulos `crypto_*`: TLS 1.3 y HTTP/1.1 propios.
+- `codegen/`: generador en Rattle que produce los cuatro archivos `*_generated.rt` con `bazel run //codegen:generate`.
+- CI: `rattle-build.yml` en GitHub Actions.
+
+## Pendientes
+
+1. Conectar `mls_wire.rt` al runtime de DAVE y probarlo en una llamada de voz real con un cliente de Discord.
+2. Correr los ejemplos con un token real y dejar constancia.
+3. Opcionales: `permessage-deflate`, modelos de dominio para los eventos que aún no lo tienen, un servidor falso de Discord para tests de integración.
+
+## Apéndice: las 250 operaciones REST
+
+Cómo leer cada fila: `[gen]` significa que existe la función generada desde la especificación (`api_<nombre>` y `api_<nombre>_typed`). `[hand]` significa que además hay un helper escrito a mano con nombre corto. `query` y `body` indican que la operación recibe parámetros de consulta o cuerpo.
 ### Aplicación / Emojis de app / Adjuntos (22 ops, 22 con helper hand-written)
 - [gen] [hand] `GET /applications/@me` — `get_my_application`
 - [gen] [hand] `PATCH /applications/@me` — `update_my_application` body
@@ -308,262 +402,3 @@ Cada operación lista método, ruta, `operationId`, y capas disponibles. `gen` =
 - [gen] [hand] `POST /webhooks/{webhook_id}/{webhook_token}/slack` — `execute_slack_compatible_webhook` query body
 
 Total REST listado: 250 operaciones.
-
-## Gateway (2 ops, 2 con helper hand-written)
-- [gen] [hand] `GET /gateway` — `get_gateway`
-- [gen] [hand] `GET /gateway/bot` — `get_bot_gateway`
-
-### Guilds (core) / Miembros / Bans / Roles / Canales / Búsqueda / Prune / Widget / Welcome / Onboarding / Integraciones / Preview / Vanity / Incidentes / Voz de guild (92 ops, 81 con helper hand-written)
-- [gen] [hand] `GET /guilds/{guild_id}` — `get_guild` query
-- [gen] [hand] `PATCH /guilds/{guild_id}` — `update_guild` body
-- [gen] [hand] `GET /guilds/{guild_id}/audit-logs` — `list_guild_audit_log_entries` query
-- [gen] [hand] `GET /guilds/{guild_id}/auto-moderation/rules` — `list_auto_moderation_rules`
-- [gen] [hand] `POST /guilds/{guild_id}/auto-moderation/rules` — `create_auto_moderation_rule` body
-- [gen] [hand] `GET /guilds/{guild_id}/auto-moderation/rules/{rule_id}` — `get_auto_moderation_rule`
-- [gen] [hand] `PATCH /guilds/{guild_id}/auto-moderation/rules/{rule_id}` — `update_auto_moderation_rule` body
-- [gen] [hand] `DELETE /guilds/{guild_id}/auto-moderation/rules/{rule_id}` — `delete_auto_moderation_rule`
-- [gen] [hand] `GET /guilds/{guild_id}/bans` — `list_guild_bans` query
-- [gen] [hand] `GET /guilds/{guild_id}/bans/{user_id}` — `get_guild_ban`
-- [gen] [hand] `PUT /guilds/{guild_id}/bans/{user_id}` — `ban_user_from_guild` body
-- [gen] [hand] `DELETE /guilds/{guild_id}/bans/{user_id}` — `unban_user_from_guild` body
-- [gen] [hand] `POST /guilds/{guild_id}/bulk-ban` — `bulk_ban_users_from_guild` body
-- [gen] [hand] `GET /guilds/{guild_id}/channels` — `list_guild_channels`
-- [gen] [hand] `POST /guilds/{guild_id}/channels` — `create_guild_channel` body
-- [gen] [hand] `PATCH /guilds/{guild_id}/channels` — `bulk_update_guild_channels` body
-- [gen] [hand] `GET /guilds/{guild_id}/emojis` — `list_guild_emojis`
-- [gen] [hand] `POST /guilds/{guild_id}/emojis` — `create_guild_emoji` body
-- [gen] [hand] `GET /guilds/{guild_id}/emojis/{emoji_id}` — `get_guild_emoji`
-- [gen] [hand] `PATCH /guilds/{guild_id}/emojis/{emoji_id}` — `update_guild_emoji` body
-- [gen] [hand] `DELETE /guilds/{guild_id}/emojis/{emoji_id}` — `delete_guild_emoji`
-- [gen] [hand] `PUT /guilds/{guild_id}/incident-actions` — `update_guild_incident_actions` body
-- [gen] [hand] `GET /guilds/{guild_id}/integrations` — `list_guild_integrations`
-- [gen] [hand] `DELETE /guilds/{guild_id}/integrations/{integration_id}` — `delete_guild_integration`
-- [gen] [hand] `GET /guilds/{guild_id}/invites` — `list_guild_invites`
-- [gen] [hand] `GET /guilds/{guild_id}/members` — `list_guild_members` query
-- [gen] [hand] `PATCH /guilds/{guild_id}/members/@me` — `update_my_guild_member` body
-- [gen] [hand] `GET /guilds/{guild_id}/members/search` — `search_guild_members` query
-- [gen] [hand] `GET /guilds/{guild_id}/members/{user_id}` — `get_guild_member`
-- [gen] [hand] `PUT /guilds/{guild_id}/members/{user_id}` — `add_guild_member` body
-- [gen] [hand] `PATCH /guilds/{guild_id}/members/{user_id}` — `update_guild_member` body
-- [gen] [hand] `DELETE /guilds/{guild_id}/members/{user_id}` — `delete_guild_member`
-- [gen] [hand] `PUT /guilds/{guild_id}/members/{user_id}/roles/{role_id}` — `add_guild_member_role`
-- [gen] [hand] `DELETE /guilds/{guild_id}/members/{user_id}/roles/{role_id}` — `delete_guild_member_role`
-- [gen] [hand] `GET /guilds/{guild_id}/messages/search` — `guild_search` query
-- [gen] `GET /guilds/{guild_id}/new-member-welcome` — `get_guild_new_member_welcome`
-- [gen] [hand] `GET /guilds/{guild_id}/onboarding` — `get_guilds_onboarding`
-- [gen] [hand] `PUT /guilds/{guild_id}/onboarding` — `put_guilds_onboarding` body
-- [gen] `GET /guilds/{guild_id}/permissions/member/{user_id}` — `get_guild_member_permissions`
-- [gen] `GET /guilds/{guild_id}/permissions/role/{role_id}` — `get_guild_role_permissions`
-- [gen] [hand] `GET /guilds/{guild_id}/preview` — `get_guild_preview`
-- [gen] [hand] `GET /guilds/{guild_id}/prune` — `preview_prune_guild` query
-- [gen] [hand] `POST /guilds/{guild_id}/prune` — `prune_guild` body
-- [gen] [hand] `GET /guilds/{guild_id}/regions` — `list_guild_voice_regions`
-- [gen] `GET /guilds/{guild_id}/requests` — `get_guild_join_requests` query
-- [gen] `PATCH /guilds/{guild_id}/requests/{request_id}` — `action_guild_join_request` body
-- [gen] [hand] `GET /guilds/{guild_id}/roles` — `list_guild_roles`
-- [gen] [hand] `POST /guilds/{guild_id}/roles` — `create_guild_role` body
-- [gen] [hand] `PATCH /guilds/{guild_id}/roles` — `bulk_update_guild_roles` body
-- [gen] [hand] `GET /guilds/{guild_id}/roles/member-counts` — `guild_role_member_counts`
-- [gen] [hand] `GET /guilds/{guild_id}/roles/{role_id}` — `get_guild_role`
-- [gen] [hand] `PATCH /guilds/{guild_id}/roles/{role_id}` — `update_guild_role` body
-- [gen] [hand] `DELETE /guilds/{guild_id}/roles/{role_id}` — `delete_guild_role`
-- [gen] [hand] `GET /guilds/{guild_id}/scheduled-events` — `list_guild_scheduled_events` query
-- [gen] [hand] `POST /guilds/{guild_id}/scheduled-events` — `create_guild_scheduled_event` body
-- [gen] [hand] `GET /guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}` — `get_guild_scheduled_event` query
-- [gen] [hand] `PATCH /guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}` — `update_guild_scheduled_event` body
-- [gen] [hand] `DELETE /guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}` — `delete_guild_scheduled_event`
-- [gen] `POST /guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/exceptions` — `create_guild_scheduled_event_exception` body
-- [gen] `PATCH /guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/exceptions/{exception_id}` — `update_guild_scheduled_event_exception` body
-- [gen] `DELETE /guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/exceptions/{exception_id}` — `delete_guild_scheduled_event_exception`
-- [gen] [hand] `GET /guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/users` — `list_guild_scheduled_event_users` query
-- [gen] `GET /guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/users/counts` — `count_guild_scheduled_event_users` query
-- [gen] `GET /guilds/{guild_id}/scheduled-events/{guild_scheduled_event_id}/{guild_scheduled_event_exception_id}/users` — `list_guild_scheduled_event_exception_users` query
-- [gen] [hand] `GET /guilds/{guild_id}/soundboard-sounds` — `list_guild_soundboard_sounds`
-- [gen] [hand] `POST /guilds/{guild_id}/soundboard-sounds` — `create_guild_soundboard_sound` body
-- [gen] [hand] `GET /guilds/{guild_id}/soundboard-sounds/{sound_id}` — `get_guild_soundboard_sound`
-- [gen] [hand] `PATCH /guilds/{guild_id}/soundboard-sounds/{sound_id}` — `update_guild_soundboard_sound` body
-- [gen] [hand] `DELETE /guilds/{guild_id}/soundboard-sounds/{sound_id}` — `delete_guild_soundboard_sound`
-- [gen] [hand] `GET /guilds/{guild_id}/stickers` — `list_guild_stickers`
-- [gen] [hand] `POST /guilds/{guild_id}/stickers` — `create_guild_sticker` body
-- [gen] [hand] `GET /guilds/{guild_id}/stickers/{sticker_id}` — `get_guild_sticker`
-- [gen] [hand] `PATCH /guilds/{guild_id}/stickers/{sticker_id}` — `update_guild_sticker` body
-- [gen] [hand] `DELETE /guilds/{guild_id}/stickers/{sticker_id}` — `delete_guild_sticker`
-- [gen] [hand] `GET /guilds/{guild_id}/templates` — `list_guild_templates`
-- [gen] [hand] `POST /guilds/{guild_id}/templates` — `create_guild_template` body
-- [gen] [hand] `PUT /guilds/{guild_id}/templates/{code}` — `sync_guild_template`
-- [gen] [hand] `PATCH /guilds/{guild_id}/templates/{code}` — `update_guild_template` body
-- [gen] [hand] `DELETE /guilds/{guild_id}/templates/{code}` — `delete_guild_template`
-- [gen] [hand] `GET /guilds/{guild_id}/threads/active` — `get_active_guild_threads`
-- [gen] [hand] `GET /guilds/{guild_id}/vanity-url` — `get_guild_vanity_url`
-- [gen] [hand] `GET /guilds/{guild_id}/voice-states/@me` — `get_self_voice_state`
-- [gen] [hand] `PATCH /guilds/{guild_id}/voice-states/@me` — `update_self_voice_state` body
-- [gen] [hand] `GET /guilds/{guild_id}/voice-states/{user_id}` — `get_voice_state`
-- [gen] [hand] `PATCH /guilds/{guild_id}/voice-states/{user_id}` — `update_voice_state` body
-- [gen] [hand] `GET /guilds/{guild_id}/webhooks` — `get_guild_webhooks`
-- [gen] [hand] `GET /guilds/{guild_id}/welcome-screen` — `get_guild_welcome_screen`
-- [gen] [hand] `PATCH /guilds/{guild_id}/welcome-screen` — `update_guild_welcome_screen` body
-- [gen] [hand] `GET /guilds/{guild_id}/widget` — `get_guild_widget_settings`
-- [gen] [hand] `PATCH /guilds/{guild_id}/widget` — `update_guild_widget_settings` body
-- [gen] [hand] `GET /guilds/{guild_id}/widget.json` — `get_guild_widget`
-- [gen] `GET /guilds/{guild_id}/widget.png` — `get_guild_widget_png` query
-
-### Plantillas de guild (1 ops, 1 con helper hand-written)
-- [gen] [hand] `GET /guilds/templates/{code}` — `get_guild_template`
-
-### Invites (9 ops, 4 con helper hand-written)
-- [gen] [hand] `GET /invites/{code}` — `invite_resolve` query
-- [gen] [hand] `DELETE /invites/{code}` — `invite_revoke`
-- [gen] `GET /invites/{code}/target-users` — `get_invite_target_users`
-- [gen] [hand] `PUT /invites/{code}/target-users` — `update_invite_target_users` body
-- [gen] `POST /invites/{code}/target-users/bulk-add` — `bulk_add_invite_target_users` body
-- [gen] `POST /invites/{code}/target-users/bulk-delete` — `bulk_remove_invite_target_users` body
-- [gen] [hand] `GET /invites/{code}/target-users/job-status` — `get_invite_target_users_job_status`
-- [gen] `PUT /invites/{code}/target-users/{user_id}` — `add_invite_target_user`
-- [gen] `DELETE /invites/{code}/target-users/{user_id}` — `remove_invite_target_user`
-
-### Interacciones (1 ops, 1 con helper hand-written)
-- [gen] [hand] `POST /interactions/{interaction_id}/{interaction_token}/callback` — `create_interaction_response` query body
-
-### Lobbies (15 ops, 0 con helper hand-written)
-- [gen] `POST /lobbies` — `create_lobby` body
-- [gen] `PUT /lobbies` — `create_or_join_lobby` body
-- [gen] `GET /lobbies/{lobby_id}` — `get_lobby`
-- [gen] `PATCH /lobbies/{lobby_id}` — `edit_lobby` body
-- [gen] `DELETE /lobbies/{lobby_id}` — `delete_lobby`
-- [gen] `PATCH /lobbies/{lobby_id}/channel-linking` — `edit_lobby_channel_link` body
-- [gen] `DELETE /lobbies/{lobby_id}/members/@me` — `leave_lobby`
-- [gen] `POST /lobbies/{lobby_id}/members/@me/invites` — `create_linked_lobby_guild_invite_for_self`
-- [gen] `POST /lobbies/{lobby_id}/members/bulk` — `bulk_update_lobby_members` body
-- [gen] `PUT /lobbies/{lobby_id}/members/{user_id}` — `add_lobby_member` body
-- [gen] `DELETE /lobbies/{lobby_id}/members/{user_id}` — `delete_lobby_member`
-- [gen] `POST /lobbies/{lobby_id}/members/{user_id}/invites` — `create_linked_lobby_guild_invite_for_user`
-- [gen] `GET /lobbies/{lobby_id}/messages` — `get_lobby_messages` query
-- [gen] `POST /lobbies/{lobby_id}/messages` — `create_lobby_message` body
-- [gen] `PUT /lobbies/{lobby_id}/messages/{message_id}/moderation-metadata` — `update_lobby_message_external_moderation_metadata` body
-
-### OAuth2 / OpenID (4 ops, 2 con helper hand-written)
-- [gen] [hand] `GET /oauth2/@me` — `get_my_oauth2_authorization`
-- [gen] [hand] `GET /oauth2/applications/@me` — `get_my_oauth2_application`
-- [gen] `GET /oauth2/keys` — `get_public_keys`
-- [gen] `GET /oauth2/userinfo` — `get_openid_connect_userinfo`
-
-### Partner SDK (5 ops, 0 con helper hand-written)
-- [gen] `PUT /partner-sdk/dms/{user_id_1}/{user_id_2}/messages/{message_id}/moderation-metadata` — `update_user_message_external_moderation_metadata` body
-- [gen] `POST /partner-sdk/provisional-accounts/unmerge` — `partner_sdk_unmerge_provisional_account` body
-- [gen] `POST /partner-sdk/provisional-accounts/unmerge/bot` — `bot_partner_sdk_unmerge_provisional_account` body
-- [gen] `POST /partner-sdk/token` — `partner_sdk_token` body
-- [gen] `POST /partner-sdk/token/bot` — `bot_partner_sdk_token` body
-
-### SKUs / Suscripciones (2 ops, 2 con helper hand-written)
-- [gen] [hand] `GET /skus/{sku_id}/subscriptions` — `get_sku_subscriptions` query
-- [gen] [hand] `GET /skus/{sku_id}/subscriptions/{subscription_id}` — `get_sku_subscription` query
-
-### Soundboard (1 ops, 1 con helper hand-written)
-- [gen] [hand] `GET /soundboard-default-sounds` — `get_soundboard_default_sounds`
-
-### Stage Instances (4 ops, 4 con helper hand-written)
-- [gen] [hand] `POST /stage-instances` — `create_stage_instance` body
-- [gen] [hand] `GET /stage-instances/{channel_id}` — `get_stage_instance`
-- [gen] [hand] `PATCH /stage-instances/{channel_id}` — `update_stage_instance` body
-- [gen] [hand] `DELETE /stage-instances/{channel_id}` — `delete_stage_instance`
-
-### Stickers / Sticker Packs (3 ops, 3 con helper hand-written)
-- [gen] [hand] `GET /sticker-packs` — `list_sticker_packs`
-- [gen] [hand] `GET /sticker-packs/{pack_id}` — `get_sticker_pack`
-- [gen] [hand] `GET /stickers/{sticker_id}` — `get_sticker`
-
-### Usuarios / @me / DM / Conexiones / Guilds del usuario / Role Connection / Entitlements (12 ops, 10 con helper hand-written)
-- [gen] [hand] `GET /users/@me` — `get_my_user`
-- [gen] [hand] `PATCH /users/@me` — `update_my_user` body
-- [gen] `GET /users/@me/applications/{application_id}/entitlements` — `get_current_user_application_entitlements` query
-- [gen] [hand] `GET /users/@me/applications/{application_id}/role-connection` — `get_application_user_role_connection`
-- [gen] [hand] `PUT /users/@me/applications/{application_id}/role-connection` — `update_application_user_role_connection` body
-- [gen] `DELETE /users/@me/applications/{application_id}/role-connection` — `delete_application_user_role_connection`
-- [gen] [hand] `POST /users/@me/channels` — `create_dm` body
-- [gen] [hand] `GET /users/@me/connections` — `list_my_connections`
-- [gen] [hand] `GET /users/@me/guilds` — `list_my_guilds` query
-- [gen] [hand] `DELETE /users/@me/guilds/{guild_id}` — `leave_guild`
-- [gen] [hand] `GET /users/@me/guilds/{guild_id}/member` — `get_my_guild_member`
-- [gen] [hand] `GET /users/{user_id}` — `get_user`
-
-### Regiones de voz (1 ops, 1 con helper hand-written)
-- [gen] [hand] `GET /voice/regions` — `list_voice_regions`
-
-### Webhooks (15 ops, 12 con helper hand-written)
-- [gen] `GET /webhooks/{webhook_id}` — `get_webhook`
-- [gen] `PATCH /webhooks/{webhook_id}` — `update_webhook` body
-- [gen] `DELETE /webhooks/{webhook_id}` — `delete_webhook`
-- [gen] [hand] `GET /webhooks/{webhook_id}/{webhook_token}` — `get_webhook_by_token`
-- [gen] [hand] `POST /webhooks/{webhook_id}/{webhook_token}` — `execute_webhook` query body
-- [gen] [hand] `PATCH /webhooks/{webhook_id}/{webhook_token}` — `update_webhook_by_token` body
-- [gen] [hand] `DELETE /webhooks/{webhook_id}/{webhook_token}` — `delete_webhook_by_token`
-- [gen] [hand] `POST /webhooks/{webhook_id}/{webhook_token}/github` — `execute_github_compatible_webhook` query body
-- [gen] [hand] `GET /webhooks/{webhook_id}/{webhook_token}/messages/@original` — `get_original_webhook_message` query
-- [gen] [hand] `PATCH /webhooks/{webhook_id}/{webhook_token}/messages/@original` — `update_original_webhook_message` query body
-- [gen] [hand] `DELETE /webhooks/{webhook_id}/{webhook_token}/messages/@original` — `delete_original_webhook_message` query
-- [gen] [hand] `GET /webhooks/{webhook_id}/{webhook_token}/messages/{message_id}` — `get_webhook_message` query
-- [gen] [hand] `PATCH /webhooks/{webhook_id}/{webhook_token}/messages/{message_id}` — `update_webhook_message` query body
-- [gen] [hand] `DELETE /webhooks/{webhook_id}/{webhook_token}/messages/{message_id}` — `delete_webhook_message` query
-- [gen] [hand] `POST /webhooks/{webhook_id}/{webhook_token}/slack` — `execute_slack_compatible_webhook` query body
-
-Total REST listado: 250 operaciones.
-
-## Gateway
-- [hecho] Payload base (op/d/t/s) y helpers de parseo (`gateway.rt`).
-- [hecho] Sesión completa: identify (`IdentifyOptions`/`identify_json_ex`), resume, heartbeat con detección zombie, reconnect, Invalid Session, builders OP 3/4/8/31/43 (presence, voice state, chunking, soundboard, channel info) y envíos desde `GatewaySession` (`gateway_session.rt`, `gateway.rt`) con tests.
-- [hecho] WS cliente (`websocket.rt`, `gateway_ws.rt`) 100% Rattle puro (RFC 6455, masking, fragmentación, ping/pong/close), sobre TLS 1.3 puro.
-- [hecho] Dispatch tipado exhaustivo: `TypedDispatch::parse_typed` (79 eventos oficiales) + constantes `EVENT_*` completas (`gateway.rt`, `gateway_events.rt`) con tests.
-- [hecho] Caché opcional (`cache.rt`): guilds, channels (índice por guild), roles, members, users y mensajes con límite configurable por canal (`DEFAULT_MESSAGE_CACHE_LIMIT` = 200), cascadas al eliminar guild/canal y `apply_dispatch` para GUILD_*, CHANNEL_*, THREAD_*, GUILD_ROLE_*, GUILD_MEMBER*, GUILD_MEMBERS_CHUNK, MESSAGE_*, USER_UPDATE con tests.
-- [hecho] Sharding y reconexión: `ShardSpec`, `ShardRuntime` y `ShardManager` (identify con `shard:[id,count]`, `IdentifyLimiter` de `max_concurrency` por ventana de 5s, `ReconnectBackoff` exponencial con tope, códigos de cierre fatales vs resumibles vs 1000, op 7/9, heartbeat zombie sin ACK, resume/fresh, `from_gateway_bot`) con tests (`gateway_shard.rt`).
-- [parcial] Modelos de payload por dispatch: cobertura amplia pero no todos los payloads tienen modelo de dominio dedicado; intents en `intents.rt`.
-- [faltante] Validación runtime de límites de intents privilegiados por evento y cobertura de ejemplos/fixtures de Gateway más allá de tests unitarios.
-
-## Voice
-- [hecho] Voice gateway handshake completo: Hello/Identify/Ready (modos negociados), discovery UDP, Select Protocol una sola vez, Session Description con `secret_key()` tipada, Speaking, Heartbeat con detección zombie y Resume (`voice_gateway.rt`) con tests.
-- [hecho] UDP discovery/send/recv en Rattle puro con `std::net::UdpSocket` (`voice_udp.rt`), test loopback incluido; `ffi/voice_udp.c` eliminado.
-- [hecho/parcial] RTP packet build/parse (`voice_rtp.rt`).
-- [hecho] Cifrado/modos: xsalsa20_poly1305, xsalsa20_poly1305_suffix, xsalsa20_poly1305_lite_rtpsize, aead_aes256_gcm_rtpsize, aead_xchacha20_poly1305_rtpsize en Rattle puro (`voice_crypto.rt`, `crypto_aead.rt`, `crypto_hash.rt`, `crypto_curve.rt`); sin FFI C ni OpenSSL/libsodium.
-- [hecho] Voice media session: construcción desde Session Description y renegociación con reset de contadores (`voice_media.rt`) con tests.
-- [hecho/parcial] Flujo extremo a extremo (sin socket en tests) Hello→Identify→Ready→discovery→Select Protocol→Session Description→media; socket UDP real vía `voice_udp` (Rattle puro) y WS vía `gateway_ws`/`websocket` (Rattle puro). Falta runtime de voz completo (abajo).
-- [faltante] Audio Opus/MP3, mezcla, recepción/decodificación, reconexión de llamada, speaking por SSRC real, control de bitrate/calidad y API de alto nivel de reproducción/captura.
-
-## DAVE / MLS (E2EE Voice)
-- [hecho/parcial] Protocolo DAVE: opcodes oficiales 21-31 corregidos, framing ULEB128 (`encode/decode_uleb128`, frames de transición), sesión de transiciones con `SendTransitionReady`, prepare epoch y downgrade (`dave.rt`, `voice_gateway.rt`) con tests.
-- [hecho] Primitivas criptográficas en Rattle puro verificadas contra vectores oficiales (FIPS 180, RFC 4231, RFC 5869, NIST GCM, RFC 8439, draft XChaCha20-Poly1305, RFC 7748, RFC 8032) y vectores oficiales MLS (crypto-basics, key-schedule, tree-math).
-- [hecho/parcial] Runtime MLS de grupo propio (`mls.rt`): HPKE base mode DHKEM(X25519, HKDF-SHA256)+HKDF-SHA256+AES-128-GCM, credenciales Basic, LeafNode/KeyPackage con firma Ed25519, ratchet tree (resolución, direct path, copath, tree hash, parent hashes, unmerged leaves, update path), key schedule RFC 9420, `MlsGroup` (create, propose/add/remove, commit+welcome, join_from_welcome, process_commit, mensajes de aplicación con sender ratchet) y `DaveMlsRuntime` para opcodes 25–31; tests de grupo de 2–4 miembros.
-- [hecho/parcial] Exporter DAVE (`Discord Secure Frames v0`, user id LE64, 16 bytes) y ratchet de sender keys con cache por generación + frames E2EE (ciphertext||tag8||ULEB128 nonce||supplemental_size||0xFAFA) en `dave.rt`.
-- [hecho] Wire format RFC 9420 exacto (`mls_wire.rt`): MLSMessage/PublicMessage/PrivateMessage/Welcome/GroupInfo/KeyPackage/LeafNode/Commit/UpdatePath/Proposals/GroupSecrets/ratchet tree con encode/decode byte a byte, verificado contra los vectores oficiales `messages.json` (round-trip exacto de las 17 estructuras, 2 sets) y `welcome.json` suite 1 (`open_welcome`: KeyPackageRef por RefHash, HPKE `Welcome`, descifrado AEAD del GroupInfo, firma `GroupInfoTBS` y confirmation tag del key schedule).
-- [faltante] Protocolo de grupo MLS completo interoperable con cliente Discord (procesamiento real de mensajes DAVE en sesión de voz real, external sender/commit/welcome del gateway de Discord).
-
-## Components V2, modales y multipart
-- [hecho] Builders hand-written de Components V2 (`components_v2.rt`): `MediaItem`, `TextDisplay`, `Thumbnail` (`ThumbnailSize`), `MediaGallery`/`MediaGalleryItem`, `File`, `Separator` (`SeparatorSpacing`), `Section` (`SectionAccessory` Button/Thumbnail), `Container` (`ContainerChild`), `Collapsible`/`CollapsibleItem`, `Label` (`LabelComponent`) y `ComponentV2`/`ComponentsV2`; validación con longitudes UTF-16 y límites oficiales, `to_json` y tests.
-- [hecho] Componentes de modal (`modal_components.rt`): `ChoiceOption`, `RadioGroup` (21), `CheckboxGroup` (22), `Checkbox` (23), `FileUpload` (19) y `ColorPicker` (28) con builders, validación, `to_json` y tests; integrados en `Label`.
-- [hecho] Multipart real de adjuntos: `http.rt` arma `multipart/form-data` en Rattle puro (hasta 64 partes, validación de nombre/filename/content-type, POST/PATCH/PUT, `X-Audit-Log-Reason`); `rest.rt` expone `MultipartForm`, `MultipartFile`, `post/patch/put_multipart[_with_reason]`, `create_message_files` y `edit_message_files`; `rest_api.rt` agrega `create_message_with_files` y `edit_message_with_files`; tests loopback.
-- [parcial] Los endpoints multipart del OpenAPI están cubiertos por `api_*_typed` con structs de request, pero el envío de archivos reales usa la ruta multipart de `rest.rt`/helpers dedicados; falta unificar ergonomía (subida de archivos binarios) en la capa generada.
-
-## Paridad de librería (capa de aplicación)
-- [hecho] `markdown.rt`: sintaxis oficial de formato de mensajes (markdown escapado, code blocks, menciones, emojis, timestamps) y truncado UTF-16, con tests.
-- [hecho] `permissions_calc.rt`: permisos base (owner/admin/@everyone/roles) y overwrites de canal (rol/miembro) con tests.
-- [hecho] `app_commands.rt`: `AppCommand`, `AppCommandOption`, `AppCommandSet` (JSON oficial de registro) y parseo de opciones de interacción, con tests.
-- [hecho] `interaction_http.rt`: verificación de firmas Ed25519 de interacciones HTTP (timestamp + body) y parseo, con tests.
-- [hecho] `client.rt`: `Client`, `ClientEvent` (decode de `MESSAGE_CREATE`/interacciones), `poll` con tick de heartbeat y helpers REST de mensajes; `GatewaySession::tick`.
-- [hecho] `voice_e2ee.rt`: puente de opcodes 21–31 entre gateway de voz, `DaveSession` y `DaveMlsRuntime`, con cifrado/descifrado de frames E2EE entre pares y tests.
-- [hecho/parcial] Capa de alto nivel: `gateway_runtime.rt` con sharding automático integrado (sockets reales por shard, identify limiter oficial, heartbeats, reconexión con backoff, eventos tipados por shard vía `TypedDispatch`), `ClientEvent::typed()` y registro de comandos contra REST (`sync_global_commands`, `sync_guild_commands`, `auto_runtime`). Rate limit REST completo: buckets oficiales por `X-RateLimit-Bucket` con major parameters, 429 por ruta y global, y acelerador global proactivo configurable (50 req/s por defecto) compartido entre shards al reusar un solo `DiscordRest`. Ejemplos ejecutables en `examples/` (ping, slash, voice) con `update_voice_state`/`shard_for_guild` en el runtime.
-
-## Infraestructura / FFI / Codegen
-- [hecho] Capa generada desde OpenAPI: `rest_generated.rt` (250), `typed_generated.rt` (250 typed + 230 requests + 45 query builders + 22 uniones), `model_generated.rt` (486 decoders), `enums_generated.rt` (93 namespaces) desde `discord/discord-api-spec`.
-- [hecho] Codegen Rattle en `codegen/`: genera los 4 archivos (`rest_generated.rt`, `model_generated.rt`, `typed_generated.rt`, `enums_generated.rt`) desde la spec oficial con `bazel run //codegen:generate`; tests verifican salida byte a byte contra los archivos versionados. `scripts/generate_rest.py` eliminado (repo 100% Rattle).
-- [hecho] Crypto en Rattle puro: se eliminó `ffi/voice_crypto.c` y las dependencias OpenSSL/libsodium; random vía /dev/urandom, AES-GCM, XSalsa20-Poly1305, XChaCha20-Poly1305, X25519 y Ed25519 con tests de vectores oficiales.
-- [hecho] UDP de voz en Rattle puro: `voice_udp.rt` usa `std::net::UdpSocket` con timeouts, cierre y test loopback; `ffi/voice_udp.c` eliminado.
-- [hecho] Transporte TLS 1.3/HTTP/WebSocket en Rattle puro (`tls.rt`, `http.rt`, `websocket.rt`); FFI C (`ffi/rest_curl.c`, `ffi/gateway_ws.c`) eliminado.
-- [hecho] Inflador DEFLATE/zlib en Rattle puro (`inflate.rt`): RFC 1951 completo (bloques almacenados, Huffman fijo y dinámico, LZ77), RFC 1950 con adler32, verificado contra vectores de una implementación de referencia; `GatewaySocket` descomprime automáticamente los frames binarios del gateway (payload compression con `IdentifyOptions::set_compress(true)`). `zlib-stream` transport compression soportada: `ZlibStream` streaming con ventana LZ77 compartida de 32 KB entre mensajes (validada contra chunks reales de zlib con Z_SYNC_FLUSH), `GatewaySocket::open_compressed` con rearmado por sufijo `00 00 FF FF` y `GatewayRuntime::set_transport_compression`. Pendiente menor: `permessage-deflate` (extensión WS; no la exige el gateway).
-- [hecho] CI GitHub Actions `rattle-build.yml` construye y testea con Rattle.
-- [hecho] `.gitattributes` marca `*.rt` como Rust para Linguist y marca generados.
-
-## Pendientes principales (siguiente trabajo)
-- [hecho] Sustituir `ffi/rest_curl.c` y `ffi/gateway_ws.c` por implementaciones en Rattle puro (TLS 1.3, HTTP/1.1, WebSocket).
-- Probar el runtime DAVE end-to-end contra un cliente Discord real en sesión de voz (los formatos binarios RFC 9420 ya están verificados contra los vectores oficiales).
-- Voz completa: Opus/MP3, mezcla, recepción/decodificación, speaking real, reconexión de llamada, API de alto nivel.
-- Capa de alto nivel: cliente con sharding integrado, eventos tipados de dominio, registro de comandos, voz integrada.
-- Mock de Discord en Rattle para tests de integración sin red; ejemplos ejecutables; pruebas formales AnTT donde aplique.
-- Refinar helpers hand-written delegados (`rest_api_extra.rt`) con modelos/request de dominio más ergonómicos donde haga falta (lobbies, partner-sdk, OAuth2 avanzadas, búsquedas, thread search, target-users de invites).
