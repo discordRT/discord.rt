@@ -2,10 +2,9 @@
 
 ## discord.rt
 
-Librería de Discord escrita en Rattle puro. Cada función sale de la API oficial de Discord: REST desde su especificación OpenAPI, y Gateway, Voz y DAVE desde su documentación. No envuelve ni traduce otra librería.
+Discord de punta a punta, en Rattle.
 
-No hay código C ni dependencias nativas. TLS 1.3, HTTP, WebSocket, UDP, compresión y criptografía están escritos en Rattle dentro del mismo repositorio.
-
+Del socket al slash command, todo vive en este repositorio: TLS 1.3, HTTP, WebSocket, UDP, compresión y criptografía están escritos en Rattle. Las 250 operaciones REST se generan desde la especificación OpenAPI de Discord. Gateway, Voz y DAVE siguen su documentación oficial.
 Este archivo dice qué cubre la librería, qué queda fuera y cómo se comprobó cada parte. El listado de las 250 operaciones REST está al final, como apéndice.
 
 Estado al commit `b7a29c8`: 74 módulos, 380 tests pasando, 4 bots de ejemplo que compilan.
