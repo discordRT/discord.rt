@@ -92,7 +92,7 @@ pub fn drive_payload(
     };
     let mut outcomes: Vec<SessionOutcome> = Vec::new();
     push_action(&mut outcomes, action);
-    match state.heartbeat_due(now_ms) {
+    match state.heartbeat_while_reading(now_ms) {
         Ok(heartbeat) => push_action(&mut outcomes, heartbeat),
         Err(GatewayError::NoHeartbeatInterval) => {}
         Err(error) => return Err(SessionError::Protocol(error)),

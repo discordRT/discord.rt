@@ -1,10 +1,8 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use discord::{Client, Intents, MessageCreate, RuntimeEvent, TypedDispatch};
+use discord::{gateway_close_reason, Client, Intents, MessageCreate, RuntimeEvent, TypedDispatch};
 use std::string::String;
-use std::thread;
-use std::time::Duration;
 
 fn die(message: &str) -> ! {
     println!("error: {}", message);
@@ -31,12 +29,11 @@ fn main() {
     };
     let mut runtime = match client.auto_runtime() {
         Ok(value) => value,
-        Err(_) => die("could not start the gateway runtime"),
+        Err(error) => die(error.to_string().as_str()),
     };
     println!("starting with {} shard(s)", runtime.shard_count());
-    let mut now: u64 = 0;
     loop {
-        let events = runtime.poll(now);
+        let events = runtime.poll();
         let mut index: usize = 0;
         while index < events.len() {
             match &events[index] {
@@ -55,7 +52,7 @@ fn main() {
                             };
                             match client.send_message(message.channel_id(), &reply) {
                                 Ok(_) => println!("pong sent to channel {}", message.channel_id()),
-                                Err(_) => println!("failed to send pong"),
+                                Err(error) => println!("could not send pong: {}", error),
                             }
                         }
                     }
@@ -67,13 +64,9 @@ fn main() {
                 RuntimeEvent::Reconnecting(shard, resumable, delay_ms) => {
                     println!("shard {} reconnecting (resume {}) in {} ms", shard, resumable, delay_ms);
                 }
-                RuntimeEvent::Closed(shard, code) => {
-                    println!("shard {} closed with code {}", shard, code);
-                }
+                RuntimeEvent::Closed(_, code) => die(gateway_close_reason(*code)),
             }
             index += 1;
         }
-        thread::sleep(Duration::from_millis(50));
-        now += 50;
     }
 }

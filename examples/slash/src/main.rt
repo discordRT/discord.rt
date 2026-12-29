@@ -2,10 +2,8 @@
 #![targets("x86_64-linux")]
 
 use discord::app_commands::{string_option, AppCommand, AppCommandSet};
-use discord::{Client, Intents, RuntimeEvent, Snowflake, TypedDispatch};
+use discord::{gateway_close_reason, Client, Intents, RuntimeEvent, Snowflake, TypedDispatch};
 use std::string::String;
-use std::thread;
-use std::time::Duration;
 
 fn die(message: &str) -> ! {
     println!("error: {}", message);
@@ -60,13 +58,12 @@ fn main() {
     };
     let mut runtime = match client.auto_runtime() {
         Ok(value) => value,
-        Err(_) => die("could not start the gateway runtime"),
+        Err(error) => die(error.to_string().as_str()),
     };
     let commands = build_commands();
     let mut registered = false;
-    let mut now: u64 = 0;
     loop {
-        let events = runtime.poll(now);
+        let events = runtime.poll();
         let mut index: usize = 0;
         while index < events.len() {
             match &events[index] {
@@ -90,7 +87,7 @@ fn main() {
                                         registered = true;
                                         println!("slash commands registered");
                                     }
-                                    Err(_) => println!("failed to register slash commands"),
+                                    Err(error) => println!("could not register the commands: {}", error),
                                 }
                             }
                         }
@@ -106,17 +103,16 @@ fn main() {
                                 Some(body.as_str()),
                             ) {
                                 Ok(_) => println!("interaction answered"),
-                                Err(_) => println!("failed to answer interaction"),
+                                Err(error) => println!("could not answer: {}", error),
                             }
                         }
                     }
                     _ => {}
                 },
+                RuntimeEvent::Closed(_, code) => die(gateway_close_reason(*code)),
                 _ => {}
             }
             index += 1;
         }
-        thread::sleep(Duration::from_millis(50));
-        now += 50;
     }
 }

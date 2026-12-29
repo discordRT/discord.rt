@@ -19,16 +19,22 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 - `GatewaySocket::send_binary` and `recv_raw` for binary WebSocket messages.
 - `VoiceEvent::EncryptionFailed` carries the reason when an encryption step from the call is refused.
 - `close_code` on `GatewaySocket` and `WebSocketConnection` returns the code the server closed with.
+- `VoiceRuntime::can_send` says whether a frame would leave now. It stays false while a call agrees on its keys, so music starts from its first note.
+- `ApiFailure`, `RuntimeError`, `ModelError` and `DiscordApiError` can be printed, and `gateway_close_reason` puts a close code into words. The examples print the reason when they cannot go on.
 
 ### Changed
 
 - `VoiceJoin::new`, `VoiceRuntime::new` and `VoiceRuntime::with_url` take the voice channel id after the guild id. It identifies the encrypted group.
 - MLS lengths in a reserved form, or longer than they need to be, are refused as RFC 9420 asks. Checked against the official deserialization vectors.
+- `GatewayRuntime::poll` and `VoiceRuntime::poll` take no argument. They follow the clock of the machine, so a loop needs no counter and no sleep. `poll_at` takes the time, for simulations and tests.
+- `AudioClock::start` and `AudioClock::frames_due` follow the clock of the machine too. `start_at` and `frames_due_at` take the time.
+- `VoiceJoin` takes the typed voice events, ignores the ones of other members and guilds, and follows the bot when someone moves it. `take_runtime` replaces `runtime`: it gives one `VoiceRuntime` per voice server, which connects on its first `poll`. `move_to` is no longer needed.
 
 ### Removed
 
 - The `mls` and `voice_e2ee` modules and the first version of `dave`. The `mls_*` modules and the new `dave` take their place.
 - `VoiceDaveMessage::apply_to`, and the SHA-256, HKDF and X25519 helpers in `voice_crypto`. `crypto_hash` and `crypto_curve` have the same functions.
+- The `voice_connection` module. `VoiceRuntime` does that work.
 
 ### Fixed
 
@@ -39,6 +45,12 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 - A TLS record or WebSocket frame that arrives in pieces across a receive timeout is kept. It used to be lost, and the connection with it.
 - A gateway that accepts the connection and never says Hello is given up on after 30 seconds, and after 15 for voice.
 - `VoiceEvent::Closed` reports that the bot was disconnected from the voice channel, and close code 4015 resumes the call. A voice Hello that takes longer than one poll no longer restarts the connection, and IP discovery is repeated until it is answered.
+- Heartbeats leave on time and audio plays at its speed. The loop in the examples and in the bot template counted 50 ms for a turn that took about 150, so a quiet bot sent its heartbeats three times later than Discord asks.
+- A poll delivers every event that has arrived, up to 64 per shard. It used to deliver one per shard, so bursts piled up.
+- Shards with nothing to read share the wait of a poll. Each one used to add 100 ms.
+- A shard that is still reading its backlog no longer takes the connection for dead.
+- An error answer that is not a Discord error object, such as a 502 page, is an `ApiFailure::Status` with its HTTP code and body. It used to be reported as invalid JSON.
+- A rate limit answer that carries no `code` is a Discord error. It used to be reported as a missing field.
 
 ## [0.3.1] - 2026-12-29
 

@@ -5,16 +5,30 @@ use crate::gateway_shard::{ShardConnect, ShardError, ShardEvent, ShardManager, S
 use crate::gateway_ws::{GatewaySocket, GatewaySocketError};
 use crate::model::GatewayBot;
 use crate::{ApiFailure, DiscordRest, Intents, Snowflake};
+use std::fmt;
 use std::string::String;
+use std::thread;
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 pub const DEFAULT_POLL_TIMEOUT_MS: u32 = 100;
 pub const DEFAULT_SEND_TIMEOUT_MS: u32 = 10_000;
 
+const MESSAGES_PER_POLL: u32 = 64;
+
 #[derive(Drop)]
 pub enum RuntimeError {
     Shard(ShardError),
     Api(ApiFailure),
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RuntimeError::Shard(error) => write!(f, "{:?}", error),
+            RuntimeError::Api(error) => write!(f, "{}", error),
+        }
+    }
 }
 
 #[derive(Drop)]
@@ -45,6 +59,7 @@ pub struct GatewayRuntime {
     send_timeout_ms: u32,
     recv_timeout_ms: u32,
     transport_compression: bool,
+    started: Instant,
 }
 
 impl GatewayRuntime {
@@ -72,6 +87,7 @@ impl GatewayRuntime {
             send_timeout_ms: DEFAULT_SEND_TIMEOUT_MS,
             recv_timeout_ms: DEFAULT_POLL_TIMEOUT_MS,
             transport_compression: false,
+            started: Instant::now(),
         })
     }
 
@@ -186,7 +202,28 @@ impl GatewayRuntime {
         }
     }
 
-    pub fn poll(&mut self, now_ms: u64) -> Vec<RuntimeEvent> {
+    fn open_sockets(&self) -> u32 {
+        let mut open: u32 = 0;
+        let mut index: usize = 0;
+        while index < self.sockets.len() {
+            if self.sockets[index].is_some() {
+                open += 1;
+            }
+            index += 1;
+        }
+        open
+    }
+
+    pub fn poll(&mut self) -> Vec<RuntimeEvent> {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let events = self.poll_at(now_ms);
+        if events.is_empty() && self.open_sockets() == 0 {
+            thread::sleep(Duration::from_millis(self.recv_timeout_ms as u64));
+        }
+        events
+    }
+
+    pub fn poll_at(&mut self, now_ms: u64) -> Vec<RuntimeEvent> {
         let mut out: Vec<RuntimeEvent> = Vec::new();
         let connects = self.manager.poll_connects(now_ms);
         let mut c: usize = 0;
@@ -210,55 +247,27 @@ impl GatewayRuntime {
             c += 1;
         }
 
+        let open = self.open_sockets();
+        let share = if open > 0 { self.recv_timeout_ms / open } else { 0 };
+        let wait = if share > 0 { share } else { 1 };
         let count = self.manager.shard_count();
         let mut id: u32 = 0;
         while id < count {
-            if self.sockets[id as usize].is_some() {
-                let received = match &mut self.sockets[id as usize] {
-                    Some(socket) => socket.recv_message(self.recv_timeout_ms),
-                    None => Err(GatewaySocketError::Closed),
-                };
-                match received {
-                    Ok(text) => {
-                        let events = match self.manager.shard_mut(id) {
-                            Some(shard) => match shard.handle_payload(text.as_str(), now_ms) {
-                                Ok(events) => events,
-                                Err(_) => {
-                                    let mut fallback: Vec<ShardEvent> = Vec::new();
-                                    fallback.push(shard.on_transport_error(now_ms));
-                                    fallback
-                                }
-                            },
-                            None => Vec::new(),
-                        };
-                        self.process_shard_events(id, events, now_ms, &mut out);
-                    }
-                    Err(GatewaySocketError::Timeout) => {}
-                    Err(_) => {
-                        let code = match &self.sockets[id as usize] {
-                            Some(socket) => socket.close_code(),
-                            None => None,
-                        };
-                        self.sockets[id as usize] = None;
-                        match code {
-                            Some(value) => self.close_transport(id, value, now_ms, &mut out),
-                            None => self.fail_transport(id, now_ms, &mut out),
+            let first_wait = if out.is_empty() { wait } else { 1 };
+            if self.read_shard(id, first_wait, now_ms, &mut out) {
+                let ticked = match self.manager.shard_mut(id) {
+                    Some(shard) => match shard.tick(now_ms) {
+                        Ok(events) => events,
+                        Err(_) => {
+                            let mut fallback: Vec<ShardEvent> = Vec::new();
+                            fallback.push(shard.on_transport_error(now_ms));
+                            fallback
                         }
-                    }
-                }
+                    },
+                    None => Vec::new(),
+                };
+                self.process_shard_events(id, ticked, now_ms, &mut out);
             }
-            let ticked = match self.manager.shard_mut(id) {
-                Some(shard) => match shard.tick(now_ms) {
-                    Ok(events) => events,
-                    Err(_) => {
-                        let mut fallback: Vec<ShardEvent> = Vec::new();
-                        fallback.push(shard.on_transport_error(now_ms));
-                        fallback
-                    }
-                },
-                None => Vec::new(),
-            };
-            self.process_shard_events(id, ticked, now_ms, &mut out);
             id += 1;
         }
 
@@ -280,6 +289,49 @@ impl GatewayRuntime {
             i += 1;
         }
         out
+    }
+
+    fn read_shard(&mut self, id: u32, first_wait_ms: u32, now_ms: u64, out: &mut Vec<RuntimeEvent>) -> bool {
+        let mut wait = first_wait_ms;
+        let mut taken: u32 = 0;
+        while taken < MESSAGES_PER_POLL {
+            let received = match &mut self.sockets[id as usize] {
+                Some(socket) => socket.recv_message(wait),
+                None => return true,
+            };
+            match received {
+                Ok(text) => {
+                    let events = match self.manager.shard_mut(id) {
+                        Some(shard) => match shard.handle_payload(text.as_str(), now_ms) {
+                            Ok(events) => events,
+                            Err(_) => {
+                                let mut fallback: Vec<ShardEvent> = Vec::new();
+                                fallback.push(shard.on_transport_error(now_ms));
+                                fallback
+                            }
+                        },
+                        None => Vec::new(),
+                    };
+                    self.process_shard_events(id, events, now_ms, out);
+                }
+                Err(GatewaySocketError::Timeout) => return true,
+                Err(_) => {
+                    let code = match &self.sockets[id as usize] {
+                        Some(socket) => socket.close_code(),
+                        None => None,
+                    };
+                    self.sockets[id as usize] = None;
+                    match code {
+                        Some(value) => self.close_transport(id, value, now_ms, out),
+                        None => self.fail_transport(id, now_ms, out),
+                    }
+                    return true;
+                }
+            }
+            wait = 1;
+            taken += 1;
+        }
+        false
     }
 
     fn connect_target(&self, id: u32, kind: ShardConnect) -> String {
@@ -396,7 +448,7 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::string::String;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use std::vec::Vec;
 
     fn ascii_lower(byte: u8) -> u8 {
@@ -657,7 +709,7 @@ mod tests {
         let mut iterations: u32 = 0;
         let mut got_ready = false;
         while iterations < 100 && !got_ready {
-            let events = runtime.poll(now);
+            let events = runtime.poll_at(now);
             let mut index: usize = 0;
             while index < events.len() {
                 match &events[index] {
@@ -719,7 +771,7 @@ mod tests {
         let mut closed: Option<u16> = None;
         let mut reconnects: u32 = 0;
         while iterations < 60 && closed.is_none() {
-            let events = runtime.poll(now);
+            let events = runtime.poll_at(now);
             let mut index: usize = 0;
             while index < events.len() {
                 match &events[index] {
@@ -735,7 +787,150 @@ mod tests {
         assert_eq!(closed, Some(4004));
         assert_eq!(reconnects, 0);
         assert_eq!(runtime.shard_phase(0), Some(ShardPhase::Closed));
-        assert!(runtime.poll(now + 600_000).is_empty());
+        assert!(runtime.poll_at(now + 600_000).is_empty());
+        handle.join().unwrap();
+    }
+
+    fn gateway_that<F: FnOnce(TcpStream) + Send + 'static>(work: F) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                    assert!(perform_server_handshake(&mut stream));
+                    work(stream);
+                }
+                Err(_) => {}
+            }
+        });
+        (format!("ws://127.0.0.1:{}/", port), handle)
+    }
+
+    fn wait_until_closed(stream: &mut TcpStream) {
+        let mut rest = [0u8; 256];
+        loop {
+            match stream.read(&mut rest) {
+                Ok(count) if count > 0 => {}
+                _ => break,
+            }
+        }
+    }
+
+    fn turn(runtime: &mut GatewayRuntime, _now: &mut u64) -> Vec<RuntimeEvent> {
+        runtime.poll()
+    }
+
+    #[test]
+    fn heartbeats_follow_real_time() {
+        let (url, handle) = gateway_that(|mut stream| {
+            let started = Instant::now();
+            assert!(write_text_frame(&mut stream, b"{\"op\":10,\"d\":{\"heartbeat_interval\":1000}}"));
+            let _ = read_client_text(&mut stream);
+            let heartbeat = read_client_text(&mut stream);
+            let waited = started.elapsed();
+            assert!(contains_bytes(heartbeat.as_slice(), b"\"op\":1"));
+            assert!(waited >= Duration::from_millis(900));
+            assert!(waited < Duration::from_millis(2000));
+        });
+        let mut runtime = GatewayRuntime::new("valid.token", Intents::default(), 1, 1)
+            .unwrap()
+            .with_gateway_url(url.as_str(), true);
+        let mut now: u64 = 0;
+        let mut lost = false;
+        let started = Instant::now();
+        while !lost && started.elapsed() < Duration::from_secs(9) {
+            let events = turn(&mut runtime, &mut now);
+            let mut index: usize = 0;
+            while index < events.len() {
+                match &events[index] {
+                    RuntimeEvent::Reconnecting(_, _, _) => lost = true,
+                    _ => {}
+                }
+                index += 1;
+            }
+        }
+        handle.join().unwrap();
+        assert!(lost);
+    }
+
+    #[test]
+    fn one_poll_delivers_everything_that_arrived() {
+        let (url, handle) = gateway_that(|mut stream| {
+            assert!(write_text_frame(&mut stream, b"{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}"));
+            let _ = read_client_text(&mut stream);
+            let mut burst: Vec<u8> = Vec::new();
+            let mut sequence: u32 = 1;
+            while sequence <= 40 {
+                let text = format!("{{\"t\":\"SOMETHING_NEW\",\"s\":{},\"op\":0,\"d\":{{}}}}", sequence);
+                burst.push(0x81);
+                burst.push(text.len() as u8);
+                burst.extend_from_slice(text.as_bytes());
+                sequence += 1;
+            }
+            assert!(stream.write_all(burst.as_slice()).is_ok());
+            wait_until_closed(&mut stream);
+        });
+        let mut runtime = GatewayRuntime::new("valid.token", Intents::default(), 1, 1)
+            .unwrap()
+            .with_gateway_url(url.as_str(), true);
+        let mut now: u64 = 10;
+        let mut iterations: u32 = 0;
+        let mut polls: u32 = 0;
+        let mut total: usize = 0;
+        while total < 40 && iterations < 200 {
+            let events = runtime.poll_at(now);
+            if !events.is_empty() {
+                polls += 1;
+                total += events.len();
+            }
+            now += 10;
+            iterations += 1;
+        }
+        assert_eq!(total, 40);
+        assert!(polls <= 4);
+        runtime.close();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn idle_shards_share_the_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let mut streams: Vec<TcpStream> = Vec::new();
+            while streams.len() < 4 {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        assert!(perform_server_handshake(&mut stream));
+                        assert!(write_text_frame(&mut stream, b"{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}"));
+                        streams.push(stream);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let mut index: usize = 0;
+            while index < streams.len() {
+                wait_until_closed(&mut streams[index]);
+                index += 1;
+            }
+        });
+        let url = format!("ws://127.0.0.1:{}/", port);
+        let mut runtime = GatewayRuntime::new("valid.token", Intents::default(), 4, 1)
+            .unwrap()
+            .with_gateway_url(url.as_str(), true);
+        runtime.set_recv_timeout_ms(200);
+        let _ = runtime.poll_at(10);
+        let _ = runtime.poll_at(20);
+        let started = Instant::now();
+        let _ = runtime.poll_at(30);
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(100));
+        assert!(took < Duration::from_millis(600));
+        runtime.close();
         handle.join().unwrap();
     }
 }

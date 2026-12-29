@@ -19,7 +19,7 @@ fn main() {
     };
     let me = match rest.get_current_user() {
         Ok(value) => value,
-        Err(_) => die("could not fetch the current user"),
+        Err(error) => die(error.to_string().as_str()),
     };
     println!("logged in as {}", me.username());
 
@@ -33,6 +33,6 @@ fn main() {
     };
     match rest.create_message(channel, &message) {
         Ok(sent) => println!("sent message {}", sent.id()),
-        Err(_) => println!("failed to send the message"),
+        Err(error) => println!("could not send the message: {}", error),
     }
 }

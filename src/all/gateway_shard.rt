@@ -474,7 +474,7 @@ impl ShardRuntime {
         };
         let mut out: Vec<ShardEvent> = Vec::new();
         self.apply_action(action, now_ms, &mut out);
-        match self.state.heartbeat_due(now_ms) {
+        match self.state.heartbeat_while_reading(now_ms) {
             Ok(heartbeat) => self.apply_action(heartbeat, now_ms, &mut out),
             Err(GatewayError::NoHeartbeatInterval) => {}
             Err(error) => return Err(ShardError::Protocol(error)),
@@ -1042,5 +1042,24 @@ mod tests {
             _ => panic!("expected a reconnect"),
         }
         assert_eq!(shard.poll_connect(600_000), Some(ShardConnect::Fresh));
+    }
+
+    #[test]
+    fn a_backlog_is_not_a_dead_connection() {
+        let mut shard = ready_shard();
+        assert_eq!(shard.tick(11).unwrap().len(), 1);
+        let message = r#"{"t":"SOMETHING_NEW","s":2,"op":0,"d":{}}"#;
+        let events = shard.handle_payload(message, 40).unwrap();
+        let mut index: usize = 0;
+        while index < events.len() {
+            match &events[index] {
+                ShardEvent::Reconnecting(_, _) => panic!("the answer was still in the queue"),
+                _ => {}
+            }
+            index += 1;
+        }
+        let _ = shard.handle_payload(ACK, 40).unwrap();
+        assert!(shard.tick(41).unwrap().is_empty());
+        assert_eq!(shard.phase(), ShardPhase::Ready);
     }
 }

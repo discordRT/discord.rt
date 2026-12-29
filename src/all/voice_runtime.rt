@@ -1,7 +1,9 @@
-use crate::dave_frame::DaveFrameError;
 use crate::dave::{DaveMessage, DaveSession};
+use crate::dave_frame::DaveFrameError;
+use crate::gateway_events::VoiceServerUpdate;
 use crate::gateway_ws::{GatewaySocket, GatewaySocketError};
 use crate::mls_codec::MlsError;
+use crate::model::VoiceState;
 use crate::voice_crypto::VoiceCryptoError;
 use crate::voice_gateway::{
     is_resumable_close, speaking_json, VoiceBinaryMessage, VoiceGatewayAction, VoiceGatewayError, VoiceGatewayPayload,
@@ -13,6 +15,8 @@ use crate::voice_udp::{
     ip_discovery_request, parse_ip_discovery_response, VoiceUdpError, VoiceUdpSocket,
 };
 use std::string::String;
+use std::thread;
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 pub const VOICE_GATEWAY_VERSION: u8 = 8;
@@ -24,13 +28,14 @@ pub const SPEAKING_MICROPHONE: u32 = 1;
 pub const SPEAKING_SOUNDSHARE: u32 = 2;
 pub const SPEAKING_PRIORITY: u32 = 4;
 pub const DEFAULT_VOICE_TIMEOUT_MS: u32 = 10_000;
-pub const DEFAULT_VOICE_POLL_TIMEOUT_MS: u32 = 100;
+pub const DEFAULT_VOICE_POLL_TIMEOUT_MS: u32 = 5;
 pub const DEFAULT_RECONNECT_DELAY_MS: u64 = 1_000;
 pub const MAX_RECONNECT_DELAY_MS: u64 = 30_000;
 pub const CLOSE_ENCRYPTION_REQUIRED: u16 = 4017;
 
 const HELLO_TIMEOUT_MS: u64 = 15_000;
 const DISCOVERY_RETRY_MS: u64 = 1_000;
+const MESSAGES_PER_POLL: u32 = 64;
 
 pub fn voice_gateway_url(endpoint: &str) -> String {
     let bytes = endpoint.as_bytes();
@@ -138,21 +143,41 @@ impl VoiceJoin {
         }
     }
 
-    pub fn move_to(&mut self, channel_id: &str) {
-        self.channel_id = String::from(channel_id);
-    }
-
     pub fn channel_id(&self) -> &str {
         self.channel_id.as_str()
     }
 
-    pub fn on_voice_state(&mut self, session_id: &str) {
-        self.session_id = Some(String::from(session_id));
+    pub fn on_voice_state(&mut self, state: &VoiceState) {
+        let same_guild = match state.guild_id() {
+            Some(guild) => guild.to_string() == self.guild_id,
+            None => false,
+        };
+        if !same_guild || state.user_id().to_string() != self.user_id {
+            return;
+        }
+        match state.channel_id() {
+            Some(channel) => {
+                self.channel_id = channel.to_string();
+                self.session_id = Some(String::from(state.session_id()));
+            }
+            None => self.session_id = None,
+        }
     }
 
-    pub fn on_voice_server(&mut self, token: &str, endpoint: &str) {
-        self.token = Some(String::from(token));
-        self.endpoint = Some(String::from(endpoint));
+    pub fn on_voice_server(&mut self, update: &VoiceServerUpdate) {
+        if update.guild_id() != self.guild_id.as_str() {
+            return;
+        }
+        match update.endpoint() {
+            Some(endpoint) => {
+                self.token = Some(String::from(update.token()));
+                self.endpoint = Some(String::from(endpoint));
+            }
+            None => {
+                self.token = None;
+                self.endpoint = None;
+            }
+        }
     }
 
     pub fn guild_id(&self) -> &str {
@@ -163,33 +188,28 @@ impl VoiceJoin {
         self.session_id.is_some() && self.token.is_some() && self.endpoint.is_some()
     }
 
-    pub fn runtime(&self) -> Option<VoiceRuntime> {
-        let session = match &self.session_id {
-            Some(value) => value.as_str(),
-            None => return None,
+    pub fn take_runtime(&mut self) -> Option<VoiceRuntime> {
+        let runtime = match (&self.session_id, &self.token, &self.endpoint) {
+            (Some(session), Some(token), Some(endpoint)) => VoiceRuntime::new(
+                self.guild_id.as_str(),
+                self.channel_id.as_str(),
+                self.user_id.as_str(),
+                session.as_str(),
+                token.as_str(),
+                endpoint.as_str(),
+            ),
+            _ => return None,
         };
-        let token = match &self.token {
-            Some(value) => value.as_str(),
-            None => return None,
-        };
-        let endpoint = match &self.endpoint {
-            Some(value) => value.as_str(),
-            None => return None,
-        };
-        Some(VoiceRuntime::new(
-            self.guild_id.as_str(),
-            self.channel_id.as_str(),
-            self.user_id.as_str(),
-            session,
-            token,
-            endpoint,
-        ))
+        self.token = None;
+        self.endpoint = None;
+        Some(runtime)
     }
 }
 
 #[derive(Drop)]
 pub struct AudioClock {
     frame_ms: u64,
+    origin: Instant,
     started_at: Option<u64>,
     frames_sent: u64,
 }
@@ -201,10 +221,19 @@ impl AudioClock {
 
     pub fn with_frame_ms(frame_ms: u64) -> AudioClock {
         let frame = if frame_ms == 0 { 1 } else { frame_ms };
-        AudioClock { frame_ms: frame, started_at: None, frames_sent: 0 }
+        AudioClock { frame_ms: frame, origin: Instant::now(), started_at: None, frames_sent: 0 }
     }
 
-    pub fn start(&mut self, now_ms: u64) {
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    pub fn start(&mut self) {
+        let now_ms = self.now_ms();
+        self.start_at(now_ms);
+    }
+
+    pub fn start_at(&mut self, now_ms: u64) {
         self.started_at = Some(now_ms);
         self.frames_sent = 0;
     }
@@ -222,7 +251,11 @@ impl AudioClock {
         self.frames_sent
     }
 
-    pub fn frames_due(&self, now_ms: u64) -> u32 {
+    pub fn frames_due(&self) -> u32 {
+        self.frames_due_at(self.now_ms())
+    }
+
+    pub fn frames_due_at(&self, now_ms: u64) -> u32 {
         let started = match self.started_at {
             Some(value) => value,
             None => return 0,
@@ -287,6 +320,7 @@ pub struct VoiceRuntime {
     now_ms: u64,
     opened_at: Option<u64>,
     discovery_at: u64,
+    started: Instant,
 }
 
 impl VoiceRuntime {
@@ -328,7 +362,7 @@ impl VoiceRuntime {
             mode: None,
             send_timeout_ms: DEFAULT_VOICE_TIMEOUT_MS,
             recv_timeout_ms: DEFAULT_VOICE_POLL_TIMEOUT_MS,
-            reconnect_at: None,
+            reconnect_at: Some(0),
             backoff_ms: DEFAULT_RECONNECT_DELAY_MS,
             dave: new_dave_session(user_id, channel_id),
             speakers: Vec::new(),
@@ -336,6 +370,7 @@ impl VoiceRuntime {
             now_ms: 0,
             opened_at: None,
             discovery_at: 0,
+            started: Instant::now(),
         }
     }
 
@@ -360,6 +395,16 @@ impl VoiceRuntime {
 
     pub fn is_connected(&self) -> bool {
         self.phase == VoicePhase::Ready
+    }
+
+    pub fn can_send(&self) -> bool {
+        if self.phase != VoicePhase::Ready {
+            return false;
+        }
+        match &self.dave {
+            Some(session) => session.can_send(),
+            None => true,
+        }
     }
 
     pub fn set_recv_timeout_ms(&mut self, value: u32) {
@@ -391,7 +436,58 @@ impl VoiceRuntime {
         self.shutdown();
     }
 
-    pub fn poll(&mut self, now_ms: u64) -> Vec<VoiceEvent> {
+    pub fn poll(&mut self) -> Vec<VoiceEvent> {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let events = self.poll_at(now_ms);
+        if events.is_empty() && self.ws.is_none() {
+            thread::sleep(Duration::from_millis(self.recv_timeout_ms as u64));
+        }
+        events
+    }
+
+    fn read_gateway(&mut self, now_ms: u64, out: &mut Vec<VoiceEvent>) -> bool {
+        let mut wait = self.recv_timeout_ms;
+        let mut taken: u32 = 0;
+        while taken < MESSAGES_PER_POLL {
+            let received = match &mut self.ws {
+                Some(socket) => socket.recv_raw(wait),
+                None => return true,
+            };
+            match received {
+                Ok(message) if message.is_binary() => self.on_binary(message.data(), now_ms, out),
+                Ok(message) => match parse_text(message.data()) {
+                    Ok(payload) => {
+                        let action = match self.state.handle(&payload, now_ms) {
+                            Ok(action) => action,
+                            Err(_) => VoiceGatewayAction::Reconnect(true),
+                        };
+                        self.apply_action(action, now_ms, out);
+                    }
+                    Err(_) => self.begin_reconnect(true, now_ms, out),
+                },
+                Err(GatewaySocketError::Timeout) => return true,
+                Err(_) => {
+                    let code = match &self.ws {
+                        Some(socket) => socket.close_code(),
+                        None => None,
+                    };
+                    match code {
+                        Some(value) if !is_resumable_close(value) => {
+                            self.shutdown();
+                            out.push(VoiceEvent::Closed(value));
+                        }
+                        _ => self.begin_reconnect(true, now_ms, out),
+                    }
+                    return true;
+                }
+            }
+            wait = 1;
+            taken += 1;
+        }
+        false
+    }
+
+    pub fn poll_at(&mut self, now_ms: u64) -> Vec<VoiceEvent> {
         let mut out: Vec<VoiceEvent> = Vec::new();
         self.now_ms = now_ms;
         if self.ws.is_none() {
@@ -419,41 +515,7 @@ impl VoiceRuntime {
                 }
             }
         }
-        if self.ws.is_some() {
-            let received = match &mut self.ws {
-                Some(socket) => socket.recv_raw(self.recv_timeout_ms),
-                None => Err(GatewaySocketError::Closed),
-            };
-            match received {
-                Ok(message) if message.is_binary() => self.on_binary(message.data(), now_ms, &mut out),
-                Ok(message) => match parse_text(message.data()) {
-                    Ok(payload) => {
-                        let action = match self.state.handle(&payload, now_ms) {
-                            Ok(action) => action,
-                            Err(_) => VoiceGatewayAction::Reconnect(true),
-                        };
-                        self.apply_action(action, now_ms, &mut out);
-                    }
-                    Err(_) => {
-                        self.begin_reconnect(true, now_ms, &mut out);
-                    }
-                },
-                Err(GatewaySocketError::Timeout) => {}
-                Err(_) => {
-                    let code = match &self.ws {
-                        Some(socket) => socket.close_code(),
-                        None => None,
-                    };
-                    match code {
-                        Some(value) if !is_resumable_close(value) => {
-                            self.shutdown();
-                            out.push(VoiceEvent::Closed(value));
-                        }
-                        _ => self.begin_reconnect(true, now_ms, &mut out),
-                    }
-                }
-            }
-        }
+        let caught_up = self.read_gateway(now_ms, &mut out);
         if self.ws.is_some() && self.state.heartbeat_interval_ms().is_none() {
             match self.opened_at {
                 Some(at) => {
@@ -464,7 +526,7 @@ impl VoiceRuntime {
                 None => self.opened_at = Some(now_ms),
             }
         }
-        if self.ws.is_some() {
+        if caught_up && self.ws.is_some() {
             let due = match self.state.heartbeat_due(now_ms) {
                 Ok(action) => action,
                 Err(VoiceGatewayError::NoHeartbeatInterval) => VoiceGatewayAction::None,
@@ -909,6 +971,9 @@ mod tests {
     use crate::base64::encode_base64;
     use crate::crypto_hash::sha1_bytes;
     use crate::dave::{DaveMessage, DaveSession};
+    use crate::gateway::GatewayDispatch;
+    use crate::gateway_events::VoiceServerUpdate;
+    use crate::json::parse;
     use crate::mls_codec::write_vec_varint;
     use crate::mls_crypto::{generate_signature_key_pair, MlsCipherSuite};
     use crate::mls_group::MlsExternalSender;
@@ -916,12 +981,14 @@ mod tests {
         WireCredential, WireFramedContent, WireFramedContentBody, WireKeyPackage, WireMlsMessage, WireProposal,
         WirePublicMessage, WireSender,
     };
+    use crate::model::VoiceState;
     use crate::voice_media::open_voice_packet;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream, UdpSocket};
     use std::string::String;
+    use std::sync::mpsc::channel;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use std::vec::Vec;
 
     fn ascii_lower(byte: u8) -> u8 {
@@ -1131,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_urls_join_state_and_audio_clock() {
+    fn builds_urls_and_paces_audio() {
         assert_eq!(
             voice_gateway_url("smart.loyal.discord.media:443").as_str(),
             "wss://smart.loyal.discord.media/?v=8"
@@ -1140,36 +1207,23 @@ mod tests {
             voice_gateway_url("gateway.discord.media").as_str(),
             "wss://gateway.discord.media/?v=8"
         );
-        let mut join = VoiceJoin::new("1", "3", "2");
-        assert_eq!(join.channel_id(), "3");
-        assert_eq!(join.guild_id(), "1");
-        assert!(!join.is_complete());
-        join.on_voice_state("session");
-        assert!(join.runtime().is_none());
-        join.on_voice_server("tok", "example.discord.media:443");
-        assert!(join.is_complete());
-        let runtime = join.runtime().unwrap();
-        assert_eq!(runtime.phase(), VoicePhase::Disconnected);
-        assert_eq!(runtime.url(), "wss://example.discord.media/?v=8");
-        assert!(!runtime.is_connected());
-
         let mut clock = AudioClock::new();
         assert!(!clock.is_running());
-        assert_eq!(clock.frames_due(100), 0);
-        clock.start(100);
+        assert_eq!(clock.frames_due_at(100), 0);
+        clock.start_at(100);
         assert!(clock.is_running());
-        assert_eq!(clock.frames_due(100), 1);
+        assert_eq!(clock.frames_due_at(100), 1);
         clock.mark_sent();
-        assert_eq!(clock.frames_due(100), 0);
-        assert_eq!(clock.frames_due(119), 0);
-        assert_eq!(clock.frames_due(120), 1);
+        assert_eq!(clock.frames_due_at(100), 0);
+        assert_eq!(clock.frames_due_at(119), 0);
+        assert_eq!(clock.frames_due_at(120), 1);
         assert_eq!(clock.next_frame_at(), Some(120));
         clock.mark_sent();
-        assert_eq!(clock.frames_due(180), 3);
+        assert_eq!(clock.frames_due_at(180), 3);
         assert_eq!(clock.frames_sent(), 2);
         clock.stop();
         assert!(!clock.is_running());
-        assert_eq!(clock.frames_due(500), 0);
+        assert_eq!(clock.frames_due_at(500), 0);
         assert_eq!(OPUS_SILENCE_FRAME.len(), 3);
         assert_eq!(OPUS_SAMPLES_PER_FRAME, 960);
     }
@@ -1275,7 +1329,7 @@ mod tests {
         let mut iterations: u32 = 0;
         let mut connected_mode = String::new();
         while iterations < 200 && connected_mode.is_empty() {
-            let events = runtime.poll(now);
+            let events = runtime.poll_at(now);
             let mut index: usize = 0;
             while index < events.len() {
                 match &events[index] {
@@ -1292,6 +1346,7 @@ mod tests {
         assert_eq!(connected_mode.as_str(), "aead_aes256_gcm_rtpsize");
         assert_eq!(runtime.phase(), VoicePhase::Ready);
         assert!(runtime.is_connected());
+        assert!(runtime.can_send());
         assert_eq!(runtime.ssrc(), 7);
         assert_eq!(runtime.mode(), Some("aead_aes256_gcm_rtpsize"));
 
@@ -1386,6 +1441,7 @@ mod tests {
         let signature = content.sign(MlsCipherSuite::P256, service.secret_key(), 1, &[]).unwrap();
         let proposal = WirePublicMessage::assemble(content, signature, None, None, &[]).unwrap();
         let proposal_bytes = WireMlsMessage::from_public(proposal).to_bytes();
+        let (go_on, held_back) = channel::<()>();
 
         let ws_handle = thread::spawn(move || {
             let mut captured: Vec<Vec<u8>> = Vec::new();
@@ -1410,6 +1466,7 @@ mod tests {
                     assert!(write_binary_frame(&mut stream, external.as_slice()));
                     assert!(write_text_frame(&mut stream, description_with_dave().as_bytes()));
                     captured.push(read_client_message(&mut stream));
+                    let _ = held_back.recv();
                     let mut add: Vec<u8> = Vec::new();
                     add.push(0);
                     add.push(5);
@@ -1477,7 +1534,7 @@ mod tests {
         let mut iterations: u32 = 0;
         let mut encrypted = false;
         while iterations < 300 && !encrypted {
-            let events = runtime.poll(now);
+            let events = runtime.poll_at(now);
             let mut index: usize = 0;
             while index < events.len() {
                 match &events[index] {
@@ -1486,7 +1543,9 @@ mod tests {
                     }
                     VoiceEvent::Connected(_) => {
                         assert!(!runtime.is_encrypted());
+                        assert!(!runtime.can_send());
                         runtime.send_opus_frame(b"held back", OPUS_SAMPLES_PER_FRAME).unwrap();
+                        go_on.send(()).unwrap();
                     }
                     _ => {}
                 }
@@ -1497,6 +1556,7 @@ mod tests {
         }
         assert!(encrypted);
         assert!(runtime.is_encrypted());
+        assert!(runtime.can_send());
         assert_eq!(runtime.user_for_ssrc(70), Some(22));
         let code = runtime.privacy_code().unwrap();
         runtime.send_opus_frame(b"secret opus", OPUS_SAMPLES_PER_FRAME).unwrap();
@@ -1560,7 +1620,7 @@ mod tests {
         let mut iterations: u32 = 0;
         let mut events: usize = 0;
         while iterations < 30 {
-            events += runtime.poll(now).len();
+            events += runtime.poll_at(now).len();
             now += 50;
             iterations += 1;
             if events > 0 {
@@ -1599,7 +1659,7 @@ mod tests {
         let mut now: u64 = 10;
         let mut iterations: u32 = 0;
         while iterations < 10 && closed.is_empty() && reconnecting.is_empty() {
-            let events = runtime.poll(now);
+            let events = runtime.poll_at(now);
             let mut index: usize = 0;
             while index < events.len() {
                 match &events[index] {
@@ -1613,7 +1673,7 @@ mod tests {
             iterations += 1;
         }
         handle.join().unwrap();
-        let later = if closed.is_empty() { 0 } else { runtime.poll(now + 600_000).len() };
+        let later = if closed.is_empty() { 0 } else { runtime.poll_at(now + 600_000).len() };
         (closed, reconnecting, later)
     }
 
@@ -1633,5 +1693,111 @@ mod tests {
         assert_eq!(reconnecting.len(), 1);
         assert!(reconnecting[0]);
         assert!(crate::voice_gateway::is_resumable_close(4015));
+    }
+
+    fn state_of(user: &str, guild: &str, channel: &str, session: &str) -> VoiceState {
+        let text = format!(
+            "{{\"guild_id\":\"{}\",\"channel_id\":{},\"user_id\":\"{}\",\"session_id\":\"{}\"}}",
+            guild, channel, user, session
+        );
+        VoiceState::from_json(&parse(text.as_str()).unwrap()).unwrap()
+    }
+
+    fn server_of(guild: &str, token: &str, endpoint: &str) -> VoiceServerUpdate {
+        let text = format!("{{\"guild_id\":\"{}\",\"token\":\"{}\",\"endpoint\":{}}}", guild, token, endpoint);
+        VoiceServerUpdate::from_dispatch(&GatewayDispatch::new("VOICE_SERVER_UPDATE", 1, text.as_str())).unwrap()
+    }
+
+    #[test]
+    fn a_join_listens_only_to_its_own_guild_and_user() {
+        let mut join = VoiceJoin::new("1", "3", "2");
+        join.on_voice_state(&state_of("9", "1", "\"3\"", "someone else"));
+        join.on_voice_state(&state_of("2", "8", "\"3\"", "another guild"));
+        join.on_voice_server(&server_of("1", "tok", "\"one.discord.media:443\""));
+        assert!(!join.is_complete());
+        join.on_voice_state(&state_of("2", "1", "\"3\"", "mine"));
+        assert!(join.is_complete());
+        join.on_voice_server(&server_of("8", "tok", "\"other.discord.media:443\""));
+        let runtime = join.take_runtime().unwrap();
+        assert_eq!(runtime.phase(), VoicePhase::Disconnected);
+        assert_eq!(runtime.url(), "wss://one.discord.media/?v=8");
+        assert!(!runtime.is_connected());
+        assert!(join.take_runtime().is_none());
+    }
+
+    #[test]
+    fn a_join_follows_the_voice_server_and_the_channel() {
+        let mut join = VoiceJoin::new("1", "3", "2");
+        assert_eq!(join.guild_id(), "1");
+        assert_eq!(join.channel_id(), "3");
+        join.on_voice_state(&state_of("2", "1", "\"3\"", "mine"));
+        join.on_voice_server(&server_of("1", "a", "\"one.discord.media:443\""));
+        assert!(join.take_runtime().is_some());
+        join.on_voice_server(&server_of("1", "b", "null"));
+        assert!(join.take_runtime().is_none());
+        join.on_voice_state(&state_of("2", "1", "\"4\"", "mine"));
+        join.on_voice_server(&server_of("1", "c", "\"two.discord.media:443\""));
+        assert_eq!(join.channel_id(), "4");
+        assert_eq!(join.take_runtime().unwrap().url(), "wss://two.discord.media/?v=8");
+        join.on_voice_state(&state_of("2", "1", "null", "mine"));
+        join.on_voice_server(&server_of("1", "d", "\"three.discord.media:443\""));
+        assert!(join.take_runtime().is_none());
+    }
+
+    #[test]
+    fn the_audio_clock_keeps_real_time() {
+        let mut clock = AudioClock::new();
+        assert_eq!(clock.frames_due(), 0);
+        clock.start();
+        assert!(clock.frames_due() >= 1);
+        thread::sleep(Duration::from_millis(50));
+        assert!(clock.frames_due() >= 3);
+    }
+
+    fn turn(runtime: &mut VoiceRuntime, _now: &mut u64) -> Vec<VoiceEvent> {
+        runtime.poll()
+    }
+
+    #[test]
+    fn voice_heartbeats_follow_real_time() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                    assert!(perform_server_handshake(&mut stream));
+                    let started = Instant::now();
+                    let _ = write_text_frame(&mut stream, b"{\"op\":8,\"d\":{\"heartbeat_interval\":1000}}");
+                    let _ = read_client_text(&mut stream);
+                    let heartbeat = to_text(read_client_text(&mut stream));
+                    let waited = started.elapsed();
+                    assert!(contains_text(heartbeat.as_str(), "\"op\":3"));
+                    assert!(waited >= Duration::from_millis(900));
+                    assert!(waited < Duration::from_millis(2000));
+                }
+                Err(_) => {}
+            }
+        });
+        let url = format!("ws://127.0.0.1:{}/", port);
+        let mut runtime = VoiceRuntime::with_url("33", "55", "11", "session", "token", url.as_str(), true);
+        let mut now: u64 = 0;
+        let mut lost = false;
+        let started = Instant::now();
+        while !lost && started.elapsed() < Duration::from_secs(9) {
+            let events = turn(&mut runtime, &mut now);
+            let mut index: usize = 0;
+            while index < events.len() {
+                match &events[index] {
+                    VoiceEvent::Reconnecting(_) => lost = true,
+                    _ => {}
+                }
+                index += 1;
+            }
+        }
+        runtime.disconnect();
+        handle.join().unwrap();
+        assert!(lost);
     }
 }

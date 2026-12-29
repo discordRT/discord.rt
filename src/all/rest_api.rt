@@ -10,20 +10,35 @@ use crate::{
     rest::{RestClient, RestError, RestResponse},
     MessageCreate, MultipartFile, Routes, Snowflake,
 };
-use std::vec::Vec;
+use std::fmt;
 use std::string::String;
+use std::vec::Vec;
 
-/// Why a typed Discord REST call failed.
 #[derive(Drop)]
 pub enum ApiFailure {
-    /// The HTTP attempt failed at the transport layer.
     Transport(RestError),
-    /// Discord's response body was not valid RFC 8259 JSON.
     InvalidJson(JsonError),
-    /// A valid JSON payload did not match the resource structure.
     InvalidModel(ModelError),
-    /// Discord returned a non-2xx JSON error object.
     Discord(DiscordApiError),
+    Status(u16, String),
+}
+
+impl fmt::Display for ApiFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApiFailure::Transport(error) => write!(f, "the request failed: {:?}", error),
+            ApiFailure::InvalidJson(error) => write!(f, "the answer is not valid JSON: {:?}", error),
+            ApiFailure::InvalidModel(error) => write!(f, "the answer could not be read: {}", error),
+            ApiFailure::Discord(error) => write!(f, "{}", error),
+            ApiFailure::Status(status, body) => {
+                if parse(body.as_str()).is_ok() {
+                    write!(f, "Discord answered with HTTP {}: {}", status, body.as_str())
+                } else {
+                    write!(f, "Discord answered with HTTP {}", status)
+                }
+            }
+        }
+    }
 }
 
 /// Typed access to Discord API v10 resources.
@@ -828,14 +843,7 @@ impl DiscordRest {
                 Ok(value) => value,
                 Err(_) => "",
             };
-            let parsed = match parse(text) {
-                Ok(value) => value,
-                Err(error) => return Err(ApiFailure::InvalidJson(error)),
-            };
-            match DiscordApiError::from_json(&parsed) {
-                Ok(error) => return Err(ApiFailure::Discord(error)),
-                Err(error) => return Err(ApiFailure::InvalidModel(error)),
-            }
+            return Err(failure_of(response.status(), text));
         }
         let mut out: Vec<u8> = Vec::new();
         out.extend_from_slice(response.body());
@@ -859,34 +867,28 @@ impl DiscordRest {
     }
 }
 
-
-
+fn failure_of(status: u16, body: &str) -> ApiFailure {
+    match DiscordApiError::from_json_text(body) {
+        Ok(error) => ApiFailure::Discord(error),
+        Err(_) => ApiFailure::Status(status, String::from(body)),
+    }
+}
 
 fn decode_response(response: &RestResponse) -> Result<JsonValue, ApiFailure> {
-    let parsed = match parse(response.body()) {
-        Ok(value) => value,
-        Err(error) => return Err(ApiFailure::InvalidJson(error)),
-    };
     if !response.is_success() {
-        match DiscordApiError::from_json(&parsed) {
-            Ok(error) => return Err(ApiFailure::Discord(error)),
-            Err(error) => return Err(ApiFailure::InvalidModel(error)),
-        }
+        return Err(failure_of(response.status(), response.body()));
     }
-    Ok(parsed)
+    match parse(response.body()) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(ApiFailure::InvalidJson(error)),
+    }
 }
 
 fn ensure_success(response: &RestResponse) -> Result<(), ApiFailure> {
     if response.is_success() {
-        return Ok(());
-    }
-    let parsed = match parse(response.body()) {
-        Ok(value) => value,
-        Err(error) => return Err(ApiFailure::InvalidJson(error)),
-    };
-    match DiscordApiError::from_json(&parsed) {
-        Ok(error) => Err(ApiFailure::Discord(error)),
-        Err(error) => Err(ApiFailure::InvalidModel(error)),
+        Ok(())
+    } else {
+        Err(failure_of(response.status(), response.body()))
     }
 }
 
@@ -995,6 +997,8 @@ fn decode_voice_region_array(value: &JsonValue) -> Result<Vec<VoiceRegion>, ApiF
 #[cfg(test)]
 mod tests {
     use super::{ApiFailure, DiscordRest};
+    use crate::model::{DiscordApiError, ModelError};
+    use crate::rest::RestError;
     use crate::{MessageCreate, Snowflake};
     use core::str::from_utf8;
     use std::io::{Read, Write};
@@ -1330,4 +1334,58 @@ mod tests {
         assert!(captured.contains("filename=\"hello.txt\""));
     }
 
+    #[test]
+    fn an_answer_without_an_error_object_keeps_its_status() {
+        let page = "<html><body>502 Bad Gateway</body></html>";
+        let (port, handle) = spawn_server(http_response("502 Bad Gateway", page));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        let message = MessageCreate::builder().content("hi").build().unwrap();
+        match api.create_message(Snowflake::new(42), &message) {
+            Err(ApiFailure::Status(status, body)) => {
+                assert_eq!(status, 502);
+                assert_eq!(body.as_str(), page);
+            }
+            _ => panic!("expected the status"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_rate_limit_answer_is_a_discord_error() {
+        let limited = r#"{"message":"You are being rate limited.","retry_after":64.57,"global":false}"#;
+        let error = DiscordApiError::from_json_text(limited).unwrap();
+        assert_eq!(error.code(), 0);
+        assert_eq!(error.message(), "You are being rate limited.");
+    }
+
+    #[test]
+    fn failures_explain_themselves() {
+        let denied = DiscordApiError::from_json_text(r#"{"message":"Missing Access","code":50001}"#).unwrap();
+        assert_eq!(ApiFailure::Discord(denied).to_string().as_str(), "Missing Access (code 50001)");
+        let form = DiscordApiError::from_json_text(
+            r#"{"message":"Invalid Form Body","code":50035,"errors":{"content":{"_errors":[]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ApiFailure::Discord(form).to_string().as_str(),
+            r#"Invalid Form Body (code 50035): {"content":{"_errors":[]}}"#
+        );
+        assert_eq!(
+            ApiFailure::Status(502, String::from("<html>")).to_string().as_str(),
+            "Discord answered with HTTP 502"
+        );
+        assert_eq!(
+            ApiFailure::Status(400, String::from(r#"{"error":"invalid_request"}"#)).to_string().as_str(),
+            r#"Discord answered with HTTP 400: {"error":"invalid_request"}"#
+        );
+        assert_eq!(
+            ApiFailure::Transport(RestError::Timeout).to_string().as_str(),
+            "the request failed: Timeout"
+        );
+        assert_eq!(
+            ApiFailure::InvalidModel(ModelError::MissingField(String::from("id"))).to_string().as_str(),
+            "the answer could not be read: missing field id"
+        );
+    }
 }

@@ -246,6 +246,10 @@ impl DaveSession {
         self.encrypting && self.encryptor.has_key()
     }
 
+    pub fn can_send(&self) -> bool {
+        !self.encrypting || self.encryptor.has_key()
+    }
+
     pub fn epoch(&self) -> Option<u64> {
         match &self.group {
             Some(group) => Some(group.epoch()),

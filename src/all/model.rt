@@ -6,6 +6,7 @@
 //! reported as ModelError.
 
 use crate::{json::{parse, JsonError, JsonValue}, Snowflake};
+use std::fmt;
 use std::string::String;
 use std::vec::Vec;
 
@@ -24,7 +25,18 @@ pub enum ModelError {
     InvalidInteger(String),
 }
 
-/// Error body returned by Discord for a non-2xx HTTP response.
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ModelError::InvalidJson(error) => write!(f, "invalid JSON: {:?}", error),
+            ModelError::MissingField(name) => write!(f, "missing field {}", name.as_str()),
+            ModelError::WrongType(name) => write!(f, "unexpected type in {}", name.as_str()),
+            ModelError::InvalidSnowflake(name) => write!(f, "invalid snowflake in {}", name.as_str()),
+            ModelError::InvalidInteger(name) => write!(f, "invalid integer in {}", name.as_str()),
+        }
+    }
+}
+
 #[derive(Drop, PartialEq, Eq)]
 pub struct DiscordApiError {
     code: u32,
@@ -53,7 +65,10 @@ impl DiscordApiError {
             None => None,
         };
         Ok(DiscordApiError {
-            code: require_u32(&value, "code")?,
+            code: match value.get("code") {
+                Some(_) => require_u32(&value, "code")?,
+                None => 0,
+            },
             message: require_string(&value, "message")?,
             errors_json,
         })
@@ -74,6 +89,15 @@ impl DiscordApiError {
         match &self.errors_json {
             Some(text) => Some(text.as_str()),
             None => None,
+        }
+    }
+}
+
+impl fmt::Display for DiscordApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.errors_json {
+            Some(errors) => write!(f, "{} (code {}): {}", self.message.as_str(), self.code, errors.as_str()),
+            None => write!(f, "{} (code {})", self.message.as_str(), self.code),
         }
     }
 }
