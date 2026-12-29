@@ -2,6 +2,16 @@
 
 All notable changes to discord.rt are recorded here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.3.1] - 2026-12-29
+
+### Fixed
+
+- A `POST` or `PATCH` request answered with 500, 502, 503 or 504 is no longer sent again, so a message cannot be created twice. `GET`, `PUT` and `DELETE` are still retried, and every method is still retried after a rate limit.
+
+### Removed
+
+- The unused `rules_cc` dependency.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added
@@ -60,6 +70,7 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 - A catalog of Discord REST routes.
 - A REST transport with rate-limit handling and retries.
 
+[0.3.1]: https://github.com/discordRT/discord.rt/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/discordRT/discord.rt/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/discordRT/discord.rt/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/discordRT/discord.rt/releases/tag/v0.1.0

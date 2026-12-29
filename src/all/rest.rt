@@ -575,7 +575,7 @@ impl RestClient {
                 continue;
             }
 
-            if is_retryable_server_status(status) {
+            if is_retryable_server_status(status) && is_repeatable_method(method) {
                 if retries >= self.max_retries {
                     return Ok(response);
                 }
@@ -1009,7 +1009,7 @@ impl RestClient {
                 continue;
             }
 
-            if is_retryable_server_status(status) {
+            if is_retryable_server_status(status) && is_repeatable_method(method) {
                 if retries >= self.max_retries {
                     return Ok(response);
                 }
@@ -1245,6 +1245,10 @@ fn is_retryable_server_status(status: u16) -> bool {
         500 | 502 | 503 | 504 => true,
         _ => false,
     }
+}
+
+fn is_repeatable_method(method: &str) -> bool {
+    method == "GET" || method == "PUT" || method == "DELETE"
 }
 
 fn major_parameter(route: &str) -> String {
@@ -1927,6 +1931,80 @@ mod tests {
         let response = client.get("/gateway/bot").unwrap();
         assert_eq!(response.status(), 500);
         assert_eq!(response.body(), "{\"try\":2}");
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn does_not_repeat_a_post_after_a_server_error() {
+        let (port, handle) = spawn_server(json_response("502 Bad Gateway", "{}"));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 2, 1)
+                .unwrap();
+
+        let response = client.post_json("/channels/123/messages", "{\"content\":\"hi\"}").unwrap();
+        assert_eq!(response.status(), 502);
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("POST "));
+    }
+
+    #[test]
+    fn does_not_repeat_a_patch_after_a_server_error() {
+        let (port, handle) = spawn_server(json_response("500 Internal Server Error", "{}"));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 2, 1)
+                .unwrap();
+
+        let response = client.patch_json("/channels/123/messages/456", "{\"content\":\"hi\"}").unwrap();
+        assert_eq!(response.status(), 500);
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("PATCH "));
+    }
+
+    #[test]
+    fn repeats_a_put_and_a_delete_after_a_server_error() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(json_response("503 Service Unavailable", "{}"));
+        responses.push(json_response("200 OK", "{\"ok\":true}"));
+        responses.push(json_response("504 Gateway Timeout", "{}"));
+        responses.push(json_response("200 OK", "{\"ok\":true}"));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 2, 1)
+                .unwrap();
+
+        let put = client.put_json("/guilds/123/bans/456", "{}").unwrap();
+        assert_eq!(put.status(), 200);
+        let delete = client.delete("/guilds/123/bans/456").unwrap();
+        assert_eq!(delete.status(), 200);
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 4);
+    }
+
+    #[test]
+    fn repeats_a_post_after_a_rate_limit() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(http_response(
+            "429 Too Many Requests",
+            "Retry-After: 0.05\r\nX-RateLimit-Bucket: post-bucket\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 0.05\r\n",
+            "{\"retry_after\":0.05}",
+        ));
+        responses.push(http_response(
+            "200 OK",
+            "X-RateLimit-Bucket: post-bucket\r\nX-RateLimit-Remaining: 4\r\nX-RateLimit-Reset-After: 1.5\r\n",
+            "{\"ok\":true}",
+        ));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 2, 1)
+                .unwrap();
+
+        let response = client.post_json("/channels/123/messages", "{\"content\":\"hi\"}").unwrap();
+        assert_eq!(response.status(), 200);
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 2);
     }
