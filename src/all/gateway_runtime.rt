@@ -44,6 +44,7 @@ pub struct GatewayRuntime {
     allow_loopback: bool,
     send_timeout_ms: u32,
     recv_timeout_ms: u32,
+    transport_compression: bool,
 }
 
 impl GatewayRuntime {
@@ -70,6 +71,7 @@ impl GatewayRuntime {
             allow_loopback: false,
             send_timeout_ms: DEFAULT_SEND_TIMEOUT_MS,
             recv_timeout_ms: DEFAULT_POLL_TIMEOUT_MS,
+            transport_compression: false,
         })
     }
 
@@ -106,6 +108,14 @@ impl GatewayRuntime {
         if value > 0 {
             self.send_timeout_ms = value;
         }
+    }
+
+    pub fn set_transport_compression(&mut self, value: bool) {
+        self.transport_compression = value;
+    }
+
+    pub fn transport_compression(&self) -> bool {
+        self.transport_compression
     }
 
     pub fn shard_count(&self) -> u32 {
@@ -184,7 +194,12 @@ impl GatewayRuntime {
             let id = connects[c].0;
             let kind = connects[c].1;
             let url = self.connect_target(id, kind);
-            match GatewaySocket::open(url.as_str(), self.send_timeout_ms, self.allow_loopback) {
+            let opened = if self.transport_compression {
+                GatewaySocket::open_compressed(url.as_str(), self.send_timeout_ms, self.allow_loopback)
+            } else {
+                GatewaySocket::open(url.as_str(), self.send_timeout_ms, self.allow_loopback)
+            };
+            match opened {
                 Ok(socket) => {
                     self.sockets[id as usize] = Some(socket);
                 }
@@ -271,7 +286,11 @@ impl GatewayRuntime {
                     },
                     None => None,
                 };
-                connect_url(resume)
+                let mut url = connect_url(resume);
+                if self.transport_compression {
+                    url.push_str("&compress=zlib-stream");
+                }
+                url
             }
         }
     }
@@ -566,7 +585,7 @@ mod tests {
             Err(ShardError::InvalidShardCount) => {}
             _ => panic!("expected invalid shard count"),
         }
-        let runtime = GatewayRuntime::new("valid.token", Intents::default(), 2, 1).unwrap();
+        let mut runtime = GatewayRuntime::new("valid.token", Intents::default(), 2, 1).unwrap();
         assert_eq!(runtime.shard_count(), 2);
         assert_eq!(runtime.ready_shards(), 0);
         assert!(!runtime.all_ready());
@@ -578,6 +597,9 @@ mod tests {
         assert!(!runtime.send_raw(0, "{}"));
         assert!(!runtime.send_raw(9, "{}"));
         assert!(!runtime.update_voice_state(Snowflake::new(5), None, false, true));
+        assert!(!runtime.transport_compression());
+        runtime.set_transport_compression(true);
+        assert!(runtime.transport_compression());
         assert_eq!(DEFAULT_POLL_TIMEOUT_MS, 100);
     }
 

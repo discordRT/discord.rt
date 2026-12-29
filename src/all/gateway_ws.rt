@@ -1,6 +1,7 @@
 
 use std::string::String;
-use crate::inflate::zlib_decompress;
+use crate::inflate::{ends_with_zlib_suffix, zlib_decompress, ZlibStream};
+use std::vec::Vec;
 use std::sync::Mutex;
 
 use crate::websocket::{WebSocketConnection, WebSocketError};
@@ -21,6 +22,8 @@ pub enum GatewaySocketError {
 
 pub struct GatewaySocket {
     connection: Mutex<WebSocketConnection>,
+    zlib: Option<ZlibStream>,
+    zlib_buffer: Vec<u8>,
 }
 
 impl GatewaySocket {
@@ -47,7 +50,22 @@ impl GatewaySocket {
         };
         Ok(GatewaySocket {
             connection: Mutex::new(connection),
+            zlib: None,
+            zlib_buffer: Vec::new(),
         })
+    }
+
+    pub fn open_compressed(
+        url: &str,
+        timeout_ms: u32,
+        allow_loopback: bool,
+    ) -> Result<GatewaySocket, GatewaySocketError> {
+        let mut socket = match GatewaySocket::open(url, timeout_ms, allow_loopback) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        socket.zlib = Some(ZlibStream::new(MAX_GATEWAY_MESSAGE_BYTES));
+        Ok(socket)
     }
 
     pub fn send_text(&self, payload: &str, timeout_ms: u32) -> Result<(), GatewaySocketError> {
@@ -72,6 +90,29 @@ impl GatewaySocket {
                 Err(error) => return Err(map_recv_error(error)),
             };
             if message.is_binary() {
+                if self.zlib.is_some() {
+                    self.zlib_buffer.extend_from_slice(message.data());
+                    if !ends_with_zlib_suffix(self.zlib_buffer.as_slice()) {
+                        continue;
+                    }
+                    let mut pending: Vec<u8> = Vec::new();
+                    pending.extend_from_slice(self.zlib_buffer.as_slice());
+                    self.zlib_buffer = Vec::new();
+                    let inflated = match &mut self.zlib {
+                        Some(stream) => match stream.feed(pending.as_slice()) {
+                            Ok(value) => value,
+                            Err(_) => return Err(GatewaySocketError::RecvFailed),
+                        },
+                        None => Vec::new(),
+                    };
+                    let text = match core::str::from_utf8(inflated.as_slice()) {
+                        Ok(value) => value,
+                        Err(_) => return Err(GatewaySocketError::RecvFailed),
+                    };
+                    let mut completed = String::from("");
+                    completed.push_str(text);
+                    return Ok(completed);
+                }
                 let inflated = match zlib_decompress(message.data(), MAX_GATEWAY_MESSAGE_BYTES) {
                     Ok(value) => value,
                     Err(_) => return Err(GatewaySocketError::RecvFailed),
