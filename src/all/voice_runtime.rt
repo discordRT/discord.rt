@@ -1,0 +1,1019 @@
+use crate::gateway_ws::{GatewaySocket, GatewaySocketError};
+use crate::voice_crypto::VoiceCryptoError;
+use crate::voice_gateway::{
+    speaking_json, VoiceGatewayAction, VoiceGatewayError, VoiceGatewayPayload, VoiceGatewayState,
+};
+use crate::voice_media::VoiceMediaSession;
+use crate::voice_rtp::RtpHeader;
+use crate::voice_udp::{
+    ip_discovery_request, parse_ip_discovery_response, VoiceUdpError, VoiceUdpSocket,
+};
+use std::string::String;
+use std::vec::Vec;
+
+pub const VOICE_GATEWAY_VERSION: u8 = 8;
+pub const OPUS_FRAME_MS: u64 = 20;
+pub const OPUS_SAMPLES_PER_FRAME: u32 = 960;
+pub const OPUS_SILENCE_FRAME: &[u8] = &[0xf8, 0xff, 0xfe];
+pub const SILENCE_FRAMES_ON_STOP: u32 = 5;
+pub const SPEAKING_MICROPHONE: u32 = 1;
+pub const SPEAKING_SOUNDSHARE: u32 = 2;
+pub const SPEAKING_PRIORITY: u32 = 4;
+pub const DEFAULT_VOICE_TIMEOUT_MS: u32 = 10_000;
+pub const DEFAULT_VOICE_POLL_TIMEOUT_MS: u32 = 100;
+pub const DEFAULT_RECONNECT_DELAY_MS: u64 = 1_000;
+pub const MAX_RECONNECT_DELAY_MS: u64 = 30_000;
+
+pub fn voice_gateway_url(endpoint: &str) -> String {
+    let bytes = endpoint.as_bytes();
+    let mut host_len = bytes.len();
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        if bytes[index] == b':' {
+            let mut digits = true;
+            let mut cursor = index + 1;
+            if cursor >= bytes.len() {
+                digits = false;
+            }
+            while cursor < bytes.len() {
+                if bytes[cursor] < b'0' || bytes[cursor] > b'9' {
+                    digits = false;
+                    break;
+                }
+                cursor += 1;
+            }
+            if digits {
+                host_len = index;
+            }
+        }
+        index += 1;
+    }
+    let mut url = String::from("wss://");
+    let mut i: usize = 0;
+    while i < host_len {
+        url.push(bytes[i] as char);
+        i += 1;
+    }
+    url.push_str("/?v=8");
+    url
+}
+
+#[derive(Drop)]
+pub enum VoiceRuntimeError {
+    Socket(GatewaySocketError),
+    Gateway(VoiceGatewayError),
+    Udp(VoiceUdpError),
+    Crypto(VoiceCryptoError),
+    NotReady,
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoicePhase {
+    Disconnected,
+    Connecting,
+    Discovering,
+    AwaitingSession,
+    Ready,
+}
+
+#[derive(Drop)]
+pub enum VoiceEvent {
+    Connected(String),
+    Resumed,
+    Reconnecting(bool),
+    Closed(u16),
+}
+
+#[derive(Drop)]
+pub struct VoiceJoin {
+    guild_id: String,
+    user_id: String,
+    session_id: Option<String>,
+    token: Option<String>,
+    endpoint: Option<String>,
+}
+
+impl VoiceJoin {
+    pub fn new(guild_id: &str, user_id: &str) -> VoiceJoin {
+        VoiceJoin {
+            guild_id: String::from(guild_id),
+            user_id: String::from(user_id),
+            session_id: None,
+            token: None,
+            endpoint: None,
+        }
+    }
+
+    pub fn on_voice_state(&mut self, session_id: &str) {
+        self.session_id = Some(String::from(session_id));
+    }
+
+    pub fn on_voice_server(&mut self, token: &str, endpoint: &str) {
+        self.token = Some(String::from(token));
+        self.endpoint = Some(String::from(endpoint));
+    }
+
+    pub fn guild_id(&self) -> &str {
+        self.guild_id.as_str()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.session_id.is_some() && self.token.is_some() && self.endpoint.is_some()
+    }
+
+    pub fn runtime(&self) -> Option<VoiceRuntime> {
+        let session = match &self.session_id {
+            Some(value) => value.as_str(),
+            None => return None,
+        };
+        let token = match &self.token {
+            Some(value) => value.as_str(),
+            None => return None,
+        };
+        let endpoint = match &self.endpoint {
+            Some(value) => value.as_str(),
+            None => return None,
+        };
+        Some(VoiceRuntime::new(
+            self.guild_id.as_str(),
+            self.user_id.as_str(),
+            session,
+            token,
+            endpoint,
+        ))
+    }
+}
+
+#[derive(Drop)]
+pub struct AudioClock {
+    frame_ms: u64,
+    started_at: Option<u64>,
+    frames_sent: u64,
+}
+
+impl AudioClock {
+    pub fn new() -> AudioClock {
+        AudioClock::with_frame_ms(OPUS_FRAME_MS)
+    }
+
+    pub fn with_frame_ms(frame_ms: u64) -> AudioClock {
+        let frame = if frame_ms == 0 { 1 } else { frame_ms };
+        AudioClock { frame_ms: frame, started_at: None, frames_sent: 0 }
+    }
+
+    pub fn start(&mut self, now_ms: u64) {
+        self.started_at = Some(now_ms);
+        self.frames_sent = 0;
+    }
+
+    pub fn stop(&mut self) {
+        self.started_at = None;
+        self.frames_sent = 0;
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.started_at.is_some()
+    }
+
+    pub fn frames_sent(&self) -> u64 {
+        self.frames_sent
+    }
+
+    pub fn frames_due(&self, now_ms: u64) -> u32 {
+        let started = match self.started_at {
+            Some(value) => value,
+            None => return 0,
+        };
+        if now_ms < started {
+            return 0;
+        }
+        let target = (now_ms - started) / self.frame_ms + 1;
+        if target <= self.frames_sent {
+            return 0;
+        }
+        let due = target - self.frames_sent;
+        if due > 100 {
+            100
+        } else {
+            due as u32
+        }
+    }
+
+    pub fn mark_sent(&mut self) {
+        self.frames_sent += 1;
+    }
+
+    pub fn next_frame_at(&self) -> Option<u64> {
+        match self.started_at {
+            Some(started) => Some(started + self.frames_sent * self.frame_ms),
+            None => None,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct VoiceRuntime {
+    server_id: String,
+    user_id: String,
+    session_id: String,
+    token: String,
+    url: String,
+    allow_loopback: bool,
+    state: VoiceGatewayState,
+    ws: Option<GatewaySocket>,
+    udp: Option<VoiceUdpSocket>,
+    media: Option<VoiceMediaSession>,
+    phase: VoicePhase,
+    ssrc: u32,
+    mode: Option<String>,
+    send_timeout_ms: u32,
+    recv_timeout_ms: u32,
+    reconnect_at: Option<u64>,
+    backoff_ms: u64,
+}
+
+impl VoiceRuntime {
+    pub fn new(
+        server_id: &str,
+        user_id: &str,
+        session_id: &str,
+        token: &str,
+        endpoint: &str,
+    ) -> VoiceRuntime {
+        let url = voice_gateway_url(endpoint);
+        VoiceRuntime::with_url(server_id, user_id, session_id, token, url.as_str(), false)
+    }
+
+    pub fn with_url(
+        server_id: &str,
+        user_id: &str,
+        session_id: &str,
+        token: &str,
+        url: &str,
+        allow_loopback: bool,
+    ) -> VoiceRuntime {
+        VoiceRuntime {
+            server_id: String::from(server_id),
+            user_id: String::from(user_id),
+            session_id: String::from(session_id),
+            token: String::from(token),
+            url: String::from(url),
+            allow_loopback,
+            state: VoiceGatewayState::new(server_id, user_id, session_id, token),
+            ws: None,
+            udp: None,
+            media: None,
+            phase: VoicePhase::Disconnected,
+            ssrc: 0,
+            mode: None,
+            send_timeout_ms: DEFAULT_VOICE_TIMEOUT_MS,
+            recv_timeout_ms: DEFAULT_VOICE_POLL_TIMEOUT_MS,
+            reconnect_at: None,
+            backoff_ms: DEFAULT_RECONNECT_DELAY_MS,
+        }
+    }
+
+    pub fn phase(&self) -> VoicePhase {
+        self.phase
+    }
+
+    pub fn ssrc(&self) -> u32 {
+        self.ssrc
+    }
+
+    pub fn mode(&self) -> Option<&str> {
+        match &self.mode {
+            Some(value) => Some(value.as_str()),
+            None => None,
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.phase == VoicePhase::Ready
+    }
+
+    pub fn set_recv_timeout_ms(&mut self, value: u32) {
+        if value > 0 {
+            self.recv_timeout_ms = value;
+        }
+    }
+
+    pub fn set_send_timeout_ms(&mut self, value: u32) {
+        if value > 0 {
+            self.send_timeout_ms = value;
+        }
+    }
+
+    pub fn connect(&mut self) -> Result<(), VoiceRuntimeError> {
+        match GatewaySocket::open(self.url.as_str(), self.send_timeout_ms, self.allow_loopback) {
+            Ok(socket) => {
+                self.ws = Some(socket);
+                self.phase = VoicePhase::Connecting;
+                self.reconnect_at = None;
+                Ok(())
+            }
+            Err(error) => Err(VoiceRuntimeError::Socket(error)),
+        }
+    }
+
+    pub fn disconnect(&mut self) {
+        self.shutdown();
+    }
+
+    pub fn poll(&mut self, now_ms: u64) -> Vec<VoiceEvent> {
+        let mut out: Vec<VoiceEvent> = Vec::new();
+        if self.ws.is_none() {
+            let due = match self.reconnect_at {
+                Some(at) => now_ms >= at,
+                None => false,
+            };
+            if due {
+                match GatewaySocket::open(self.url.as_str(), self.send_timeout_ms, self.allow_loopback) {
+                    Ok(socket) => {
+                        self.ws = Some(socket);
+                        self.phase = VoicePhase::Connecting;
+                        self.reconnect_at = None;
+                    }
+                    Err(_) => {
+                        let doubled = self.backoff_ms * 2;
+                        self.backoff_ms = if doubled > MAX_RECONNECT_DELAY_MS {
+                            MAX_RECONNECT_DELAY_MS
+                        } else {
+                            doubled
+                        };
+                        self.reconnect_at = Some(now_ms + self.backoff_ms);
+                    }
+                }
+            }
+        }
+        if self.ws.is_some() {
+            let received = match &mut self.ws {
+                Some(socket) => socket.recv_message(self.recv_timeout_ms),
+                None => Err(GatewaySocketError::Closed),
+            };
+            match received {
+                Ok(text) => match VoiceGatewayPayload::parse(text.as_str()) {
+                    Ok(payload) => {
+                        let action = match self.state.handle(&payload, now_ms) {
+                            Ok(action) => action,
+                            Err(_) => VoiceGatewayAction::Reconnect(true),
+                        };
+                        self.apply_action(action, now_ms, &mut out);
+                    }
+                    Err(_) => {
+                        self.begin_reconnect(true, now_ms, &mut out);
+                    }
+                },
+                Err(GatewaySocketError::Timeout) => {}
+                Err(_) => {
+                    self.begin_reconnect(true, now_ms, &mut out);
+                }
+            }
+        }
+        if self.ws.is_some() {
+            let due = match self.state.heartbeat_due(now_ms) {
+                Ok(action) => action,
+                Err(_) => VoiceGatewayAction::Reconnect(true),
+            };
+            self.apply_action(due, now_ms, &mut out);
+        }
+        if self.phase == VoicePhase::Discovering && self.udp.is_some() {
+            let received = match &mut self.udp {
+                Some(socket) => socket.recv(self.recv_timeout_ms),
+                None => Err(VoiceUdpError::Closed),
+            };
+            match received {
+                Ok(packet) => match parse_ip_discovery_response(packet.as_slice()) {
+                    Ok(discovered) => {
+                        let mode = match &self.mode {
+                            Some(value) => String::from(value.as_str()),
+                            None => String::new(),
+                        };
+                        let payload = match self.state.select_protocol(
+                            discovered.address(),
+                            discovered.port(),
+                            mode.as_str(),
+                        ) {
+                            Ok(text) => Some(text),
+                            Err(_) => None,
+                        };
+                        match payload {
+                            Some(text) => {
+                                if self.ws_send(text.as_str()) {
+                                    self.phase = VoicePhase::AwaitingSession;
+                                } else {
+                                    self.begin_reconnect(true, now_ms, &mut out);
+                                }
+                            }
+                            None => {
+                                self.begin_reconnect(true, now_ms, &mut out);
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                },
+                Err(VoiceUdpError::Timeout) => {}
+                Err(_) => {
+                    self.begin_reconnect(true, now_ms, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_speaking(&mut self, flags: u32) -> Result<(), VoiceRuntimeError> {
+        if self.phase != VoicePhase::Ready {
+            return Err(VoiceRuntimeError::NotReady);
+        }
+        let payload = match speaking_json(flags, 0, self.ssrc) {
+            Ok(text) => text,
+            Err(error) => return Err(VoiceRuntimeError::Gateway(error)),
+        };
+        if self.ws_send(payload.as_str()) {
+            Ok(())
+        } else {
+            Err(VoiceRuntimeError::Socket(GatewaySocketError::Closed))
+        }
+    }
+
+    pub fn send_opus_frame(&mut self, opus: &[u8], samples: u32) -> Result<(), VoiceRuntimeError> {
+        if self.phase != VoicePhase::Ready {
+            return Err(VoiceRuntimeError::NotReady);
+        }
+        let packet = match &mut self.media {
+            Some(media) => match media.encrypt_opus_frame(opus, samples) {
+                Ok(value) => value,
+                Err(error) => return Err(VoiceRuntimeError::Crypto(error)),
+            },
+            None => return Err(VoiceRuntimeError::NotReady),
+        };
+        match &self.udp {
+            Some(socket) => match socket.send(packet.as_slice()) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(VoiceRuntimeError::Udp(error)),
+            },
+            None => Err(VoiceRuntimeError::NotReady),
+        }
+    }
+
+    pub fn send_silence(&mut self) -> Result<(), VoiceRuntimeError> {
+        let mut index: u32 = 0;
+        while index < SILENCE_FRAMES_ON_STOP {
+            match self.send_opus_frame(OPUS_SILENCE_FRAME, OPUS_SAMPLES_PER_FRAME) {
+                Ok(_) => {}
+                Err(error) => return Err(error),
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    pub fn recv_audio(
+        &mut self,
+        timeout_ms: u32,
+    ) -> Result<Option<(RtpHeader, Vec<u8>)>, VoiceRuntimeError> {
+        if self.phase != VoicePhase::Ready {
+            return Err(VoiceRuntimeError::NotReady);
+        }
+        let packet = match &mut self.udp {
+            Some(socket) => match socket.recv(timeout_ms) {
+                Ok(value) => value,
+                Err(VoiceUdpError::Timeout) => return Ok(None),
+                Err(error) => return Err(VoiceRuntimeError::Udp(error)),
+            },
+            None => return Err(VoiceRuntimeError::NotReady),
+        };
+        match &self.media {
+            Some(media) => match media.decrypt_packet(packet.as_slice()) {
+                Ok(pair) => Ok(Some(pair)),
+                Err(error) => Err(VoiceRuntimeError::Crypto(error)),
+            },
+            None => Err(VoiceRuntimeError::NotReady),
+        }
+    }
+
+    fn ws_send(&self, text: &str) -> bool {
+        match &self.ws {
+            Some(socket) => match socket.send_text(text, self.send_timeout_ms) {
+                Ok(_) => true,
+                Err(_) => false,
+            },
+            None => false,
+        }
+    }
+
+    fn apply_action(&mut self, action: VoiceGatewayAction, now_ms: u64, out: &mut Vec<VoiceEvent>) {
+        match action {
+            VoiceGatewayAction::None => {}
+            VoiceGatewayAction::Send(text) => {
+                if !self.ws_send(text.as_str()) {
+                    self.begin_reconnect(true, now_ms, out);
+                }
+            }
+            VoiceGatewayAction::Ready(ready) => {
+                self.ssrc = ready.ssrc();
+                self.mode = ready.preferred_mode();
+                if self.mode.is_none() {
+                    self.shutdown();
+                    out.push(VoiceEvent::Closed(4016));
+                    return;
+                }
+                match VoiceUdpSocket::open(ready.ip(), ready.port(), self.send_timeout_ms) {
+                    Ok(socket) => {
+                        let request = ip_discovery_request(ready.ssrc());
+                        match socket.send(request.as_slice()) {
+                            Ok(_) => {
+                                self.udp = Some(socket);
+                                self.phase = VoicePhase::Discovering;
+                            }
+                            Err(_) => {
+                                self.begin_reconnect(true, now_ms, out);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.begin_reconnect(true, now_ms, out);
+                    }
+                }
+            }
+            VoiceGatewayAction::SessionDescription(description) => {
+                match VoiceMediaSession::from_session_description(&description, self.ssrc) {
+                    Ok(media) => {
+                        self.media = Some(media);
+                        self.phase = VoicePhase::Ready;
+                        self.backoff_ms = DEFAULT_RECONNECT_DELAY_MS;
+                        out.push(VoiceEvent::Connected(String::from(description.mode())));
+                    }
+                    Err(_) => {
+                        self.begin_reconnect(true, now_ms, out);
+                    }
+                }
+            }
+            VoiceGatewayAction::Resumed => {
+                if self.media.is_some() {
+                    self.phase = VoicePhase::Ready;
+                }
+                out.push(VoiceEvent::Resumed);
+            }
+            VoiceGatewayAction::Dave(_) => {}
+            VoiceGatewayAction::Reconnect(resumable) => {
+                self.begin_reconnect(resumable, now_ms, out);
+            }
+            VoiceGatewayAction::FatalClose(code) => {
+                self.shutdown();
+                out.push(VoiceEvent::Closed(code));
+            }
+        }
+    }
+
+    fn begin_reconnect(&mut self, resumable: bool, now_ms: u64, out: &mut Vec<VoiceEvent>) {
+        self.ws = None;
+        if !resumable {
+            self.udp = None;
+            self.media = None;
+            self.state = VoiceGatewayState::new(
+                self.server_id.as_str(),
+                self.user_id.as_str(),
+                self.session_id.as_str(),
+                self.token.as_str(),
+            );
+        }
+        self.phase = VoicePhase::Disconnected;
+        let doubled = self.backoff_ms * 2;
+        let delay = self.backoff_ms;
+        self.backoff_ms = if doubled > MAX_RECONNECT_DELAY_MS {
+            MAX_RECONNECT_DELAY_MS
+        } else {
+            doubled
+        };
+        self.reconnect_at = Some(now_ms + delay);
+        out.push(VoiceEvent::Reconnecting(resumable));
+    }
+
+    fn shutdown(&mut self) {
+        self.ws = None;
+        self.udp = None;
+        self.media = None;
+        self.phase = VoicePhase::Disconnected;
+        self.reconnect_at = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        voice_gateway_url, AudioClock, VoiceEvent, VoiceJoin, VoicePhase, VoiceRuntime,
+        OPUS_SAMPLES_PER_FRAME, OPUS_SILENCE_FRAME, SPEAKING_MICROPHONE,
+    };
+    use crate::base64::encode_base64;
+    use crate::crypto_hash::sha1_bytes;
+    use crate::voice_media::open_voice_packet;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::string::String;
+    use std::thread;
+    use std::time::Duration;
+    use std::vec::Vec;
+
+    fn ascii_lower(byte: u8) -> u8 {
+        if byte >= b'A' && byte <= b'Z' {
+            byte + 32
+        } else {
+            byte
+        }
+    }
+
+    fn contains_text(haystack: &str, needle: &str) -> bool {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        if n.is_empty() {
+            return true;
+        }
+        if h.len() < n.len() {
+            return false;
+        }
+        let mut start: usize = 0;
+        while start + n.len() <= h.len() {
+            let mut ok = true;
+            let mut offset: usize = 0;
+            while offset < n.len() {
+                if h[start + offset] != n[offset] {
+                    ok = false;
+                    break;
+                }
+                offset += 1;
+            }
+            if ok {
+                return true;
+            }
+            start += 1;
+        }
+        false
+    }
+
+    fn read_exact_stream(stream: &mut TcpStream, out: &mut [u8]) -> bool {
+        let mut offset: usize = 0;
+        let end = out.len();
+        while offset < end {
+            match stream.read(&mut out[offset..end]) {
+                Ok(0) => return false,
+                Ok(count) => offset += count,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
+        let mut data: Vec<u8> = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            if !read_exact_stream(stream, &mut byte) {
+                return data;
+            }
+            data.push(byte[0]);
+            let len = data.len();
+            if len >= 4
+                && data[len - 4] == b'\r'
+                && data[len - 3] == b'\n'
+                && data[len - 2] == b'\r'
+                && data[len - 1] == b'\n'
+            {
+                return data;
+            }
+            if len > 65536 {
+                return data;
+            }
+        }
+    }
+
+    fn find_header(request: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+        let mut start: usize = 0;
+        while start < request.len() {
+            let mut end = start;
+            while end + 1 < request.len() {
+                if request[end] == b'\r' && request[end + 1] == b'\n' {
+                    break;
+                }
+                end += 1;
+            }
+            if end + 1 >= request.len() {
+                return None;
+            }
+            let line = &request[start..end];
+            if line.len() >= name.len() + 1 && line[name.len()] == b':' {
+                let mut matches = true;
+                let mut i: usize = 0;
+                while i < name.len() {
+                    if ascii_lower(line[i]) != ascii_lower(name[i]) {
+                        matches = false;
+                        break;
+                    }
+                    i += 1;
+                }
+                if matches {
+                    let mut value_start = name.len() + 1;
+                    while value_start < line.len()
+                        && (line[value_start] == b' ' || line[value_start] == b'\t')
+                    {
+                        value_start += 1;
+                    }
+                    let mut value: Vec<u8> = Vec::new();
+                    value.extend_from_slice(&line[value_start..line.len()]);
+                    return Some(value);
+                }
+            }
+            start = end + 2;
+        }
+        None
+    }
+
+    fn perform_server_handshake(stream: &mut TcpStream) -> bool {
+        let request = read_http_request(stream);
+        let key = match find_header(request.as_slice(), b"sec-websocket-key") {
+            Some(value) => value,
+            None => return false,
+        };
+        let mut combined: Vec<u8> = Vec::new();
+        combined.extend_from_slice(key.as_slice());
+        combined.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let digest = sha1_bytes(combined.as_slice());
+        let accept = encode_base64(digest.as_slice());
+        let mut response = String::from(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+        );
+        response.push_str(accept.as_str());
+        response.push_str("\r\n\r\n");
+        match stream.write_all(response.as_bytes()) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn write_text_frame(stream: &mut TcpStream, payload: &[u8]) -> bool {
+        let mut frame: Vec<u8> = Vec::new();
+        frame.push(0x81);
+        let len = payload.len();
+        if len <= 125 {
+            frame.push(len as u8);
+        } else {
+            frame.push(126u8);
+            frame.push(((len >> 8) & 0xff) as u8);
+            frame.push((len & 0xff) as u8);
+        }
+        frame.extend_from_slice(payload);
+        match stream.write_all(frame.as_slice()) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn read_client_text(stream: &mut TcpStream) -> Vec<u8> {
+        let empty: Vec<u8> = Vec::new();
+        let mut header = [0u8; 2];
+        if !read_exact_stream(stream, &mut header) {
+            return empty;
+        }
+        let mut length = (header[1] & 0x7f) as usize;
+        if length == 126 {
+            let mut ext = [0u8; 2];
+            if !read_exact_stream(stream, &mut ext) {
+                return empty;
+            }
+            length = ((ext[0] as usize) << 8) | (ext[1] as usize);
+        } else if length == 127 {
+            let mut ext = [0u8; 8];
+            if !read_exact_stream(stream, &mut ext) {
+                return empty;
+            }
+            let mut value: u64 = 0;
+            let mut index: usize = 0;
+            while index < 8 {
+                value = (value << 8) | (ext[index] as u64);
+                index += 1;
+            }
+            length = value as usize;
+        }
+        if (header[1] & 0x80) == 0 {
+            return empty;
+        }
+        let mut mask = [0u8; 4];
+        if !read_exact_stream(stream, &mut mask) {
+            return empty;
+        }
+        let mut payload: Vec<u8> = Vec::new();
+        let mut index: usize = 0;
+        while index < length {
+            let mut byte = [0u8; 1];
+            if !read_exact_stream(stream, &mut byte) {
+                return payload;
+            }
+            payload.push(byte[0] ^ mask[index % 4]);
+            index += 1;
+        }
+        payload
+    }
+
+    fn to_text(bytes: Vec<u8>) -> String {
+        match core::str::from_utf8(bytes.as_slice()) {
+            Ok(text) => String::from(text),
+            Err(_) => String::from(""),
+        }
+    }
+
+    #[test]
+    fn builds_urls_join_state_and_audio_clock() {
+        assert_eq!(
+            voice_gateway_url("smart.loyal.discord.media:443").as_str(),
+            "wss://smart.loyal.discord.media/?v=8"
+        );
+        assert_eq!(
+            voice_gateway_url("gateway.discord.media").as_str(),
+            "wss://gateway.discord.media/?v=8"
+        );
+        let mut join = VoiceJoin::new("1", "2");
+        assert_eq!(join.guild_id(), "1");
+        assert!(!join.is_complete());
+        join.on_voice_state("session");
+        assert!(join.runtime().is_none());
+        join.on_voice_server("tok", "example.discord.media:443");
+        assert!(join.is_complete());
+        let runtime = join.runtime().unwrap();
+        assert_eq!(runtime.phase(), VoicePhase::Disconnected);
+        assert_eq!(runtime.url(), "wss://example.discord.media/?v=8");
+        assert!(!runtime.is_connected());
+
+        let mut clock = AudioClock::new();
+        assert!(!clock.is_running());
+        assert_eq!(clock.frames_due(100), 0);
+        clock.start(100);
+        assert!(clock.is_running());
+        assert_eq!(clock.frames_due(100), 1);
+        clock.mark_sent();
+        assert_eq!(clock.frames_due(100), 0);
+        assert_eq!(clock.frames_due(119), 0);
+        assert_eq!(clock.frames_due(120), 1);
+        assert_eq!(clock.next_frame_at(), Some(120));
+        clock.mark_sent();
+        assert_eq!(clock.frames_due(180), 3);
+        assert_eq!(clock.frames_sent(), 2);
+        clock.stop();
+        assert!(!clock.is_running());
+        assert_eq!(clock.frames_due(500), 0);
+        assert_eq!(OPUS_SILENCE_FRAME.len(), 3);
+        assert_eq!(OPUS_SAMPLES_PER_FRAME, 960);
+    }
+
+    #[test]
+    fn connects_and_streams_audio_over_loopback() {
+        let udp_server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_server.local_addr().unwrap().port();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_port = listener.local_addr().unwrap().port();
+
+        let ws_handle = thread::spawn(move || {
+            let mut captured: Vec<String> = Vec::new();
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                    assert!(perform_server_handshake(&mut stream));
+                    assert!(write_text_frame(
+                        &mut stream,
+                        b"{\"op\":8,\"d\":{\"heartbeat_interval\":45000}}"
+                    ));
+                    captured.push(to_text(read_client_text(&mut stream)));
+                    let mut ready = String::from(
+                        "{\"op\":2,\"d\":{\"ssrc\":7,\"ip\":\"127.0.0.1\",\"port\":",
+                    );
+                    ready.push_str(udp_port.to_string().as_str());
+                    ready.push_str(
+                        ",\"modes\":[\"aead_aes256_gcm_rtpsize\",\"xsalsa20_poly1305_lite_rtpsize\"]}}",
+                    );
+                    assert!(write_text_frame(&mut stream, ready.as_bytes()));
+                    captured.push(to_text(read_client_text(&mut stream)));
+                    let mut description = String::from(
+                        "{\"op\":4,\"d\":{\"mode\":\"aead_aes256_gcm_rtpsize\",\"secret_key\":[",
+                    );
+                    let mut k: u32 = 0;
+                    while k < 32 {
+                        if k > 0 {
+                            description.push(',');
+                        }
+                        description.push_str(k.to_string().as_str());
+                        k += 1;
+                    }
+                    description.push_str("]}}");
+                    assert!(write_text_frame(&mut stream, description.as_bytes()));
+                    captured.push(to_text(read_client_text(&mut stream)));
+                }
+                Err(_) => {}
+            }
+            captured
+        });
+
+        let udp_handle = thread::spawn(move || {
+            let mut result: Vec<u8> = Vec::new();
+            let _ = udp_server.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut buf = [0u8; 4096];
+            match udp_server.recv_from(&mut buf) {
+                Ok((count, peer)) => {
+                    assert_eq!(count, 74);
+                    assert_eq!(buf[0], 0);
+                    assert_eq!(buf[1], 1);
+                    let mut response: Vec<u8> = Vec::new();
+                    response.push(0);
+                    response.push(2);
+                    response.push(0);
+                    response.push(70);
+                    response.push(buf[4]);
+                    response.push(buf[5]);
+                    response.push(buf[6]);
+                    response.push(buf[7]);
+                    let addr = b"127.0.0.1";
+                    let mut i: usize = 0;
+                    while i < 64 {
+                        if i < addr.len() {
+                            response.push(addr[i]);
+                        } else {
+                            response.push(0);
+                        }
+                        i += 1;
+                    }
+                    response.push((50000u16 >> 8) as u8);
+                    response.push((50000u16 & 0xff) as u8);
+                    let _ = udp_server.send_to(response.as_slice(), peer);
+                    match udp_server.recv_from(&mut buf) {
+                        Ok((count2, _)) => {
+                            result.extend_from_slice(&buf[0..count2]);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => {}
+            }
+            result
+        });
+
+        let url = format!("ws://127.0.0.1:{}/", ws_port);
+        let mut runtime =
+            VoiceRuntime::with_url("guild", "user", "session", "token", url.as_str(), true);
+        runtime.set_recv_timeout_ms(200);
+        runtime.connect().unwrap();
+
+        let mut now: u64 = 10;
+        let mut iterations: u32 = 0;
+        let mut connected_mode = String::new();
+        while iterations < 200 && connected_mode.is_empty() {
+            let events = runtime.poll(now);
+            let mut index: usize = 0;
+            while index < events.len() {
+                match &events[index] {
+                    VoiceEvent::Connected(mode) => {
+                        connected_mode = String::from(mode.as_str());
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            now += 50;
+            iterations += 1;
+        }
+        assert_eq!(connected_mode.as_str(), "aead_aes256_gcm_rtpsize");
+        assert_eq!(runtime.phase(), VoicePhase::Ready);
+        assert!(runtime.is_connected());
+        assert_eq!(runtime.ssrc(), 7);
+        assert_eq!(runtime.mode(), Some("aead_aes256_gcm_rtpsize"));
+
+        runtime.set_speaking(SPEAKING_MICROPHONE).unwrap();
+        runtime.send_opus_frame(b"fake-opus", OPUS_SAMPLES_PER_FRAME).unwrap();
+
+        let captured = ws_handle.join().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert!(contains_text(captured[0].as_str(), "\"server_id\":\"guild\""));
+        assert!(contains_text(captured[0].as_str(), "\"token\":\"token\""));
+        assert!(contains_text(captured[1].as_str(), "\"address\":\"127.0.0.1\""));
+        assert!(contains_text(captured[1].as_str(), "\"port\":50000"));
+        assert!(contains_text(captured[1].as_str(), "aead_aes256_gcm_rtpsize"));
+        assert!(contains_text(captured[2].as_str(), "\"speaking\":1"));
+
+        let packet = udp_handle.join().unwrap();
+        assert!(packet.len() > 12);
+        let mut key: Vec<u8> = Vec::new();
+        let mut k: u8 = 0;
+        while (k as usize) < 32 {
+            key.push(k);
+            k += 1;
+        }
+        let (header, opus) =
+            open_voice_packet("aead_aes256_gcm_rtpsize", key.as_slice(), packet.as_slice())
+                .unwrap();
+        assert_eq!(header.ssrc, 7);
+        assert_eq!(opus.as_slice(), b"fake-opus");
+        runtime.disconnect();
+    }
+}

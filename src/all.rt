@@ -69,6 +69,7 @@ pub mod voice_crypto;
 pub mod voice_media;
 pub mod voice_gateway;
 pub mod voice_rtp;
+pub mod voice_runtime;
 pub mod voice_udp;
 pub mod webhooks_layer;
 pub mod websocket;
@@ -190,6 +191,7 @@ pub use voice_gateway::{
     VoiceGatewayPayload, VoiceGatewayState, VoiceReady, VoiceSessionDescription,
     MAX_VOICE_PAYLOAD_BYTES,
 };
+pub use voice_runtime::{voice_gateway_url, AudioClock, VoiceEvent, VoiceJoin, VoicePhase, VoiceRuntime, VoiceRuntimeError, DEFAULT_RECONNECT_DELAY_MS, DEFAULT_VOICE_POLL_TIMEOUT_MS, DEFAULT_VOICE_TIMEOUT_MS, MAX_RECONNECT_DELAY_MS, OPUS_FRAME_MS, OPUS_SAMPLES_PER_FRAME, OPUS_SILENCE_FRAME, SILENCE_FRAMES_ON_STOP, SPEAKING_MICROPHONE, SPEAKING_PRIORITY, SPEAKING_SOUNDSHARE, VOICE_GATEWAY_VERSION};
 pub use voice_udp::{
     ip_discovery_request, parse_ip_discovery_response, IpDiscoveryResult, VoiceUdpError,
     VoiceUdpSocket, IP_DISCOVERY_PACKET_BYTES, MAX_VOICE_DATAGRAM_BYTES,
