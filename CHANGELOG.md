@@ -1,0 +1,65 @@
+# Changelog
+
+All notable changes to discord.rt are recorded here. Versions follow [Semantic Versioning](https://semver.org).
+
+## [0.3.0] - 2026-12-29
+
+### Added
+
+- TLS 1.3, HTTP/1.1 and WebSocket clients written in Rattle. REST and the Gateway now run on them.
+- `Client` runs its shards itself, delivers typed events and syncs application commands.
+- Voice runtime: voice gateway, UDP media transport and an audio clock for frame pacing.
+- Runnable `ping`, `slash` and `voice` example bots.
+- Gateway payload compression and `zlib-stream` transport compression, with a DEFLATE inflater written in Rattle.
+- A global request throttle shared by every shard, applied before Discord answers with a 429.
+- Binary REST responses. `get_guild_widget_png` returns the image bytes.
+- MLS wire format from RFC 9420, checked against the official interoperability vectors.
+- The `@discord_rt` target, so a project can depend on the library from a Git tag.
+- `OrderedMap`, message markdown helpers and application command modules.
+
+### Changed
+
+- The README is organized as About, Modules, Links, Contributing and Help. Setup moved to the [Kickstart](docs/KICKSTART.md).
+
+### Removed
+
+- The C transport. The library no longer links libcurl or any other C library.
+
+## [0.2.0] - 2026-12-28
+
+### Added
+
+- An OpenAPI generator written in Rattle that produces the REST layer, models, enums and typed request builders from Discord's specification. All 250 REST operations have a function.
+- Typed Gateway dispatch for every event, sharding, an identify limiter and reconnect backoff.
+- A bounded cache fed by Gateway events.
+- Client, command framework, collectors and permission calculation.
+- Components V2 builders and multipart file uploads.
+- Voice gateway, RTP framing, packet encryption for the official modes, and UDP transport with IP discovery.
+- DAVE protocol surface and an MLS group runtime with HPKE, the ratchet tree and the key schedule.
+- Cryptography and X.509 written in Rattle: Base64, big integers, ASN.1 DER, ECDSA P-256 and P-384, RSA PKCS#1 v1.5 and RSA-PSS, certificate chain verification, SHA-1, SHA-384, HMAC and ChaCha20-Poly1305.
+- `examples/quickstart`, a minimal REST client.
+
+### Changed
+
+- CI pins the Discord API specification and fails when the generated files differ from the committed ones.
+- Repository links, the REST User-Agent and the security policy point to `discordRT/discord.rt`.
+
+### Fixed
+
+- Snowflake ids in allowed mentions are serialized as strings.
+- Fragmented WebSocket control frames are handled.
+
+## [0.1.0] - 2026-12-22
+
+### Added
+
+- Snowflake, bitfield, intents, permissions and color primitives.
+- Channel, message and component types.
+- Builders for buttons, action rows, select menus, modals and text inputs.
+- Message payloads and embeds as JSON.
+- A catalog of Discord REST routes.
+- A REST transport with rate-limit handling and retries.
+
+[0.3.0]: https://github.com/discordRT/discord.rt/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/discordRT/discord.rt/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/discordRT/discord.rt/releases/tag/v0.1.0
