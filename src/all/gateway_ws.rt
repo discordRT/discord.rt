@@ -1,5 +1,6 @@
 
 use std::string::String;
+use crate::inflate::zlib_decompress;
 use std::sync::Mutex;
 
 use crate::websocket::{WebSocketConnection, WebSocketError};
@@ -70,6 +71,19 @@ impl GatewaySocket {
                 Ok(value) => value,
                 Err(error) => return Err(map_recv_error(error)),
             };
+            if message.is_binary() {
+                let inflated = match zlib_decompress(message.data(), MAX_GATEWAY_MESSAGE_BYTES) {
+                    Ok(value) => value,
+                    Err(_) => return Err(GatewaySocketError::RecvFailed),
+                };
+                let text = match core::str::from_utf8(inflated.as_slice()) {
+                    Ok(value) => value,
+                    Err(_) => return Err(GatewaySocketError::RecvFailed),
+                };
+                let mut completed = String::from("");
+                completed.push_str(text);
+                return Ok(completed);
+            }
             if !message.is_text() {
                 continue;
             }

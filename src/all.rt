@@ -28,6 +28,7 @@ pub mod gateway_shard;
 pub mod gateway_runtime;
 pub mod gateway_ws;
 pub mod http;
+pub mod inflate;
 pub mod enums_generated;
 pub mod entity_select;
 pub mod json;
@@ -183,6 +184,7 @@ pub use gateway_shard::{
     IDENTIFY_RATE_WINDOW_MS, MAX_BACKOFF_MS,
 };
 pub use gateway_events::TypedDispatch;
+pub use inflate::{adler32, inflate_raw, zlib_compress_stored, zlib_decompress, InflateError, ZLIB_MAX_OUTPUT_BYTES};
 pub use gateway_runtime::{connect_auto, GatewayRuntime, RuntimeError, RuntimeEvent, DEFAULT_POLL_TIMEOUT_MS, DEFAULT_SEND_TIMEOUT_MS};
 pub use gateway_ws::{GatewaySocket, GatewaySocketError, MAX_GATEWAY_MESSAGE_BYTES};
 pub use websocket::{WebSocketConnection, WebSocketError, WebSocketMessage};

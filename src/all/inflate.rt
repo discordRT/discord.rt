@@ -1,0 +1,753 @@
+use std::string::String;
+use std::vec::Vec;
+
+pub const ZLIB_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+const MAX_CODE_BITS: u32 = 15;
+const END_OF_BLOCK: u16 = 256;
+
+const LENGTH_BASE: &[u16] = &[
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+];
+const LENGTH_EXTRA: &[u32] = &[
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DISTANCE_BASE: &[u32] = &[
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DISTANCE_EXTRA: &[u32] = &[
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13,
+];
+const CODE_LENGTH_ORDER: &[usize] = &[16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InflateError {
+    UnexpectedEof,
+    InvalidBlockType,
+    InvalidStoredLength,
+    InvalidHuffmanTable,
+    InvalidCode,
+    InvalidDistance,
+    OutputTooLarge,
+    InvalidZlibHeader,
+    ChecksumMismatch,
+}
+
+struct Inflater {
+    data: Vec<u8>,
+    pos: usize,
+    bitbuf: u32,
+    bitcnt: u32,
+    out: Vec<u8>,
+    max_output: usize,
+}
+
+impl Inflater {
+    fn bits(&mut self, need: u32) -> Result<u32, InflateError> {
+        if need == 0 {
+            return Ok(0);
+        }
+        let mut value = self.bitbuf;
+        while self.bitcnt < need {
+            if self.pos >= self.data.len() {
+                return Err(InflateError::UnexpectedEof);
+            }
+            value |= (self.data[self.pos] as u32) << self.bitcnt;
+            self.pos += 1;
+            self.bitcnt += 8;
+        }
+        self.bitbuf = value >> need;
+        self.bitcnt -= need;
+        Ok(value & ((1u32 << need) - 1))
+    }
+
+    fn decode(&mut self, count: &[u16], symbol: &[u16]) -> Result<u16, InflateError> {
+        let mut code: u32 = 0;
+        let mut first: u32 = 0;
+        let mut index: u32 = 0;
+        let mut len: u32 = 1;
+        while len <= MAX_CODE_BITS {
+            code |= match self.bits(1) {
+                Ok(bit) => bit,
+                Err(error) => return Err(error),
+            };
+            let cnt = count[len as usize] as u32;
+            if code < first + cnt {
+                return Ok(symbol[(index + (code - first)) as usize]);
+            }
+            index += cnt;
+            first = (first + cnt) << 1;
+            code <<= 1;
+            len += 1;
+        }
+        Err(InflateError::InvalidCode)
+    }
+
+    fn push_output(&mut self, byte: u8) -> Result<(), InflateError> {
+        if self.out.len() >= self.max_output {
+            return Err(InflateError::OutputTooLarge);
+        }
+        self.out.push(byte);
+        Ok(())
+    }
+
+    fn stored_block(&mut self) -> Result<(), InflateError> {
+        self.bitbuf = 0;
+        self.bitcnt = 0;
+        if self.pos + 4 > self.data.len() {
+            return Err(InflateError::UnexpectedEof);
+        }
+        let len = (self.data[self.pos] as usize) | ((self.data[self.pos + 1] as usize) << 8);
+        let nlen = (self.data[self.pos + 2] as usize) | ((self.data[self.pos + 3] as usize) << 8);
+        if len != (!nlen & 0xffff) {
+            return Err(InflateError::InvalidStoredLength);
+        }
+        self.pos += 4;
+        if self.pos + len > self.data.len() {
+            return Err(InflateError::UnexpectedEof);
+        }
+        let mut index: usize = 0;
+        while index < len {
+            let byte = self.data[self.pos + index];
+            match self.push_output(byte) {
+                Ok(_) => {}
+                Err(error) => return Err(error),
+            }
+            index += 1;
+        }
+        self.pos += len;
+        Ok(())
+    }
+
+    fn codes(
+        &mut self,
+        len_count: &[u16],
+        len_symbol: &[u16],
+        dist_count: &[u16],
+        dist_symbol: &[u16],
+    ) -> Result<(), InflateError> {
+        loop {
+            let symbol = match self.decode(len_count, len_symbol) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            if symbol < END_OF_BLOCK {
+                match self.push_output(symbol as u8) {
+                    Ok(_) => {}
+                    Err(error) => return Err(error),
+                }
+                continue;
+            }
+            if symbol == END_OF_BLOCK {
+                return Ok(());
+            }
+            let length_index = (symbol - 257) as usize;
+            if length_index >= LENGTH_BASE.len() {
+                return Err(InflateError::InvalidCode);
+            }
+            let extra = match self.bits(LENGTH_EXTRA[length_index]) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            let length = (LENGTH_BASE[length_index] as usize) + (extra as usize);
+            let dist_sym = match self.decode(dist_count, dist_symbol) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            let dist_index = dist_sym as usize;
+            if dist_index >= DISTANCE_BASE.len() {
+                return Err(InflateError::InvalidDistance);
+            }
+            let dist_extra = match self.bits(DISTANCE_EXTRA[dist_index]) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            let distance = (DISTANCE_BASE[dist_index] as usize) + (dist_extra as usize);
+            if distance > self.out.len() {
+                return Err(InflateError::InvalidDistance);
+            }
+            let mut copied: usize = 0;
+            while copied < length {
+                let byte = self.out[self.out.len() - distance];
+                match self.push_output(byte) {
+                    Ok(_) => {}
+                    Err(error) => return Err(error),
+                }
+                copied += 1;
+            }
+        }
+    }
+
+    fn fixed_block(&mut self) -> Result<(), InflateError> {
+        let mut lengths: Vec<u16> = Vec::new();
+        let mut symbol: usize = 0;
+        while symbol < 288 {
+            if symbol < 144 {
+                lengths.push(8);
+            } else if symbol < 256 {
+                lengths.push(9);
+            } else if symbol < 280 {
+                lengths.push(7);
+            } else {
+                lengths.push(8);
+            }
+            symbol += 1;
+        }
+        let (len_count, len_symbol) = match construct(lengths.as_slice()) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        let mut dist_lengths: Vec<u16> = Vec::new();
+        let mut d: usize = 0;
+        while d < 30 {
+            dist_lengths.push(5);
+            d += 1;
+        }
+        let (dist_count, dist_symbol) = match construct(dist_lengths.as_slice()) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        self.codes(
+            len_count.as_slice(),
+            len_symbol.as_slice(),
+            dist_count.as_slice(),
+            dist_symbol.as_slice(),
+        )
+    }
+
+    fn dynamic_block(&mut self) -> Result<(), InflateError> {
+        let hlit = match self.bits(5) {
+            Ok(value) => (value as usize) + 257,
+            Err(error) => return Err(error),
+        };
+        let hdist = match self.bits(5) {
+            Ok(value) => (value as usize) + 1,
+            Err(error) => return Err(error),
+        };
+        let hclen = match self.bits(4) {
+            Ok(value) => (value as usize) + 4,
+            Err(error) => return Err(error),
+        };
+        if hlit > 286 || hdist > 30 {
+            return Err(InflateError::InvalidHuffmanTable);
+        }
+        let mut code_lengths: Vec<u16> = Vec::new();
+        let mut i: usize = 0;
+        while i < 19 {
+            code_lengths.push(0);
+            i += 1;
+        }
+        let mut read: usize = 0;
+        while read < hclen {
+            let value = match self.bits(3) {
+                Ok(v) => v as u16,
+                Err(error) => return Err(error),
+            };
+            code_lengths[CODE_LENGTH_ORDER[read]] = value;
+            read += 1;
+        }
+        let (cl_count, cl_symbol) = match construct(code_lengths.as_slice()) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        let total = hlit + hdist;
+        let mut lengths: Vec<u16> = Vec::new();
+        while lengths.len() < total {
+            let symbol = match self.decode(cl_count.as_slice(), cl_symbol.as_slice()) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            if symbol < 16 {
+                lengths.push(symbol);
+            } else if symbol == 16 {
+                if lengths.is_empty() {
+                    return Err(InflateError::InvalidHuffmanTable);
+                }
+                let previous = lengths[lengths.len() - 1];
+                let repeat = match self.bits(2) {
+                    Ok(value) => (value as usize) + 3,
+                    Err(error) => return Err(error),
+                };
+                let mut r: usize = 0;
+                while r < repeat {
+                    lengths.push(previous);
+                    r += 1;
+                }
+            } else if symbol == 17 {
+                let repeat = match self.bits(3) {
+                    Ok(value) => (value as usize) + 3,
+                    Err(error) => return Err(error),
+                };
+                let mut r: usize = 0;
+                while r < repeat {
+                    lengths.push(0);
+                    r += 1;
+                }
+            } else {
+                let repeat = match self.bits(7) {
+                    Ok(value) => (value as usize) + 11,
+                    Err(error) => return Err(error),
+                };
+                let mut r: usize = 0;
+                while r < repeat {
+                    lengths.push(0);
+                    r += 1;
+                }
+            }
+        }
+        if lengths.len() != total {
+            return Err(InflateError::InvalidHuffmanTable);
+        }
+        if lengths[256] == 0 {
+            return Err(InflateError::InvalidHuffmanTable);
+        }
+        let (len_count, len_symbol) = match construct(&lengths.as_slice()[0..hlit]) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        let (dist_count, dist_symbol) = match construct(&lengths.as_slice()[hlit..total]) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        self.codes(
+            len_count.as_slice(),
+            len_symbol.as_slice(),
+            dist_count.as_slice(),
+            dist_symbol.as_slice(),
+        )
+    }
+}
+
+fn construct(lengths: &[u16]) -> Result<(Vec<u16>, Vec<u16>), InflateError> {
+    let mut count: Vec<u16> = Vec::new();
+    let mut i: usize = 0;
+    while i < 16 {
+        count.push(0);
+        i += 1;
+    }
+    let mut s: usize = 0;
+    while s < lengths.len() {
+        let len = lengths[s] as usize;
+        if len > 15 {
+            return Err(InflateError::InvalidHuffmanTable);
+        }
+        count[len] += 1;
+        s += 1;
+    }
+    let mut left: i32 = 1;
+    let mut len: usize = 1;
+    while len <= 15 {
+        left <<= 1;
+        left -= count[len] as i32;
+        if left < 0 {
+            return Err(InflateError::InvalidHuffmanTable);
+        }
+        len += 1;
+    }
+    let mut offsets: Vec<usize> = Vec::new();
+    i = 0;
+    while i < 16 {
+        offsets.push(0);
+        i += 1;
+    }
+    len = 1;
+    while len < 15 {
+        offsets[len + 1] = offsets[len] + (count[len] as usize);
+        len += 1;
+    }
+    let mut symbol: Vec<u16> = Vec::new();
+    s = 0;
+    while s < lengths.len() {
+        symbol.push(0);
+        s += 1;
+    }
+    s = 0;
+    while s < lengths.len() {
+        let length = lengths[s] as usize;
+        if length != 0 {
+            symbol[offsets[length]] = s as u16;
+            offsets[length] += 1;
+        }
+        s += 1;
+    }
+    Ok((count, symbol))
+}
+
+pub fn inflate_raw(data: &[u8], max_output: usize) -> Result<Vec<u8>, InflateError> {
+    let mut owned: Vec<u8> = Vec::new();
+    owned.extend_from_slice(data);
+    let mut inflater = Inflater {
+        data: owned,
+        pos: 0,
+        bitbuf: 0,
+        bitcnt: 0,
+        out: Vec::new(),
+        max_output,
+    };
+    loop {
+        let last = match inflater.bits(1) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        let block_type = match inflater.bits(2) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        let result = match block_type {
+            0 => inflater.stored_block(),
+            1 => inflater.fixed_block(),
+            2 => inflater.dynamic_block(),
+            _ => Err(InflateError::InvalidBlockType),
+        };
+        match result {
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+        if last == 1 {
+            break;
+        }
+    }
+    Ok(inflater.out)
+}
+
+pub fn adler32(data: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    let mut i: usize = 0;
+    while i < data.len() {
+        a += data[i] as u32;
+        if a >= 65521 {
+            a -= 65521;
+        }
+        b += a;
+        if b >= 65521 {
+            b %= 65521;
+        }
+        i += 1;
+    }
+    (b << 16) | a
+}
+
+pub fn zlib_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, InflateError> {
+    if data.len() < 6 {
+        return Err(InflateError::InvalidZlibHeader);
+    }
+    let cmf = data[0] as u32;
+    let flg = data[1] as u32;
+    if (cmf & 0x0f) != 8 {
+        return Err(InflateError::InvalidZlibHeader);
+    }
+    if ((cmf << 8) | flg) % 31 != 0 {
+        return Err(InflateError::InvalidZlibHeader);
+    }
+    if (flg & 0x20) != 0 {
+        return Err(InflateError::InvalidZlibHeader);
+    }
+    let body_end = data.len() - 4;
+    let out = match inflate_raw(&data[2..body_end], max_output) {
+        Ok(value) => value,
+        Err(error) => return Err(error),
+    };
+    let expected = ((data[body_end] as u32) << 24)
+        | ((data[body_end + 1] as u32) << 16)
+        | ((data[body_end + 2] as u32) << 8)
+        | (data[body_end + 3] as u32);
+    if adler32(out.as_slice()) != expected {
+        return Err(InflateError::ChecksumMismatch);
+    }
+    Ok(out)
+}
+
+pub fn zlib_compress_stored(data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(0x78);
+    out.push(0x01);
+    let mut offset: usize = 0;
+    loop {
+        let remaining = data.len() - offset;
+        let chunk = if remaining > 65535 { 65535 } else { remaining };
+        let last = offset + chunk >= data.len();
+        out.push(if last { 1 } else { 0 });
+        out.push((chunk & 0xff) as u8);
+        out.push(((chunk >> 8) & 0xff) as u8);
+        out.push((!chunk & 0xff) as u8);
+        out.push(((!chunk >> 8) & 0xff) as u8);
+        let mut i: usize = 0;
+        while i < chunk {
+            out.push(data[offset + i]);
+            i += 1;
+        }
+        offset += chunk;
+        if last {
+            break;
+        }
+    }
+    let checksum = adler32(data);
+    out.push(((checksum >> 24) & 0xff) as u8);
+    out.push(((checksum >> 16) & 0xff) as u8);
+    out.push(((checksum >> 8) & 0xff) as u8);
+    out.push((checksum & 0xff) as u8);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        adler32, inflate_raw, zlib_compress_stored, zlib_decompress, InflateError,
+        ZLIB_MAX_OUTPUT_BYTES,
+    };
+    use crate::base64::encode_base64;
+    use crate::crypto_hash::sha1_bytes;
+    use crate::gateway_ws::GatewaySocket;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::string::String;
+    use std::thread;
+    use std::time::Duration;
+    use std::vec::Vec;
+
+    const FIXED_DEFLATE: &[u8] = &[
+        243, 72, 205, 201, 201, 215, 81, 72, 201, 44, 78, 206, 47, 74, 209, 43, 42, 81, 72, 79,
+        44, 73, 45, 79, 172, 84, 4, 0,
+    ];
+    const FIXED_PLAIN: &str = "Hello, discord.rt gateway!";
+    const FIXED_ADLER: u32 = 2123041136;
+
+    const DYNAMIC_DEFLATE: &[u8] = &[
+        173, 215, 61, 75, 3, 65, 20, 133, 225, 191, 50, 76, 157, 34, 247, 156, 124, 110, 23, 100,
+        177, 74, 99, 236, 37, 154, 5, 23, 204, 206, 146, 76, 16, 89, 242, 223, 69, 107, 225, 32,
+        156, 110, 96, 6, 222, 106, 30, 238, 157, 114, 25, 115, 51, 159, 229, 154, 155, 188, 111,
+        15, 135, 221, 99, 251, 242, 240, 212, 238, 158, 219, 60, 203, 215, 223, 171, 83, 110, 166,
+        252, 86, 134, 218, 13, 63, 175, 198, 227, 215, 71, 57, 158, 210, 112, 59, 191, 118, 151,
+        52, 79, 159, 125, 125, 79, 215, 114, 238, 210, 165, 27, 187, 218, 215, 190, 12, 127, 31,
+        243, 253, 62, 169, 96, 168, 96, 152, 131, 80, 65, 152, 131, 84, 65, 154, 131, 11, 21, 92,
+        152, 131, 75, 21, 92, 154, 131, 43, 21, 92, 153, 131, 107, 21, 92, 155, 131, 27, 21, 220,
+        152, 131, 91, 21, 220, 186, 63, 190, 164, 38, 236, 214, 104, 108, 220, 218, 132, 228, 38,
+        220, 222, 132, 4, 39, 220, 226, 132, 36, 39, 220, 230, 132, 68, 39, 220, 234, 132, 100,
+        39, 220, 238, 132, 132, 39, 220, 242, 132, 164, 39, 220, 246, 132, 196, 39, 220, 250, 64,
+        234, 3, 183, 62, 144, 250, 192, 62, 235, 232, 97, 199, 173, 15, 164, 62, 112, 235, 3, 169,
+        15, 220, 250, 64, 234, 3, 183, 62, 144, 250, 192, 173, 15, 164, 62, 112, 235, 3, 169, 15,
+        220, 250, 64, 234, 3, 183, 62, 148, 250, 208, 173, 15, 165, 62, 116, 235, 67, 169, 15,
+        237, 187, 150, 94, 182, 220, 250, 80, 234, 67, 183, 62, 148, 250, 208, 173, 15, 165, 62,
+        116, 235, 67, 169, 15, 221, 250, 80, 234, 67, 183, 62, 148, 250, 240, 159, 250, 124, 3,
+    ];
+    const DYNAMIC_PLAIN_LEN: usize = 4580;
+    const DYNAMIC_ADLER: u32 = 934868260;
+
+    fn dynamic_plain() -> String {
+        let mut expected = String::new();
+        let mut i: u32 = 0;
+        while i < 40 {
+            expected.push_str("{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"s\":");
+            expected.push_str(i.to_string().as_str());
+            expected.push_str(",\"d\":{\"content\":\"payload number ");
+            expected.push_str(i.to_string().as_str());
+            expected.push_str(" with some repetition repetition repetition\"}}");
+            i += 1;
+        }
+        expected
+    }
+
+    fn zlib_wrap(deflate: &[u8], checksum: u32) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.push(0x78);
+        out.push(0x9c);
+        out.extend_from_slice(deflate);
+        out.push(((checksum >> 24) & 0xff) as u8);
+        out.push(((checksum >> 16) & 0xff) as u8);
+        out.push(((checksum >> 8) & 0xff) as u8);
+        out.push((checksum & 0xff) as u8);
+        out
+    }
+
+    #[test]
+    fn inflates_fixed_huffman_blocks() {
+        let out = inflate_raw(FIXED_DEFLATE, ZLIB_MAX_OUTPUT_BYTES).unwrap();
+        assert_eq!(out.as_slice(), FIXED_PLAIN.as_bytes());
+        assert_eq!(adler32(out.as_slice()), FIXED_ADLER);
+        let stream = zlib_wrap(FIXED_DEFLATE, FIXED_ADLER);
+        let unwrapped = zlib_decompress(stream.as_slice(), ZLIB_MAX_OUTPUT_BYTES).unwrap();
+        assert_eq!(unwrapped.as_slice(), FIXED_PLAIN.as_bytes());
+    }
+
+    #[test]
+    fn inflates_dynamic_huffman_blocks_with_lz77_matches() {
+        let out = inflate_raw(DYNAMIC_DEFLATE, ZLIB_MAX_OUTPUT_BYTES).unwrap();
+        assert_eq!(out.len(), DYNAMIC_PLAIN_LEN);
+        let expected = dynamic_plain();
+        assert_eq!(out.as_slice(), expected.as_bytes());
+        assert_eq!(adler32(out.as_slice()), DYNAMIC_ADLER);
+        let stream = zlib_wrap(DYNAMIC_DEFLATE, DYNAMIC_ADLER);
+        let unwrapped = zlib_decompress(stream.as_slice(), ZLIB_MAX_OUTPUT_BYTES).unwrap();
+        assert_eq!(unwrapped.len(), DYNAMIC_PLAIN_LEN);
+    }
+
+    #[test]
+    fn round_trips_stored_blocks_and_validates_zlib_framing() {
+        let payload = b"stored block payload for discord.rt";
+        let stream = zlib_compress_stored(payload);
+        let out = zlib_decompress(stream.as_slice(), ZLIB_MAX_OUTPUT_BYTES).unwrap();
+        assert_eq!(out.as_slice(), payload);
+
+        let empty = zlib_compress_stored(b"");
+        let out_empty = zlib_decompress(empty.as_slice(), ZLIB_MAX_OUTPUT_BYTES).unwrap();
+        assert_eq!(out_empty.len(), 0);
+
+        match zlib_decompress(&[0x78], ZLIB_MAX_OUTPUT_BYTES) {
+            Err(InflateError::InvalidZlibHeader) => {}
+            _ => panic!("expected short header rejection"),
+        }
+        match zlib_decompress(&[0x79, 0x9c, 0, 0, 0, 0, 0, 0], ZLIB_MAX_OUTPUT_BYTES) {
+            Err(InflateError::InvalidZlibHeader) => {}
+            _ => panic!("expected invalid method rejection"),
+        }
+        let mut bad = zlib_compress_stored(payload);
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        match zlib_decompress(bad.as_slice(), ZLIB_MAX_OUTPUT_BYTES) {
+            Err(InflateError::ChecksumMismatch) => {}
+            _ => panic!("expected checksum rejection"),
+        }
+        match inflate_raw(FIXED_DEFLATE, 4) {
+            Err(InflateError::OutputTooLarge) => {}
+            _ => panic!("expected output cap"),
+        }
+        match inflate_raw(&[7], ZLIB_MAX_OUTPUT_BYTES) {
+            Err(InflateError::InvalidBlockType) => {}
+            _ => panic!("expected invalid block type"),
+        }
+        match inflate_raw(&[], ZLIB_MAX_OUTPUT_BYTES) {
+            Err(InflateError::UnexpectedEof) => {}
+            _ => panic!("expected eof"),
+        }
+    }
+
+    fn read_exact_stream(stream: &mut TcpStream, out: &mut [u8]) -> bool {
+        let mut offset: usize = 0;
+        let end = out.len();
+        while offset < end {
+            match stream.read(&mut out[offset..end]) {
+                Ok(0) => return false,
+                Ok(count) => offset += count,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
+        let mut data: Vec<u8> = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            if !read_exact_stream(stream, &mut byte) {
+                return data;
+            }
+            data.push(byte[0]);
+            let len = data.len();
+            if len >= 4
+                && data[len - 4] == b'\r'
+                && data[len - 3] == b'\n'
+                && data[len - 2] == b'\r'
+                && data[len - 1] == b'\n'
+            {
+                return data;
+            }
+            if len > 65536 {
+                return data;
+            }
+        }
+    }
+
+    fn find_key(request: &[u8]) -> Option<Vec<u8>> {
+        let name = b"sec-websocket-key";
+        let mut start: usize = 0;
+        while start < request.len() {
+            let mut end = start;
+            while end + 1 < request.len() {
+                if request[end] == b'\r' && request[end + 1] == b'\n' {
+                    break;
+                }
+                end += 1;
+            }
+            if end + 1 >= request.len() {
+                return None;
+            }
+            let line = &request[start..end];
+            if line.len() >= name.len() + 1 && line[name.len()] == b':' {
+                let mut matches = true;
+                let mut i: usize = 0;
+                while i < name.len() {
+                    let mut byte = line[i];
+                    if byte >= b'A' && byte <= b'Z' {
+                        byte += 32;
+                    }
+                    if byte != name[i] {
+                        matches = false;
+                        break;
+                    }
+                    i += 1;
+                }
+                if matches {
+                    let mut value_start = name.len() + 1;
+                    while value_start < line.len()
+                        && (line[value_start] == b' ' || line[value_start] == b'\t')
+                    {
+                        value_start += 1;
+                    }
+                    let mut value: Vec<u8> = Vec::new();
+                    value.extend_from_slice(&line[value_start..line.len()]);
+                    return Some(value);
+                }
+            }
+            start = end + 2;
+        }
+        None
+    }
+
+    #[test]
+    fn gateway_socket_inflates_binary_payload_compression() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                    let request = read_http_request(&mut stream);
+                    let key = match find_key(request.as_slice()) {
+                        Some(value) => value,
+                        None => return false,
+                    };
+                    let mut combined: Vec<u8> = Vec::new();
+                    combined.extend_from_slice(key.as_slice());
+                    combined.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                    let digest = sha1_bytes(combined.as_slice());
+                    let accept = encode_base64(digest.as_slice());
+                    let mut response = String::from(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+                    );
+                    response.push_str(accept.as_str());
+                    response.push_str("\r\n\r\n");
+                    if stream.write_all(response.as_bytes()).is_err() {
+                        return false;
+                    }
+                    let payload = zlib_compress_stored(b"{\"op\":11}");
+                    let mut frame: Vec<u8> = Vec::new();
+                    frame.push(0x82);
+                    frame.push(payload.len() as u8);
+                    frame.extend_from_slice(payload.as_slice());
+                    stream.write_all(frame.as_slice()).is_ok()
+                }
+                Err(_) => false,
+            }
+        });
+        let url = format!("ws://127.0.0.1:{}/", port);
+        let mut socket = GatewaySocket::open(url.as_str(), 5_000, true).unwrap();
+        let message = socket.recv_message(5_000).unwrap();
+        assert_eq!(message.as_str(), "{\"op\":11}");
+        assert!(handle.join().unwrap());
+    }
+}
