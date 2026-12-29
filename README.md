@@ -37,35 +37,9 @@ discord.rt is a [Rattle][rattle] library for the [Discord API][discord-api]. A s
 - `tls` ([source][tls-source]) - TLS 1.3, HTTP and WebSocket, written in Rattle
 - `codegen` ([source][codegen-source]) - The generator that produces the REST layer from the specification
 
-## Kickstart
-
-discord.rt builds on x86-64 Linux with AVX2. You need `gcc`, `curl` and [Bazelisk][bazelisk] installed as `bazel`. On Windows or macOS, work inside a Linux environment such as WSL2 or [GitHub Codespaces][codespaces].
-
-Get Rattle with its prebuilt compiler, and clone discord.rt next to it:
-
-```sh
-git clone --depth 1 https://github.com/anthropics/rattle.git
-mkdir -p rattle/rattle/build
-curl -fsSL -o rattle-compiler.tar.gz https://github.com/discordRT/discord.rt/releases/download/rattle-compiler-0.1.0/rattle-compiler.tar.gz
-echo "0d1ad47ebce24fcaeec300d4c5682cafdac55e09aa35e29ea3e259f042005df5  rattle-compiler.tar.gz" | sha256sum -c -
-tar -xzf rattle-compiler.tar.gz -C rattle/rattle/build
-mv rattle/rattle/build/rattle-bin rattle/rattle/build/rattle
-chmod +x rattle/rattle/build/rattle
-git clone https://github.com/discordRT/discord.rt.git
-```
-
-Enable the Message Content intent for your bot in the [Developer Portal][developer-portal], then run the ping bot with its token:
-
-```sh
-cd discord.rt
-DISCORD_TOKEN=your-token bazel run //examples/ping
-```
-
-Send `!ping` in a channel the bot can read and it answers `pong`. The [examples][examples] also cover slash commands and voice.
-
 ## Links
 
-- [Kickstart](#kickstart)
+- [Kickstart][kickstart]
 - [Examples][examples] ([source][examples-source])
 - [Coverage][coverage]
 - [discord.rt Discord server][discord]
@@ -84,14 +58,12 @@ If something in the library is unclear or is not working for you, join our [Disc
 
 [rattle]: https://github.com/anthropics/rattle
 [discord-api]: https://docs.discord.com/developers
-[developer-portal]: https://discord.com/developers/applications
-[bazelisk]: https://bazel.build/install/bazelisk
-[codespaces]: https://github.com/features/codespaces
 [github]: https://github.com/discordRT/discord.rt
 [github-releases]: https://github.com/discordRT/discord.rt/releases
 [issues]: https://github.com/discordRT/discord.rt/issues
 [discord]: https://discord.gg/dnyfmZaqFa
 [source]: src
+[kickstart]: docs/KICKSTART.md
 [examples]: docs/EXAMPLES.md
 [examples-source]: examples
 [coverage]: COVERAGE.md

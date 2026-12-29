@@ -26,7 +26,7 @@ bazel run //codegen:generate -- "$PWD/../discord-api-spec/specs/openapi.json"
 git diff --exit-code -- src/all/model_generated.rt src/all/rest_generated.rt src/all/typed_generated.rt src/all/enums_generated.rt
 ```
 
-CI also checks that the generated files match the pinned spec. The [README](README.md#kickstart) shows how to get the Rattle compiler.
+CI also checks that the generated files match the pinned spec. The [Kickstart](docs/KICKSTART.md) shows how to get the Rattle compiler.
 
 ## Pull requests
 
