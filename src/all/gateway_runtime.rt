@@ -6,6 +6,7 @@ use crate::gateway_ws::{GatewaySocket, GatewaySocketError};
 use crate::model::GatewayBot;
 use crate::{ApiFailure, DiscordRest, Intents, Snowflake};
 use std::fmt;
+use std::os::linux::getrandom;
 use std::string::String;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -235,6 +236,12 @@ impl GatewayRuntime {
             let id = connects[c].0;
             let kind = connects[c].1;
             let url = self.connect_target(id, kind);
+            if !self.allow_loopback {
+                match self.manager.shard_mut(id) {
+                    Some(shard) => shard.state_mut().set_first_heartbeat_share(random_share()),
+                    None => {}
+                }
+            }
             let opened = if self.transport_compression {
                 GatewaySocket::open_compressed(url.as_str(), self.send_timeout_ms, self.allow_loopback)
             } else {
@@ -430,6 +437,14 @@ impl Drop for GatewayRuntime {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn random_share() -> u32 {
+    let mut bytes = [0u8; 4];
+    if getrandom(&mut bytes, 0) != 4 {
+        return 1_000;
+    }
+    u32::from_le_bytes(bytes) % 1_000 + 1
 }
 
 fn push_shard_event(id: u32, event: ShardEvent, out: &mut Vec<RuntimeEvent>) {

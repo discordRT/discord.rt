@@ -47,7 +47,17 @@ pub struct DiscordRest {
     client: RestClient,
 }
 
+impl Clone for DiscordRest {
+    fn clone(&self) -> DiscordRest {
+        DiscordRest { client: self.client.clone() }
+    }
+}
+
 impl DiscordRest {
+    pub fn with_reason(&self, reason: &str) -> DiscordRest {
+        DiscordRest { client: self.client.with_reason(reason) }
+    }
+
     /// Creates a typed API client for 'https://discord.com/api/v10'.
     pub fn new(token: &str) -> Result<DiscordRest, RestError> {
         match RestClient::new(token) {

@@ -274,6 +274,8 @@ pub struct GatewayState {
     intents: Intents,
     heartbeat_interval_ms: Option<u64>,
     last_heartbeat_ms: Option<u64>,
+    next_heartbeat_ms: Option<u64>,
+    first_heartbeat_share: u64,
     last_ack_ms: Option<u64>,
     sequence: Option<u32>,
     session_id: Option<String>,
@@ -290,6 +292,8 @@ impl GatewayState {
             intents,
             heartbeat_interval_ms: None,
             last_heartbeat_ms: None,
+            next_heartbeat_ms: None,
+            first_heartbeat_share: 1_000,
             last_ack_ms: None,
             sequence: None,
             session_id: None,
@@ -318,6 +322,7 @@ impl GatewayState {
     pub fn on_disconnected(&mut self) {
         self.heartbeat_interval_ms = None;
         self.last_heartbeat_ms = None;
+        self.next_heartbeat_ms = None;
         self.last_ack_ms = None;
     }
 
@@ -327,6 +332,10 @@ impl GatewayState {
     pub fn heartbeat_interval_ms(&self) -> Option<u64> { self.heartbeat_interval_ms }
     pub fn is_identified(&self) -> bool { self.identified }
     pub fn intents(&self) -> Intents { self.intents }
+
+    pub fn set_first_heartbeat_share(&mut self, per_mille: u32) {
+        self.first_heartbeat_share = per_mille.min(1_000) as u64;
+    }
 
     pub fn heartbeat_due(&mut self, now_ms: u64) -> Result<GatewayAction, GatewayError> {
         self.next_heartbeat(now_ms, true)
@@ -341,11 +350,11 @@ impl GatewayState {
             Some(interval) => interval,
             None => return Err(GatewayError::NoHeartbeatInterval),
         };
-        let last = match self.last_heartbeat_ms {
-            Some(last) => last,
-            None => return Ok(GatewayAction::None),
+        let (last, due) = match (self.last_heartbeat_ms, self.next_heartbeat_ms) {
+            (Some(last), Some(due)) => (last, due),
+            _ => return Ok(GatewayAction::None),
         };
-        if now_ms < last + interval {
+        if now_ms < due {
             return Ok(GatewayAction::None);
         }
         if caught_up && (self.last_ack_ms.is_none() || self.last_ack_ms.unwrap() < last) {
@@ -353,6 +362,7 @@ impl GatewayState {
             return Ok(GatewayAction::Reconnect(true));
         }
         self.last_heartbeat_ms = Some(now_ms);
+        self.next_heartbeat_ms = Some(now_ms + interval);
         Ok(GatewayAction::Send(heartbeat_json(self.sequence)))
     }
 
@@ -379,6 +389,7 @@ impl GatewayState {
                 };
                 self.heartbeat_interval_ms = Some(interval);
                 self.last_heartbeat_ms = Some(now_ms);
+                self.next_heartbeat_ms = Some(now_ms + interval * self.first_heartbeat_share / 1_000);
                 self.last_ack_ms = Some(now_ms);
                 let resume_session = match self.session_id {
                     Some(ref id) => Some(String::from(id.as_str())),
@@ -409,6 +420,10 @@ impl GatewayState {
             }
             OP_HEARTBEAT => {
                 self.last_heartbeat_ms = Some(now_ms);
+                self.next_heartbeat_ms = match self.heartbeat_interval_ms {
+                    Some(interval) => Some(now_ms + interval),
+                    None => None,
+                };
                 Ok(GatewayAction::Send(heartbeat_json(self.sequence)))
             }
             OP_DISPATCH => {
@@ -754,6 +769,27 @@ mod tests {
             GatewayPayload::parse("{}").err(),
             Some(GatewayError::InvalidPayload)
         );
+    }
+
+    #[test]
+    fn the_first_heartbeat_waits_its_share_of_the_interval() {
+        let mut state = GatewayState::new("token", Intents::default());
+        state.set_first_heartbeat_share(250);
+        let hello = GatewayPayload::parse("{\"op\":10,\"d\":{\"heartbeat_interval\":40000}}").unwrap();
+        let _ = state.handle(&hello, 1_000).unwrap();
+        assert!(!sends(state.heartbeat_due(10_999).unwrap()));
+        assert!(sends(state.heartbeat_due(11_000).unwrap()));
+        let ack = GatewayPayload::parse("{\"op\":11}").unwrap();
+        let _ = state.handle(&ack, 11_100).unwrap();
+        assert!(!sends(state.heartbeat_due(50_999).unwrap()));
+        assert!(sends(state.heartbeat_due(51_000).unwrap()));
+    }
+
+    fn sends(action: GatewayAction) -> bool {
+        match action {
+            GatewayAction::Send(_) => true,
+            _ => false,
+        }
     }
 
     #[test]

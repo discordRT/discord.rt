@@ -4,6 +4,7 @@ use std::string::String;
 use std::vec::Vec;
 
 const WINDOW_MS: u64 = 1_000;
+const SAME_WINDOW_MS: u64 = 500;
 const UNKNOWN_WAIT_MS: u64 = 1_000;
 const BUCKETS_BEFORE_SWEEP: usize = 256;
 
@@ -89,6 +90,7 @@ enum LimitScope {
 #[derive(Drop)]
 pub(crate) struct LimitAnswer {
     bucket: Option<String>,
+    limit: Option<u64>,
     remaining: Option<u64>,
     reset_after_ms: Option<u64>,
     retry_after_ms: Option<u64>,
@@ -98,6 +100,7 @@ pub(crate) struct LimitAnswer {
 impl LimitAnswer {
     pub(crate) fn read(headers: &[RestHeader]) -> LimitAnswer {
         let mut bucket: Option<String> = None;
+        let mut limit: Option<u64> = None;
         let mut remaining: Option<u64> = None;
         let mut reset_after_ms: Option<u64> = None;
         let mut retry_after_ms: Option<u64> = None;
@@ -109,6 +112,8 @@ impl LimitAnswer {
                 if scope == LimitScope::Address {
                     scope = LimitScope::Route;
                 }
+            } else if header.is("x-ratelimit-limit") {
+                limit = parse_count(value);
             } else if header.is("x-ratelimit-remaining") {
                 remaining = parse_count(value);
             } else if header.is("x-ratelimit-reset-after") {
@@ -123,7 +128,7 @@ impl LimitAnswer {
                 }
             }
         }
-        LimitAnswer { bucket, remaining, reset_after_ms, retry_after_ms, scope }
+        LimitAnswer { bucket, limit, remaining, reset_after_ms, retry_after_ms, scope }
     }
 }
 
@@ -145,8 +150,29 @@ impl Pause {
 
 #[derive(Drop)]
 struct Bucket {
+    limit: u64,
     remaining: u64,
     reset_at: u64,
+    assumed: bool,
+}
+
+impl Bucket {
+    fn spend(&mut self, now: u64) {
+        if self.reset_at <= now {
+            self.remaining = self.limit;
+            self.reset_at = now + WINDOW_MS;
+            self.assumed = true;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+
+    fn update(&mut self, limit: Option<u64>, remaining: u64, reset_at: u64) {
+        let same_window = self.assumed || reset_at <= self.reset_at.saturating_add(SAME_WINDOW_MS);
+        self.remaining = if same_window { self.remaining.min(remaining) } else { remaining };
+        self.reset_at = if self.assumed { reset_at } else { self.reset_at.max(reset_at) };
+        self.limit = limit.unwrap_or(self.limit).max(1);
+        self.assumed = false;
+    }
 }
 
 #[derive(Drop)]
@@ -188,8 +214,8 @@ impl RateLimits {
             return Some(Pause { ms: until - now, global: until == everyone });
         }
         match self.buckets.get_mut(&key) {
-            Some(bucket) if bucket.remaining > 0 => bucket.remaining -= 1,
-            _ => {}
+            Some(bucket) => bucket.spend(now),
+            None => {}
         }
         if limit.global && self.per_second > 0 {
             self.sent.push_back(now);
@@ -213,12 +239,12 @@ impl RateLimits {
             match answer.scope {
                 LimitScope::Global => self.global_until = self.global_until.max(until),
                 LimitScope::Address => self.blocked_until = self.blocked_until.max(until),
-                LimitScope::Route => self.set(now, limit, 0, until),
+                LimitScope::Route => self.set(now, limit, answer.limit, 0, until),
             }
             return;
         }
         match (answer.remaining, answer.reset_after_ms) {
-            (Some(remaining), Some(ms)) => self.set(now, limit, remaining, now.saturating_add(ms)),
+            (Some(remaining), Some(ms)) => self.set(now, limit, answer.limit, remaining, now.saturating_add(ms)),
             _ => {}
         }
     }
@@ -245,13 +271,18 @@ impl RateLimits {
         format!("{} {}", bucket, limit.resource.as_str())
     }
 
-    fn set(&mut self, now: u64, limit: &RouteLimit, remaining: u64, reset_at: u64) {
+    fn set(&mut self, now: u64, limit: &RouteLimit, size: Option<u64>, remaining: u64, reset_at: u64) {
         if self.buckets.len() >= self.sweep_at {
             self.buckets.retain(|_, bucket| bucket.reset_at > now);
             self.sweep_at = (self.buckets.len() * 2).max(BUCKETS_BEFORE_SWEEP);
         }
         let key = self.key(limit);
-        self.buckets.insert(key, Bucket { remaining, reset_at });
+        match self.buckets.get_mut(&key) {
+            Some(bucket) => bucket.update(size, remaining, reset_at),
+            None => {
+                self.buckets.insert(key, Bucket { limit: size.unwrap_or(1).max(1), remaining, reset_at, assumed: false });
+            }
+        }
     }
 }
 
@@ -423,6 +454,49 @@ mod tests {
         assert_eq!(limits.take(20, &route), None);
         assert_eq!(wait(&mut limits, 30, &route), 4_970);
         assert_eq!(limits.take(5_000, &route), None);
+    }
+
+    #[test]
+    fn a_new_window_lets_only_its_limit_through() {
+        let mut limits = RateLimits::new(0);
+        let route = RouteLimit::of("POST", "/channels/1/messages");
+        limits.learn(0, &route, 200, &limit("creates", "0", "5"));
+        let mut passed: u32 = 0;
+        while limits.take(5_000, &route).is_none() {
+            passed += 1;
+        }
+        assert_eq!(passed, 5);
+        limits.learn(5_100, &route, 200, &limit("creates", "4", "4.9"));
+        assert_eq!(wait(&mut limits, 5_100, &route), 4_900);
+    }
+
+    #[test]
+    fn answers_that_arrive_late_give_nothing_back() {
+        let mut limits = RateLimits::new(0);
+        let route = RouteLimit::of("POST", "/channels/1/messages");
+        limits.learn(0, &route, 200, &limit("creates", "4", "5"));
+        let mut sent: u32 = 0;
+        while sent < 4 {
+            assert_eq!(limits.take(10, &route), None);
+            sent += 1;
+        }
+        limits.learn(200, &route, 200, &limit("creates", "0", "4.8"));
+        limits.learn(250, &route, 200, &limit("creates", "3", "4.8"));
+        assert_eq!(wait(&mut limits, 300, &route), 4_750);
+    }
+
+    #[test]
+    fn a_window_that_restarted_early_is_used() {
+        let mut limits = RateLimits::new(0);
+        let route = RouteLimit::of("POST", "/channels/1/messages");
+        limits.learn(0, &route, 200, &limit("creates", "1", "5"));
+        assert_eq!(limits.take(4_900, &route), None);
+        limits.learn(4_950, &route, 200, &limit("creates", "4", "5"));
+        let mut passed: u32 = 0;
+        while limits.take(5_000, &route).is_none() {
+            passed += 1;
+        }
+        assert_eq!(passed, 4);
     }
 
     #[test]

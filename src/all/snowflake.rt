@@ -22,6 +22,27 @@ impl Snowflake {
         Snowflake(value)
     }
 
+    pub fn parse(text: &str) -> Option<Snowflake> {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut value: u64 = 0;
+        let mut index: usize = 0;
+        while index < bytes.len() {
+            if bytes[index] < b'0' || bytes[index] > b'9' {
+                return None;
+            }
+            let digit = (bytes[index] - b'0') as u64;
+            if value > (u64::MAX - digit) / 10 {
+                return None;
+            }
+            value = value * 10 + digit;
+            index += 1;
+        }
+        Some(Snowflake(value))
+    }
+
     /// The raw number.
     pub const fn get(self) -> u64 {
         self.0
@@ -79,6 +100,17 @@ mod tests {
         assert_eq!(id.process_id(), 7);
         assert_eq!(id.increment(), 42);
         assert_eq!(id.get(), value);
+    }
+
+    #[test]
+    fn reads_an_id_from_its_text() {
+        assert_eq!(Snowflake::parse("175928847299117063"), Some(Snowflake::new(175928847299117063)));
+        assert_eq!(Snowflake::parse("18446744073709551615"), Some(Snowflake::new(u64::MAX)));
+        assert_eq!(Snowflake::parse("18446744073709551616"), None);
+        assert_eq!(Snowflake::parse(""), None);
+        assert_eq!(Snowflake::parse(" 1"), None);
+        assert_eq!(Snowflake::parse("-1"), None);
+        assert_eq!(Snowflake::parse("<@1>"), None);
     }
 
     #[test]

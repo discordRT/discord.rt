@@ -27,21 +27,11 @@ fn env_or_die(name: &str) -> String {
     }
 }
 
-fn parse_u64(text: &str) -> Option<u64> {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return None;
+fn id_or_die(name: &str) -> Snowflake {
+    match Snowflake::parse(env_or_die(name).as_str()) {
+        Some(id) => id,
+        None => die(name),
     }
-    let mut value: u64 = 0;
-    let mut index: usize = 0;
-    while index < bytes.len() {
-        if bytes[index] < b'0' || bytes[index] > b'9' {
-            return None;
-        }
-        value = value * 10 + ((bytes[index] - b'0') as u64);
-        index += 1;
-    }
-    Some(value)
 }
 
 fn talk(calls: Receiver<VoiceRuntime>) {
@@ -97,18 +87,8 @@ fn talk(calls: Receiver<VoiceRuntime>) {
 
 fn main() {
     let token = env_or_die("DISCORD_TOKEN");
-    let guild_text = env_or_die("DISCORD_GUILD_ID");
-    let channel_text = env_or_die("DISCORD_CHANNEL_ID");
-    let guild_value = match parse_u64(guild_text.as_str()) {
-        Some(value) => value,
-        None => die("DISCORD_GUILD_ID must be a snowflake"),
-    };
-    let channel_value = match parse_u64(channel_text.as_str()) {
-        Some(value) => value,
-        None => die("DISCORD_CHANNEL_ID must be a snowflake"),
-    };
-    let guild_id = Snowflake::new(guild_value);
-    let channel_id = Snowflake::new(channel_value);
+    let guild_id = id_or_die("DISCORD_GUILD_ID");
+    let channel_id = id_or_die("DISCORD_CHANNEL_ID");
     let client = match Client::new(token.as_str(), Intents::DEFAULT) {
         Ok(value) => value,
         Err(_) => die("invalid token"),
@@ -130,7 +110,9 @@ fn main() {
                         println!("shard {} ready", shard);
                         match ready.user_id() {
                             Some(user) => {
-                                join = Some(VoiceJoin::new(guild_text.as_str(), channel_text.as_str(), user));
+                                let guild = guild_id.to_string();
+                                let channel = channel_id.to_string();
+                                join = Some(VoiceJoin::new(guild.as_str(), channel.as_str(), user));
                                 if runtime.update_voice_state(guild_id, Some(channel_id), false, false) {
                                     println!("joining voice channel {}", channel_id);
                                 }

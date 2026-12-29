@@ -2,7 +2,7 @@
 use core::str::from_utf8;
 use std::fmt;
 use std::string::String;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
@@ -353,7 +353,7 @@ struct Outgoing<'a> {
 }
 
 #[derive(Drop)]
-pub struct RestClient {
+struct RestCore {
     token: String,
     base_url: String,
     timeout_ms: u32,
@@ -366,6 +366,18 @@ pub struct RestClient {
     http: HttpClient,
     clock: Instant,
     limits: Mutex<RateLimits>,
+}
+
+#[derive(Drop)]
+pub struct RestClient {
+    core: Arc<RestCore>,
+    reason: String,
+}
+
+impl Clone for RestClient {
+    fn clone(&self) -> RestClient {
+        RestClient { core: self.core.clone(), reason: self.reason.clone() }
+    }
 }
 
 impl RestClient {
@@ -410,9 +422,13 @@ impl RestClient {
         )
     }
 
-    pub fn with_global_throughput(mut self, requests_per_second: u32) -> RestClient {
-        self.limits = Mutex::new(RateLimits::new(requests_per_second));
+    pub fn with_global_throughput(self, requests_per_second: u32) -> RestClient {
+        *self.core.limits.lock().unwrap() = RateLimits::new(requests_per_second);
         self
+    }
+
+    pub fn with_reason(&self, reason: &str) -> RestClient {
+        RestClient { core: self.core.clone(), reason: String::from(reason) }
     }
 
     fn build_at(
@@ -433,18 +449,21 @@ impl RestClient {
         }
         let allow_http = validate_base_url(base_url, allow_loopback)?;
         Ok(RestClient {
-            token: String::from(token),
-            base_url: String::from(base_url),
-            timeout_ms,
-            max_response_bytes,
-            max_header_bytes: MAX_RESPONSE_HEADER_BYTES,
-            max_header_count: MAX_RESPONSE_HEADERS,
-            max_retries,
-            retry_base_ms,
-            allow_http,
-            http: HttpClient::new(),
-            clock: Instant::now(),
-            limits: Mutex::new(RateLimits::new(DEFAULT_GLOBAL_REQUESTS_PER_SECOND)),
+            core: Arc::new(RestCore {
+                token: String::from(token),
+                base_url: String::from(base_url),
+                timeout_ms,
+                max_response_bytes,
+                max_header_bytes: MAX_RESPONSE_HEADER_BYTES,
+                max_header_count: MAX_RESPONSE_HEADERS,
+                max_retries,
+                retry_base_ms,
+                allow_http,
+                http: HttpClient::new(),
+                clock: Instant::now(),
+                limits: Mutex::new(RateLimits::new(DEFAULT_GLOBAL_REQUESTS_PER_SECOND)),
+            }),
+            reason: String::new(),
         })
     }
 
@@ -625,7 +644,8 @@ impl RestClient {
 
     fn execute(&self, request: &Outgoing<'_>) -> Result<RestBinaryResponse, RestError> {
         validate_route(request.route)?;
-        let url = format!("{}{}", self.base_url.as_str(), request.route);
+        let core = &self.core;
+        let url = format!("{}{}", core.base_url.as_str(), request.route);
         let headers = self.build_request_headers(request);
         let limit = RouteLimit::of(request.method, request.route);
         let mut refused: Option<RestBinaryResponse> = None;
@@ -644,23 +664,23 @@ impl RestClient {
                 }
                 None => {}
             }
-            let response = match self.http.perform(
+            let response = match core.http.perform(
                 request.method,
                 url.as_str(),
                 headers.as_slice(),
                 request.body,
-                self.timeout_ms,
-                self.max_response_bytes,
-                self.max_header_bytes,
-                self.max_header_count,
-                self.allow_http,
+                core.timeout_ms,
+                core.max_response_bytes,
+                core.max_header_bytes,
+                core.max_header_count,
+                core.allow_http,
             ) {
                 Ok(value) => value,
                 Err(error) => return Err(map_http_error(error)),
             };
             let answer = read_answer(&response)?;
             self.learn(&limit, &answer);
-            if retries >= self.max_retries {
+            if retries >= core.max_retries {
                 return Ok(answer);
             }
             if answer.status == 429 {
@@ -678,20 +698,20 @@ impl RestClient {
     }
 
     fn next_turn(&self, limit: &RouteLimit) -> Option<Pause> {
-        let now = self.clock.elapsed().as_millis() as u64;
-        let mut limits = self.limits.lock().unwrap();
+        let now = self.core.clock.elapsed().as_millis() as u64;
+        let mut limits = self.core.limits.lock().unwrap();
         limits.take(now, limit)
     }
 
     fn learn(&self, limit: &RouteLimit, answer: &RestBinaryResponse) {
         let found = LimitAnswer::read(answer.headers());
-        let now = self.clock.elapsed().as_millis() as u64 + 1;
-        let mut limits = self.limits.lock().unwrap();
+        let now = self.core.clock.elapsed().as_millis() as u64 + 1;
+        let mut limits = self.core.limits.lock().unwrap();
         limits.learn(now, limit, answer.status(), &found);
     }
 
     fn retry_backoff(&self, retry_index: u32) -> Duration {
-        let mut delay = self.retry_base_ms as u64;
+        let mut delay = self.core.retry_base_ms as u64;
         let mut remaining = retry_index;
         while remaining > 0 && delay < MAX_RETRY_DELAY_MS {
             delay *= 2;
@@ -703,13 +723,14 @@ impl RestClient {
     fn build_request_headers(&self, request: &Outgoing<'_>) -> Vec<HttpHeader> {
         let mut headers: Vec<HttpHeader> = Vec::new();
         if request.signed {
-            let authorization = format!("Bot {}", self.token.as_str());
+            let authorization = format!("Bot {}", self.core.token.as_str());
             headers.push(HttpHeader::new("Authorization", authorization.as_str()));
         }
         headers.push(HttpHeader::new("User-Agent", REST_USER_AGENT));
         headers.push(HttpHeader::new("Accept", "application/json"));
-        if !request.reason.is_empty() {
-            headers.push(HttpHeader::new("X-Audit-Log-Reason", percent_encode(request.reason).as_str()));
+        let reason = if request.reason.is_empty() { self.reason.as_str() } else { request.reason };
+        if !reason.is_empty() {
+            headers.push(HttpHeader::new("X-Audit-Log-Reason", percent_encode(reason).as_str()));
         }
         match request.content_type {
             Some(value) => headers.push(HttpHeader::new("Content-Type", value)),
@@ -1777,6 +1798,42 @@ mod tests {
         assert!(client.delete_with_reason("/guilds/1/members/2", "expulsi\u{F3}n").is_ok());
         let request = handle.join().unwrap();
         assert!(contains_text(request.as_str(), "X-Audit-Log-Reason: expulsi%C3%B3n\r\n"));
+    }
+
+    #[test]
+    fn a_reason_goes_with_every_request_of_its_client() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(json_response("200 OK", "{}"));
+        responses.push(json_response("200 OK", "{}"));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+        assert!(client.with_reason("spam & links").put_json("/guilds/1/bans/2", "{}").is_ok());
+        assert!(client.put_json("/guilds/1/bans/3", "{}").is_ok());
+        let requests = handle.join().unwrap();
+        assert!(contains_text(requests[0].as_str(), "X-Audit-Log-Reason: spam%20%26%20links\r\n"));
+        assert!(!contains_text(requests[1].as_str(), "X-Audit-Log-Reason"));
+    }
+
+    #[test]
+    fn clients_that_share_a_token_share_its_limits() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(http_response(
+            "204 No Content",
+            "X-RateLimit-Bucket: deletes\r\nX-RateLimit-Limit: 1\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 0.3\r\n",
+            "",
+        ));
+        responses.push(http_response("204 No Content", "", ""));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+        assert!(client.delete("/channels/1/messages/10").is_ok());
+        let other = client.clone();
+        let started = Instant::now();
+        let worker = thread::spawn(move || other.delete("/channels/1/messages/11").is_ok());
+        assert!(worker.join().unwrap());
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        handle.join().unwrap();
     }
 
     #[test]

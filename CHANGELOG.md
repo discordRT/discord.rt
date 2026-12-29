@@ -2,6 +2,22 @@
 
 All notable changes to discord.rt are recorded here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+
+- `RestClient` and `DiscordRest` can be cloned and shared between threads. Every copy follows the same limits.
+- `with_reason` sends the reason Discord writes in the audit log: `client.rest().with_reason("spam")` gives a client that adds it to every call.
+- `Snowflake::parse` reads an id from its text.
+
+### Changed
+
+- The first heartbeat of a connection leaves at a random moment of the interval, as Discord asks. Bots that restart together no longer answer together.
+
+### Fixed
+
+- Threads that share a client stay inside a limit that has just renewed. They used to send everything at once and run into 429 answers.
+
 ## [0.4.1] - 2026-12-29
 
 Every bot should move to this version. Since 0.2.0, a shard drops its connection when Discord sends it a message larger than 4 KB, and the description of almost any server is larger than that. The bot connects again, identifies again and drops again. Discord allows 1000 identifies a day and resets the token of a bot that spends them.
