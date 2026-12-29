@@ -23,7 +23,8 @@ Estado honesto de la cobertura frente a Discord API v10 (REST, Gateway, Voice, D
 
 - `InteractionResponse` (tipos 1–12), `InteractionCallbackData`, `AutocompleteChoice`, `FollowupMessageBody`, helpers REST.
 - Verificación de firma HTTP Ed25519 (`verify_discord_signature`, `verify_and_parse`) con formato timestamp+cuerpo.
-- Comandos de aplicación: `AppCommand`, `AppCommandOption`, `AppCommandSet` (JSON oficial de registro) y parseo de opciones de interacción.
+- Comandos de aplicación: `AppCommand`, `AppCommandOption`, `AppCommandSet` (JSON oficial de registro), parseo de opciones de interacción y sincronización contra REST (`sync_global_commands`, `sync_guild_commands`).
+- Runtime de Gateway: `GatewayRuntime` con sharding automático (`auto_runtime`/`connect_auto` desde GET /gateway/bot), identify limiter por `max_concurrency`, heartbeats, reconexión con backoff y eventos tipados por shard (`RuntimeEvent`, `TypedDispatch`).
 
 ## Componentes, embeds y helpers
 

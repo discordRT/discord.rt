@@ -25,6 +25,7 @@ pub mod gateway;
 pub mod gateway_events;
 pub mod gateway_session;
 pub mod gateway_shard;
+pub mod gateway_runtime;
 pub mod gateway_ws;
 pub mod http;
 pub mod enums_generated;
@@ -180,6 +181,8 @@ pub use gateway_shard::{
     ShardManager, ShardPhase, ShardRuntime, ShardSpec, DEFAULT_BACKOFF_BASE_MS,
     IDENTIFY_RATE_WINDOW_MS, MAX_BACKOFF_MS,
 };
+pub use gateway_events::TypedDispatch;
+pub use gateway_runtime::{connect_auto, GatewayRuntime, RuntimeError, RuntimeEvent, DEFAULT_POLL_TIMEOUT_MS, DEFAULT_SEND_TIMEOUT_MS};
 pub use gateway_ws::{GatewaySocket, GatewaySocketError, MAX_GATEWAY_MESSAGE_BYTES};
 pub use websocket::{WebSocketConnection, WebSocketError, WebSocketMessage};
 pub use voice_gateway::{
