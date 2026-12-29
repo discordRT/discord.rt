@@ -17,8 +17,7 @@
 
 ## About
 
-**discord.rt** is a native **Rattle** library built directly on the official Discord API (`REST v10`, `Gateway v10`, `Voice v8`).
-Pre-1.0, active development.
+discord.rt is a [Rattle](https://github.com/anthropics/rattle) library for the [Discord API](https://docs.discord.com/developers). A single crate, [`discord`](https://github.com/discordRT/discord.rt/tree/main/src), runs the whole stack from the TLS socket to the slash command. It covers every REST operation, the Gateway and Voice, and ships through [releases](https://github.com/discordRT/discord.rt/releases).
 
 > **Official repository:** [discordRT/discord.rt](https://github.com/discordRT/discord.rt) is the only official home of discord.rt, maintained by the `discordRT` organization. Other organizations, repositories, forks or packages using the discord.rt name are unofficial and not affiliated with this project.
 
