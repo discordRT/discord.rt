@@ -269,6 +269,46 @@ fn build_message_form(payload_json: &str, files: &Vec<MultipartFile>) -> Result<
 }
 
 #[derive(Drop)]
+pub struct RestBinaryResponse {
+    status: u16,
+    body: Vec<u8>,
+    headers: Vec<RestHeader>,
+}
+
+impl RestBinaryResponse {
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn body(&self) -> &[u8] {
+        self.body.as_slice()
+    }
+
+    pub fn is_success(&self) -> bool {
+        self.status >= 200 && self.status < 300
+    }
+
+    pub fn headers(&self) -> &[RestHeader] {
+        self.headers.as_slice()
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find_header(self.headers.as_slice(), name)
+    }
+}
+
+fn find_header<'a>(headers: &'a [RestHeader], name: &str) -> Option<&'a str> {
+    let mut index: usize = 0;
+    while index < headers.len() {
+        if ascii_eq_ignore_case(headers[index].name.as_str(), name) {
+            return Some(headers[index].value.as_str());
+        }
+        index += 1;
+    }
+    None
+}
+
+#[derive(Drop)]
 struct BucketState {
     remaining: Option<u64>,
     reset_at: Option<Instant>,
@@ -525,7 +565,7 @@ impl RestClient {
 
             let response = self.perform_once(method, route, body, reason)?;
             let status = response.status();
-            self.update_rate_limit_state(method, route, &response);
+            self.update_rate_limit_state(method, route, status, response.headers());
 
             if status == 429 {
                 if retries >= self.max_retries {
@@ -660,14 +700,13 @@ impl RestClient {
         Duration::ZERO
     }
 
-    fn update_rate_limit_state(&self, method: &str, route: &str, response: &RestResponse) {
-        let status = response.status();
-        let remaining_header = response.header("x-ratelimit-remaining");
-        let reset_after_header = response.header("x-ratelimit-reset-after");
-        let retry_after_header = response.header("retry-after");
-        let bucket_header = response.header("x-ratelimit-bucket");
-        let global_header = response.header("x-ratelimit-global");
-        let scope_header = response.header("x-ratelimit-scope");
+    fn update_rate_limit_state(&self, method: &str, route: &str, status: u16, headers: &[RestHeader]) {
+        let remaining_header = find_header(headers, "x-ratelimit-remaining");
+        let reset_after_header = find_header(headers, "x-ratelimit-reset-after");
+        let retry_after_header = find_header(headers, "retry-after");
+        let bucket_header = find_header(headers, "x-ratelimit-bucket");
+        let global_header = find_header(headers, "x-ratelimit-global");
+        let scope_header = find_header(headers, "x-ratelimit-scope");
 
         let remaining: Option<u64> = match remaining_header {
             Some(text) => parse_u64(text),
@@ -835,6 +874,87 @@ impl RestClient {
         convert_http_response(response)
     }
 
+    pub fn get_binary(&self, route: &str) -> Result<RestBinaryResponse, RestError> {
+        validate_route(route)?;
+        let mut retries: u32 = 0;
+        loop {
+            let wait = self.wait_for_capacity("GET", route);
+            if !wait.is_zero() {
+                thread::sleep(wait);
+                continue;
+            }
+            let response = self.perform_once_binary("GET", route)?;
+            let status = response.status();
+            self.update_rate_limit_state("GET", route, status, response.headers());
+            if status == 429 {
+                if retries >= self.max_retries {
+                    return Ok(response);
+                }
+                retries += 1;
+                continue;
+            }
+            if is_retryable_server_status(status) {
+                if retries >= self.max_retries {
+                    return Ok(response);
+                }
+                let retry_index = retries;
+                retries += 1;
+                let delay = self.retry_backoff(retry_index);
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                continue;
+            }
+            return Ok(response);
+        }
+    }
+
+    fn perform_once_binary(&self, method: &str, route: &str) -> Result<RestBinaryResponse, RestError> {
+        let mut url = String::with_capacity(self.base_url.len() + route.len());
+        url.push_str(self.base_url.as_str());
+        url.push_str(route);
+        let headers = self.build_request_headers("", None)?;
+        let response = match self.http.perform(
+            method,
+            url.as_str(),
+            headers.as_slice(),
+            b"",
+            self.timeout_ms,
+            self.max_response_bytes,
+            self.max_header_bytes,
+            self.max_header_count,
+            self.allow_http,
+        ) {
+            Ok(value) => value,
+            Err(error) => return Err(map_http_error(error)),
+        };
+        let mut response_headers: Vec<RestHeader> = Vec::new();
+        let raw_headers = response.headers();
+        let mut index: usize = 0;
+        while index < raw_headers.len() {
+            let name = match from_utf8(raw_headers[index].name()) {
+                Ok(value) => value,
+                Err(_) => return Err(RestError::InvalidResponse),
+            };
+            let value = match from_utf8(raw_headers[index].value()) {
+                Ok(value) => value,
+                Err(_) => return Err(RestError::InvalidResponse),
+            };
+            response_headers.push(RestHeader {
+                name: String::from(name),
+                value: String::from(value),
+            });
+            index += 1;
+        }
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(response.body());
+        Ok(RestBinaryResponse {
+            status: response.status(),
+            body,
+            headers: response_headers,
+        })
+    }
+
     fn build_request_headers(
         &self,
         reason: &str,
@@ -879,7 +999,7 @@ impl RestClient {
 
             let response = self.perform_multipart_once(method, route, form, reason)?;
             let status = response.status();
-            self.update_rate_limit_state(method, route, &response);
+            self.update_rate_limit_state(method, route, status, response.headers());
 
             if status == 429 {
                 if retries >= self.max_retries {
@@ -1558,6 +1678,72 @@ mod tests {
         assert_eq!(got.headers()[4].value(), "b=2");
         assert!(got.header("missing").is_none());
         handle.join().unwrap();
+    }
+
+    fn spawn_binary_server(body: Vec<u8>, content_type: &str) -> (u16, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let content = String::from(content_type);
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let request = read_request(&mut stream);
+                    let mut head = String::from("HTTP/1.1 200 OK\r\nContent-Type: ");
+                    head.push_str(content.as_str());
+                    head.push_str("\r\nX-RateLimit-Bucket: widget\r\nX-RateLimit-Remaining: 4\r\nContent-Length: ");
+                    head.push_str(body.len().to_string().as_str());
+                    head.push_str("\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body.as_slice());
+                    request
+                }
+                Err(_) => String::from(""),
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn fetches_binary_bodies_without_utf8_conversion() {
+        let mut png: Vec<u8> = Vec::new();
+        png.push(0x89);
+        png.extend_from_slice(b"PNG\r\n");
+        png.push(0x1a);
+        png.push(0x0a);
+        png.push(0xff);
+        png.push(0xfe);
+        let (port, handle) = spawn_binary_server(png.clone(), "image/png");
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+        let response = client.get_binary("/guilds/9/widget.png?style=shield").unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.is_success());
+        assert_eq!(response.body(), png.as_slice());
+        assert_eq!(response.header("x-ratelimit-bucket"), Some("widget"));
+        assert_eq!(response.header("content-type"), Some("image/png"));
+        let request = handle.join().unwrap();
+        assert!(starts_with_text(
+            request.as_str(),
+            "GET /guilds/9/widget.png?style=shield HTTP/1.1\r\n"
+        ));
+
+        let mut png2: Vec<u8> = Vec::new();
+        png2.push(0x89);
+        png2.extend_from_slice(b"PNG-widget");
+        png2.push(0x00);
+        let (widget_port, widget_handle) = spawn_binary_server(png2.clone(), "image/png");
+        let widget_base = format!("http://127.0.0.1:{}", widget_port);
+        let rest = crate::DiscordRest::for_test(widget_base.as_str()).unwrap();
+        let mut query = crate::typed_generated::GetGuildWidgetPngQuery::new();
+        query.set_style("banner1");
+        let bytes = rest.get_guild_widget_png(Snowflake::new(9), Some(&query)).unwrap();
+        assert_eq!(bytes.as_slice(), png2.as_slice());
+        let widget_request = widget_handle.join().unwrap();
+        assert!(starts_with_text(
+            widget_request.as_str(),
+            "GET /guilds/9/widget.png?style=banner1 HTTP/1.1\r\n"
+        ));
     }
 
     #[test]

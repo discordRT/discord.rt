@@ -1,6 +1,7 @@
 use crate::{ApiFailure, DiscordRest, JsonValue, Snowflake};
 use crate::typed_generated::*;
 use std::string::String;
+use std::vec::Vec;
 
 impl DiscordRest {
     pub fn get_application(&self, application_id: Snowflake) -> Result<crate::model_generated::PrivateApplicationResponse, ApiFailure> {
@@ -54,8 +55,19 @@ impl DiscordRest {
     pub fn list_guild_scheduled_event_exception_users(&self, guild_id: Snowflake, guild_scheduled_event_id: Snowflake, guild_scheduled_event_exception_id: Snowflake, query: Option<&ListGuildScheduledEventExceptionUsersQuery>) -> Result<Vec<crate::model_generated::ScheduledEventUserResponse>, ApiFailure> {
         self.api_list_guild_scheduled_event_exception_users_typed(guild_id, guild_scheduled_event_id, guild_scheduled_event_exception_id, query)
     }
-    pub fn get_guild_widget_png(&self, guild_id: Snowflake, query: Option<&GetGuildWidgetPngQuery>) -> Result<JsonValue, ApiFailure> {
-        self.api_get_guild_widget_png_typed(guild_id, query)
+    pub fn get_guild_widget_png(&self, guild_id: Snowflake, query: Option<&GetGuildWidgetPngQuery>) -> Result<Vec<u8>, ApiFailure> {
+        let mut route = format!("/guilds/{}/widget.png", guild_id);
+        match query {
+            Some(value) => {
+                let encoded = value.to_query();
+                if encoded.len() > 0 {
+                    route.push_str("?");
+                    route.push_str(encoded.as_str());
+                }
+            }
+            None => {}
+        }
+        self.request_binary(route.as_str())
     }
     pub fn get_invite_target_users(&self, code: &str) -> Result<JsonValue, ApiFailure> {
         self.api_get_invite_target_users_typed(code)

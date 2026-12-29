@@ -206,7 +206,7 @@ Cada operación lista método, ruta, `operationId`, y capas disponibles. `gen` =
 - [gen] [hand] `GET /guilds/{guild_id}/widget` — `get_guild_widget_settings`
 - [gen] [hand] `PATCH /guilds/{guild_id}/widget` — `update_guild_widget_settings` body
 - [gen] [hand] `GET /guilds/{guild_id}/widget.json` — `get_guild_widget`
-- [gen] [hand] `GET /guilds/{guild_id}/widget.png` — `get_guild_widget_png` query
+- [gen] [hand] `GET /guilds/{guild_id}/widget.png` — `get_guild_widget_png` query (binario: devuelve `Vec<u8>` vía `request_binary`/`RestClient::get_binary`, con rate limiting)
 
 ### Plantillas de guild (1 ops, 1 con helper hand-written)
 - [gen] [hand] `GET /guilds/templates/{code}` — `get_guild_template`
