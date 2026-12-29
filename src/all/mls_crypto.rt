@@ -3,10 +3,10 @@ use std::vec::Vec;
 
 use crate::crypto_curve::{ed25519_public_key, ed25519_sign_detached, ed25519_verify_detached};
 use crate::crypto_ecdsa::{ecdsa_verify_der_with_sha, p256_public_key, p256_sign_der_with_sha, EcCurve};
-use crate::crypto_hash::{hkdf_expand_bytes, hkdf_extract_bytes, sha256_bytes};
+use crate::crypto_hash::{hkdf_expand_bytes, hkdf_extract_bytes, hmac_sha256_bytes, sha256_bytes};
 use crate::hpke::{
-    hpke_derive_key_pair, hpke_generate_key_pair, hpke_open, hpke_seal, HpkeError, HpkeKem, HpkeKeyPair,
-    HpkeSealed,
+    hpke_derive_key_pair, hpke_generate_key_pair, hpke_open, hpke_public_key, hpke_seal, HpkeError, HpkeKem,
+    HpkeKeyPair, HpkeSealed,
 };
 use crate::voice_crypto::random_bytes;
 
@@ -117,6 +117,11 @@ fn labeled_content(label: &str, content: &[u8]) -> Vec<u8> {
 pub fn hash(data: &[u8]) -> Vec<u8> {
     let digest = sha256_bytes(data);
     copy(&digest)
+}
+
+pub fn mac(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let tag = hmac_sha256_bytes(key, data);
+    copy(&tag)
 }
 
 pub fn extract(salt: &[u8], ikm: &[u8]) -> Vec<u8> {
@@ -245,6 +250,15 @@ pub fn generate_hpke_key_pair(suite: MlsCipherSuite) -> Result<HpkeKeyPair, MlsC
 
 pub fn derive_hpke_key_pair(suite: MlsCipherSuite, ikm: &[u8]) -> Result<HpkeKeyPair, MlsCryptoError> {
     hpke_derive_key_pair(suite.kem(), ikm).map_err(hpke_error)
+}
+
+pub fn hpke_public_key_of(suite: MlsCipherSuite, secret_key: &[u8]) -> Result<Vec<u8>, MlsCryptoError> {
+    hpke_public_key(suite.kem(), secret_key).map_err(hpke_error)
+}
+
+pub fn node_key_pair(suite: MlsCipherSuite, path_secret: &[u8]) -> Result<HpkeKeyPair, MlsCryptoError> {
+    let node_secret = derive_secret(path_secret, "node")?;
+    derive_hpke_key_pair(suite, node_secret.as_slice())
 }
 
 pub fn encrypt_with_label(suite: MlsCipherSuite, public_key: &[u8], label: &str, context: &[u8], plaintext: &[u8]) -> Result<HpkeSealed, MlsCryptoError> {

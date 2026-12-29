@@ -11,6 +11,8 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 - MLS cipher suite 2 (`MLS_128_DHKEMP256_AES128GCM_SHA256_P256`) in `mls_crypto`: labelled signing, labelled encryption and the key schedule, checked against the official interoperability vectors for suites 1 and 2.
 - MLS ratchet tree in `mls_tree`: tree hashes, parent hashes, resolutions, validation, and adding, updating and removing members, checked against the official tree vectors.
 - Key packages and leaf nodes can be built, signed and verified.
+- MLS update paths in `mls_tree`: creating, sealing, merging and opening them, checked against the official TreeKEM vectors.
+- MLS public messages can be signed, tagged and verified, and transcript hashes and confirmation tags are computed, checked against the official vectors.
 
 ## [0.3.1] - 2026-12-29
 

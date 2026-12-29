@@ -1,8 +1,12 @@
 use std::vec::Vec;
 
-use super::mls::{read_vec_varint, write_vec_varint, MlsError};
-use super::mls_crypto::{hash, MlsCipherSuite};
-use super::mls_wire::{WireLeafNode, WireNode, WireParentNode};
+use super::mls::{read_vec_varint, write_vec_varint, HpkeCiphertext, MlsError};
+use super::mls_crypto::{
+    decrypt_with_label, derive_secret, encrypt_with_label, generate_hpke_key_pair, hash, hpke_public_key_of,
+    node_key_pair, MlsCipherSuite, MlsCryptoError,
+};
+use super::mls_wire::{WireLeafNode, WireNode, WireParentNode, WireUpdatePath, WireUpdatePathNode};
+use super::voice_crypto::random_bytes;
 
 fn floor_log2(value: u32) -> u32 {
     let mut k: u32 = 0;
@@ -175,6 +179,171 @@ fn with_sorted(list: &[u32], value: u32) -> Vec<u32> {
         out.push(value);
     }
     out
+}
+
+fn crypto_error(error: MlsCryptoError) -> MlsError {
+    match error {
+        MlsCryptoError::InvalidArgument => MlsError::InvalidArgument,
+        MlsCryptoError::InvalidKey => MlsError::InvalidArgument,
+        MlsCryptoError::Random => MlsError::Crypto,
+        MlsCryptoError::OpenFailed => MlsError::HpkeFailure,
+    }
+}
+
+fn is_under(ancestor: u32, x: u32) -> bool {
+    let span = (1u32 << node_level(ancestor)) - 1;
+    x != ancestor && x >= ancestor - span && x <= ancestor + span
+}
+
+fn copath_child(parent: u32, leaf_node: u32) -> Option<u32> {
+    if leaf_node < parent {
+        node_right(parent)
+    } else {
+        node_left(parent)
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct TreePrivate {
+    leaf_index: u32,
+    nodes: Vec<u32>,
+    keys: Vec<Vec<u8>>,
+}
+
+impl TreePrivate {
+    pub fn new(leaf_index: u32, leaf_secret_key: &[u8]) -> TreePrivate {
+        let mut nodes: Vec<u32> = Vec::new();
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        nodes.push(2 * leaf_index);
+        keys.push(copy(leaf_secret_key));
+        TreePrivate { leaf_index, nodes, keys }
+    }
+
+    pub fn leaf_index(&self) -> u32 {
+        self.leaf_index
+    }
+
+    fn position(&self, node: u32) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.nodes.len() {
+            if self.nodes[i] == node {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn key_for(&self, node: u32) -> Option<&[u8]> {
+        match self.position(node) {
+            Some(i) => Some(self.keys[i].as_slice()),
+            None => None,
+        }
+    }
+
+    pub fn set_key(&mut self, node: u32, key: Vec<u8>) {
+        match self.position(node) {
+            Some(i) => {
+                self.keys[i] = key;
+            }
+            None => {
+                self.nodes.push(node);
+                self.keys.push(key);
+            }
+        }
+    }
+
+    pub fn set_path_secret(&mut self, suite: MlsCipherSuite, node: u32, path_secret: &[u8]) -> Result<(), MlsError> {
+        let pair = node_key_pair(suite, path_secret).map_err(crypto_error)?;
+        self.set_key(node, copy(pair.secret_key()));
+        Ok(())
+    }
+
+    pub fn forget(&mut self, removed: &[u32]) {
+        let mut nodes: Vec<u32> = Vec::new();
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.nodes.len() {
+            if !contains(removed, self.nodes[i]) {
+                nodes.push(self.nodes[i]);
+                keys.push(copy(self.keys[i].as_slice()));
+            }
+            i += 1;
+        }
+        self.nodes = nodes;
+        self.keys = keys;
+    }
+
+    pub fn consistent_with(&self, suite: MlsCipherSuite, tree: &RatchetTree) -> bool {
+        let mut i: usize = 0;
+        while i < self.nodes.len() {
+            let public = match hpke_public_key_of(suite, self.keys[i].as_slice()) {
+                Ok(value) => value,
+                Err(_) => return false,
+            };
+            match tree.node_public_key(self.nodes[i]) {
+                Some(expected) => {
+                    if !same(expected, public.as_slice()) {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct OpenedPath {
+    path_secret: Vec<u8>,
+    commit_secret: Vec<u8>,
+}
+
+impl OpenedPath {
+    pub fn path_secret(&self) -> &[u8] {
+        self.path_secret.as_slice()
+    }
+
+    pub fn commit_secret(&self) -> &[u8] {
+        self.commit_secret.as_slice()
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct PendingPath {
+    sender: u32,
+    leaf_node: WireLeafNode,
+    nodes: Vec<u32>,
+    public_keys: Vec<Vec<u8>>,
+    path_secrets: Vec<Vec<u8>>,
+    commit_secret: Vec<u8>,
+}
+
+impl PendingPath {
+    pub fn sender(&self) -> u32 {
+        self.sender
+    }
+
+    pub fn leaf_node(&self) -> &WireLeafNode {
+        &self.leaf_node
+    }
+
+    pub fn commit_secret(&self) -> &[u8] {
+        self.commit_secret.as_slice()
+    }
+
+    pub fn path_secret_for(&self, leaf_index: u32) -> Option<&[u8]> {
+        let mut i: usize = 0;
+        while i < self.nodes.len() {
+            if is_under(self.nodes[i], 2 * leaf_index) {
+                return Some(self.path_secrets[i].as_slice());
+            }
+            i += 1;
+        }
+        None
+    }
 }
 
 #[derive(Drop, Clone)]
@@ -620,6 +789,287 @@ impl RatchetTree {
         Ok(())
     }
 
+    pub fn node_public_key(&self, x: u32) -> Option<&[u8]> {
+        let index = x as usize;
+        if index >= self.nodes.len() {
+            return None;
+        }
+        match &self.nodes[index] {
+            Some(node) => match node {
+                WireNode::Leaf(leaf) => Some(leaf.encryption_key()),
+                WireNode::Parent(parent) => Some(parent.encryption_key()),
+            },
+            None => None,
+        }
+    }
+
+    pub fn filtered_direct_path(&self, leaf_index: u32) -> Vec<u32> {
+        let leaf_node = 2 * leaf_index;
+        let path = direct_path(leaf_node, self.leaf_count());
+        let mut out: Vec<u32> = Vec::new();
+        let mut i: usize = 0;
+        while i < path.len() {
+            match copath_child(path[i], leaf_node) {
+                Some(child) => {
+                    if !self.resolution(child).is_empty() {
+                        out.push(path[i]);
+                    }
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn place_path_nodes(&mut self, leaf_node: u32, filtered: &[u32], public_keys: &Vec<Vec<u8>>) -> Result<Vec<u8>, MlsError> {
+        let mut parent_hash: Vec<u8> = Vec::new();
+        let mut i: usize = filtered.len();
+        while i > 0 {
+            i -= 1;
+            let node = filtered[i];
+            let placed = WireParentNode::new(copy(public_keys[i].as_slice()), parent_hash, &[]);
+            self.nodes[node as usize] = Some(WireNode::Parent(placed));
+            let sibling = match copath_child(node, leaf_node) {
+                Some(value) => value,
+                None => return Err(MlsError::TreeInvalid),
+            };
+            parent_hash = match self.parent_hash_for(node, sibling) {
+                Some(value) => value,
+                None => return Err(MlsError::TreeInvalid),
+            };
+        }
+        Ok(parent_hash)
+    }
+
+    pub fn merge_update_path(&mut self, sender: u32, path: &WireUpdatePath) -> Result<(), MlsError> {
+        if sender >= self.leaf_count() || self.is_blank(2 * sender) {
+            return Err(MlsError::UnknownLeaf);
+        }
+        let leaf_node = 2 * sender;
+        let filtered = self.filtered_direct_path(sender);
+        let sent = path.nodes();
+        if filtered.len() != sent.len() || path.leaf_node().source() != 3 {
+            return Err(MlsError::TreeInvalid);
+        }
+        let mut public_keys: Vec<Vec<u8>> = Vec::new();
+        let mut i: usize = 0;
+        while i < sent.len() {
+            public_keys.push(copy(sent[i].encryption_key()));
+            i += 1;
+        }
+        self.blank_direct_path(leaf_node);
+        let expected = self.place_path_nodes(leaf_node, filtered.as_slice(), &public_keys)?;
+        let carried = match path.leaf_node().parent_hash() {
+            Some(value) => value,
+            None => return Err(MlsError::TreeInvalid),
+        };
+        if !same(carried, expected.as_slice()) {
+            return Err(MlsError::TreeInvalid);
+        }
+        self.nodes[leaf_node as usize] = Some(WireNode::Leaf(path.leaf_node().clone()));
+        Ok(())
+    }
+
+    pub fn open_update_path(
+        &self,
+        suite: MlsCipherSuite,
+        private: &mut TreePrivate,
+        sender: u32,
+        path: &WireUpdatePath,
+        group_context: &[u8],
+        added_leaves: &[u32],
+    ) -> Result<OpenedPath, MlsError> {
+        let me = 2 * private.leaf_index();
+        let from = 2 * sender;
+        let filtered = self.filtered_direct_path(sender);
+        let sent = path.nodes();
+        if filtered.len() != sent.len() || me == from {
+            return Err(MlsError::TreeInvalid);
+        }
+        let mut start: usize = 0;
+        while start < filtered.len() && !is_under(filtered[start], me) {
+            start += 1;
+        }
+        if start == filtered.len() {
+            return Err(MlsError::UnknownMember);
+        }
+        let child = match copath_child(filtered[start], from) {
+            Some(value) => value,
+            None => return Err(MlsError::TreeInvalid),
+        };
+        let resolution = self.resolution(child);
+        let mut targets: Vec<u32> = Vec::new();
+        let mut r: usize = 0;
+        while r < resolution.len() {
+            let is_new = node_level(resolution[r]) == 0 && contains(added_leaves, resolution[r] / 2);
+            if !is_new {
+                targets.push(resolution[r]);
+            }
+            r += 1;
+        }
+        let sealed = sent[start].encrypted_path_secrets();
+        if sealed.len() != targets.len() {
+            return Err(MlsError::TreeInvalid);
+        }
+        let mut found: Option<usize> = None;
+        let mut t: usize = 0;
+        while t < targets.len() {
+            if found.is_none() && private.key_for(targets[t]).is_some() {
+                found = Some(t);
+            }
+            t += 1;
+        }
+        let position = match found {
+            Some(value) => value,
+            None => return Err(MlsError::UnknownMember),
+        };
+        let key = match private.key_for(targets[position]) {
+            Some(value) => copy(value),
+            None => return Err(MlsError::UnknownMember),
+        };
+        let path_secret = decrypt_with_label(
+            suite,
+            key.as_slice(),
+            "UpdatePathNode",
+            group_context,
+            sealed[position].enc(),
+            sealed[position].ciphertext(),
+        )
+        .map_err(crypto_error)?;
+        let stale = direct_path(from, self.leaf_count());
+        private.forget(stale.as_slice());
+        let mut secret = copy(path_secret.as_slice());
+        let mut k: usize = start;
+        while k < filtered.len() {
+            let pair = node_key_pair(suite, secret.as_slice()).map_err(crypto_error)?;
+            let matches = match self.node_public_key(filtered[k]) {
+                Some(expected) => same(expected, pair.public_key()),
+                None => false,
+            };
+            if !matches {
+                return Err(MlsError::TreeInvalid);
+            }
+            private.set_key(filtered[k], copy(pair.secret_key()));
+            secret = derive_secret(secret.as_slice(), "path").map_err(crypto_error)?;
+            k += 1;
+        }
+        Ok(OpenedPath {
+            path_secret,
+            commit_secret: secret,
+        })
+    }
+
+    pub fn create_update_path(
+        &mut self,
+        suite: MlsCipherSuite,
+        private: &mut TreePrivate,
+        signature_secret: &[u8],
+        group_id: &[u8],
+    ) -> Result<PendingPath, MlsError> {
+        let sender = private.leaf_index();
+        let leaf_node = 2 * sender;
+        let old = match self.leaf(sender) {
+            Some(leaf) => leaf.clone(),
+            None => return Err(MlsError::UnknownLeaf),
+        };
+        let filtered = self.filtered_direct_path(sender);
+        let stale = direct_path(leaf_node, self.leaf_count());
+        self.blank_direct_path(leaf_node);
+        let mut secret = match random_bytes(32) {
+            Ok(value) => value,
+            Err(_) => return Err(MlsError::Crypto),
+        };
+        let mut path_secrets: Vec<Vec<u8>> = Vec::new();
+        let mut public_keys: Vec<Vec<u8>> = Vec::new();
+        let mut secret_keys: Vec<Vec<u8>> = Vec::new();
+        let mut i: usize = 0;
+        while i < filtered.len() {
+            secret = derive_secret(secret.as_slice(), "path").map_err(crypto_error)?;
+            let pair = node_key_pair(suite, secret.as_slice()).map_err(crypto_error)?;
+            public_keys.push(copy(pair.public_key()));
+            secret_keys.push(copy(pair.secret_key()));
+            path_secrets.push(copy(secret.as_slice()));
+            i += 1;
+        }
+        let commit_secret = derive_secret(secret.as_slice(), "path").map_err(crypto_error)?;
+        let parent_hash = self.place_path_nodes(leaf_node, filtered.as_slice(), &public_keys)?;
+        let leaf_pair = generate_hpke_key_pair(suite).map_err(crypto_error)?;
+        let leaf = WireLeafNode::new_signed(
+            suite,
+            signature_secret,
+            copy(leaf_pair.public_key()),
+            copy(old.signature_key()),
+            old.credential().clone(),
+            old.capabilities().clone(),
+            3,
+            None,
+            Some(parent_hash),
+            group_id,
+            sender,
+        )?;
+        self.nodes[leaf_node as usize] = Some(WireNode::Leaf(leaf.clone()));
+        private.forget(stale.as_slice());
+        private.set_key(leaf_node, copy(leaf_pair.secret_key()));
+        let mut n: usize = 0;
+        while n < filtered.len() {
+            private.set_key(filtered[n], copy(secret_keys[n].as_slice()));
+            n += 1;
+        }
+        Ok(PendingPath {
+            sender,
+            leaf_node: leaf,
+            nodes: filtered,
+            public_keys,
+            path_secrets,
+            commit_secret,
+        })
+    }
+
+    pub fn seal_update_path(
+        &self,
+        suite: MlsCipherSuite,
+        pending: &PendingPath,
+        group_context: &[u8],
+        added_leaves: &[u32],
+    ) -> Result<WireUpdatePath, MlsError> {
+        let leaf_node = 2 * pending.sender;
+        let mut nodes: Vec<WireUpdatePathNode> = Vec::new();
+        let mut i: usize = 0;
+        while i < pending.nodes.len() {
+            let child = match copath_child(pending.nodes[i], leaf_node) {
+                Some(value) => value,
+                None => return Err(MlsError::TreeInvalid),
+            };
+            let resolution = self.resolution(child);
+            let mut sealed: Vec<HpkeCiphertext> = Vec::new();
+            let mut r: usize = 0;
+            while r < resolution.len() {
+                let target = resolution[r];
+                let is_new = node_level(target) == 0 && contains(added_leaves, target / 2);
+                if !is_new {
+                    let public = match self.node_public_key(target) {
+                        Some(value) => value,
+                        None => return Err(MlsError::TreeInvalid),
+                    };
+                    let ciphertext = encrypt_with_label(
+                        suite,
+                        public,
+                        "UpdatePathNode",
+                        group_context,
+                        pending.path_secrets[i].as_slice(),
+                    )
+                    .map_err(crypto_error)?;
+                    sealed.push(HpkeCiphertext::new(copy(ciphertext.enc()), copy(ciphertext.ciphertext())));
+                }
+                r += 1;
+            }
+            nodes.push(WireUpdatePathNode::new(copy(pending.public_keys[i].as_slice()), sealed));
+            i += 1;
+        }
+        Ok(WireUpdatePath::new(pending.leaf_node.clone(), nodes))
+    }
+
     fn blank_direct_path(&mut self, x: u32) {
         let path = direct_path(x, self.leaf_count());
         let mut i: usize = 0;
@@ -744,10 +1194,14 @@ fn all_distinct(keys: &Vec<Vec<u8>>) -> bool {
 mod tests {
     use super::{
         copath, direct_path, node_left, node_parent, node_right, node_sibling, root_node, RatchetTree,
+        TreePrivate,
     };
     use crate::mls::MlsError;
     use crate::mls_crypto::{generate_hpke_key_pair, generate_signature_key_pair, MlsCipherSuite};
-    use crate::mls_wire::{WireCapabilities, WireCredential, WireLeafNode, WireLifetime, WireProposal};
+    use crate::mls_wire::{
+        WireCapabilities, WireCredential, WireGroupContext, WireLeafNode, WireLifetime, WireProposal,
+        WireUpdatePath,
+    };
     use std::vec::Vec;
 
     fn nibble(c: u8) -> u8 {
@@ -1171,6 +1625,471 @@ mod tests {
             "47e001012085197b9ea343524f754dc668824184295b6d918b77b025cc491f92e982f79068202311e895c0ba2fc8706691f28808f23ecec88348605506aa0654e94365574d7a000120780fe5828d4161e1f2349a886b1a65429047c1c2adc9f8f757ad323ab9f834000200010e00013a3a00020003000400050006048a8a6a6a024a4a0600013a3a00020320b86d904ece0de0bc0654e2a504ac1a3ee715a5e307d5ece48f7a8ed4a8d114380b6a6a08e6f5b1589e2bb28440405f8ece21a4287279b84ba92b8e059efb15e2bccb89c2b5026d306f7fbc534d7530a33da91cfec82c49b5e7407f9f27423229eba7a4f28551957bb678b074db080102209772cc1afaadd8ff99c5672fcfd7d0024c035f3ac353fa20d8d53f68362e80132076f1b5d600d72732f83dcd1a69fc8932d311762a220f5fd2a6cb7ace90353333000101206ccbf1b01d0a78060b7da0083c585ca4e1d0702c9e16b40b66437f498d7283602093590fb48b55585ed73ae57e09101a8bb18c7e03d138732e5a9a1414b4c3c1c50001204e45da376c1a158af47621831871e7f379808c4def8b47fece1f2831727180bf0200011000013a3a000200030004000500066a6a048a8a3a3a02aaaa065a5a000100020320ca776e74ae45007c9517afb90b739b751da2e0a5ce3f8144b93c8c37e4a1d2e70f8a8a0c2cda74b709851912c7715c2a4040cdbb509fa2b0c99724e0f0d1cb877f60d46815f7e7182fd180da2a54065e63f467c43cf2c571418802c6d47986b01d379dfb64cf101512a067757927a7961c080102201ec571040b25c76b6ddbceb794937f075add861ecc808de40c6fd38264112f1920ef45f2ae5ebe412a48f3aa4e7adc8cf7e0419a9fff8ac8888dbcf1142ae9cf1100010120768c94746f0ef5dd75fbe8b947dc61845fb22d87cf21cd90b806c8641d910d2c204864ab8d3a225b3ea36c43e00485f8a9fbf351d35e51dd8884e61de82e4f5440000120075bc7dae0b65da93ec1cbcffa29f9b9c3bb61713ea4584eb0cdf77e2008406c020001124a4adada0001000200030004baba00050006044a4a7a7a029a9a060001baba00020320dd4f876c31060aa36287bdfe0c1284da5401b42db272a9ceab06641776c9f12c0c7a7a093a957af05fdf83db1640409a0371bebfc7374116e99b7d1a85a09ad213159cdaa5d051adfec51d052a8c36348cbce22159c505ade5ae3fe1c4b8802da79704d30dba5dfcda6da7f6931e04010220799e8cd5133dcf913d1d53bc64f64e30c64294b706ff569a964dadc19b08470e2013fd8b1f6cc54d6b750487481d4c46b61fb79d00d1cd5b7e25de70bef24c113500010120709f9772177598b7e8b9dd8b88b3b4aacc70eca97275ce033bf9110522667e3320dec5f81d751582e168613451936878ea50b3ef6b9a3a7db6adbb2a0b9927065f0001208b54f00f020d9ac4309e22898c70fcff6c484ee42f5442c80159ba7ac753b10e0200011000019a9a00020003000400050006aaaa043a3a5a5a028a8a068a8a000100020320f1a7e2ad9e48eda8a5e5b5e956619a9700c0d15bee78214d89acb76bc950bc76115a5a0e9ab05269722cba7a53e83b5556e44040f2cb55c7c70d38880ffd4a708d56b8f19de0a6eec6912e74e0511bd2aef3d07d61eca2d1148a59c01f049b43051ae4b42dbfc74f360961207c13b15f46aa3c06000000010120d039ae0b7b4a4a71a4c116e17d8adbcb48d0c22daa45a16b5b053f2ad1ac301320d127da04946167c4d36157b8accaebda122dbb4ca558af10227dc7b84c211403000120b89e539dca24e0f3f3a795afc6cace589ba17eaf0fb44c984384597f0e1740c9020001120001000200031a1a9a9a000400050006dada047a7a2a2a02eaea066a6a0001000203203c00fb889d6e64902971a49b6ade202598865b7ba62f77c9c64de46142f46eb00c2a2a09bb23e35fce5caeaaf240401e0d9aac24f75cc7c3a5eba3bf0c7aa89d66c3e2d7fc7c674e3b7efa0d3f81bfcdd9b5481bcc7df791f17b3cee0af768d5b9edbd10c99b938e1b77ccd7a82b02000101209e45c0feba832b1f5b6de84a7040d45bf34d99b92a8ff249ee11e27a1444843c20a0cf9dee5d4d8f8ecfc0c4e2b979e82c728610269dfe960b65313b2a4cc995b30001207332124c694644e3557d80049271b4dcaa1d3db4559149988331db0577a67bef0200011200010002000300048a8a0005aaaa0006dada041a1a7a7a028a8a060001eaea00020320bfbdf22776ebbee7c7052603bfd59e91784214f062d27bfa64a99ede9e7ba8e3077a7a04d876334c40405e20334d0a3eeabb928f915e91cea4fcfc10536c6ca9f9e62debb908f0ee12a28747d4266ccb112053106fed076ddbf5b0dce83c50f879529c47aa9ebd9a020e0102205f01d87cddebe75fe62b81710864f03f5992041b705d53b6f4f950ed26a3275220cdf3463e5f748ee974a210a8dce9fcc6be22aa2eb27a124dc53ba2ab0030386e00010120977557f1906a3457269c16a408c63fc02b2a8aba3deb6b27cb5a815dcf6cc52220eb1378788e51c9c26c8cf2824f48e0869451d6bfd32a93b10d622100c02a87cb000120f5e5d994042791b49ccea6989b38a81dbe225e45f40a797d77edf99296c4772d0200010e000100020003000400059a9a000604aaaa7a7a029a9a0600018a8a0002010000000000000000ffffffffffffffff04aaaa012a4040e178983673071ef734b1fdbb2984b6c80bd7b6d6a16bd8ad2a9ea30e26d4c48bc3e8461e45cc8d9a508955b5806b83ca59da187686232b28866f5218a8e49300",
             "853e970c82285a8abd7613d1f9bbfe1f30ca9e5c14d1bff58ce77bbe93ba04ac",
             "fcd5be02ba0e934651c0eb9fdb1c999fc3e42673fcf0c8bec062036461fb52f3",
+        );
+    }
+
+    fn split_fields(text: &str) -> Vec<Vec<u8>> {
+        let bytes = text.as_bytes();
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut current: Vec<u8> = Vec::new();
+        let mut high: u8 = 0;
+        let mut half = false;
+        let mut i: usize = 0;
+        while i <= bytes.len() {
+            if i == bytes.len() || bytes[i] == b',' {
+                out.push(current);
+                current = Vec::new();
+                half = false;
+            } else if bytes[i] != b'-' {
+                if half {
+                    current.push((high << 4) | nibble(bytes[i]));
+                    half = false;
+                } else {
+                    high = nibble(bytes[i]);
+                    half = true;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn check_update_path(
+        suite: MlsCipherSuite,
+        tree: &RatchetTree,
+        privates: &Vec<TreePrivate>,
+        signers: &Vec<Vec<u8>>,
+        group_id: &[u8],
+        epoch: u64,
+        transcript: &[u8],
+        sender: u32,
+        update_path: &str,
+        path_secrets: &str,
+        commit_secret: &str,
+        tree_hash_after: &str,
+    ) {
+        let path = WireUpdatePath::from_bytes(hex(update_path).as_slice()).unwrap();
+        let mut merged = tree.clone();
+        merged.merge_update_path(sender, &path).unwrap();
+        assert!(is_hex(merged.tree_hash().as_slice(), tree_hash_after));
+        let context = WireGroupContext::new(
+            suite.id(),
+            copy(group_id),
+            epoch,
+            merged.tree_hash(),
+            copy(transcript),
+            Vec::new(),
+        )
+        .to_bytes();
+        let expected = split_fields(path_secrets);
+        assert_eq!(expected.len(), privates.len());
+        let mut sender_position: usize = privates.len();
+        let mut k: usize = 0;
+        while k < privates.len() {
+            if privates[k].leaf_index() == sender {
+                sender_position = k;
+            } else {
+                let mut mine = privates[k].clone();
+                let opened = merged
+                    .open_update_path(suite, &mut mine, sender, &path, context.as_slice(), &[])
+                    .unwrap();
+                assert!(same(opened.path_secret(), expected[k].as_slice()));
+                assert!(is_hex(opened.commit_secret(), commit_secret));
+                assert!(mine.consistent_with(suite, &merged));
+            }
+            k += 1;
+        }
+        assert!(sender_position < privates.len());
+
+        let mut ours = tree.clone();
+        let mut sender_private = privates[sender_position].clone();
+        let pending = ours
+            .create_update_path(suite, &mut sender_private, signers[sender_position].as_slice(), group_id)
+            .unwrap();
+        assert!(sender_private.consistent_with(suite, &ours));
+        assert!(ours.parent_hashes_valid());
+        assert!(ours.leaf_signatures_valid(suite, group_id));
+        let our_context = WireGroupContext::new(
+            suite.id(),
+            copy(group_id),
+            epoch,
+            ours.tree_hash(),
+            copy(transcript),
+            Vec::new(),
+        )
+        .to_bytes();
+        let sealed = ours.seal_update_path(suite, &pending, our_context.as_slice(), &[]).unwrap();
+        let reparsed = WireUpdatePath::from_bytes(sealed.to_bytes().as_slice()).unwrap();
+        let mut j: usize = 0;
+        while j < privates.len() {
+            if j != sender_position {
+                let mut theirs = tree.clone();
+                theirs.merge_update_path(sender, &reparsed).unwrap();
+                assert!(same(theirs.tree_hash().as_slice(), ours.tree_hash().as_slice()));
+                let mut mine = privates[j].clone();
+                let opened = theirs
+                    .open_update_path(suite, &mut mine, sender, &reparsed, our_context.as_slice(), &[])
+                    .unwrap();
+                assert!(same(opened.commit_secret(), pending.commit_secret()));
+                assert!(mine.consistent_with(suite, &theirs));
+            }
+            j += 1;
+        }
+    }
+
+    #[test]
+    fn a_lone_member_can_still_update_its_path() {
+        let suite = MlsCipherSuite::P256;
+        let signer = generate_signature_key_pair(suite).unwrap();
+        let first = leaf_signed_by(suite, signer.secret_key(), signer.public_key(), 1);
+        let mut tree = RatchetTree::with_leaf(first);
+        let mut private = TreePrivate::new(0, b"placeholder key that is replaced");
+        let pending = tree.create_update_path(suite, &mut private, signer.secret_key(), b"group").unwrap();
+        assert_eq!(pending.commit_secret().len(), 32);
+        assert!(private.consistent_with(suite, &tree));
+        assert!(tree.validate(suite, b"group").is_ok());
+        let sealed = tree.seal_update_path(suite, &pending, b"context", &[]).unwrap();
+        assert_eq!(sealed.nodes().len(), 0);
+        assert_eq!(tree.filtered_direct_path(0).len(), 0);
+    }
+
+    #[test]
+    fn a_new_member_is_left_out_of_the_path_encryption() {
+        let suite = MlsCipherSuite::P256;
+        let signer = generate_signature_key_pair(suite).unwrap();
+        let first = leaf_signed_by(suite, signer.secret_key(), signer.public_key(), 1);
+        let mut tree = RatchetTree::with_leaf(first);
+        let mut private = TreePrivate::new(0, b"placeholder key that is replaced");
+        let added = tree.add_leaf(fresh_leaf(suite, 2));
+        let pending = tree.create_update_path(suite, &mut private, signer.secret_key(), b"group").unwrap();
+        let new_leaves = [added];
+        let sealed = tree.seal_update_path(suite, &pending, b"context", &new_leaves).unwrap();
+        assert_eq!(sealed.nodes().len(), 1);
+        assert_eq!(sealed.nodes()[0].encrypted_path_secrets().len(), 0);
+        assert!(pending.path_secret_for(added).is_some());
+        assert!(pending.path_secret_for(0).is_some());
+        let everyone = tree.seal_update_path(suite, &pending, b"context", &[]).unwrap();
+        assert_eq!(everyone.nodes()[0].encrypted_path_secrets().len(), 1);
+        assert!(tree.validate(suite, b"group").is_ok());
+    }
+
+    #[test]
+    fn suite_2_treekem_vector_0() {
+        let suite = MlsCipherSuite::P256;
+        let tree = RatchetTree::from_bytes(hex("429401014041047b4bd700d8e5863b377359ab01acdebd21044dcec4196f875163e8aa215656b958f5a226b158c1f40ec9fd1109abbde919329826995286fe8f41a2ad6ffc1bac404104609af658bb9bbc3f71f3ddaf72c228ffb00a9a0ed73f6c5b32a6a73fa76a189f0630e31a787a15e86af72949fc22d351514ea65769456eedfa89a652963b203b00012064f3832198d0541bb38e744801075164e81371c4952ad36e2a41c8fcac593f930200010c0001000200030004000500060000040001000203205aa6a41798aaf0339ccde6306e246c12529f9a8a6247420ee5c44bcc6d2b511d0040483046022100ff39e6e9d78ce565e8aaed9a6b81f76c495d08e56e25c291c2d56efbd1599638022100aec6aa5e4b065099b4f00baccf3031022f919f30403321b2be2d124b29a5c79a0102404104041810b9be7b079afe38ac8bc25adfdd1bbbdf426c2489a2085af972c2acbb79204d9144f6c20e7a2803301e32aa13dd716a7ad5bcb7540d35cd043b466f69ee000001014041047906581d2ca35edef8eb5fb14fdab8d7def7a8bbf8b72466ec2f74e327138f15e7cc13ebbcb85e2d8bcd6d736412d83ef1b2f6567c0e60034bd582d1f621ad0240410448f3f3fdd24e76a0a7fe9324a2c33ff7bd0fc0b3b59d31de72493206d3c1f100d06411ccefeaa158c5ae3ffdef699276200fe33d14b67e6f91fe42a8d371cf860001209461d191779dc58ef19be7df44f74252e5fefab3e0b7e04d05e866138390325d0200010c00010002000300040005000600000400010002010000000000000000ffffffffffffffff00404830460221009aa9729e2a0b820df3580f990f37ff721955936f2c1706f6ad2a274939359c3b022100ef18ccc3a0679fca6f62fcfc2ac50775bab28fe1fc117b5b7ebd2c30ee548cd8").as_slice()).unwrap();
+        let group_id = hex("476813a66a9e9a464c40e79f4f8449d939d9235c56ea955ba7e230ec6d7f6b03");
+        let transcript = hex("7977581cbf08ae1819408f7c1feb8c8c0833fe6d68468f278b1902cff981dbb5");
+        let mut privates: Vec<TreePrivate> = Vec::new();
+        let mut signers: Vec<Vec<u8>> = Vec::new();
+        let mut p0 = TreePrivate::new(0, hex("d8353962a90e8248ff708b28d8e3537fb0b081bfbc50040e0a30993ce2535555").as_slice());
+        p0.set_path_secret(suite, 1, hex("8313fdeaeb49196b0e35e38c37c9efcc1014380332a8c4c0783b13a4bc059f3b").as_slice()).unwrap();
+        assert!(p0.consistent_with(suite, &tree));
+        privates.push(p0);
+        signers.push(hex("7cbbd1ca7e230966ee9b0bd68462eac7193e38f1077ec9bf8b0408b25b4da6bd"));
+        let mut p1 = TreePrivate::new(1, hex("cfc0a8beaa4574c701f28641b2a1e044a05e891406461042d42839c3f4f2f095").as_slice());
+        p1.set_path_secret(suite, 1, hex("8313fdeaeb49196b0e35e38c37c9efcc1014380332a8c4c0783b13a4bc059f3b").as_slice()).unwrap();
+        assert!(p1.consistent_with(suite, &tree));
+        privates.push(p1);
+        signers.push(hex("fc5177d8e6caf82a363a03f5aa49f043462a9268b4013289e49621cfe35d6b1b"));
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            0,
+            "404104290da15ea0679a48ebf079e5bd433c7b232f0decb683721e1f90e20ff05f2de4831be50a195ccffd6a5fab5579492b74f6726931db2be110c33e89b5a5fa33c6404104609af658bb9bbc3f71f3ddaf72c228ffb00a9a0ed73f6c5b32a6a73fa76a189f0630e31a787a15e86af72949fc22d351514ea65769456eedfa89a652963b203b00012064f3832198d0541bb38e744801075164e81371c4952ad36e2a41c8fcac593f930200010c0001000200030004000500060000040001000203206b3eead62c0e3fb4441db6b1eba7138149f12be41a3dc0435bd02f71bcfd08ba004046304402200551a209842e1ff07706ad52ce4a3f0a6c385340bae7201ece895c5f7fd9865a022028b6b507a59b704e3e20d660835e88c28463ae6d317ef7e05147e190046a1bed40b940410454f44f7fb2e3d64730bb54b81d620835a081f72245b9f06ce5a995f6ad9ed2d4dd378ace6bc1e18b1e0dd40ab4aa45339ee548d4835ad6699974da7c56daa0014074404104047a425016d620458b54f1eef447b5b26a16eb6a3bd6c07a9b4a4d0993dbaf363a696da9e7f4dd62e0d7ce8a3131880dd7861baad8c2f53042e7814280b497b030ce75abcbd90d52a23ade9a1a218c0137c849fce59a8869dc9dbb58f0db06c0513fd89f19b507cfe1deeb5debcd40b8fb",
+            "-,e8608097b9da1863d6a6b540542af95b96ab95bcd9a9c04763313b61c2c99d44",
+            "5ccc25c82569cc9731283abbdb9265187c17503e6f9c4ba2484a9e210e83f5a3",
+            "96bf5de128d40e612d27419aa1736065205d6bb443c2e832385b1fe02b031f6d",
+        );
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            1,
+            "40410443e5ad72b852f9fb421517d3e8dde65e3f258edd3915025428ed2584920ef8ff028a1f918d11a79a34cf8720eb563db0665135c9f026adb31e419245feca1b6140410448f3f3fdd24e76a0a7fe9324a2c33ff7bd0fc0b3b59d31de72493206d3c1f100d06411ccefeaa158c5ae3ffdef699276200fe33d14b67e6f91fe42a8d371cf860001209461d191779dc58ef19be7df44f74252e5fefab3e0b7e04d05e866138390325d0200010c0001000200030004000500060000040001000203200a407e68da47f99bd3ef3269ae6c7ade2b0392d8ec581d8da11d79eabc2a272c0040483046022100c7240fdf77cf08a6c027cd398e487694790ab5eb2c24da462a702481ff0827e10221008d3c983ddb55105891a7f909bd73e814aefe35baf8675f5b8abb9764df9977c040b940410428845f71cd99629440f8a9d1630b3016b17dfcf18358ca8e4108f3d446012061b960921a2ab7496300887b0a40181fce07e4a51e6954b78e12276df16d641e6040744041048d7d47ae44abea051d13204aaaa98d74a4ee949790b470e83d54324d99d041e4870f93b6c0d079a0aef6e35fe051886c8505aad7eea96876fcd1572eb1b0e80830b39ab859422b1c0865b9e80b011af66d6645dde84425fb95ae97b42c1e0abdc0957ff8bfd1725c005b9f9a9b4ea71808",
+            "482f034750eac133955a4b06f9907e221c4f7dcde23cd44839d939e74845d5b6,-",
+            "4179fbbca043d7139726430d976a623eac87a9d18bfee7227f2c4d54c16d041e",
+            "42b9a6d5da69e3ca0e060f932edf83f3c2dc63dd17790d8c6e7b8f5cadd391cc",
+        );
+    }
+
+    #[test]
+    fn suite_2_treekem_vector_1() {
+        let suite = MlsCipherSuite::P256;
+        let tree = RatchetTree::from_bytes(hex("4429010140410462779574ba15aca72916039945ab883f18b94b4a059c569f033bd1d373447a5ee353eb3431e660eac5f653e30060c7dc6ee4445ee25249d1de8d38f97d672a7640410493bf1adc0aa74d38c052b58aa1841afd37cf7e22452dc80482fea10d023e976fb0764229cd8c5a82211a6845e4e382a0c3434e7be8525cbed73a1fb263a89821000120272f5613d35fb97890a5753f75c1fd5b20eb18e38a12ee32a8d28efb43fa55380200010c0001000200030004000500060000040001000203204b3753c99f8cce79f7b2581909fac335464ef860b005d0503c6d4257f9ce1e29004047304502203cd8887a35d83cf45e76500c5ac6a66a3486f870f0cde1c4559472e3b8383f1c022100f4737ddb0350931de0241a6a99e9a417a38ef085fbad715c227e830f10f1089101024041043d4ffb27ef4d3fe6dcec1ada6b18d3c8f7cc8bfa30c33ed6264e2365e34ca5fc46caa1a9f9a136512fb0adaa579f6fe5b9da550a2610b57315ca8460914cabef205e7d50b40ea38cc971756efe095ae7c94e99c6605c2b2d7f45150d018c3548810001014041047e97761cb7a67518d37c41121d54745f9efb239c4a19bcd696e4f382575b3ae5323db2bcb691c88ee9acbcf825a4b8e0002b85b8c7014764e7f6d35af9cfc5ad404104b77f39e0b1556fcb971def49127d00d642d2127dbeb367c783501cbecde98625ca6a8d18bdc58234d1d7043496688ed3a7bf84c326a4402c03fb8d308f2419740001207a1dc8703b9a8edecd26a9d4953caeb655699a5f2978aefa42f676e413a3aa130200010c000100020003000400050006000004000100020320745bb0ba4d8ca2e395d5af17b8fd97f4dad830a269072e2d8f6d538f0a1649ce004048304602210095a99a2196dee2cb0ec8bac469f24c4a6ee86e98c34db6231aeecc17d3e90e65022100d4f8cbd4ff7d31b4a2f8b6074ce22139cbe98459848520ed778e3e726f3ea4250102404104218f95c39ec2f42b109be978ff83ade9f51e996db232fc9a0886353bb50409757f55b07f2b6dde918018e473fd0bdecc27a1d070f913b00de787f39e7efb82b8000001014041041cf766703cd0597fe3d57f7ca46e5ffa26a74ef72693d517b2abc88bc7ee0060d841e07a7a55a461099b00af73433da527113e9571fcfba1c16afc1adc022beb404104e5e0ed8e27bb5c0848a0bc25f815258eec8186270782e42128a889d286c7da5bb8c15ecaf848d3b978656cb6e456f23dfe9769f6ec98ed371538dd862099605100012088a8c9f18271b261285aa5b78675cfbc6830e2acd056c667a568a118270026f40200010c00010002000300040005000600000400010002010000000000000000ffffffffffffffff0040483046022100dbf85d8a844f4a2927030b23cfb246d0a005ccf611f2ef9e9029ab5302750e94022100a6bdfefa8be57390b20b055215f4bc7e3f9670f110ffe6afb75e33d2181b5d69").as_slice()).unwrap();
+        let group_id = hex("e6b740d256274516247a96378b7a5def673d0a934cbc4be462f6904f2f21c57b");
+        let transcript = hex("7977581cbf08ae1819408f7c1feb8c8c0833fe6d68468f278b1902cff981dbb5");
+        let mut privates: Vec<TreePrivate> = Vec::new();
+        let mut signers: Vec<Vec<u8>> = Vec::new();
+        let mut p0 = TreePrivate::new(0, hex("e113b7899addc6aec18190e26b02ac2ad5ecf22caac7fcc6318ba9f6332d1eb4").as_slice());
+        p0.set_path_secret(suite, 1, hex("63e805fe99eb66a41172f6112daab0a2aac147eb16695ae539a4bdbd004523fe").as_slice()).unwrap();
+        p0.set_path_secret(suite, 3, hex("ddec167100eb2a1d64f90031eddb412dc8ca5ce874d5cd9c408e895c5f5da1b0").as_slice()).unwrap();
+        assert!(p0.consistent_with(suite, &tree));
+        privates.push(p0);
+        signers.push(hex("179f75dcb114e7f7dc01edf1ab62d5e5d29f3a98cd857c94d268f1902f7b3c98"));
+        let mut p1 = TreePrivate::new(1, hex("d9ca4d50f3ac94bda82ab296c07740050be683648f7b804ff56311658aa595ea").as_slice());
+        p1.set_path_secret(suite, 1, hex("63e805fe99eb66a41172f6112daab0a2aac147eb16695ae539a4bdbd004523fe").as_slice()).unwrap();
+        p1.set_path_secret(suite, 3, hex("ddec167100eb2a1d64f90031eddb412dc8ca5ce874d5cd9c408e895c5f5da1b0").as_slice()).unwrap();
+        assert!(p1.consistent_with(suite, &tree));
+        privates.push(p1);
+        signers.push(hex("15e7966c57e2db8e171a52baac1cfebd01015c7590f86076fcc9af27baf7022d"));
+        let mut p2 = TreePrivate::new(2, hex("c0a5a4798dbe14db955aebd060feecf325f015f18c4fbd165e72af9cf8622cb0").as_slice());
+        p2.set_path_secret(suite, 3, hex("ddec167100eb2a1d64f90031eddb412dc8ca5ce874d5cd9c408e895c5f5da1b0").as_slice()).unwrap();
+        assert!(p2.consistent_with(suite, &tree));
+        privates.push(p2);
+        signers.push(hex("5bcfb2b9da48ad6143ec30ad51c7ae833f69162575c94e06b4b17dfeb6e12029"));
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            0,
+            "404104290da15ea0679a48ebf079e5bd433c7b232f0decb683721e1f90e20ff05f2de4831be50a195ccffd6a5fab5579492b74f6726931db2be110c33e89b5a5fa33c640410493bf1adc0aa74d38c052b58aa1841afd37cf7e22452dc80482fea10d023e976fb0764229cd8c5a82211a6845e4e382a0c3434e7be8525cbed73a1fb263a89821000120272f5613d35fb97890a5753f75c1fd5b20eb18e38a12ee32a8d28efb43fa55380200010c000100020003000400050006000004000100020320efe2637bd33f81499048f22015dbdcd747cce5d137ed865d17f44863cbf3350d004047304502202daa4d593509130b6cf038e96305bdd95e1b1fb124d33bfa7df38ce3f244c9d9022100a993851f3175af45626fbd05399e9339c3bd214bb435239bdd971ecf0d6f1732417240410454f44f7fb2e3d64730bb54b81d620835a081f72245b9f06ce5a995f6ad9ed2d4dd378ace6bc1e18b1e0dd40ab4aa45339ee548d4835ad6699974da7c56daa00140744041043949b2943af376cecbbcec9e0a20c821ac4a0172e7a859ec93d5257ef5ebcfd12a35efeeb5c3b04a37076b6e38b53893e3d9e69b028daac1c2a82563bb9995d7309a92a694202f2cde8e28deb99ca0d1a36a4aa612a1b8e05f2ad009def074641368fa38c1a1dbd546be87549bdf3a33fd404104173217621a37a19e84d0c25164a471ba9a3b111f68558e16783c07a555558d2183aad241bcbf4291628e36e2221f5634ecbeaf6fac435183954d898bf060aa87407440410472c851c0b6f4c007f84843edd8444a383277175d311d91e61556cfc222f0c31ca829b338dcc18866570403c12973f90a34f6b223309aa6340513072dc65d8bc0309ad11dba4b3386f6ab3ed3c5b81e99c5dab9d9c1f4f53bc26d2ebb32a01a5e294f0329208c98c3b67913b5e22c1c4731",
+            "-,e8608097b9da1863d6a6b540542af95b96ab95bcd9a9c04763313b61c2c99d44,5ccc25c82569cc9731283abbdb9265187c17503e6f9c4ba2484a9e210e83f5a3",
+            "504766baf72d5ca7c9418c872a0e93387d717bb13f319e4953867cc50b57d676",
+            "7b79a0f4e71fc64192a6f7b7054f4299e3f70d2f4580369029a6ac9c5106c58d",
+        );
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            1,
+            "40410443e5ad72b852f9fb421517d3e8dde65e3f258edd3915025428ed2584920ef8ff028a1f918d11a79a34cf8720eb563db0665135c9f026adb31e419245feca1b61404104b77f39e0b1556fcb971def49127d00d642d2127dbeb367c783501cbecde98625ca6a8d18bdc58234d1d7043496688ed3a7bf84c326a4402c03fb8d308f2419740001207a1dc8703b9a8edecd26a9d4953caeb655699a5f2978aefa42f676e413a3aa130200010c0001000200030004000500060000040001000203209ccfad97a1a907e1b8a978a73216173fa6230ef6bfc47241fdccd9297bea5881004047304502206076fc65ecae7ae796162d2cdf914c05167b885e76b6723e310c8b7820e73965022100ec2d0809713be22c0a1aceab145e201dd8597afe34218dace66209f8a8b061de417240410428845f71cd99629440f8a9d1630b3016b17dfcf18358ca8e4108f3d446012061b960921a2ab7496300887b0a40181fce07e4a51e6954b78e12276df16d641e60407440410464b72715194083fabbf754fbc77cc4c843c84869074967e6b8d0deef7f44805580d3ac63b84c7a88e0ff7d2bc538fe3da37d5bb29b209a8e49e98c83056dc3ea309a62ed0f8290282fc89b30a440c481ff3dc2dfaa00a75ebae2bf426072a969389aae4f3986fe39be0b7114af161b6257404104fb88e903bdfc7eeb320e45b0171e0ee1287f6c1818f655948b2862e0bd7d5641d398fa0ba14eed95362c3edf40108d94d0f9e91482e154ea6bba1a3ec8d2b5a34074404104222802266e7e740dbf446bbdade743804a181b6802b6b7af68f682996f100236a9425712a44cc2e0027d3a77b045431cf055d00f64fdc5aa10c151651e216c85306e54eb180f18ef21202d0cfe454aae5c73f8b3fdc2a8f0e3155c474478d22bcc4bc779c7e3b84136ad4bda19557b32f1",
+            "482f034750eac133955a4b06f9907e221c4f7dcde23cd44839d939e74845d5b6,-,4179fbbca043d7139726430d976a623eac87a9d18bfee7227f2c4d54c16d041e",
+            "0a8222278bb97717570dcbe645ca76266a1a6fbab32e2cd4420431e8611eed12",
+            "bf8aa084b150e573170e934b03ddc1ed37c7598d59b0ed223e641f020a7adf30",
+        );
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            2,
+            "4041041fb9b9e66e20f2dd496ccf989f8f5eca99b7b3ec8dd3dfacf16f37c75a3f8ebb71bf2729cc151ef3804e5717aa6bf46421ff3cfa411f5d20d302ca2177f42041404104e5e0ed8e27bb5c0848a0bc25f815258eec8186270782e42128a889d286c7da5bb8c15ecaf848d3b978656cb6e456f23dfe9769f6ec98ed371538dd862099605100012088a8c9f18271b261285aa5b78675cfbc6830e2acd056c667a568a118270026f40200010c0001000200030004000500060000040001000203202decb686235a8f6d1a982c470f9d9e9f28ed371ea8dfd4b6ba5f5ac94ce1e04f004047304502200f2c14c79565bca044d3559ab38e79f554cf903f6527dadb22e0506fa758d9a7022100ec8fda6711136925902c301027699104b47cccd271577a2a1b65f25d7bf67fb440b94041044a09878533168febb8dc0fc0a591c66a8154d51bbf1b3822cddbba514948a4736fb190652b79d532b6ee9b5e5db97641de0155f0d66a5e1c730dfce42d8d6c3240744041040d6a67029b43cf423b1818c57226318708fd65c12b62eb9ad21615ba76a98342e408b3407f18d6e06f22fc5f658ddb5e02b201f77139838c100563618bade5f030435b74373fe8dd06a6d35aac482e023cb40df9763e25c2bb09cbebf6e2567750f3902c58d2045e283295dd558d749d09",
+            "65ed1479842ad410d32092f6073db017eac8827be3c47d169f742a167755cbeb,65ed1479842ad410d32092f6073db017eac8827be3c47d169f742a167755cbeb,-",
+            "31b55d9f7db7c7e5b7f1c91517029fb661d7379735b8aab5d942b8bb86af38d8",
+            "67e5f94a55d0c4b79f51ad1afd0a9f62e807ccffccb3e539f944b1ec28894f59",
+        );
+    }
+
+    #[test]
+    fn suite_2_treekem_vector_2() {
+        let suite = MlsCipherSuite::P256;
+        let tree = RatchetTree::from_bytes(hex("45ba01014041041eb524c44329b25a00795cdc3bc3e8478aa2f6226013cf7078d50e9b00b10e7c2387abcc3aa9b60160c9dd6796bdfce1204c4ead5b251acf96d25b86cd7c716f4041048886cbbbcde27b3999d13ce394768b260d1ed54a642136dd707ff57651af8f01408dddad26358d0a1ce673ffc1c16fd53a476ff7fe8035b5823ec5701f099813000120b85b0261554e5caaee148aeb22b43c5bf88eef7e15f22536b1068c3431e983160200010c000100020003000400050006000004000100020320032eaa61210c72d3bd6cd8659d098ad665d06001f4739cd15931140f14aa18600040463044022026a4e2b27b80016de265b2f95f8fa717227d360488587d2d4c3c2cf1f34617890220688c9df0941caaa7738dfb0f2f9991eb9c4fd0e22215a38580df643fbf2238d801024041048b8dc5f65e2060261d25455bb86ef1301c63ee2d4c0835912e03fc736bba7eedecc6734b192d3d43127d8207de64af96f33f4483b8fbf9247be6a791338aa55a20cd9842726de4f9c0f2400fdddefbff53dbf029c07f2ba5509b93914197fcd49c0001014041044300fb468e3ec3afe1efb4f2a732ea2d61ec5853662c1f875006eb95394b178a3c2ff7ea9445c013e22585a7c0b21d002bb30bfbafd98a44747be6aaf266c5904041043bb8a299639bb4b454e45ebf81498c4c335aa0f62b392cb0a9dbe1fc841fa7ddd623b67d3d347f5ce35b21f020b6c382841dc39230d1bbeab8106306538b8111000120b0cbd2b52371b5ced80aa97e9be6f1e9ee39ba75bc7635ec7077c7102ca209370200010c0001000200030004000500060000040001000203207def5cbc62e888666a27713a2643fb19b508354aa79e703d2f1077966ea6ae78004046304402200f50bd9716ab40d2067c91d5d932954be2daa910c852e686df435c74ef894c24022029ccbd3f7a4261cf7ffba1bae658fb32b77c8271415a747fa7cf24669995dc590102404104e5f99247b941ebabdb37f1b90339f71ca4a8c5eab3c2832e7defa06c5391131cbda207e123e260a5e23070e0e4d1054f98333fcd3538938f366758a691921ac0000001014041048d64b488bc1db5486d3fa9b399b3ea450986124598055f544426dd547b08e2300ab601d88d190f402b7bbe0ab3a74a34c525eb48da2e3bda9cefcd20918877f4404104124afec0b033230b55db28c6524b8536fc153297b48a103dcaf80f8bb4930a89506c1051a5e039390d0b7412b0614a67ea7fdff8d4dddd415cc09b79fd00a42a0001202173cbb1727b754f15bdd8a299a3a859b5825c17dcdc6c2acb867d5c59c60c820200010c000100020003000400050006000004000100020320de1889419c3cfd4315c55fabfe28fb57c09509e15cc8b4c64f8c250207ca58a2004046304402207c8d7d2d2979e0c14352b548a98ead1c6fc743fd3005a6283d68f67219831ffc02206873973946352d29880e3aba2add22c589db298098269635b5a31a08068b9be701024041040a0e7d2a52cb5dbcedf12482ed4d6817eec22e69df3b9c6108de327c8a15f44e29a2262b3927adea0898cca78e6bad6dee423a974e56c4ec17061585b0ad5ae22006bc48d253d0a02cb15aa600576fc6829a5d8d20739a3218d2e8ea94a395d8dd00010140410495d0f185956d5378d21345dae90a6822a66247c0ea47c9d902ba297a2aa047d58504f05c78a471ca562d3cf1d014f338a3acd71ba2694711f21bfaa4a6a17c1d4041048af457fb21fb1596ca435ee01716204a7514292f79b9c4338e0e8f1bfd33e338f37ef120fc8e62d80fda420173f64f05483a6b40ad29a3b592e290287e397e2700012012924cb0648c160903544e900240d09af8339df9bffb24f9837e18cfe01e0f960200010c00010002000300040005000600000400010002010000000000000000ffffffffffffffff0040483046022100869bd9f38b6885a7e6a40ddb101defb082337000571568528fa308801873adbd022100e2b86f89b545f229e3f227e02b9b8e2b03e6829d31bea1dfa4e76ec61297b5ab").as_slice()).unwrap();
+        let group_id = hex("423be13e60cb792908d054f12016df0ef390bcaf997a30e655dabf08059cef79");
+        let transcript = hex("7977581cbf08ae1819408f7c1feb8c8c0833fe6d68468f278b1902cff981dbb5");
+        let mut privates: Vec<TreePrivate> = Vec::new();
+        let mut signers: Vec<Vec<u8>> = Vec::new();
+        let mut p0 = TreePrivate::new(0, hex("704ca0c8318e91d5f4402a8ceffb05310d59cdce2578d16576fd2656ef81f6e3").as_slice());
+        p0.set_path_secret(suite, 1, hex("a46b1af97fa9cb5fc60a462f58d084f2110906cdba7aa87a167382a76b532289").as_slice()).unwrap();
+        p0.set_path_secret(suite, 3, hex("5458c23e63733d4cb2a5dd36fb12bfb5a7dfa6a694bfc289f997afd09ac35607").as_slice()).unwrap();
+        assert!(p0.consistent_with(suite, &tree));
+        privates.push(p0);
+        signers.push(hex("92ca9042fa1d8e28a294e5293d473744b88514ab1283d6d6373e6b6f5618f39e"));
+        let mut p1 = TreePrivate::new(1, hex("489d23a2a1b9a104ce4996f807bc6b32081c86d93116329125f8418f8a59b278").as_slice());
+        p1.set_path_secret(suite, 1, hex("a46b1af97fa9cb5fc60a462f58d084f2110906cdba7aa87a167382a76b532289").as_slice()).unwrap();
+        p1.set_path_secret(suite, 3, hex("5458c23e63733d4cb2a5dd36fb12bfb5a7dfa6a694bfc289f997afd09ac35607").as_slice()).unwrap();
+        assert!(p1.consistent_with(suite, &tree));
+        privates.push(p1);
+        signers.push(hex("e085cacd86cb64a8f191ba5b7c568f2917f2da7b3dc9e3014ea6ef58266007fe"));
+        let mut p2 = TreePrivate::new(2, hex("d418573e49be4a2d785dcd257705e14f31dbe704e96a541699adc4ea60922c2a").as_slice());
+        p2.set_path_secret(suite, 3, hex("5458c23e63733d4cb2a5dd36fb12bfb5a7dfa6a694bfc289f997afd09ac35607").as_slice()).unwrap();
+        p2.set_path_secret(suite, 5, hex("412edc724d5f6f1f2fb5d7e8b70a3806a8b310fc83b081478a982db6d52acd22").as_slice()).unwrap();
+        assert!(p2.consistent_with(suite, &tree));
+        privates.push(p2);
+        signers.push(hex("61c452826958eb6f4d416109e33857abcad77b94fb60ea01b8a60685c62f2901"));
+        let mut p3 = TreePrivate::new(3, hex("2359dc82a0f71e668d09c8600102ac71a6c633bed0cba2850ec5a7486fc81267").as_slice());
+        p3.set_path_secret(suite, 3, hex("5458c23e63733d4cb2a5dd36fb12bfb5a7dfa6a694bfc289f997afd09ac35607").as_slice()).unwrap();
+        p3.set_path_secret(suite, 5, hex("412edc724d5f6f1f2fb5d7e8b70a3806a8b310fc83b081478a982db6d52acd22").as_slice()).unwrap();
+        assert!(p3.consistent_with(suite, &tree));
+        privates.push(p3);
+        signers.push(hex("a00ecede2c8ede56a39b308a64c8fad69a505b4cdeec26e30acf675b78fa2756"));
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            0,
+            "404104290da15ea0679a48ebf079e5bd433c7b232f0decb683721e1f90e20ff05f2de4831be50a195ccffd6a5fab5579492b74f6726931db2be110c33e89b5a5fa33c64041048886cbbbcde27b3999d13ce394768b260d1ed54a642136dd707ff57651af8f01408dddad26358d0a1ce673ffc1c16fd53a476ff7fe8035b5823ec5701f099813000120b85b0261554e5caaee148aeb22b43c5bf88eef7e15f22536b1068c3431e983160200010c00010002000300040005000600000400010002032035427d4c91a2057734f51d8fb08f7265f19fb982de24ec051cd85370f80b1d3e004046304402204cb09703632321aef221367ebcddfdf70d47e9df65356d083aa52497689605d8022021e4f18aa136a621022a2f9f992340a66fea405ab44c1fe0198584f476b8b480417240410454f44f7fb2e3d64730bb54b81d620835a081f72245b9f06ce5a995f6ad9ed2d4dd378ace6bc1e18b1e0dd40ab4aa45339ee548d4835ad6699974da7c56daa00140744041046117e2ab95ead75087af0e1023d1cfc3c218d8e1641df2d0bbcceb78a6fc17f4c849b663dd9accb7c37f9b1f2cc889b0c7e4932fb10b36807fa0d7b065bdccfa30217e359f3014535aca3920a0d8ef8083623db1e58eef7e884c1d9c8b1f38908ec5041dfb07460227d6584342d72c1d09404104173217621a37a19e84d0c25164a471ba9a3b111f68558e16783c07a555558d2183aad241bcbf4291628e36e2221f5634ecbeaf6fac435183954d898bf060aa874074404104626d255a929c6bacc04f6bf76e74b3d072c7d55b78c0fdfc1b970c94ffd67e0dd4a679b3977a029d3fabf408167b780e7b665b5943197488556b3ac2bc899b07308d7bd468960841f59afc43c26c604fdc80e224f84f091fadd77a79e546ec633fd079fdd6ba80e40caef873f9b5d1bb37",
+            "-,e8608097b9da1863d6a6b540542af95b96ab95bcd9a9c04763313b61c2c99d44,5ccc25c82569cc9731283abbdb9265187c17503e6f9c4ba2484a9e210e83f5a3,5ccc25c82569cc9731283abbdb9265187c17503e6f9c4ba2484a9e210e83f5a3",
+            "504766baf72d5ca7c9418c872a0e93387d717bb13f319e4953867cc50b57d676",
+            "3f3fa65a1e29ae599a293966f4876005a592af744eb91daaccd57dd060c32611",
+        );
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            1,
+            "40410443e5ad72b852f9fb421517d3e8dde65e3f258edd3915025428ed2584920ef8ff028a1f918d11a79a34cf8720eb563db0665135c9f026adb31e419245feca1b614041043bb8a299639bb4b454e45ebf81498c4c335aa0f62b392cb0a9dbe1fc841fa7ddd623b67d3d347f5ce35b21f020b6c382841dc39230d1bbeab8106306538b8111000120b0cbd2b52371b5ced80aa97e9be6f1e9ee39ba75bc7635ec7077c7102ca209370200010c000100020003000400050006000004000100020320c56369cf59197c00f7787603e8bb12d572706ba437a12c8ef1197c003b73937f00404630440220574e35acb9c9e0f56d0a0b861de7cad143b661dad2fc7cf0976f3de372237bac02203beeb108e188d578a3f19f886b187737d05ba3367cc09d2a033deaf20829bdc6417240410428845f71cd99629440f8a9d1630b3016b17dfcf18358ca8e4108f3d446012061b960921a2ab7496300887b0a40181fce07e4a51e6954b78e12276df16d641e6040744041047b340d2ab41f92110e766e11f295d6d90e3a139eaecbcfbe4711997a5ce089887c36589f2e3340567555ac89b056769a4c4675e2cdb73278a3a506109bcb0a74305f77decec531a2e50605415ee77bdefe1e4604f53c46a4ba76bb6d3396738264644edd0cc3bcd47e4bba8ad9a833ed9d404104fb88e903bdfc7eeb320e45b0171e0ee1287f6c1818f655948b2862e0bd7d5641d398fa0ba14eed95362c3edf40108d94d0f9e91482e154ea6bba1a3ec8d2b5a34074404104b835323e947f806b7088e9d5879ac89fd336c0dc1fe30e83f890745eea5a883369e6669f816a749a2540544d8060a50d0854687f5bcb11d574cfd0f71e95fa1b30d3dc17afe895c371b1083d82b7c61e786d439420251e5fd76b76520a6e6dd431f053d301045ba1bfca1e1774d6a7b4ef",
+            "482f034750eac133955a4b06f9907e221c4f7dcde23cd44839d939e74845d5b6,-,4179fbbca043d7139726430d976a623eac87a9d18bfee7227f2c4d54c16d041e,4179fbbca043d7139726430d976a623eac87a9d18bfee7227f2c4d54c16d041e",
+            "0a8222278bb97717570dcbe645ca76266a1a6fbab32e2cd4420431e8611eed12",
+            "e9a4b774b81cd5047901369f74967ed23d876b7e2c1c956657a7914bbf562cb2",
+        );
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            2,
+            "4041041fb9b9e66e20f2dd496ccf989f8f5eca99b7b3ec8dd3dfacf16f37c75a3f8ebb71bf2729cc151ef3804e5717aa6bf46421ff3cfa411f5d20d302ca2177f42041404104124afec0b033230b55db28c6524b8536fc153297b48a103dcaf80f8bb4930a89506c1051a5e039390d0b7412b0614a67ea7fdff8d4dddd415cc09b79fd00a42a0001202173cbb1727b754f15bdd8a299a3a859b5825c17dcdc6c2acb867d5c59c60c820200010c000100020003000400050006000004000100020320a1bb1fe8de068b7cf2158ed1a16af55c17f351d1bd6e5984d1ee104b959d983f0040463044022039f4dcbbc60d126b6536c3c88e50131ca69ec63ff1fa3d0335b9f164bcbb3c890220037b088a7e8b3dd18fdf67a0971e7e6264bd649926d586034652c83aaf688e6f41724041044a09878533168febb8dc0fc0a591c66a8154d51bbf1b3822cddbba514948a4736fb190652b79d532b6ee9b5e5db97641de0155f0d66a5e1c730dfce42d8d6c324074404104bf627860d46b4f2cc05efc8f0b8b8fc342049465e48cc6f5d198e8cdc9c6e14c870c7b21c12fda2c5070dedd72eb3564dc99d9ae0bab2bf6742fe952a61d130c30d7665f9578e3e8f1dc52d3e26202edca3345bb40c2553697dc34a8f19581dd91328d050cd86d85bc2922f72c1bd90398404104dd6a2d90741f36e552023f7871f4d35569d3dbeb65d7c2d39886b8a2f8cd63f6e47305372187cb6f08ba42f1f90264abfee484ce0129db02fc39e7970b29132d4074404104555a5ccb570bf353ef0770da722153ec0bbd9ba6e674f8fbe81cc27ce13994ed85a84beb246bd09e34e21545dfba5ba5a00f00be98d58df0cd12d20700476d323030d44db3c209127cc9302e8bfd5c93c7053a1b12aff0ed9e776a86a2f50cbfda6875dbd90dce040306bab02b3d816c8c",
+            "31b55d9f7db7c7e5b7f1c91517029fb661d7379735b8aab5d942b8bb86af38d8,31b55d9f7db7c7e5b7f1c91517029fb661d7379735b8aab5d942b8bb86af38d8,-,65ed1479842ad410d32092f6073db017eac8827be3c47d169f742a167755cbeb",
+            "fcc016ff84f1dab6df10a1f1c1847187255d3dcba8b1d859a09d66eb40cd82dc",
+            "ad075b89d89f938f18c74887f4e3bc9d1ded26c572153ba72927f5425d80d0c0",
+        );
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            3,
+            "4041044718bfecea874c7668679ca40859f0b69b1537994a6e1fb6e967542aca365e8da664a6e1836586d346afa1553c827a9c0f033438da5c07014530c573c81e679c4041048af457fb21fb1596ca435ee01716204a7514292f79b9c4338e0e8f1bfd33e338f37ef120fc8e62d80fda420173f64f05483a6b40ad29a3b592e290287e397e2700012012924cb0648c160903544e900240d09af8339df9bffb24f9837e18cfe01e0f960200010c000100020003000400050006000004000100020320fc3c6b26744476115e75ad1ee3b9a9d4fc7d92a0e59e373f978d12928131a2fa0040483046022100dfb4d536b62a0077f7887760d3d34f636beaf64553a7f16534dd63b42ef3561a022100e6fc420ff61a2e9af748c792b4a2e47aa03b44929ea7c597809db32a1406b26b41724041047ae6f280f1d3d04e3ed63d722b1034b8e1c1439b73255d26b2f1be73a5e5accc11671a3aadc7236c1d8da40b5fdcc4a4588a126ff630ed5cade991b68cdb89324074404104e8cd8f2f69279acf34a248a84da9904a552bbdf389e9dbdbc254e4422c197b42481621475e5daf2676a7b6fec7b774ee755972d6dd557580b3649162351ae6ab303885f680e63126f81b0d9754378e14ab1bc6d96739e96589a71afe5a7658eafda79582222ce31bf2e776ecd5fade2511404104fef0acaebc452309cf237d9490934df5fbde19facc78c39d3102b1930038e53f66f437df94791787fa6716dd33a5972a631239847b92a03b8a03347bc9a40ca54074404104c91c802a706bcbfb8fe497c1b08b2d9d82ede1faf0b17938b148b328ca090ebb628ea3b3b682836b3354ee3da03bff65761f397be10791295e173af155db8b2a3088ae122879de57a4079b5d237138ac41bd29ac48cb968e96cd2dea140ebb739dcbd7a347147c86329c666365902bd4d9",
+            "d9d2c5ebe714ab7fafa2d4f6d9b1c8b4e81ca48ac6057e2cbe189042e591e64d,d9d2c5ebe714ab7fafa2d4f6d9b1c8b4e81ca48ac6057e2cbe189042e591e64d,47043ea1e2961b2a5dd3aaa9f4f01bbc4a52ce153a88c31de1d105466f788ffc,-",
+            "e91a12d86125a8d5acc0872133f1e289256c749698427abdcaeedf0139273688",
+            "9cf530614d7884797f49fb2c5d859e52416910338c6d067b63c57d03cbe254bf",
+        );
+    }
+
+    #[test]
+    fn suite_2_treekem_vector_8() {
+        let suite = MlsCipherSuite::P256;
+        let tree = RatchetTree::from_bytes(hex("47580101404104ba3b48b7cac3f58ae4347f48b4850632b7187beb9e0384dcb93e01e89e9ab65bc6fbb7b708f7911455b776b46b38b3581fb4c709bff79c0ba1eb2ff9fa38ea584041045f3ce0f21910b3c0203b52bfee13d1de458ace9ea532fe658605ee778d348cb214ecd5929fbef14abab6e3a711d3ceead81fc7ef84d0afe948db73fe2abee3d4000120a8b5907927de874648e9d6fc3994a5fcfecc994e1df9a0beccd59bb84d2c7b660200010c00010002000300040005000600000400010002032021504752bbd55d72c24c879ada425de7cc797031212f0d5034c1136c8350d06d0040483046022100b428a6aab911ff53f5126d7fbd4ae26a75e2b8ea4b8826d51481229dd88c2196022100bc8d266bf42700b117f8bdc87ec1b7aa8cdafafaca60e7776de89fc0cf6ef6860000000000000102404104c84b1e7443285ab14966d79e36eadf974f4b295905651ecc3bb9c9352b1f7b8ef6da70d4dd7089ad6e1243a7ccc4d07896ccca136e0de54dfa703d21e20df1910000010140410478ce328a710dc61f6e71953ed73cab82292f1d7b5f87d1439e38a78a7d180c7e862e21e754e3e1320b6f55549c5777bc93b74d165f342f0fe800791fe2073a5640410437e0f9a32f6426fddc0b52ef13e006e2ff41c3083ec17bc0a9e3985c4267131660cd89a58a83073f90cf6de94475e4537766dbc2ff3ff959f7fd333af74407c00001209777689812594356bde4ff5ec2a9e58bb7ebb5920c9b404a01a1cced91edfe580200010c00010002000300040005000600000400010002032081d3f5d1a842086ebd77de55a8fdf52538ddb3b4d4687ab16d4f86e860249df70040473045022100b23db75ece8459162d334d02872e59dfd5d31f0a6cd48d70c9d0365f20553d9d022079edb165a5c30d393c14b03991d22cda49c83c2a73e4d646dc76e2b3e9c5c3080102404104866c8210785b16c6ef6e2eba9a72cb249b69f3841503486e0e609f373395740fb0f09d74fe28e0bd11dea8746dcad1b4e1a552af652393209a4753e420943fc1206f27a5a1201dbf053e0d2e46966a5ab340c637337f5b490ab30c7f59e8b813bd0001014041047f778ca7e7ec05c20dc80b9abc75af7211a8ad9294a2a424ed0afae5bc0ff5177dd32958bd00f6ee0d798a8bc1bb5aeab950b8e9581b0fa7cd9d72ec4431e4e04041041eda51e97902c281f265ff37036bd0ac514496bc5cbfcc5563e3e5f69b56bad6ce78fd9db7af2c31f3527393182f0551ad46a30d06c06aa8bff2c24192dd83c300012065eb13c8b259b715d6278a1f7f3fbb0df911efedfb383b64e272a0301d6bb8d10200010c000100020003000400050006000004000100020320bf24bd9da0f95eb0ea15227d4aec4ff2031cdb396fc8f5c8bc242adcd52ebc220040473045022100ef014f29bd3cb933e57ef7e29382eec8c717d5f4e43ced8e1db907b93257e4240220149858b833e1c5a4235ad6875149196bc70248e1e844f05a9928ada022e8736201024041044e4a691068a3973fae8eaf08b8a296bf41ba9bf84ddde78d7920b6694ea6ffdb9a02cf516d0ba3ed362a387620f2c7afc38ae64c558f761b6b7d7adf2cd1e1a020cd3d630c64cc7733f614c3db65bffd0abec0e20fb3c804b23bc528e0cd571fd7000101404104d0d60294e8bdb3f2c6b063d727cc9f31e0a2538d3c9a291a314365251f9b6d81de44c65f42697a847f914d28d2954d2aae020539fcb59ccfc3a7b79bfc993b78404104b63b66211dd79da5ce9ed81fc29784238599b0fe85258ce5a95d4c13a4db5787bf09921cc9224e4a319f48bf763a3e0f4589fc8160c7c6d7bae8d6c2d53a0820000120547fa3497474650b451dea768594806a7c5fbdcd15c28226227fcf3a3b937c2a0200010c0001000200030004000500060000040001000203209ad0baaf77ec2a5b5c9d46afdd2cb104216954ee7a1d074a4e73143116970d170040483046022100aa7e419e94fe4aabb52cd5f8b472bca139fa3d6600f3072dc0e90f65d231ac8b02210090c73899dd6d03419ee1bfa7582592312e691767a3b8c8e0a622158a96d10dc80102404104f9e2d3b7f81a05992e2d23e49faedb8d6a8e2d13f60d48d309e2bf286d98eb752aa31e6d965dafe9993909efc90cabd622d71fc95fe5d4643a47c0196e6524aa20543a631ec752fdc04a87f9463766628e972de29a93e96817acdea46898fe4abf00010140410486d9edaa30148d5866a3cea4089a641689f7a1d68157721c1d4e378ea2767766950553d22cad0e75f33d8615356fb7aeb75c5baf06bc241632126abdf5e212b44041043c8cf0f2b9827e7bad32f9ba02534cc2420cd6a5b22a6816fa3aff8bf7fd9cd0e6fe7692625da852b9eb0283273d372ce382ef8f01d6dbbd11a1d509ab96e6980001205864a24d3daa1864a177f70133dec928fb21c28781ec7485a7feb95a72c5bb920200010c00010002000300040005000600000400010002010000000000000000ffffffffffffffff004046304402207be48fff87a4194a8dc9d0c7f2803e09845a90d1404afbf09ebd31ebdff4ff630220370c71055889d75d1583202787cb235e1faaf06788930b126f2a4c49ee22183d").as_slice()).unwrap();
+        let group_id = hex("7fa9ca4d59c05b646f63e7779b27fd400ca4283c10cdbcd29ba13ebce12f82d9");
+        let transcript = hex("7977581cbf08ae1819408f7c1feb8c8c0833fe6d68468f278b1902cff981dbb5");
+        let mut privates: Vec<TreePrivate> = Vec::new();
+        let mut signers: Vec<Vec<u8>> = Vec::new();
+        let mut p0 = TreePrivate::new(0, hex("4107b4da92f43756ac55a523fa0d46520433c187e00b88f5a14a98d9373c01bf").as_slice());
+        p0.set_path_secret(suite, 7, hex("143163533f43ac1db15fa78c0e5f783400250e9fb8e484aa6b54ac223f83bd11").as_slice()).unwrap();
+        assert!(p0.consistent_with(suite, &tree));
+        privates.push(p0);
+        signers.push(hex("53ec67eb8a54167d9df6dc26488ecad0cbd0ae062539cd5f31e3ed5c983bc77e"));
+        let mut p1 = TreePrivate::new(4, hex("8cfc6a10333e210f1ca2bfb33b808a0d50005d03f28057b2da5cb299ae31ffa7").as_slice());
+        p1.set_path_secret(suite, 7, hex("143163533f43ac1db15fa78c0e5f783400250e9fb8e484aa6b54ac223f83bd11").as_slice()).unwrap();
+        p1.set_path_secret(suite, 9, hex("1b22ff7c666ac62108b5436d992a8b6cd355115182a2fe29666c423afce789e2").as_slice()).unwrap();
+        p1.set_path_secret(suite, 11, hex("0c4c6ecc37eaaacb22d5fc92f2b2f342fc954846a4b7e77d7b6534132a1880c5").as_slice()).unwrap();
+        assert!(p1.consistent_with(suite, &tree));
+        privates.push(p1);
+        signers.push(hex("0b0cdd67f180a752a666ec718e6a4c0b744c34e84e4db8b34bc93444e26203f1"));
+        let mut p2 = TreePrivate::new(5, hex("df46a1323d0c6dade7ee17eb3a03dd2f5bdb82a078a8733f100b3235668b2be6").as_slice());
+        p2.set_path_secret(suite, 7, hex("143163533f43ac1db15fa78c0e5f783400250e9fb8e484aa6b54ac223f83bd11").as_slice()).unwrap();
+        p2.set_path_secret(suite, 9, hex("1b22ff7c666ac62108b5436d992a8b6cd355115182a2fe29666c423afce789e2").as_slice()).unwrap();
+        p2.set_path_secret(suite, 11, hex("0c4c6ecc37eaaacb22d5fc92f2b2f342fc954846a4b7e77d7b6534132a1880c5").as_slice()).unwrap();
+        assert!(p2.consistent_with(suite, &tree));
+        privates.push(p2);
+        signers.push(hex("1d3d5113705ce168b3a7a478648f1d3b734bc971ba3a029ea3ce257af5af18ca"));
+        let mut p3 = TreePrivate::new(6, hex("d2f5c150068c10fb415e8e0a65caa79d2bef8a97883cb7664683047f88a1afb6").as_slice());
+        p3.set_path_secret(suite, 7, hex("143163533f43ac1db15fa78c0e5f783400250e9fb8e484aa6b54ac223f83bd11").as_slice()).unwrap();
+        p3.set_path_secret(suite, 11, hex("0c4c6ecc37eaaacb22d5fc92f2b2f342fc954846a4b7e77d7b6534132a1880c5").as_slice()).unwrap();
+        p3.set_path_secret(suite, 13, hex("8508b4efbf0eb565c8072a6e60b91ff7a8df5befe7e172e04c4bd26103566152").as_slice()).unwrap();
+        assert!(p3.consistent_with(suite, &tree));
+        privates.push(p3);
+        signers.push(hex("c7ae5bb04dd9fd060573d9fa72e5c6769f319669a141c533e7f16fb7e30ed6d1"));
+        let mut p4 = TreePrivate::new(7, hex("86a4fee3e297866bc8520321f4a787bc1d7adc628054287a4e1986b784033a7c").as_slice());
+        p4.set_path_secret(suite, 7, hex("143163533f43ac1db15fa78c0e5f783400250e9fb8e484aa6b54ac223f83bd11").as_slice()).unwrap();
+        p4.set_path_secret(suite, 11, hex("0c4c6ecc37eaaacb22d5fc92f2b2f342fc954846a4b7e77d7b6534132a1880c5").as_slice()).unwrap();
+        p4.set_path_secret(suite, 13, hex("8508b4efbf0eb565c8072a6e60b91ff7a8df5befe7e172e04c4bd26103566152").as_slice()).unwrap();
+        assert!(p4.consistent_with(suite, &tree));
+        privates.push(p4);
+        signers.push(hex("a864a11f9954467b8903008e0f2d744e71c9a9f24cd4dc899120845a926f0dea"));
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            0,
+            "404104290da15ea0679a48ebf079e5bd433c7b232f0decb683721e1f90e20ff05f2de4831be50a195ccffd6a5fab5579492b74f6726931db2be110c33e89b5a5fa33c64041045f3ce0f21910b3c0203b52bfee13d1de458ace9ea532fe658605ee778d348cb214ecd5929fbef14abab6e3a711d3ceead81fc7ef84d0afe948db73fe2abee3d4000120a8b5907927de874648e9d6fc3994a5fcfecc994e1df9a0beccd59bb84d2c7b660200010c000100020003000400050006000004000100020320175ae01759a41e0d716a3a9a9af8f763bfd60d1282189b9cea19bbecd28eda3100404730450221009b19dbec62bd5f02a1371fe3c1fc04e820759e302fa7888650769fb97344ade2022025d2a3b0f9ff8096ef09a08b02a24200210e7638d6da51d2aa157e49c2f1b15440b940410454f44f7fb2e3d64730bb54b81d620835a081f72245b9f06ce5a995f6ad9ed2d4dd378ace6bc1e18b1e0dd40ab4aa45339ee548d4835ad6699974da7c56daa00140744041048282cb322aee6f015f94488642637627399d7d1a64383177d622292c7338f5544075de8d662bb2cc066296c3274cfc49bb3dd080810436ccc497dff4c15a6f6d30d57796087bf19a4f020bb0989b2827548f0a57c2ab07d412ec89f8f601ccb5ddfa3c09d0851f1c8c3ff00920a2dbae1e",
+            "-,e8608097b9da1863d6a6b540542af95b96ab95bcd9a9c04763313b61c2c99d44,e8608097b9da1863d6a6b540542af95b96ab95bcd9a9c04763313b61c2c99d44,e8608097b9da1863d6a6b540542af95b96ab95bcd9a9c04763313b61c2c99d44,e8608097b9da1863d6a6b540542af95b96ab95bcd9a9c04763313b61c2c99d44",
+            "5ccc25c82569cc9731283abbdb9265187c17503e6f9c4ba2484a9e210e83f5a3",
+            "46bd928d1a498ea55caa8ae960b1151d4dec4d6a44fbd36d698b7f4cad0a9b1f",
+        );
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            4,
+            "4041043fe1b9097a9bd452f781d743b743c042f57281972f0741a7bd0346bf641c264e2d55a98e8f5d38d81a51e0d4c6fd1fcab8df78e26286155ca6b5dfaf529779f140410437e0f9a32f6426fddc0b52ef13e006e2ff41c3083ec17bc0a9e3985c4267131660cd89a58a83073f90cf6de94475e4537766dbc2ff3ff959f7fd333af74407c00001209777689812594356bde4ff5ec2a9e58bb7ebb5920c9b404a01a1cced91edfe580200010c000100020003000400050006000004000100020320975cf58b6186081837ab3e4c656c7aadacc9886dadc178e0643945df53d5c390004047304502203563f448758a05783fa6812c3f792236185e26c4ecfbc984b361bccdfdec4352022100cda5233186f56bfa96f35eafbd2628b44c597b0011104b00bf5b59c7c6227f37422b4041044e15b9175d1153d584e3770ddaedd42c7810236b765d9f72cf7ba858cae0e633c4e54f3a532adb7793fd1444b881a5933c1b0aa280863454729e6fa85a8d2b2240744041043af028ff49c60c453e4d4037eb9d6032c1a44465ec073ae0c0452e7953973a1bd2beba7c285be23b47470d9c1badb7bd0bab31671a1dc253c19c373a23125c2730f53c3e4b6a1b2d825bd0979cb0f4555d8c536fc617e6b82fc95562bd07da4e168da4006ceedd8e032bc4cb7cac52a640404104ab99b105ed10d367e93d09fda643446aba579b224e891b4fca8bbbe4fb6de6cc40a641e1ab6820a1e3f9645da129f58a544a3ab98ae9bdecef5ea6dadf7a81c740744041042d84ab68980195582aa5eb08caf93b47445c92cfc79945b1d01efde98a880adf2928f5aa9bced6a7eadcb90a0fe948a185c6b5906906337f5d20b6ed0307cb0330a6738d2b7ede284a13f174019f04ed6e963ab7e246126372c5cf55383e5e5b538060aae34b0ed235d2e8e2e877da8c2440410447bf16e71eb28ef3febcc4e07e73a7136fb56f6ddb338f27d533a4424ad6103d2eac2d7c567a867fa112c02382aadf44a04a43bded05bef6d5d03a6cdfcb47ba4074404104e5e079560882f0946e3235d0eabecb8d1b730b0692c0a7b81aea144073f272f872a4af6c8534bacbcdd57bd7f820614613a1a311c535c449c7c7836035cd056a3027187fdc64e150a1310a606c5a637dd9b3c63b691c63387931f9fafc7f3dc6ebabdff703b49956d0477f8ed520ec2e92",
+            "dee0e649e0c5e19c60d6b4561423f165974f36e9d60c692e1c1a600904ee7dd2,-,72d46a199f58a9227f1cd24468537f238a841a745ca09e7bca0c9c18a58a09e9,f2c5622949d4e6ca8f917ef1b0d4fe106d8592c2f629822908146332907e5682,f2c5622949d4e6ca8f917ef1b0d4fe106d8592c2f629822908146332907e5682",
+            "972b4d07f7fdb94b968bd9b298cdd863913aee453339532c9a46c2ccc9232be2",
+            "3efc415cf1afa1f9972aa666695ea30f255698b956eec6d97375dcedbb2fa076",
+        );
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            5,
+            "4041041ed9f4a9299fed658048f7eba4c0cf81e5e4e974c09aff158cd1019747f186cb048104b56a8bcf6f97e89351a4b0c0a5f26cd16d7150e0bf97a345a53ea7c8d94041041eda51e97902c281f265ff37036bd0ac514496bc5cbfcc5563e3e5f69b56bad6ce78fd9db7af2c31f3527393182f0551ad46a30d06c06aa8bff2c24192dd83c300012065eb13c8b259b715d6278a1f7f3fbb0df911efedfb383b64e272a0301d6bb8d10200010c000100020003000400050006000004000100020320dfd7cac50b5f0cae56c787883468cd02bcfbe019023ce5713312267e7de0475100404730450220741167726fa236697b1d39d27ac57185ea5c24b530e6a49786053685b1fed40102210093ec6e7fbe08dd86551d18e9e5130f9416cb9408f4d5328567fafc021058c066422b4041048f0b374b3142bb0bd11d8b5303c619e29c768425336fe86ce7a977320685472118db39ca1515bd6a5805fe7052bbc4002027e3a4193bd7b14dd59c7fc167333040744041047c272b8a1ebd550de7d087e32dfecbdddd8edfa8746125835b8536e09d3ab74e9abe1a2cf5a4a8a59e1865269f0a2134b1f0c5b27b33a18f1b783a019d9ebd2830cd3969cb2032b80a29a5da91b424b8954a792a84d6b9d584634fe91ddcf13822537f5a2aa4cb4d5ca9ca0afd8e40c2344041043934154883897c19b6422c59272e6d34c099ee4d2224da6794b2adc295603647d0cac18911af4205a403445c7b466a068a1d6a6a7917243127cfe2b44770f2b440744041044acaeb60daf1659c5dd9fc0c56ac56ff1102fcf40a8a4e2cb61aed73e1e8923b2c68a745cc25f18b6665e25d8260cd00c4606502e3519d06f42c42c6923584a0305f42e224b98782cb4677f30696712423ed8a1cc6e30edb73e4d3e9b42192f3ddbec1d9d6cb25001127486e3ab13fe2534041044db28c1a6445fe1ce8bec95c62f222ed329ec699c839f876058ce106d90a9b99443e3abac989648b226972b6c2611562d015dfe092a63aca89e7f6c14feeebd3407440410488ef0810b6a8ecfbcd56a8aa5adcabb79d7a9f993ccddcb4ad374532bfe16ff11466d878b971145222d044b2603d36277a0ab46e5ce6cc6974e57b7e6c97a6703026d8e490fd7a169f66c16b58d1618357a66c49f32caabe25cd41a1879de3ef568b7346e795fb7f536bdd3d3fe61c1dbe",
+            "76e43a0e5d68f13141d25eaa05da893b4b60ec1fcf2a6d0a73b7a6a28b5c71ee,3c78597856241bd7ee600cdbf8a7b4b5962c5ea3e095eaa07b4dc0351f08483d,-,ebc06cf63c3d0bc4759702d3be52e9ad6cf6942f2c8e9e138653602a9f20cfcd,ebc06cf63c3d0bc4759702d3be52e9ad6cf6942f2c8e9e138653602a9f20cfcd",
+            "fb25d3705254c9691756c8df81cc6cb4a0d76182d9504841ac113b7fe31c0f12",
+            "4151e65fc7b77efd12f896deea446533405ff87686834759281ac74d697b642f",
+        );
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            6,
+            "404104d25b4685e3e9c4fab0a8dcece027cd3342499934407d566ad9731fcb46f37314d4ff96af7e9c3258fb21a7f2801c409778e332f97e50f66d96ec7b3343a8f310404104b63b66211dd79da5ce9ed81fc29784238599b0fe85258ce5a95d4c13a4db5787bf09921cc9224e4a319f48bf763a3e0f4589fc8160c7c6d7bae8d6c2d53a0820000120547fa3497474650b451dea768594806a7c5fbdcd15c28226227fcf3a3b937c2a0200010c000100020003000400050006000004000100020320316dbe92da053d9dcd511078990fbe374dd81cba945eef5525dafb38fbe6234d0040473045022100def03aa857be24d75686c733fc80aea15f39afd0462d0ebaf42967c1fd0426fd0220377aa25b7e637da2788b5d7fc81c56ce2192bf30ece0544c644e2fd26f41d471422b404104e64d49176a1ded419032f79fe3fb8c0a6c4412706f8bd191812cafd2044cab4779847c70aacbf3caa770400cad87c6258c86aeca05c6fa25551ffc8c965ad57a407440410477e360f7f123d746a9a39b0194ba4e71db315a9aac0aef451180b152db0f054c9c1b7b89f9c3c76cfce2dd7ac39a7f74b0beed843f5cc714584406991afce07030b8d8bf7f370fe7b841bf14641560415b9fdc05b15c5fcae8bccfa59ae642092ec4957dc03dfd9f1784f545b1c17c2f3f404104253d3db0171d2e14e1c759bdbbbab4083036619c59bf51fc762b9a4f00da674fa22dc688c467c2821a163c8186877150bd74720eea15c7d334c763420064659640744041043a7543a8e702c58f1e149fc87804c99d2ddb7e9e163b16cbb5a9dc95f51033076709a2897efdbc0aba84a8ded5f219fb393afe736b82910179779d488888996530b356c70dae998cfc06d9f661101007545da04a25b86e692ba8726ea28c429654129ffc7600041d134af130981225dca54041048a407679ebcae01127fe1db90f4c570cfb176468b2a57ec32bdd32c9f8502744b5e7e46b9f90b3747af00e7ddcbe6df3acfe1420b9513d9e6546393f6a19bba440744041044c0deab16a956c13309cfda399a749936039eee803f755703913803f69fc1c505f9808b0269a57decf93017d0037ddd5139de9e222464b95fa8bfa68bf37b18430d879fe3982f44b4c4dd1f9afcf353cadbc456f44b7753b7bcf3cea87f0bb52fd7544fbabef8e634bd3ac804b53403c60",
+            "690368d443d3e783030498d5f57cd99755287c03631ba5fe326c4c3bfd0c313a,2c52936b1c12a651516fc39fd0061af759f4e1e9cd61276f5053e4c05275ceb0,2c52936b1c12a651516fc39fd0061af759f4e1e9cd61276f5053e4c05275ceb0,-,1d5d51d8542718cd60a6cd382e913de1d69647c6d175cc101b3be6b7910a6fc7",
+            "680875f1b5daf35716d2d89eb5718cdcb8acc37e32c3a663f72e8fb53806b3f3",
+            "b33cf5d59ba70486691606d01ff0b93cbc44b0f89fdc059f4f90a5f8b6f8789d",
+        );
+        check_update_path(
+            suite,
+            &tree,
+            &privates,
+            &signers,
+            group_id.as_slice(),
+            28061,
+            transcript.as_slice(),
+            7,
+            "4041040b53f7ce2e15b6a36a80b7eb59604c5e973f3097dfecafef458621caea87bffa03612d13a4b6de04bd0904d2ecee84e3e775042ea8ae807f8f1eb712e866d4734041043c8cf0f2b9827e7bad32f9ba02534cc2420cd6a5b22a6816fa3aff8bf7fd9cd0e6fe7692625da852b9eb0283273d372ce382ef8f01d6dbbd11a1d509ab96e6980001205864a24d3daa1864a177f70133dec928fb21c28781ec7485a7feb95a72c5bb920200010c0001000200030004000500060000040001000203206f6fe8ad749e780abc2e0ac1b5b7dc067c168525929ddbbb8cc9ed0c3ccf61ca0040483046022100d58365258223fdfdc155012bf9c5180728132882b9fb121d73ae87675ad9a205022100d10cbdfaeb6b4577eb04e02113464a756e2a2f2f0e005dedd41f385ff0908aeb422b404104b22fc3be6d95ebbf8438c46c8b1945b0abce400d59f7469eb624842d610cf521996fa07fc7b2c0bf15f7289cae87a775fee36f6ce6d89d70c21f49c8d8ce007940744041048727830e0ce03b8d40a035069a5a30f76c757505c7856b7877c3819f20e4541271f00e62b95350001f5fdc8509abbdca098ba65c60b0ed5613fd741394ca3097307194b37f645f2800081431fe313ed1d5cfe4d9ed145569e502238518d6588c50abe4eb4ab91968a691264180a2f69c31404104950a151dc30a858c1bcd32cc5ba3e460009570ef1c5e236692f6b3665c530441acc89354d25a99064225b70555c2a6f70ef66baba5f6e6c6da15defe7a6300d3407440410423dfb973aeaf3ff04709c02f4c1f43ac898773ef9a08edd0deeb348e39a3838ec8c668beaaa3efdfdafc72e6a7573300ae0edbf2f214ea463f6479c0e983ada2304fc705ddc69a2d5f5cb932787f58ad446752608c41942ea5c7d4b6ca378c22a9e5fb0e55f6dbbd0ecb5a3a58b893db76404104e9e919750c75dd09d39b64b82d3a1b8337e63aee997df74ce97cfb8929debfef0ea46b1eb45fa3473e023893fa3f613fa8db537e6f5b91dc6672175a70f262c54074404104a1247a8963fdcacb3e8bee17d52ba566ab2e830426b05c14a317923bfb2df02182519eaaf2880aa81827bc4333f2327448d6db20b043ad5977639f9946fe9632306da2fa640346a5a380b2cca59cec6fe94e66dd9b80624c659d9ae670a33f5d582942ca87c22b25c04db474e756b88391",
+            "084cae665824f48afdd622f9bd988313b76f0cabdc8a1ae736c6cc4e594b9353,b67f12c3754075424192bf3982ba6afab14f22d0597a4e852ff2de44790dc3a0,b67f12c3754075424192bf3982ba6afab14f22d0597a4e852ff2de44790dc3a0,ff7da38ea9ba78ecb650a0779e8e9efbe41842596c7d5a98ded1878bd2091235,-",
+            "625e8da3f11eac0805e494ea05c22ce45bfb0831ad6ec30a846935ec8f09eb6a",
+            "c818e1054714358f3dae5116f79712c34f1ed0852e2e2e3389425d43cba03a2b",
         );
     }
 

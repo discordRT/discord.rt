@@ -9,7 +9,7 @@ rattle_library(
 
 rattle_test(
     name = "discord_test",
-    size = "small",
+    size = "medium",
     crate = ":discord",
     proved = False,
 )

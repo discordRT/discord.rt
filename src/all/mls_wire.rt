@@ -3,7 +3,7 @@ use super::mls::{
     HpkeCiphertext, MlsError,
 };
 use super::mls_crypto::{
-    decrypt_with_label, sign_with_label, verify_with_label, MlsCipherSuite, MlsCryptoError,
+    decrypt_with_label, hash, mac, sign_with_label, verify_with_label, MlsCipherSuite, MlsCryptoError,
 };
 use super::voice_crypto::{aes128_gcm_decrypt, hkdf_extract, VoiceCryptoError};
 use std::vec::Vec;
@@ -725,6 +725,27 @@ pub struct WireGroupContext {
 }
 
 impl WireGroupContext {
+    pub fn new(
+        cipher_suite: u16,
+        group_id: Vec<u8>,
+        epoch: u64,
+        tree_hash: Vec<u8>,
+        confirmed_transcript_hash: Vec<u8>,
+        extensions: Vec<u8>,
+    ) -> WireGroupContext {
+        WireGroupContext {
+            version: 1,
+            cipher_suite,
+            group_id,
+            epoch,
+            tree_hash,
+            confirmed_transcript_hash,
+            extensions,
+        }
+    }
+    pub fn extensions(&self) -> &[u8] {
+        self.extensions.as_slice()
+    }
     pub fn encode(&self, out: &mut Vec<u8>) {
         write_u16(out, self.version);
         write_u16(out, self.cipher_suite);
@@ -1210,6 +1231,18 @@ pub struct WireUpdatePathNode {
 }
 
 impl WireUpdatePathNode {
+    pub fn new(encryption_key: Vec<u8>, encrypted_path_secrets: Vec<HpkeCiphertext>) -> WireUpdatePathNode {
+        WireUpdatePathNode {
+            encryption_key,
+            encrypted_path_secrets,
+        }
+    }
+    pub fn encryption_key(&self) -> &[u8] {
+        self.encryption_key.as_slice()
+    }
+    pub fn encrypted_path_secrets(&self) -> &[HpkeCiphertext] {
+        self.encrypted_path_secrets.as_slice()
+    }
     pub fn encode(&self, out: &mut Vec<u8>) {
         write_vec_varint(out, self.encryption_key.as_slice());
         let mut inner: Vec<u8> = Vec::new();
@@ -1245,6 +1278,26 @@ pub struct WireUpdatePath {
 }
 
 impl WireUpdatePath {
+    pub fn new(leaf_node: WireLeafNode, nodes: Vec<WireUpdatePathNode>) -> WireUpdatePath {
+        WireUpdatePath { leaf_node, nodes }
+    }
+    pub fn from_bytes(data: &[u8]) -> Result<WireUpdatePath, MlsError> {
+        let mut pos: usize = 0;
+        let path = WireUpdatePath::decode(data, &mut pos)?;
+        expect_end(data, pos)?;
+        Ok(path)
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+    pub fn leaf_node(&self) -> &WireLeafNode {
+        &self.leaf_node
+    }
+    pub fn nodes(&self) -> &[WireUpdatePathNode] {
+        self.nodes.as_slice()
+    }
     pub fn encode(&self, out: &mut Vec<u8>) {
         self.leaf_node.encode(out);
         let mut inner: Vec<u8> = Vec::new();
@@ -1274,6 +1327,18 @@ pub struct WireCommit {
 }
 
 impl WireCommit {
+    pub fn new(proposals: Vec<WireProposalOrRef>, path: Option<WireUpdatePath>) -> WireCommit {
+        WireCommit { proposals, path }
+    }
+    pub fn proposals(&self) -> &[WireProposalOrRef] {
+        self.proposals.as_slice()
+    }
+    pub fn path(&self) -> Option<&WireUpdatePath> {
+        match &self.path {
+            Some(path) => Some(path),
+            None => None,
+        }
+    }
     pub fn encode(&self, out: &mut Vec<u8>) {
         let mut inner: Vec<u8> = Vec::new();
         let mut index: usize = 0;
@@ -1338,6 +1403,18 @@ pub struct WireSender {
 }
 
 impl WireSender {
+    pub fn member(leaf_index: u32) -> WireSender {
+        WireSender {
+            sender_type: 1,
+            index: leaf_index,
+        }
+    }
+    pub fn external(sender_index: u32) -> WireSender {
+        WireSender {
+            sender_type: 2,
+            index: sender_index,
+        }
+    }
     pub fn encode(&self, out: &mut Vec<u8>) {
         write_u8(out, self.sender_type);
         if self.sender_type == 1 || self.sender_type == 2 {
@@ -1393,6 +1470,51 @@ pub struct WireFramedContent {
 }
 
 impl WireFramedContent {
+    pub fn new(
+        group_id: Vec<u8>,
+        epoch: u64,
+        sender: WireSender,
+        authenticated_data: Vec<u8>,
+        body: WireFramedContentBody,
+    ) -> WireFramedContent {
+        WireFramedContent {
+            group_id,
+            epoch,
+            sender,
+            authenticated_data,
+            body,
+        }
+    }
+    pub fn tbs(&self, wire_format: u16, group_context: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, 1);
+        write_u16(&mut out, wire_format);
+        self.encode(&mut out);
+        if self.sender.sender_type == 1 || self.sender.sender_type == 4 {
+            let mut index: usize = 0;
+            while index < group_context.len() {
+                out.push(group_context[index]);
+                index += 1;
+            }
+        }
+        out
+    }
+    pub fn sign(
+        &self,
+        suite: MlsCipherSuite,
+        signature_secret: &[u8],
+        wire_format: u16,
+        group_context: &[u8],
+    ) -> Result<Vec<u8>, MlsError> {
+        let tbs = self.tbs(wire_format, group_context);
+        match sign_with_label(suite, signature_secret, "FramedContentTBS", tbs.as_slice()) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(suite_crypto(error)),
+        }
+    }
+    pub fn authenticated_data(&self) -> &[u8] {
+        self.authenticated_data.as_slice()
+    }
     pub fn encode(&self, out: &mut Vec<u8>) {
         write_vec_varint(out, self.group_id.as_slice());
         write_u64(out, self.epoch);
@@ -1472,6 +1594,102 @@ pub struct WirePublicMessage {
 }
 
 impl WirePublicMessage {
+    pub fn assemble(
+        content: WireFramedContent,
+        signature: Vec<u8>,
+        confirmation_tag: Option<Vec<u8>>,
+        membership_key: Option<&[u8]>,
+        group_context: &[u8],
+    ) -> Result<WirePublicMessage, MlsError> {
+        let is_commit = content.body.content_type() == 3;
+        if is_commit != confirmation_tag.is_some() {
+            return Err(MlsError::InvalidArgument);
+        }
+        let is_member = content.sender.sender_type == 1;
+        if is_member != membership_key.is_some() {
+            return Err(MlsError::InvalidArgument);
+        }
+        let mut message = WirePublicMessage {
+            content,
+            signature,
+            confirmation_tag,
+            membership_tag: None,
+        };
+        match membership_key {
+            Some(key) => {
+                let tag = message.expected_membership_tag(key, group_context);
+                message.membership_tag = Some(tag);
+            }
+            None => {}
+        }
+        Ok(message)
+    }
+    fn encode_auth(&self, out: &mut Vec<u8>) {
+        write_vec_varint(out, self.signature.as_slice());
+        match &self.confirmation_tag {
+            Some(tag) => {
+                write_vec_varint(out, tag.as_slice());
+            }
+            None => {}
+        }
+    }
+    pub fn expected_membership_tag(&self, membership_key: &[u8], group_context: &[u8]) -> Vec<u8> {
+        let mut input = self.content.tbs(1, group_context);
+        self.encode_auth(&mut input);
+        mac(membership_key, input.as_slice())
+    }
+    pub fn verify_membership(&self, membership_key: &[u8], group_context: &[u8]) -> bool {
+        if self.content.sender.sender_type != 1 {
+            return self.membership_tag.is_none();
+        }
+        match &self.membership_tag {
+            Some(tag) => {
+                let expected = self.expected_membership_tag(membership_key, group_context);
+                bytes_eq(tag.as_slice(), expected.as_slice())
+            }
+            None => false,
+        }
+    }
+    pub fn verify_signature(&self, suite: MlsCipherSuite, signer_public: &[u8], group_context: &[u8]) -> bool {
+        let tbs = self.content.tbs(1, group_context);
+        verify_with_label(
+            suite,
+            signer_public,
+            "FramedContentTBS",
+            tbs.as_slice(),
+            self.signature.as_slice(),
+        )
+    }
+    pub fn authenticated_content(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, 1);
+        self.content.encode(&mut out);
+        self.encode_auth(&mut out);
+        out
+    }
+    pub fn proposal_reference(&self) -> Result<Vec<u8>, MlsError> {
+        let encoded = self.authenticated_content();
+        ref_hash("MLS 1.0 Proposal Reference", encoded.as_slice())
+    }
+    pub fn confirmed_transcript_input(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, 1);
+        self.content.encode(&mut out);
+        write_vec_varint(&mut out, self.signature.as_slice());
+        out
+    }
+    pub fn confirmation_tag(&self) -> Option<&[u8]> {
+        match &self.confirmation_tag {
+            Some(tag) => Some(tag.as_slice()),
+            None => None,
+        }
+    }
+    pub fn membership_tag(&self) -> Option<&[u8]> {
+        match &self.membership_tag {
+            Some(tag) => Some(tag.as_slice()),
+            None => None,
+        }
+    }
     pub fn encode(&self, out: &mut Vec<u8>) {
         self.content.encode(out);
         write_vec_varint(out, self.signature.as_slice());
@@ -1514,6 +1732,74 @@ impl WirePublicMessage {
     pub fn signature(&self) -> &[u8] {
         self.signature.as_slice()
     }
+}
+
+#[derive(Drop, Clone)]
+pub struct WireAuthenticatedContent {
+    wire_format: u16,
+    content: WireFramedContent,
+    signature: Vec<u8>,
+    confirmation_tag: Option<Vec<u8>>,
+}
+
+impl WireAuthenticatedContent {
+    pub fn from_bytes(data: &[u8]) -> Result<WireAuthenticatedContent, MlsError> {
+        let mut pos: usize = 0;
+        let wire_format = read_u16(data, &mut pos)?;
+        let content = WireFramedContent::decode(data, &mut pos)?;
+        let signature = read_vec_varint(data, &mut pos)?;
+        let confirmation_tag: Option<Vec<u8>> = if content.body.content_type() == 3 {
+            Some(read_vec_varint(data, &mut pos)?)
+        } else {
+            None
+        };
+        expect_end(data, pos)?;
+        Ok(WireAuthenticatedContent {
+            wire_format,
+            content,
+            signature,
+            confirmation_tag,
+        })
+    }
+    pub fn wire_format(&self) -> u16 {
+        self.wire_format
+    }
+    pub fn content(&self) -> &WireFramedContent {
+        &self.content
+    }
+    pub fn confirmation_tag(&self) -> Option<&[u8]> {
+        match &self.confirmation_tag {
+            Some(tag) => Some(tag.as_slice()),
+            None => None,
+        }
+    }
+    pub fn confirmed_transcript_input(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, self.wire_format);
+        self.content.encode(&mut out);
+        write_vec_varint(&mut out, self.signature.as_slice());
+        out
+    }
+}
+
+pub fn confirmed_transcript_hash(interim_transcript_hash: &[u8], confirmed_input: &[u8]) -> Vec<u8> {
+    let mut input: Vec<u8> = clone_bytes(interim_transcript_hash);
+    let mut index: usize = 0;
+    while index < confirmed_input.len() {
+        input.push(confirmed_input[index]);
+        index += 1;
+    }
+    hash(input.as_slice())
+}
+
+pub fn interim_transcript_hash(confirmed_transcript_hash: &[u8], confirmation_tag: &[u8]) -> Vec<u8> {
+    let mut input: Vec<u8> = clone_bytes(confirmed_transcript_hash);
+    write_vec_varint(&mut input, confirmation_tag);
+    hash(input.as_slice())
+}
+
+pub fn confirmation_tag_for(confirmation_key: &[u8], confirmed_transcript_hash: &[u8]) -> Vec<u8> {
+    mac(confirmation_key, confirmed_transcript_hash)
 }
 
 #[derive(Drop, Clone)]
@@ -1785,7 +2071,8 @@ pub fn open_welcome(
 #[cfg(test)]
 mod tests {
     use super::{
-        open_welcome, WireCapabilities, WireCommit, WireCredential, WireFramedContent,
+        confirmation_tag_for, confirmed_transcript_hash, interim_transcript_hash, open_welcome,
+        WireAuthenticatedContent, WireCapabilities, WireCommit, WireCredential, WireFramedContent, WireGroupContext,
         WireFramedContentBody, WireGroupSecrets, WireKeyPackage, WireLeafNode, WireLifetime, WireMlsMessage,
         WireMlsMessageBody, WireNode, WireParentNode, WirePreSharedKeyId, WireProposal,
         WireProposalOrRef, WirePublicMessage, WireRatchetTree, WireReInit, WireSender,
@@ -2332,5 +2619,201 @@ mod tests {
             0,
         );
         assert!(leaf.is_err());
+    }
+
+    fn check_transcript(
+        confirmation_key: &str,
+        authenticated_content: &str,
+        interim_before: &str,
+        confirmed_after: &str,
+        interim_after: &str,
+    ) {
+        let content_bytes = hex_decode(authenticated_content);
+        let content = WireAuthenticatedContent::from_bytes(content_bytes.as_slice()).unwrap();
+        assert_eq!(content.content().body().content_type(), 3);
+        let before = hex_decode(interim_before);
+        let input = content.confirmed_transcript_input();
+        let confirmed = confirmed_transcript_hash(before.as_slice(), input.as_slice());
+        assert_eq!(hex_encode(confirmed.as_slice()), String::from(confirmed_after));
+        let tag = content.confirmation_tag().unwrap();
+        let key = hex_decode(confirmation_key);
+        let expected_tag = confirmation_tag_for(key.as_slice(), confirmed.as_slice());
+        assert_eq!(hex_encode(tag), hex_encode(expected_tag.as_slice()));
+        let interim = interim_transcript_hash(confirmed.as_slice(), tag);
+        assert_eq!(hex_encode(interim.as_slice()), String::from(interim_after));
+    }
+
+    fn check_public_message(
+        suite: MlsCipherSuite,
+        context: &[u8],
+        membership_key: &[u8],
+        signature_priv: &[u8],
+        signature_pub: &[u8],
+        message_hex: &str,
+        raw: &str,
+    ) {
+        let message_bytes = hex_decode(message_hex);
+        let message = WireMlsMessage::from_bytes(message_bytes.as_slice()).unwrap();
+        let public = message.public_message().unwrap();
+        assert_eq!(public.content().sender().sender_type(), 1);
+        assert_eq!(public.content().sender().index(), 1);
+        assert!(public.verify_signature(suite, signature_pub, context));
+        assert!(public.verify_membership(membership_key, context));
+        assert!(!public.verify_membership(context, context));
+        assert!(!public.verify_signature(suite, signature_pub, membership_key));
+        let body = match public.content().body() {
+            WireFramedContentBody::Proposal(proposal) => proposal.to_bytes(),
+            WireFramedContentBody::Commit(commit) => commit.to_bytes(),
+            WireFramedContentBody::Application(data) => hex_decode(hex_encode(data.as_slice()).as_str()),
+        };
+        assert_eq!(hex_encode(body.as_slice()), String::from(raw));
+        let content = public.content().clone();
+        let signature = content.sign(suite, signature_priv, 1, context).unwrap();
+        let tag: Option<Vec<u8>> = match public.confirmation_tag() {
+            Some(value) => Some(hex_decode(hex_encode(value).as_str())),
+            None => None,
+        };
+        let ours = WirePublicMessage::assemble(content, signature, tag, Some(membership_key), context).unwrap();
+        assert!(ours.verify_signature(suite, signature_pub, context));
+        assert!(ours.verify_membership(membership_key, context));
+        assert_eq!(
+            hex_encode(ours.membership_tag().unwrap()).len(),
+            hex_encode(public.membership_tag().unwrap()).len()
+        );
+        assert_eq!(ours.proposal_reference().unwrap().len(), 32);
+    }
+
+    fn check_message_protection(
+        suite: MlsCipherSuite,
+        group_id: &str,
+        epoch: u64,
+        tree_hash: &str,
+        confirmed_transcript_hash: &str,
+        signature_priv: &str,
+        signature_pub: &str,
+        membership_key: &str,
+        proposal: &str,
+        proposal_pub: &str,
+        commit: &str,
+        commit_pub: &str,
+    ) {
+        let context = WireGroupContext::new(
+            suite.id(),
+            hex_decode(group_id),
+            epoch,
+            hex_decode(tree_hash),
+            hex_decode(confirmed_transcript_hash),
+            Vec::new(),
+        )
+        .to_bytes();
+        let key = hex_decode(membership_key);
+        let secret = hex_decode(signature_priv);
+        let public = hex_decode(signature_pub);
+        check_public_message(
+            suite,
+            context.as_slice(),
+            key.as_slice(),
+            secret.as_slice(),
+            public.as_slice(),
+            proposal_pub,
+            proposal,
+        );
+        check_public_message(
+            suite,
+            context.as_slice(),
+            key.as_slice(),
+            secret.as_slice(),
+            public.as_slice(),
+            commit_pub,
+            commit,
+        );
+    }
+
+    #[test]
+    fn suite_1_matches_official_transcript_hashes() {
+        check_transcript(
+            "26ae359a9a9760cd1066cae16f1456ea7eaf52bd85d5dba5bb15cca04a90c83f",
+            "00010567726f7570000000000000345601000000000003220220e740a6faf2db65f5853148d75d9a335d7c4b94ab106fe5f237bc34fdcfc745840040402280c921b6b2836ed4eca496dfa74a13c171f78b80822894032c4c03cc4fb9c24e505c0d0ba4e8edb63a3327442baa12555a57f28e4cfebb4f0c42997030e207203a1d8805d8390f441a622f81bcb7347be86db7cc491d0313163fa63c2f66aa92",
+            "2597552c42df799cd70e99c77c4f80e834a9418096a0b2c7bc66afbc48eebaa6",
+            "51a85b21149c86f3f8c2907017c449e96987242b7ba2be9db1ddd53fb2db0d1d",
+            "193f9e11118fd08ff626069543b481ec5f04145680b612bb84d8962a2e609211",
+        );
+    }
+
+    #[test]
+    fn suite_1_matches_official_public_message_protection() {
+        check_message_protection(
+            MlsCipherSuite::X25519Ed25519,
+            "42e4c3a73738d838cb4f9dc550cb81406206943f9e6870ee150f2000ae8aa780",
+            1184274,
+            "a257a326c7b632ce7ccdea8d3a3b5c3c2daa53a21029b3673ee05e9a3cea5934",
+            "59b10f7a137e853c4ef7ce43d2fe0a481bb80652f648c5efab11c3141a1ba60c",
+            "3091b9149866552f1bc8452aacd58b0a0b2ef87f2bb606d03ef6c06da0ca5cfc",
+            "62087f5b047e5292d5d29ded0977442788633c196a607988238b8c4374b4b4be",
+            "1f338b39337d019ab52c797bc836875998387e88fe711287df2258bc8f9967fb",
+            "000300000002",
+            "000100012042e4c3a73738d838cb4f9dc550cb81406206943f9e6870ee150f2000ae8aa7800000000000121212010000000100020003000000024040932e43773e992f7b0c8ec9d82f72c9395ad62120f19a764e50ec150ca48ba94dbb139a1f9c6901aab353d67f97f68210027818f634ac9cf8a738fe35b7404906201be6bf2e5e22e38a6f908d534a04ae231c3f6de72750d74bbf626a2c0bfcf1ec",
+            "404601000401205ff3e28b8183cba127d0b74459b5d8a81286c299ba02d68c7d62f6101c3782dc20e0fbf69e4e80c4b2b8d43ffac9c0863a25300d0a6880aa9287d3916c467ae3ab00",
+            "000100012042e4c3a73738d838cb4f9dc550cb81406206943f9e6870ee150f2000ae8aa780000000000012121201000000010003404601000401205ff3e28b8183cba127d0b74459b5d8a81286c299ba02d68c7d62f6101c3782dc20e0fbf69e4e80c4b2b8d43ffac9c0863a25300d0a6880aa9287d3916c467ae3ab0040403fe4fb435c134950173cf4244a899e3a3fedb6d77dde1279b8a1b03a507109661d82e6e08f9a476ebad8983ce83a1218dbf4df0b538e88d3d8ffb0cbc5fffb0120b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad2096f30e3de73f8f49037897e7e2ff6964857d7e662c6823cea2b5c4b78c3b03a2",
+        );
+    }
+
+    #[test]
+    fn suite_2_matches_official_transcript_hashes() {
+        check_transcript(
+            "6999e1655b7f4bdda3cf2991965d889a331b487526a9c99c19d1060e4d677996",
+            "00010567726f7570000000000000345601000000000003220220e740a6faf2db65f5853148d75d9a335d7c4b94ab106fe5f237bc34fdcfc74584004046304402206f5ac008efb1d7edc106a27b4f3b71aa34821ca679543fd8bde8d728517b53bc0220223fb7226cc477e31ea25910d712fc915ce3df9f0399e0e7615babd593e2cdbb20fc804973ae28d04b9f3b71930414e29aa508f0711df720519f230e43a534b714",
+            "de0a78a0008b6c5c921c910d68da44abe0e692e1eea7e9f8226219ca34560f0d",
+            "e50ae43acf8ba84f712d8f48fa6ccd4768e48fad9c95feaf3061c54fe87a2779",
+            "87829eecb1aadfa10cbe2630fcc7ae9769d7fb2520f27b44ef76341c43ad834b",
+        );
+    }
+
+    #[test]
+    fn suite_2_matches_official_public_message_protection() {
+        check_message_protection(
+            MlsCipherSuite::P256,
+            "e0b4d1bc9c0a23d09a816899c0fe01b06e8a1d72eacf0367c1f0f09a12730f36",
+            1184274,
+            "eef060eca7674ec7f6fcaac9121425b96da8fd1aebd4332cc64943164079ea7d",
+            "e6ef10bc2d749d8837e3fcf26f52e4a0180e03047a25c01b29a26821f3c6801e",
+            "a95ae08cb5156432ae2e3f04cef1fc30b2cf5aa6bb0dc2abec68dd18ea0dd0cf",
+            "04e3426cca272cb55ffc026e1ce9fc58641cc8455c5e3aa4cb1e553a0581344b667efc72414c9013ea74cb0da9a38c771a80cac3597a9698650ee3bf0443929d7e",
+            "437af9098e9fe51afe4bb2e3fedd6fd83b6042156005dcfdaf189744f3c569d8",
+            "000300000002",
+            "0001000120e0b4d1bc9c0a23d09a816899c0fe01b06e8a1d72eacf0367c1f0f09a12730f360000000000121212010000000100020003000000024046304402203f0dcad38c6a291b51977ec59d3752432b6187877927ece1a905a187a4e0ed8b022051df5e37ba11dd99ae75116183473c6f4082a682bbe324361bc8656c982e613e20b50e0bce4d54bdc381aa6e72f4454049233c76a8b26210cf277f30986271fb94",
+            "404601000401208785123b1533bdf9a4865fdddd6e223b4d629cd35e1b725472c6f3e7a0139ed120bc761ba5cc518fa1a77157f88b7e2b54e12d81f0268d772ac857191159529db900",
+            "0001000120e0b4d1bc9c0a23d09a816899c0fe01b06e8a1d72eacf0367c1f0f09a12730f36000000000012121201000000010003404601000401208785123b1533bdf9a4865fdddd6e223b4d629cd35e1b725472c6f3e7a0139ed120bc761ba5cc518fa1a77157f88b7e2b54e12d81f0268d772ac857191159529db90040483046022100f34cdab7ba0aac6b624c7f3071d01f81d21959bd5f1f2affd2cd3ccf7cb9fdc4022100c8213303ee2aae421bb154703531ad874fc22e90d8a9118d91680225cdea807220b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad2046f571e58675e310ad13cf8a8b8d01a0da9350f654df6e7cc8a24d9d4f06c109",
+        );
+    }
+
+    #[test]
+    fn an_external_proposal_carries_no_membership_tag() {
+        let suite = MlsCipherSuite::P256;
+        let signer = generate_signature_key_pair(suite).unwrap();
+        let content = WireFramedContent::new(
+            filled(7, 8),
+            3,
+            WireSender::external(0),
+            Vec::new(),
+            WireFramedContentBody::Proposal(WireProposal::Remove(2)),
+        );
+        let signature = content.sign(suite, signer.secret_key(), 1, b"context").unwrap();
+        let message = WirePublicMessage::assemble(content, signature, None, None, b"context").unwrap();
+        assert!(message.membership_tag().is_none());
+        assert!(message.verify_membership(b"any key", b"context"));
+        assert!(message.verify_signature(suite, signer.public_key(), b"context"));
+        assert!(message.verify_signature(suite, signer.public_key(), b"another context"));
+        let other = generate_signature_key_pair(suite).unwrap();
+        assert!(!message.verify_signature(suite, other.public_key(), b"context"));
+        let member = WireFramedContent::new(
+            filled(7, 8),
+            3,
+            WireSender::member(0),
+            Vec::new(),
+            WireFramedContentBody::Proposal(WireProposal::Remove(2)),
+        );
+        let member_signature = member.sign(suite, signer.secret_key(), 1, b"context").unwrap();
+        assert!(WirePublicMessage::assemble(member, member_signature, None, None, b"context").is_err());
     }
 }
