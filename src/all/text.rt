@@ -1,4 +1,3 @@
-//! Shared text-length semantics matching JavaScript strings.
 
 pub(super) fn utf16_length(text: &str) -> usize {
     let mut total = 0;

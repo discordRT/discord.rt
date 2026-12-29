@@ -1,4 +1,4 @@
-use crate::collection::Collection;
+use crate::ordered_map::OrderedMap;
 use crate::gateway::GatewayDispatch;
 use crate::json::{parse, JsonValue};
 use crate::model::{Channel, Guild, GuildMember, Message, Role, User};
@@ -10,14 +10,14 @@ pub const DEFAULT_MESSAGE_CACHE_LIMIT: usize = 200;
 
 #[derive(Drop)]
 pub struct Cache {
-    guilds: Collection<u64, Guild>,
-    channels: Collection<u64, Channel>,
-    guild_channels: Collection<u64, Vec<u64>>,
-    roles: Collection<u64, Collection<u64, Role>>,
-    members: Collection<u64, Collection<u64, GuildMember>>,
-    users: Collection<u64, User>,
-    messages: Collection<u64, Message>,
-    channel_messages: Collection<u64, Vec<u64>>,
+    guilds: OrderedMap<u64, Guild>,
+    channels: OrderedMap<u64, Channel>,
+    guild_channels: OrderedMap<u64, Vec<u64>>,
+    roles: OrderedMap<u64, OrderedMap<u64, Role>>,
+    members: OrderedMap<u64, OrderedMap<u64, GuildMember>>,
+    users: OrderedMap<u64, User>,
+    messages: OrderedMap<u64, Message>,
+    channel_messages: OrderedMap<u64, Vec<u64>>,
     message_limit: usize,
 }
 
@@ -69,14 +69,14 @@ impl Cache {
 
     pub fn with_message_limit(message_limit: usize) -> Cache {
         Cache {
-            guilds: Collection::new(),
-            channels: Collection::new(),
-            guild_channels: Collection::new(),
-            roles: Collection::new(),
-            members: Collection::new(),
-            users: Collection::new(),
-            messages: Collection::new(),
-            channel_messages: Collection::new(),
+            guilds: OrderedMap::new(),
+            channels: OrderedMap::new(),
+            guild_channels: OrderedMap::new(),
+            roles: OrderedMap::new(),
+            members: OrderedMap::new(),
+            users: OrderedMap::new(),
+            messages: OrderedMap::new(),
+            channel_messages: OrderedMap::new(),
             message_limit,
         }
     }
@@ -98,7 +98,7 @@ impl Cache {
 
     pub fn put_guild(&mut self, guild: Guild) -> Option<Guild> {
         let key = guild.id().get();
-        self.guilds.set(key, guild)
+        self.guilds.insert(key, guild)
     }
 
     pub fn guild(&self, id: Snowflake) -> Option<&Guild> {
@@ -106,12 +106,12 @@ impl Cache {
     }
 
     pub fn guild_count(&self) -> usize {
-        self.guilds.size()
+        self.guilds.len()
     }
 
     pub fn remove_guild(&mut self, id: Snowflake) -> Option<Guild> {
         let key = id.get();
-        let removed = self.guilds.delete(&key);
+        let removed = self.guilds.remove(&key);
         match removed {
             Some(guild) => {
                 let mut channel_keys: Vec<u64> = Vec::new();
@@ -136,9 +136,9 @@ impl Cache {
                     self.remove_channel(Snowflake::new(channel_keys[index]));
                     index += 1;
                 }
-                self.roles.delete(&key);
-                self.members.delete(&key);
-                self.guild_channels.delete(&key);
+                self.roles.remove(&key);
+                self.members.remove(&key);
+                self.guild_channels.remove(&key);
                 Some(guild)
             }
             None => None,
@@ -155,7 +155,7 @@ impl Cache {
             None => {}
         }
         if empty {
-            self.guild_channels.delete(&guild_key);
+            self.guild_channels.remove(&guild_key);
         }
     }
 
@@ -182,7 +182,7 @@ impl Cache {
         if missing {
             let mut list: Vec<u64> = Vec::new();
             list.push(channel_key);
-            self.guild_channels.set(guild_key, list);
+            self.guild_channels.insert(guild_key, list);
         }
     }
 
@@ -214,7 +214,7 @@ impl Cache {
                 None => {}
             },
         }
-        self.channels.set(key, channel)
+        self.channels.insert(key, channel)
     }
 
     pub fn channel(&self, id: Snowflake) -> Option<&Channel> {
@@ -222,7 +222,7 @@ impl Cache {
     }
 
     pub fn channel_count(&self) -> usize {
-        self.channels.size()
+        self.channels.len()
     }
 
     pub fn channels_in_guild(&self, guild_id: Snowflake) -> Vec<&Channel> {
@@ -245,7 +245,7 @@ impl Cache {
 
     pub fn remove_channel(&mut self, id: Snowflake) -> Option<Channel> {
         let key = id.get();
-        let removed = self.channels.delete(&key);
+        let removed = self.channels.remove(&key);
         match &removed {
             Some(channel) => match channel.guild_id() {
                 Some(guild_id) => self.unindex_guild_channel(guild_id.get(), key),
@@ -253,11 +253,11 @@ impl Cache {
             },
             None => {}
         }
-        match self.channel_messages.delete(&key) {
+        match self.channel_messages.remove(&key) {
             Some(ids) => {
                 let mut index: usize = 0;
                 while index < ids.len() {
-                    self.messages.delete(&ids[index]);
+                    self.messages.remove(&ids[index]);
                     index += 1;
                 }
             }
@@ -269,12 +269,12 @@ impl Cache {
     pub fn remove_channel_messages(&mut self, channel_id: Snowflake) -> usize {
         let key = channel_id.get();
         let mut removed: usize = 0;
-        match self.channel_messages.delete(&key) {
+        match self.channel_messages.remove(&key) {
             Some(ids) => {
                 removed = ids.len();
                 let mut index: usize = 0;
                 while index < ids.len() {
-                    self.messages.delete(&ids[index]);
+                    self.messages.remove(&ids[index]);
                     index += 1;
                 }
             }
@@ -283,9 +283,9 @@ impl Cache {
         removed
     }
 
-    fn roles_entry(&mut self, guild_key: u64) -> &mut Collection<u64, Role> {
-        if !self.roles.has(&guild_key) {
-            self.roles.set(guild_key, Collection::new());
+    fn roles_entry(&mut self, guild_key: u64) -> &mut OrderedMap<u64, Role> {
+        if !self.roles.contains_key(&guild_key) {
+            self.roles.insert(guild_key, OrderedMap::new());
         }
         self.roles.get_mut(&guild_key).unwrap()
     }
@@ -293,7 +293,7 @@ impl Cache {
     pub fn put_role(&mut self, guild_id: Snowflake, role: Role) -> Option<Role> {
         let role_key = role.id().get();
         let guild_key = guild_id.get();
-        self.roles_entry(guild_key).set(role_key, role)
+        self.roles_entry(guild_key).insert(role_key, role)
     }
 
     pub fn role(&self, guild_id: Snowflake, role_id: Snowflake) -> Option<&Role> {
@@ -305,7 +305,7 @@ impl Cache {
 
     pub fn role_count(&self, guild_id: Snowflake) -> usize {
         match self.roles.get(&guild_id.get()) {
-            Some(roles) => roles.size(),
+            Some(roles) => roles.len(),
             None => 0,
         }
     }
@@ -313,25 +313,25 @@ impl Cache {
     pub fn remove_role(&mut self, guild_id: Snowflake, role_id: Snowflake) -> Option<Role> {
         let guild_key = guild_id.get();
         let removed = match self.roles.get_mut(&guild_key) {
-            Some(roles) => roles.delete(&role_id.get()),
+            Some(roles) => roles.remove(&role_id.get()),
             None => None,
         };
         let mut empty = false;
         match self.roles.get(&guild_key) {
             Some(roles) => {
-                empty = roles.size() == 0;
+                empty = roles.len() == 0;
             }
             None => {}
         }
         if empty {
-            self.roles.delete(&guild_key);
+            self.roles.remove(&guild_key);
         }
         removed
     }
 
-    fn members_entry(&mut self, guild_key: u64) -> &mut Collection<u64, GuildMember> {
-        if !self.members.has(&guild_key) {
-            self.members.set(guild_key, Collection::new());
+    fn members_entry(&mut self, guild_key: u64) -> &mut OrderedMap<u64, GuildMember> {
+        if !self.members.contains_key(&guild_key) {
+            self.members.insert(guild_key, OrderedMap::new());
         }
         self.members.get_mut(&guild_key).unwrap()
     }
@@ -339,7 +339,7 @@ impl Cache {
     pub fn put_member(&mut self, guild_id: Snowflake, user_id: Snowflake, member: GuildMember) -> Option<GuildMember> {
         let member_key = user_id.get();
         let guild_key = guild_id.get();
-        self.members_entry(guild_key).set(member_key, member)
+        self.members_entry(guild_key).insert(member_key, member)
     }
 
     pub fn member(&self, guild_id: Snowflake, user_id: Snowflake) -> Option<&GuildMember> {
@@ -351,7 +351,7 @@ impl Cache {
 
     pub fn member_count(&self, guild_id: Snowflake) -> usize {
         match self.members.get(&guild_id.get()) {
-            Some(members) => members.size(),
+            Some(members) => members.len(),
             None => 0,
         }
     }
@@ -359,25 +359,25 @@ impl Cache {
     pub fn remove_member(&mut self, guild_id: Snowflake, user_id: Snowflake) -> Option<GuildMember> {
         let guild_key = guild_id.get();
         let removed = match self.members.get_mut(&guild_key) {
-            Some(members) => members.delete(&user_id.get()),
+            Some(members) => members.remove(&user_id.get()),
             None => None,
         };
         let mut empty = false;
         match self.members.get(&guild_key) {
             Some(members) => {
-                empty = members.size() == 0;
+                empty = members.len() == 0;
             }
             None => {}
         }
         if empty {
-            self.members.delete(&guild_key);
+            self.members.remove(&guild_key);
         }
         removed
     }
 
     pub fn put_user(&mut self, user: User) -> Option<User> {
         let key = user.id().get();
-        self.users.set(key, user)
+        self.users.insert(key, user)
     }
 
     pub fn user(&self, id: Snowflake) -> Option<&User> {
@@ -385,17 +385,17 @@ impl Cache {
     }
 
     pub fn user_count(&self) -> usize {
-        self.users.size()
+        self.users.len()
     }
 
     pub fn remove_user(&mut self, id: Snowflake) -> Option<User> {
-        self.users.delete(&id.get())
+        self.users.remove(&id.get())
     }
 
     pub fn put_message(&mut self, message: Message) -> Option<Message> {
         let key = message.id().get();
         let channel_key = message.channel_id().get();
-        let existed = self.messages.has(&key);
+        let existed = self.messages.contains_key(&key);
         if !existed {
             let mut missing = false;
             match self.channel_messages.get_mut(&channel_key) {
@@ -407,13 +407,13 @@ impl Cache {
             if missing {
                 let mut ids: Vec<u64> = Vec::new();
                 ids.push(key);
-                self.channel_messages.set(channel_key, ids);
+                self.channel_messages.insert(channel_key, ids);
             }
         }
-        let old = self.messages.set(key, message);
+        let old = self.messages.insert(key, message);
         let limit = self.message_limit;
         if limit == 0 {
-            self.messages.delete(&key);
+            self.messages.remove(&key);
             match self.channel_messages.get_mut(&channel_key) {
                 Some(ids) => {
                     remove_id_from_list(ids, key);
@@ -442,7 +442,7 @@ impl Cache {
                 None => {}
             }
             if removed_ok {
-                self.messages.delete(&victim);
+                self.messages.remove(&victim);
             }
             overflow = false;
             match self.channel_messages.get(&channel_key) {
@@ -462,7 +462,7 @@ impl Cache {
     }
 
     pub fn message_count(&self) -> usize {
-        self.messages.size()
+        self.messages.len()
     }
 
     pub fn channel_message_count(&self, channel_id: Snowflake) -> usize {
@@ -492,7 +492,7 @@ impl Cache {
 
     pub fn remove_message(&mut self, id: Snowflake) -> Option<Message> {
         let key = id.get();
-        let removed = self.messages.delete(&key);
+        let removed = self.messages.remove(&key);
         match &removed {
             Some(message) => {
                 let channel_key = message.channel_id().get();
@@ -505,7 +505,7 @@ impl Cache {
                     None => {}
                 }
                 if empty {
-                    self.channel_messages.delete(&channel_key);
+                    self.channel_messages.remove(&channel_key);
                 }
             }
             None => {}

@@ -7,7 +7,7 @@ Estado honesto de la cobertura frente a Discord API v10 (REST, Gateway, Voice, D
 - Generado desde OpenAPI oficial (`discord/discord-api-spec`): 250 operaciones `api_*`, 250 helpers `api_*_typed`, 45 query builders, 230 structs de request con `to_json`/`from_json`, 22 uniones de request y 32 de response, 486 decoders y 93 namespaces de constantes.
 - Codegen Rattle (`codegen/`): genera los 4 archivos generados byte a byte desde la spec oficial con `bazel run //codegen:generate`; `scripts/generate_rest.py` eliminado (sin Python en el repo). El CI fija `discord/discord-api-spec` al commit `860a2708` y verifica que regenerar no deje diff.
 - Helpers hand-written por operación: 250/250 (`rest_api.rt`, `rest_resources*.rt`, `rest_api_extra.rt`, `guild_requests.rt`, `webhooks_layer.rt`, `interactions_layer.rt`), además de la capa generada.
-- Transporte REST/Gateway/WebSocket: `ffi/rest_curl.c` y `ffi/gateway_ws.c` (libcurl). UDP de voz en Rattle puro (`voice_udp.rt`, `std::net::UdpSocket`). Buckets de rate limit y reintentos, `X-Audit-Log-Reason`, multipart real con `curl_mime` (`MultipartForm`, `MultipartFile`, `create_message_with_files`, `edit_message_with_files`).
+- Transporte REST/Gateway/WebSocket: 100% Rattle puro (`tls.rt`, `http.rt`, `websocket.rt`), sin libcurl ni FFI C. TLS 1.3 con verificación X.509, HTTP/1.1 con keep-alive/chunked/multipart y WebSocket RFC 6455 con masking, fragmentación y ping/pong. UDP de voz en Rattle puro (`voice_udp.rt`, `std::net::UdpSocket`). Buckets de rate limit y reintentos, `X-Audit-Log-Reason`, multipart real en Rattle puro (`MultipartForm`, `MultipartFile`, `create_message_with_files`, `edit_message_with_files`).
 - Cripto (SHA-1/256/384/512, HMAC-SHA256/384, HKDF, AES-128/256-GCM, ChaCha20-Poly1305 RFC 8439, XChaCha20-Poly1305, Salsa20/XSalsa20-Poly1305, X25519, Ed25519) 100% en Rattle puro (`crypto_hash.rt`, `crypto_aead.rt`, `crypto_curve.rt`, `voice_crypto.rt`), verificada contra vectores oficiales; `ffi/voice_crypto.c` eliminado.
 - Base para TLS 1.3 en Rattle puro (en `src/all/`, con tests): `base64.rt` (RFC 4648), `crypto_bigint.rt` (enteros de precisión arbitraria y modexp), `crypto_der.rt` (ASN.1 DER, OID, INTEGER, tiempo), `crypto_ecdsa.rt` (P-256/P-384, RFC 6979), `crypto_rsa.rt` (PKCS#1 v1.5 y RSA-PSS, MGF1), `x509.rt` (parseo de certificados, cadena y verificación de firma).
 - Capa hand-written: Guild core, Webhooks, Interactions, Messages create/edit, Components V2 y componentes de modal.
@@ -23,7 +23,7 @@ Estado honesto de la cobertura frente a Discord API v10 (REST, Gateway, Voice, D
 
 - `InteractionResponse` (tipos 1–12), `InteractionCallbackData`, `AutocompleteChoice`, `FollowupMessageBody`, helpers REST.
 - Verificación de firma HTTP Ed25519 (`verify_discord_signature`, `verify_and_parse`) con formato timestamp+cuerpo.
-- Framework: `Command`, `CommandOption`, `CommandRegistry`, `CooldownTracker`, parseo de opciones de interacción y `help_text`.
+- Comandos de aplicación: `AppCommand`, `AppCommandOption`, `AppCommandSet` (JSON oficial de registro) y parseo de opciones de interacción.
 
 ## Componentes, embeds y helpers
 
@@ -32,10 +32,9 @@ Estado honesto de la cobertura frente a Discord API v10 (REST, Gateway, Voice, D
 - Modal: RadioGroup, CheckboxGroup, Checkbox, FileUpload, ColorPicker.
 - Helpers de formato: markdown escapado, code blocks, menciones, timestamps, paginación.
 
-## Permisos y collectors
+## Permisos
 
 - Cálculo de permisos base por roles/@everyone/owner/administrator y overwrites de canal (rol/@everyone/miembro).
-- Collectors de mensajes, componentes y reacciones con filtros, límite y timeout.
 
 ## Voice y DAVE/MLS
 
@@ -46,7 +45,7 @@ Estado honesto de la cobertura frente a Discord API v10 (REST, Gateway, Voice, D
 
 ## Pendiente (siguiente trabajo)
 
-- [ ] Sustituir el resto del FFI C (`ffi/rest_curl.c`, `gateway_ws.c`) por implementaciones en Rattle puro (TLS 1.3, HTTP, WebSocket).
+- [x] Sustituir el transporte C (`ffi/rest_curl.c`, `gateway_ws.c`) por implementaciones en Rattle puro (TLS 1.3, HTTP, WebSocket); FFI C eliminado por completo. Pendiente menor: negociar `permessage-deflate` en `websocket.rt` (no lo requiere el Gateway v10 JSON).
 - [ ] Voz completa: audio Opus/MP3, mezcla, escucha, reconexión de llamada.
 - [ ] Mock de Discord para tests sin token, ejemplos y guías de uso.
 - [ ] Interoperabilidad byte a byte MLS/DAVE con el cliente real de Discord (vectores `messages.json`/`welcome.json`).

@@ -511,7 +511,7 @@ Total REST listado: 250 operaciones.
 ## Gateway
 - [hecho] Payload base (op/d/t/s) y helpers de parseo (`gateway.rt`).
 - [hecho] Sesión completa: identify (`IdentifyOptions`/`identify_json_ex`), resume, heartbeat con detección zombie, reconnect, Invalid Session, builders OP 3/4/8/31/43 (presence, voice state, chunking, soundboard, channel info) y envíos desde `GatewaySession` (`gateway_session.rt`, `gateway.rt`) con tests.
-- [hecho] WS cliente (`gateway_ws.rt`, `ffi/gateway_ws.c`, libcurl).
+- [hecho] WS cliente (`websocket.rt`, `gateway_ws.rt`) 100% Rattle puro (RFC 6455, masking, fragmentación, ping/pong/close), sobre TLS 1.3 puro.
 - [hecho] Dispatch tipado exhaustivo: `TypedDispatch::parse_typed` (79 eventos oficiales) + constantes `EVENT_*` completas (`gateway.rt`, `gateway_events.rt`) con tests.
 - [hecho] Caché opcional (`cache.rt`): guilds, channels (índice por guild), roles, members, users y mensajes con límite configurable por canal (`DEFAULT_MESSAGE_CACHE_LIMIT` = 200), cascadas al eliminar guild/canal y `apply_dispatch` para GUILD_*, CHANNEL_*, THREAD_*, GUILD_ROLE_*, GUILD_MEMBER*, GUILD_MEMBERS_CHUNK, MESSAGE_*, USER_UPDATE con tests.
 - [hecho] Sharding y reconexión: `ShardSpec`, `ShardRuntime` y `ShardManager` (identify con `shard:[id,count]`, `IdentifyLimiter` de `max_concurrency` por ventana de 5s, `ReconnectBackoff` exponencial con tope, códigos de cierre fatales vs resumibles vs 1000, op 7/9, heartbeat zombie sin ACK, resume/fresh, `from_gateway_bot`) con tests (`gateway_shard.rt`).
@@ -524,7 +524,7 @@ Total REST listado: 250 operaciones.
 - [hecho/parcial] RTP packet build/parse (`voice_rtp.rt`).
 - [hecho] Cifrado/modos: xsalsa20_poly1305, xsalsa20_poly1305_suffix, xsalsa20_poly1305_lite_rtpsize, aead_aes256_gcm_rtpsize, aead_xchacha20_poly1305_rtpsize en Rattle puro (`voice_crypto.rt`, `crypto_aead.rt`, `crypto_hash.rt`, `crypto_curve.rt`); sin FFI C ni OpenSSL/libsodium.
 - [hecho] Voice media session: construcción desde Session Description y renegociación con reset de contadores (`voice_media.rt`) con tests.
-- [hecho/parcial] Flujo extremo a extremo (sin socket en tests) Hello→Identify→Ready→discovery→Select Protocol→Session Description→media; socket UDP real vía `voice_udp` (Rattle puro) y WS vía `gateway_ws` (FFI libcurl). Falta runtime de voz completo (abajo).
+- [hecho/parcial] Flujo extremo a extremo (sin socket en tests) Hello→Identify→Ready→discovery→Select Protocol→Session Description→media; socket UDP real vía `voice_udp` (Rattle puro) y WS vía `gateway_ws`/`websocket` (Rattle puro). Falta runtime de voz completo (abajo).
 - [faltante] Audio Opus/MP3, mezcla, recepción/decodificación, reconexión de llamada, speaking por SSRC real, control de bitrate/calidad y API de alto nivel de reproducción/captura.
 
 ## DAVE / MLS (E2EE Voice)
@@ -538,14 +538,13 @@ Total REST listado: 250 operaciones.
 ## Components V2, modales y multipart
 - [hecho] Builders hand-written de Components V2 (`components_v2.rt`): `MediaItem`, `TextDisplay`, `Thumbnail` (`ThumbnailSize`), `MediaGallery`/`MediaGalleryItem`, `File`, `Separator` (`SeparatorSpacing`), `Section` (`SectionAccessory` Button/Thumbnail), `Container` (`ContainerChild`), `Collapsible`/`CollapsibleItem`, `Label` (`LabelComponent`) y `ComponentV2`/`ComponentsV2`; validación con longitudes UTF-16 y límites oficiales, `to_json` y tests.
 - [hecho] Componentes de modal (`modal_components.rt`): `ChoiceOption`, `RadioGroup` (21), `CheckboxGroup` (22), `Checkbox` (23), `FileUpload` (19) y `ColorPicker` (28) con builders, validación, `to_json` y tests; integrados en `Label`.
-- [hecho] Multipart real de adjuntos: `ffi/rest_curl.c` arma `multipart/form-data` con `curl_mime` (formulario incremental, hasta 64 partes, validación de nombre/filename/content-type, POST/PATCH/PUT, `X-Audit-Log-Reason`); `rest.rt` expone `MultipartForm`, `MultipartFile`, `post/patch/put_multipart[_with_reason]`, `create_message_files` y `edit_message_files`; `rest_api.rt` agrega `create_message_with_files` y `edit_message_with_files`; tests loopback.
+- [hecho] Multipart real de adjuntos: `http.rt` arma `multipart/form-data` en Rattle puro (hasta 64 partes, validación de nombre/filename/content-type, POST/PATCH/PUT, `X-Audit-Log-Reason`); `rest.rt` expone `MultipartForm`, `MultipartFile`, `post/patch/put_multipart[_with_reason]`, `create_message_files` y `edit_message_files`; `rest_api.rt` agrega `create_message_with_files` y `edit_message_with_files`; tests loopback.
 - [parcial] Los endpoints multipart del OpenAPI están cubiertos por `api_*_typed` con structs de request, pero el envío de archivos reales usa la ruta multipart de `rest.rt`/helpers dedicados; falta unificar ergonomía (subida de archivos binarios) en la capa generada.
 
 ## Paridad de librería (capa de aplicación)
-- [hecho] `format.rt`: helpers de markdown escapado, code blocks, menciones, timestamps, truncado UTF-16 y `Paginator` con tests.
+- [hecho] `markdown.rt`: sintaxis oficial de formato de mensajes (markdown escapado, code blocks, menciones, emojis, timestamps) y truncado UTF-16, con tests.
 - [hecho] `permissions_calc.rt`: permisos base (owner/admin/@everyone/roles) y overwrites de canal (rol/miembro) con tests.
-- [hecho] `collectors.rt`: collectors de mensajes, componentes y reacciones con filtros, límite y timeout, con tests.
-- [hecho] `framework.rt`: `Command`, `CommandOption`, `CommandRegistry` (JSON de registro y help), `CooldownTracker` y parseo de opciones de interacción, con tests.
+- [hecho] `app_commands.rt`: `AppCommand`, `AppCommandOption`, `AppCommandSet` (JSON oficial de registro) y parseo de opciones de interacción, con tests.
 - [hecho] `interaction_http.rt`: verificación de firmas Ed25519 de interacciones HTTP (timestamp + body) y parseo, con tests.
 - [hecho] `client.rt`: `Client`, `ClientEvent` (decode de `MESSAGE_CREATE`/interacciones), `poll` con tick de heartbeat y helpers REST de mensajes; `GatewaySession::tick`.
 - [hecho] `voice_e2ee.rt`: puente de opcodes 21–31 entre gateway de voz, `DaveSession` y `DaveMlsRuntime`, con cifrado/descifrado de frames E2EE entre pares y tests.
@@ -556,12 +555,12 @@ Total REST listado: 250 operaciones.
 - [hecho] Codegen Rattle en `codegen/`: genera los 4 archivos (`rest_generated.rt`, `model_generated.rt`, `typed_generated.rt`, `enums_generated.rt`) desde la spec oficial con `bazel run //codegen:generate`; tests verifican salida byte a byte contra los archivos versionados. `scripts/generate_rest.py` eliminado (repo 100% Rattle).
 - [hecho] Crypto en Rattle puro: se eliminó `ffi/voice_crypto.c` y las dependencias OpenSSL/libsodium; random vía /dev/urandom, AES-GCM, XSalsa20-Poly1305, XChaCha20-Poly1305, X25519 y Ed25519 con tests de vectores oficiales.
 - [hecho] UDP de voz en Rattle puro: `voice_udp.rt` usa `std::net::UdpSocket` con timeouts, cierre y test loopback; `ffi/voice_udp.c` eliminado.
-- [parcial] FFI C restante (libcurl): `ffi/rest_curl.c` (REST/HTTP) y `ffi/gateway_ws.c` (WebSocket). Requiere TLS 1.3/HTTP/WebSocket en Rattle puro para eliminar.
+- [hecho] Transporte TLS 1.3/HTTP/WebSocket en Rattle puro (`tls.rt`, `http.rt`, `websocket.rt`); FFI C (`ffi/rest_curl.c`, `ffi/gateway_ws.c`) eliminado.
 - [hecho] CI GitHub Actions `rattle-build.yml` construye y testea con Rattle.
 - [hecho] `.gitattributes` marca `*.rt` como Rust para Linguist y marca generados.
 
 ## Pendientes principales (siguiente trabajo)
-- Sustituir `ffi/rest_curl.c` y `ffi/gateway_ws.c` por implementaciones en Rattle puro (TLS 1.3, HTTP/1.1, WebSocket).
+- [hecho] Sustituir `ffi/rest_curl.c` y `ffi/gateway_ws.c` por implementaciones en Rattle puro (TLS 1.3, HTTP/1.1, WebSocket).
 - Completar interoperabilidad byte a byte MLS/DAVE (GroupInfo/Welcome/Commit/MLSMessage wire format) contra vectores `welcome.json`/`messages.json` y cliente Discord real.
 - Voz completa: Opus/MP3, mezcla, recepción/decodificación, speaking real, reconexión de llamada, API de alto nivel.
 - Capa de alto nivel: cliente con sharding integrado, eventos tipados de dominio, registro de comandos, voz integrada.

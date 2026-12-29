@@ -20,13 +20,19 @@ pub const COMMAND_TYPE_CHAT_INPUT: u8 = 1;
 pub const COMMAND_TYPE_USER: u8 = 2;
 pub const COMMAND_TYPE_MESSAGE: u8 = 3;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppCommandError {
+    InvalidName,
+    DuplicateName,
+}
+
 #[derive(Drop, Clone)]
-pub struct CommandOption {
+pub struct AppCommandOption {
     kind: u8,
     name: String,
     description: String,
     required: bool,
-    options: Vec<CommandOption>,
+    options: Vec<AppCommandOption>,
     min_length: Option<u32>,
     max_length: Option<u32>,
     min_value: Option<i64>,
@@ -34,60 +40,68 @@ pub struct CommandOption {
     autocomplete: bool,
 }
 
-fn basic_option(kind: u8, name: &str, description: &str, required: bool) -> CommandOption {
-    CommandOption {
-        kind, name: String::from(name), description: String::from(description), required,
-        options: Vec::new(), min_length: None, max_length: None, min_value: None, max_value: None, autocomplete: false,
+fn basic_option(kind: u8, name: &str, description: &str, required: bool) -> AppCommandOption {
+    AppCommandOption {
+        kind,
+        name: String::from(name),
+        description: String::from(description),
+        required,
+        options: Vec::new(),
+        min_length: None,
+        max_length: None,
+        min_value: None,
+        max_value: None,
+        autocomplete: false,
     }
 }
 
-pub fn string_option(name: &str, description: &str, required: bool) -> CommandOption {
+pub fn string_option(name: &str, description: &str, required: bool) -> AppCommandOption {
     basic_option(OPTION_STRING, name, description, required)
 }
-pub fn integer_option(name: &str, description: &str, required: bool) -> CommandOption {
+pub fn integer_option(name: &str, description: &str, required: bool) -> AppCommandOption {
     basic_option(OPTION_INTEGER, name, description, required)
 }
-pub fn boolean_option(name: &str, description: &str, required: bool) -> CommandOption {
+pub fn boolean_option(name: &str, description: &str, required: bool) -> AppCommandOption {
     basic_option(OPTION_BOOLEAN, name, description, required)
 }
-pub fn user_option(name: &str, description: &str, required: bool) -> CommandOption {
+pub fn user_option(name: &str, description: &str, required: bool) -> AppCommandOption {
     basic_option(OPTION_USER, name, description, required)
 }
-pub fn channel_option(name: &str, description: &str, required: bool) -> CommandOption {
+pub fn channel_option(name: &str, description: &str, required: bool) -> AppCommandOption {
     basic_option(OPTION_CHANNEL, name, description, required)
 }
-pub fn role_option(name: &str, description: &str, required: bool) -> CommandOption {
+pub fn role_option(name: &str, description: &str, required: bool) -> AppCommandOption {
     basic_option(OPTION_ROLE, name, description, required)
 }
-pub fn mentionable_option(name: &str, description: &str, required: bool) -> CommandOption {
+pub fn mentionable_option(name: &str, description: &str, required: bool) -> AppCommandOption {
     basic_option(OPTION_MENTIONABLE, name, description, required)
 }
-pub fn number_option(name: &str, description: &str, required: bool) -> CommandOption {
+pub fn number_option(name: &str, description: &str, required: bool) -> AppCommandOption {
     basic_option(OPTION_NUMBER, name, description, required)
 }
-pub fn attachment_option(name: &str, description: &str, required: bool) -> CommandOption {
+pub fn attachment_option(name: &str, description: &str, required: bool) -> AppCommandOption {
     basic_option(OPTION_ATTACHMENT, name, description, required)
 }
-pub fn subcommand_option(name: &str, description: &str) -> CommandOption {
+pub fn subcommand_option(name: &str, description: &str) -> AppCommandOption {
     basic_option(OPTION_SUB_COMMAND, name, description, true)
 }
 
-impl CommandOption {
-    pub fn with_length(mut self, min_length: u32, max_length: u32) -> CommandOption {
+impl AppCommandOption {
+    pub fn with_length(mut self, min_length: u32, max_length: u32) -> AppCommandOption {
         self.min_length = Some(min_length);
         self.max_length = Some(max_length);
         self
     }
-    pub fn with_value_range(mut self, min_value: i64, max_value: i64) -> CommandOption {
+    pub fn with_value_range(mut self, min_value: i64, max_value: i64) -> AppCommandOption {
         self.min_value = Some(min_value);
         self.max_value = Some(max_value);
         self
     }
-    pub fn autocomplete(mut self) -> CommandOption {
+    pub fn autocomplete(mut self) -> AppCommandOption {
         self.autocomplete = true;
         self
     }
-    pub fn add_option(mut self, option: CommandOption) -> CommandOption {
+    pub fn add_option(mut self, option: AppCommandOption) -> AppCommandOption {
         self.options.push(option);
         self
     }
@@ -95,7 +109,7 @@ impl CommandOption {
     pub fn name(&self) -> &str { self.name.as_str() }
     pub fn description(&self) -> &str { self.description.as_str() }
     pub fn is_required(&self) -> bool { self.required }
-    pub fn sub_options(&self) -> &[CommandOption] { self.options.as_slice() }
+    pub fn sub_options(&self) -> &[AppCommandOption] { self.options.as_slice() }
 
     pub fn to_json(&self) -> String {
         let mut out = String::from("{");
@@ -147,36 +161,38 @@ impl CommandOption {
 }
 
 #[derive(Drop, Clone)]
-pub struct Command {
+pub struct AppCommand {
     name: String,
     description: String,
     kind: u8,
-    options: Vec<CommandOption>,
+    options: Vec<AppCommandOption>,
     default_member_permissions: Option<u64>,
     guild_only: bool,
-    cooldown: u64,
     nsfw: bool,
 }
 
-impl Command {
-    pub fn new(name: &str, description: &str) -> Command {
-        Command {
-            name: String::from(name), description: String::from(description), kind: COMMAND_TYPE_CHAT_INPUT,
-            options: Vec::new(), default_member_permissions: None, guild_only: false, cooldown: 0, nsfw: false,
+impl AppCommand {
+    pub fn new(name: &str, description: &str) -> AppCommand {
+        AppCommand {
+            name: String::from(name),
+            description: String::from(description),
+            kind: COMMAND_TYPE_CHAT_INPUT,
+            options: Vec::new(),
+            default_member_permissions: None,
+            guild_only: false,
+            nsfw: false,
         }
     }
-    pub fn kind(mut self, value: u8) -> Command { self.kind = value; self }
-    pub fn add_option(mut self, option: CommandOption) -> Command { self.options.push(option); self }
-    pub fn default_member_permissions(mut self, bits: u64) -> Command { self.default_member_permissions = Some(bits); self }
-    pub fn guild_only(mut self) -> Command { self.guild_only = true; self }
-    pub fn with_cooldown_ms(mut self, value: u64) -> Command { self.cooldown = value; self }
-    pub fn nsfw(mut self) -> Command { self.nsfw = true; self }
+    pub fn kind(mut self, value: u8) -> AppCommand { self.kind = value; self }
+    pub fn add_option(mut self, option: AppCommandOption) -> AppCommand { self.options.push(option); self }
+    pub fn default_member_permissions(mut self, bits: u64) -> AppCommand { self.default_member_permissions = Some(bits); self }
+    pub fn guild_only(mut self) -> AppCommand { self.guild_only = true; self }
+    pub fn nsfw(mut self) -> AppCommand { self.nsfw = true; self }
 
     pub fn name(&self) -> &str { self.name.as_str() }
     pub fn description(&self) -> &str { self.description.as_str() }
     pub fn command_kind(&self) -> u8 { self.kind }
-    pub fn options(&self) -> &[CommandOption] { self.options.as_slice() }
-    pub fn cooldown_ms(&self) -> u64 { self.cooldown }
+    pub fn options(&self) -> &[AppCommandOption] { self.options.as_slice() }
     pub fn is_guild_only(&self) -> bool { self.guild_only }
 
     pub fn to_json(&self) -> String {
@@ -224,21 +240,21 @@ impl Command {
 }
 
 #[derive(Drop)]
-pub struct CommandRegistry {
-    commands: Vec<Command>,
+pub struct AppCommandSet {
+    commands: Vec<AppCommand>,
 }
 
-impl CommandRegistry {
-    pub fn new() -> CommandRegistry {
-        CommandRegistry { commands: Vec::new() }
+impl AppCommandSet {
+    pub fn new() -> AppCommandSet {
+        AppCommandSet { commands: Vec::new() }
     }
 
-    pub fn add(&mut self, command: Command) -> Result<(), FrameworkError> {
+    pub fn add(&mut self, command: AppCommand) -> Result<(), AppCommandError> {
         if command.name().len() == 0 || command.name().len() > 32 {
-            return Err(FrameworkError::InvalidCommandName);
+            return Err(AppCommandError::InvalidName);
         }
         if self.find(command.name()).is_some() {
-            return Err(FrameworkError::DuplicateCommand);
+            return Err(AppCommandError::DuplicateName);
         }
         self.commands.push(command);
         Ok(())
@@ -246,9 +262,9 @@ impl CommandRegistry {
 
     pub fn len(&self) -> usize { self.commands.len() }
     pub fn is_empty(&self) -> bool { self.commands.is_empty() }
-    pub fn commands(&self) -> &[Command] { self.commands.as_slice() }
+    pub fn commands(&self) -> &[AppCommand] { self.commands.as_slice() }
 
-    pub fn find(&self, name: &str) -> Option<&Command> {
+    pub fn find(&self, name: &str) -> Option<&AppCommand> {
         let mut i: usize = 0;
         while i < self.commands.len() {
             if self.commands[i].name() == name {
@@ -269,115 +285,6 @@ impl CommandRegistry {
         }
         out.push(']');
         out
-    }
-
-    pub fn help_text(&self, prefix: &str) -> String {
-        let mut out = String::new();
-        for command in self.commands.as_slice() {
-            out.push_str(prefix);
-            out.push_str(command.name());
-            let mut i: usize = 0;
-            while i < command.options().len() {
-                let option = &command.options()[i];
-                out.push(' ');
-                if !option.is_required() { out.push('['); } else { out.push('<'); }
-                out.push_str(option.name());
-                if !option.is_required() { out.push(']'); } else { out.push('>'); }
-                i += 1;
-            }
-            out.push_str(" - ");
-            out.push_str(command.description());
-            out.push('\n');
-        }
-        out
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameworkError {
-    InvalidCommandName,
-    DuplicateCommand,
-    InvalidOption,
-}
-
-#[derive(Drop)]
-struct CooldownEntry {
-    key: String,
-    expires_ms: u64,
-}
-
-#[derive(Drop)]
-pub struct CooldownTracker {
-    entries: Vec<CooldownEntry>,
-}
-
-fn cooldown_key(command: &str, user: Snowflake) -> String {
-    let mut key = String::from(command);
-    key.push(':');
-    key.push_str(user.to_string().as_str());
-    key
-}
-
-impl CooldownTracker {
-    pub fn new() -> CooldownTracker {
-        CooldownTracker { entries: Vec::new() }
-    }
-
-    fn prune(&mut self, now_ms: u64) {
-        let mut kept: Vec<CooldownEntry> = Vec::new();
-        let mut i: usize = 0;
-        while i < self.entries.len() {
-            if self.entries[i].expires_ms > now_ms {
-                kept.push(CooldownEntry { key: String::from(self.entries[i].key.as_str()), expires_ms: self.entries[i].expires_ms });
-            }
-            i += 1;
-        }
-        self.entries = kept;
-    }
-
-    pub fn remaining_ms(&mut self, command: &str, user: Snowflake, now_ms: u64) -> Option<u64> {
-        self.prune(now_ms);
-        let key = cooldown_key(command, user);
-        let mut i: usize = 0;
-        while i < self.entries.len() {
-            if self.entries[i].key == key {
-                return Some(self.entries[i].expires_ms - now_ms);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    pub fn record(&mut self, command: &str, user: Snowflake, duration_ms: u64, now_ms: u64) {
-        if duration_ms == 0 {
-            return;
-        }
-        self.prune(now_ms);
-        let key = cooldown_key(command, user);
-        let expires = now_ms + duration_ms;
-        let mut i: usize = 0;
-        while i < self.entries.len() {
-            if self.entries[i].key == key {
-                self.entries[i].expires_ms = expires;
-                return;
-            }
-            i += 1;
-        }
-        self.entries.push(CooldownEntry { key, expires_ms: expires });
-    }
-
-    pub fn try_use(&mut self, command: &str, user: Snowflake, duration_ms: u64, now_ms: u64) -> Result<(), u64> {
-        match self.remaining_ms(command, user, now_ms) {
-            Some(remaining) => Err(remaining),
-            None => {
-                self.record(command, user, duration_ms, now_ms);
-                Ok(())
-            }
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.entries = Vec::new();
     }
 }
 
@@ -453,15 +360,15 @@ pub fn focused_option_name(data: &JsonValue) -> Option<String> {
 mod tests {
     use super::{
         attachment_option, boolean_option, channel_option, focused_option_name, integer_option,
-        option_bool, option_integer, option_snowflake, option_string, string_option,
-        Command, CommandRegistry, CooldownTracker, FrameworkError, OPTION_ATTACHMENT,
-        OPTION_BOOLEAN, OPTION_CHANNEL, OPTION_INTEGER, OPTION_STRING,
+        option_bool, option_integer, option_snowflake, option_string, string_option, AppCommand,
+        AppCommandError, AppCommandSet, OPTION_ATTACHMENT, OPTION_BOOLEAN, OPTION_CHANNEL,
+        OPTION_STRING,
     };
     use crate::json::parse;
     use crate::Snowflake;
 
     #[test]
-    fn serializes_commands_and_builds_help() {
+    fn serializes_official_application_commands() {
         let option = string_option("query", "What to search", true).with_length(1, 100);
         assert_eq!(option.kind(), OPTION_STRING);
         assert_eq!(option.name(), "query");
@@ -478,48 +385,29 @@ mod tests {
         assert_eq!(boolean_option("flag", "A flag", false).kind(), OPTION_BOOLEAN);
         assert_eq!(channel_option("chan", "Channel", true).kind(), OPTION_CHANNEL);
         assert_eq!(attachment_option("file", "File", false).kind(), OPTION_ATTACHMENT);
-        let command = Command::new("ping", "Ping the bot")
+        let command = AppCommand::new("ping", "Ping the bot")
             .add_option(string_option("text", "Text", false))
-            .guild_only()
-            .with_cooldown_ms(3000);
+            .guild_only();
         assert_eq!(command.name(), "ping");
         assert_eq!(command.description(), "Ping the bot");
         assert!(command.is_guild_only());
-        assert_eq!(command.cooldown_ms(), 3000);
         assert_eq!(
             command.to_json(),
             "{\"name\":\"ping\",\"description\":\"Ping the bot\",\"type\":1,\"dm_permission\":false,\"options\":[{\"type\":3,\"name\":\"text\",\"description\":\"Text\",\"required\":false}]}"
         );
 
-        let mut registry = CommandRegistry::new();
-        assert!(registry.is_empty());
-        registry.add(command.clone()).unwrap();
-        assert_eq!(registry.add(command).err(), Some(FrameworkError::DuplicateCommand));
-        assert_eq!(registry.add(Command::new("", "bad")).err(), Some(FrameworkError::InvalidCommandName));
-        assert_eq!(registry.len(), 1);
-        assert!(registry.find("ping").is_some());
-        assert!(registry.find("none").is_none());
+        let mut set = AppCommandSet::new();
+        assert!(set.is_empty());
+        set.add(command.clone()).unwrap();
+        assert_eq!(set.add(command).err(), Some(AppCommandError::DuplicateName));
+        assert_eq!(set.add(AppCommand::new("", "bad")).err(), Some(AppCommandError::InvalidName));
+        assert_eq!(set.len(), 1);
+        assert!(set.find("ping").is_some());
+        assert!(set.find("none").is_none());
         assert_eq!(
-            registry.to_json(),
+            set.to_json(),
             "[{\"name\":\"ping\",\"description\":\"Ping the bot\",\"type\":1,\"dm_permission\":false,\"options\":[{\"type\":3,\"name\":\"text\",\"description\":\"Text\",\"required\":false}]}]"
         );
-        let help = registry.help_text("/");
-        assert!(help.contains("/ping [text] - Ping the bot"));
-    }
-
-    #[test]
-    fn enforces_cooldowns_per_command_and_user() {
-        let mut tracker = CooldownTracker::new();
-        let user = Snowflake::new(10);
-        assert_eq!(tracker.remaining_ms("ping", user, 0), None);
-        assert!(tracker.try_use("ping", user, 1000, 100).is_ok());
-        assert_eq!(tracker.remaining_ms("ping", user, 300), Some(800));
-        assert_eq!(tracker.try_use("ping", user, 1000, 300), Err(800));
-        assert!(tracker.try_use("ping", Snowflake::new(11), 1000, 300).is_ok());
-        assert!(tracker.try_use("other", user, 1000, 300).is_ok());
-        assert!(tracker.try_use("ping", user, 1000, 1100).is_ok());
-        tracker.clear();
-        assert_eq!(tracker.remaining_ms("ping", user, 1200), None);
     }
 
     #[test]

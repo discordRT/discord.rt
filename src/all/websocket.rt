@@ -594,6 +594,7 @@ fn parse_handshake_response(
                     status_ok = true;
                 }
             }
+            line_count = 1;
         } else if line.is_empty() {
             break;
         } else {
