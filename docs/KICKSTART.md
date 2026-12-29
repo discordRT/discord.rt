@@ -30,7 +30,7 @@ Create the project next to the `rattle` folder, starting from the ping bot:
 mkdir -p my_bot/src
 cd my_bot
 echo 9.3.1 > .bazelversion
-curl -fsSL -o src/main.rt https://raw.githubusercontent.com/discordRT/discord.rt/v0.3.1/examples/ping/src/main.rt
+curl -fsSL -o src/main.rt https://raw.githubusercontent.com/discordRT/discord.rt/v0.4.0/examples/ping/src/main.rt
 ```
 
 `MODULE.bazel` names discord.rt and the version to use. Bazel downloads it from GitHub:
@@ -42,7 +42,7 @@ bazel_dep(name = "discord_rt")
 git_override(
     module_name = "discord_rt",
     remote = "https://github.com/discordRT/discord.rt.git",
-    tag = "v0.3.1",
+    tag = "v0.4.0",
 )
 
 bazel_dep(name = "rattle")
@@ -73,7 +73,9 @@ Enable the Message Content intent for your bot in the [Developer Portal][develop
 DISCORD_TOKEN=your-token bazel run //:bot
 ```
 
-Send `!ping` in a channel the bot can read and it answers `pong`. To move to a newer discord.rt, change the `tag` to another [release][releases].
+Send `!ping` in a channel the bot can read and it answers `pong`. When the bot cannot go on, it prints the reason: `401: Unauthorized` means the token is wrong, and a missing intent is enabled in the Developer Portal.
+
+To move to a newer discord.rt, change the `tag` to another [release][releases].
 
 ## Run the examples
 

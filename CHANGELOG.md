@@ -2,7 +2,20 @@
 
 All notable changes to discord.rt are recorded here. Versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-29
+
+Every bot on 0.3 should move to this version:
+
+- A quiet bot on 0.3 sends its heartbeats about three times later than Discord asks, and Discord closes the connections that fall behind.
+- Since March 2026 Discord only accepts end-to-end encrypted calls. This is the first version that speaks that protocol. It has passed a simulated call, and its first call with a Discord client comes next.
+
+If your bot has its own loop, call `poll()` and delete the counter and the sleep:
+
+```rust
+loop {
+    let events = runtime.poll();
+}
+```
 
 ### Added
 
@@ -120,7 +133,8 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 - A catalog of Discord REST routes.
 - A REST transport with rate-limit handling and retries.
 
-[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/discordRT/discord.rt/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/discordRT/discord.rt/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/discordRT/discord.rt/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/discordRT/discord.rt/compare/v0.1.0...v0.2.0
