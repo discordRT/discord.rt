@@ -1,22 +1,50 @@
-# Arquitectura de discord.rt
+# Architecture
 
-- `src/lib.rt`: punto de entrada de la librería; reexporta `all`.
-- `src/all.rt`: declara módulos y la API pública.
-- `src/all/tls.rt`: cliente TLS 1.3 en Rattle puro (ClientHello/ServerHello con X25519, HKDF, AES-GCM/ChaCha20-Poly1305, verificación X.509, CertificateVerify RSA-PSS/ECDSA/Ed25519, Finished, KeyUpdate/NewSessionTicket, close_notify).
-- `src/all/http.rt`: cliente HTTP/1.1 en Rattle puro (keep-alive por origen, Content-Length, chunked, trailers, respuestas 1xx, límites de cabeceras/cuerpo, multipart/form-data).
-- `src/all/websocket.rt`: cliente WebSocket RFC 6455 en Rattle puro (handshake, masking, fragmentación, ping/pong/close, límites de mensaje).
-- `src/all/rest.rt`: cliente REST sobre TLS/HTTP puro (rate limits, reintentos, multipart).
-- `src/all/rest_api.rt`, `rest_resources*.rt`, `rest_api_extra.rt`: endpoints tipados escritos a mano (incluye delegación a la capa generada para cubrir 250/250 operaciones).
-- `src/all/rest_generated.rt`, `model_generated.rt`, `typed_generated.rt`, `enums_generated.rt`: capa generada desde el OpenAPI oficial (no editar a mano).
-- `codegen/`: generador OpenAPI en Rattle (`gen_rest`, `gen_models`, `gen_enums`, `gen_typed`); regenerar con `bazel run //codegen:generate`.
-- `src/all/model.rt`: modelos de dominio con `from_json`.
-- `src/all/gateway*.rt`: protocolo Gateway v10, sesión, shards, WebSocket.
-- `src/all/client.rt`: cliente de alto nivel y eventos.
-- `src/all/cache.rt`: caché opcional alimentada por dispatches.
-- `src/all/app_commands.rt`, `interaction_http.rt`, `markdown.rt`, `permissions_calc.rt`: capa de aplicación.
-- `src/all/components_v2.rt`, `modal_components.rt`, `embed.rt`, `action_row.rt`, `button.rt`, `string_select.rt`, `entity_select.rt`, `text_input.rt`, `modal.rt`: builders de componentes.
-- `src/all/dave.rt`, `mls.rt`, `voice_*.rt`: voz, cifrado y E2EE.
-- `src/all/voice_e2ee.rt`: puente entre opcodes de voz DAVE y el runtime MLS.
-- `src/all/crypto_hash.rt`, `crypto_aead.rt`, `crypto_curve.rt`, `base64.rt`, `crypto_bigint.rt`, `crypto_der.rt`, `crypto_ecdsa.rt`, `crypto_rsa.rt`, `x509.rt`: criptografía y X.509 en Rattle puro (hash, HMAC, HKDF, AEAD, curvas, RSA/ECDSA, certificados) sin FFI.
-- Transporte 100% Rattle puro, sin FFI C: `tls.rt`, `http.rt`, `websocket.rt`, `rest.rt`, `gateway_ws.rt`. `BUILD.bazel` no declara `cc_deps` ni librerías C. La librería se apoya en la biblioteca estándar de Rattle (`@rattle//library/std`); `voice_udp.rt` usa `std::net::UdpSocket`.
-- `COVERAGE.md`: inventario de cobertura; `docs/PARITY.md`: estado de paridad.
+`src/lib.rt` is the entry point, and `src/all.rt` declares the modules and the public API. The modules below live in `src/all/`.
+
+## Application
+
+- `client.rt` - The entry point of a bot: starts its shards, syncs its commands and sends messages
+- `app_commands.rt`, `interactions_layer.rt`, `interaction_http.rt` - Command definitions, answers to interactions and signatures of HTTP interactions
+- `message_create.rt`, `embed.rt` - Messages and embeds
+- `components_v2.rt`, `modal_components.rt`, `action_row.rt`, `button.rt`, `string_select.rt`, `entity_select.rt`, `text_input.rt`, `modal.rt` - Builders for components and modals, checked against Discord's limits
+- `markdown.rt`, `permissions_calc.rt` - Message formatting and permission calculation
+- `snowflake.rt`, `intents.rt`, `permissions.rt`, `color.rt`, `json.rt` and the small enums, such as `channel_type.rt` - The values everything else is built from
+
+## REST
+
+- `rest.rt` - The client: rate limits, retries, file uploads and binary answers
+- `rest_generated.rt`, `typed_generated.rt`, `model_generated.rt`, `enums_generated.rt` - Written by the code generator
+- `rest_api.rt`, `rest_api_extra.rt`, `rest_resources.rt`, `rest_resources_more.rt`, `guild_requests.rt`, `webhooks_layer.rt` - Shorter helpers for everyday calls
+- `model.rt` - Domain models such as messages, channels, guilds and members
+
+## Gateway
+
+- `gateway_runtime.rt` - The loop of a bot: opens the shards, keeps them alive and delivers their events
+- `gateway_shard.rt` - One shard: identify, resume, backoff and the identify limit
+- `gateway.rt` - Payloads, session state and close codes
+- `gateway_events.rt` - The 79 events as typed values
+- `gateway_ws.rt` - The socket of a shard and its compression
+- `gateway_session.rt` - A single connection, driven by hand
+- `cache.rt` - Optional cache fed by the events
+
+## Voice
+
+- `voice_runtime.rt` - The loop of a call. `VoiceJoin` pairs the two events Discord answers a join with, and `AudioClock` says when the next frame is due
+- `voice_gateway.rt` - Voice gateway v8: handshake, heartbeat, resume and DAVE messages
+- `voice_udp.rt`, `voice_rtp.rt`, `voice_media.rt`, `voice_crypto.rt` - UDP, RTP packets and their encryption
+- `dave.rt`, `dave_frame.rt` - The DAVE session, the key ratchet and frame encryption
+- `mls_group.rt`, `mls_tree.rt`, `mls_wire.rt`, `mls_crypto.rt`, `mls_codec.rt` - MLS (RFC 9420): groups, the ratchet tree, messages, the key schedule and encoding
+- `hpke.rt` - HPKE (RFC 9180)
+
+## Network and cryptography
+
+- `tls.rt`, `x509.rt` - TLS 1.3 and certificate chains
+- `http.rt` - HTTP/1.1 with connections kept open per origin
+- `websocket.rt`, `inflate.rt` - WebSocket (RFC 6455) and zlib
+- `crypto_hash.rt`, `crypto_aead.rt`, `crypto_curve.rt`, `crypto_ecdsa.rt`, `crypto_rsa.rt` - Hashes, authenticated encryption, X25519, Ed25519, P-256, P-384 and RSA
+- `crypto_bigint.rt`, `crypto_der.rt`, `base64.rt` - Big integers, ASN.1 DER and Base64
+
+## Code generator
+
+`codegen/` reads Discord's OpenAPI specification and writes the four `*_generated.rt` files. Run it with `bazel run //codegen:generate`. CI runs it on every push and fails when the result differs from the committed files.
