@@ -40,8 +40,11 @@ discord.rt is a [Rattle][rattle] library for the [Discord API][discord-api]. A s
 ## Links
 
 - [Kickstart][kickstart]
+- [Bot template][bot-template]
 - [Examples][examples] ([source][examples-source])
 - [Coverage][coverage]
+- [Opus audio][opus]
+- [Changelog][changelog]
 - [discord.rt Discord server][discord]
 - [Discord API documentation][discord-api]
 - [Rattle][rattle]
@@ -67,6 +70,9 @@ If something in the library is unclear or is not working for you, join our [Disc
 [examples]: docs/EXAMPLES.md
 [examples-source]: examples
 [coverage]: COVERAGE.md
+[changelog]: CHANGELOG.md
+[bot-template]: https://github.com/discordRT/bot-template
+[opus]: https://github.com/discordRT/opus
 [contributing]: CONTRIBUTING.md
 [code-of-conduct]: CODE_OF_CONDUCT.md
 [security]: SECURITY.md
