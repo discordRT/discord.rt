@@ -1,7 +1,7 @@
 use crate::gateway::{
     is_resumable_close, GatewayAction, GatewayDispatch, GatewayError, GatewayPayload, GatewayState,
-    MAX_GATEWAY_PAYLOAD_BYTES,
 };
+use crate::model::SessionStartLimit;
 use crate::Intents;
 use std::string::String;
 use std::vec::Vec;
@@ -10,6 +10,10 @@ pub const DEFAULT_BACKOFF_BASE_MS: u64 = 1_000;
 pub const MAX_BACKOFF_MS: u64 = 60_000;
 pub const IDENTIFY_RATE_WINDOW_MS: u64 = 5_000;
 pub const HELLO_TIMEOUT_MS: u64 = 30_000;
+pub const STEADY_CONNECTION_MS: u64 = 60_000;
+pub const IDENTIFY_RESERVE: u32 = 10;
+
+const DAY_MS: u64 = 86_400_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShardError {
@@ -138,10 +142,18 @@ impl ReconnectBackoff {
 }
 
 #[derive(Drop)]
+struct DailyIdentifies {
+    total: u32,
+    left: u32,
+    reset_at_ms: u64,
+}
+
+#[derive(Drop)]
 pub struct IdentifyLimiter {
     max_concurrency: u32,
     window_ms: u64,
     identifies: Vec<u64>,
+    daily: Option<DailyIdentifies>,
 }
 
 impl IdentifyLimiter {
@@ -160,6 +172,7 @@ impl IdentifyLimiter {
             max_concurrency,
             window_ms,
             identifies: Vec::new(),
+            daily: None,
         })
     }
 
@@ -169,6 +182,30 @@ impl IdentifyLimiter {
 
     pub fn window_ms(&self) -> u64 {
         self.window_ms
+    }
+
+    pub fn set_daily_limit(&mut self, total: u32, remaining: u32, reset_at_ms: u64) {
+        self.daily = Some(DailyIdentifies { total, left: remaining, reset_at_ms });
+    }
+
+    pub fn held_until_ms(&self, now_ms: u64) -> Option<u64> {
+        match &self.daily {
+            Some(daily) if daily.left <= IDENTIFY_RESERVE && now_ms < daily.reset_at_ms => Some(daily.reset_at_ms),
+            _ => None,
+        }
+    }
+
+    fn spend_daily(&mut self, now_ms: u64) {
+        match &mut self.daily {
+            Some(daily) => {
+                if now_ms >= daily.reset_at_ms {
+                    daily.left = daily.total;
+                    daily.reset_at_ms = saturating_add_ms(now_ms, DAY_MS);
+                }
+                daily.left = daily.left.saturating_sub(1);
+            }
+            None => {}
+        }
     }
 
     fn prune(&mut self, now_ms: u64) {
@@ -205,7 +242,7 @@ impl IdentifyLimiter {
 
     pub fn available(&self, now_ms: u64) -> u32 {
         let used = self.active_count(now_ms);
-        if used >= self.max_concurrency {
+        if used >= self.max_concurrency || self.held_until_ms(now_ms).is_some() {
             0
         } else {
             self.max_concurrency - used
@@ -213,12 +250,16 @@ impl IdentifyLimiter {
     }
 
     pub fn can_identify(&self, now_ms: u64) -> bool {
-        self.active_count(now_ms) < self.max_concurrency
+        self.held_until_ms(now_ms).is_none() && self.active_count(now_ms) < self.max_concurrency
     }
 
     pub fn earliest_available_ms(&self, now_ms: u64) -> Option<u64> {
         if self.can_identify(now_ms) {
             return None;
+        }
+        match self.held_until_ms(now_ms) {
+            Some(until) => return Some(until),
+            None => {}
         }
         let mut oldest: Option<u64> = None;
         let mut i: usize = 0;
@@ -258,9 +299,10 @@ impl IdentifyLimiter {
 
     pub fn record_identify(&mut self, now_ms: u64) -> bool {
         self.prune(now_ms);
-        if (self.identifies.len() as u32) >= self.max_concurrency {
+        if self.held_until_ms(now_ms).is_some() || (self.identifies.len() as u32) >= self.max_concurrency {
             return false;
         }
+        self.spend_daily(now_ms);
         self.identifies.push(now_ms);
         true
     }
@@ -298,6 +340,8 @@ pub struct ShardRuntime {
     last_identify_ms: Option<u64>,
     pending_identify: Option<String>,
     fatal_code: Option<u16>,
+    ready_since_ms: Option<u64>,
+    skip_resume_url: bool,
 }
 
 impl ShardRuntime {
@@ -316,6 +360,8 @@ impl ShardRuntime {
             last_identify_ms: None,
             pending_identify: None,
             fatal_code: None,
+            ready_since_ms: None,
+            skip_resume_url: false,
         }
     }
 
@@ -356,7 +402,11 @@ impl ShardRuntime {
     }
 
     pub fn resume_url(&self) -> Option<&str> {
-        self.state.resume_url()
+        if self.skip_resume_url {
+            None
+        } else {
+            self.state.resume_url()
+        }
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -371,6 +421,12 @@ impl ShardRuntime {
         self.state.is_identified()
             && self.state.session_id().is_some()
             && self.state.resume_url().is_some()
+    }
+
+    fn wants_new_session(&self, now_ms: u64) -> bool {
+        (self.phase == ShardPhase::Disconnected || self.phase == ShardPhase::Reconnecting)
+            && now_ms >= self.next_connect_ms
+            && !self.can_resume()
     }
 
     pub fn poll_connect(&mut self, now_ms: u64) -> Option<ShardConnect> {
@@ -408,6 +464,12 @@ impl ShardRuntime {
     }
 
     fn schedule_reconnect(&mut self, now_ms: u64, resume: bool) -> ShardEvent {
+        match self.ready_since_ms {
+            Some(since) if now_ms >= saturating_add_ms(since, STEADY_CONNECTION_MS) => self.backoff.reset(),
+            _ => {}
+        }
+        self.ready_since_ms = None;
+        self.skip_resume_url = self.phase == ShardPhase::Connecting && !self.skip_resume_url;
         let delay = self.backoff.next_delay_ms();
         self.pending_identify = None;
         self.phase = ShardPhase::Reconnecting;
@@ -433,13 +495,10 @@ impl ShardRuntime {
                 }
             }
             GatewayAction::Dispatch(event) => {
-                if event.name() == "READY" {
+                if event.name() == "READY" || event.name() == "RESUMED" {
                     self.phase = ShardPhase::Ready;
-                    self.backoff.reset();
-                    self.pending_identify = None;
-                } else if event.name() == "RESUMED" {
-                    self.phase = ShardPhase::Ready;
-                    self.backoff.reset();
+                    self.ready_since_ms = Some(now_ms);
+                    self.skip_resume_url = false;
                     self.pending_identify = None;
                 }
                 out.push(ShardEvent::Dispatch(event));
@@ -460,9 +519,6 @@ impl ShardRuntime {
     pub fn handle_payload(&mut self, text: &str, now_ms: u64) -> Result<Vec<ShardEvent>, ShardError> {
         if self.phase == ShardPhase::Closed {
             return Err(ShardError::Closed);
-        }
-        if text.as_bytes().len() > MAX_GATEWAY_PAYLOAD_BYTES {
-            return Err(ShardError::Protocol(GatewayError::PayloadTooLarge));
         }
         let payload = match GatewayPayload::parse(text) {
             Ok(payload) => payload,
@@ -574,8 +630,10 @@ impl ShardManager {
         if shard_count == 0 {
             return Err(ShardError::InvalidShardCount);
         }
-        let max_concurrency = bot.session_start_limit().max_concurrency();
-        ShardManager::new(token, intents, shard_count, max_concurrency)
+        let limit = bot.session_start_limit();
+        let mut manager = ShardManager::new(token, intents, shard_count, limit.max_concurrency())?;
+        manager.set_daily_limit(limit);
+        Ok(manager)
     }
 
     pub fn shard_count(&self) -> u32 {
@@ -606,6 +664,27 @@ impl ShardManager {
             i += 1;
         }
         None
+    }
+
+    pub fn set_daily_limit(&mut self, limit: &SessionStartLimit) {
+        self.limiter.set_daily_limit(limit.total(), limit.remaining(), limit.reset_after() as u64);
+    }
+
+    pub fn hold_new_sessions(&mut self, now_ms: u64) -> Vec<(u32, u64)> {
+        let mut held: Vec<(u32, u64)> = Vec::new();
+        let until = match self.limiter.held_until_ms(now_ms) {
+            Some(value) => value,
+            None => return held,
+        };
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            if self.shards[i].wants_new_session(now_ms) {
+                self.shards[i].next_connect_ms = until;
+                held.push((self.shards[i].spec().id(), until - now_ms));
+            }
+            i += 1;
+        }
+        held
     }
 
     pub fn poll_connects(&mut self, now_ms: u64) -> Vec<(u32, ShardConnect)> {
@@ -670,7 +749,7 @@ impl ShardManager {
 mod tests {
     use super::{
         is_fatal_close_code, IdentifyLimiter, ReconnectBackoff, ShardConnect, ShardError,
-        HELLO_TIMEOUT_MS,
+        HELLO_TIMEOUT_MS, STEADY_CONNECTION_MS,
         ShardEvent, ShardManager, ShardPhase, ShardRuntime, ShardSpec,
     };
     use crate::gateway::GatewayDispatch;
@@ -834,7 +913,7 @@ mod tests {
         let _ = shard.handle_payload(READY, 5100).unwrap();
         assert!(shard.is_ready());
 
-        let event = shard.on_socket_closed(4000, 6000);
+        let event = shard.on_socket_closed(4000, 65_100);
         match event {
             ShardEvent::Reconnecting(resumable, delay) => {
                 assert!(resumable);
@@ -842,9 +921,9 @@ mod tests {
             }
             _ => panic!("expected resumable reconnect"),
         }
-        assert_eq!(shard.poll_connect(7000), Some(ShardConnect::Resume));
+        assert_eq!(shard.poll_connect(66_100), Some(ShardConnect::Resume));
 
-        let event = shard.on_transport_error(8000);
+        let event = shard.on_transport_error(67_100);
         match event {
             ShardEvent::Reconnecting(resumable, _) => assert!(resumable),
             _ => panic!("expected reconnect"),
@@ -989,6 +1068,79 @@ mod tests {
         let _ = shard.flush_identify(0, &mut limiter).unwrap();
         let _ = shard.handle_payload(READY, 0).unwrap();
         shard
+    }
+
+    #[test]
+    fn identifies_stop_before_the_daily_limit() {
+        let mut limiter = IdentifyLimiter::new(1).unwrap();
+        limiter.set_daily_limit(1_000, 12, 3_600_000);
+        assert!(limiter.record_identify(0));
+        assert!(limiter.record_identify(5_000));
+        assert!(!limiter.can_identify(10_000));
+        assert_eq!(limiter.available(10_000), 0);
+        assert!(!limiter.record_identify(10_000));
+        assert_eq!(limiter.earliest_available_ms(10_000), Some(3_600_000));
+        assert_eq!(limiter.held_until_ms(10_000), Some(3_600_000));
+        assert!(limiter.record_identify(3_600_000));
+        assert!(limiter.record_identify(3_605_000));
+        assert_eq!(limiter.held_until_ms(3_605_000), None);
+    }
+
+    #[test]
+    fn a_bot_without_identifies_left_waits_for_the_next_day() {
+        let text = "{\"url\":\"wss://gateway.discord.gg\",\"shards\":2,\"session_start_limit\":{\"total\":1000,\"remaining\":3,\"reset_after\":7200000,\"max_concurrency\":1}}";
+        let bot = GatewayBot::from_json(&parse(text).unwrap()).unwrap();
+        let mut manager = ShardManager::from_gateway_bot("bot-token", Intents::default(), &bot).unwrap();
+        let held = manager.hold_new_sessions(1_000);
+        assert_eq!(held.as_slice(), [(0u32, 7_199_000u64), (1u32, 7_199_000u64)]);
+        assert!(manager.poll_connects(1_000).is_empty());
+        assert!(manager.hold_new_sessions(2_000).is_empty());
+        assert!(manager.hold_new_sessions(7_200_000).is_empty());
+        assert_eq!(manager.poll_connects(7_200_000).len(), 2);
+    }
+
+    #[test]
+    fn a_connection_that_never_lasts_waits_longer_each_time() {
+        let mut shard = ready_shard();
+        let mut now: u64 = 10_000;
+        let mut waits: Vec<u64> = Vec::new();
+        while waits.len() < 5 {
+            match shard.on_transport_error(now) {
+                ShardEvent::Reconnecting(_, delay) => {
+                    waits.push(delay);
+                    now += delay;
+                }
+                _ => panic!("expected reconnect"),
+            }
+            assert!(shard.poll_connect(now).is_some());
+            assert!(shard.handle_payload(HELLO_41250, now).is_ok());
+            assert!(shard.handle_payload(RESUMED, now).is_ok());
+        }
+        assert_eq!(waits.as_slice(), [1_000u64, 2_000, 4_000, 8_000, 16_000]);
+        match shard.on_transport_error(now + STEADY_CONNECTION_MS) {
+            ShardEvent::Reconnecting(_, delay) => assert_eq!(delay, 1_000),
+            _ => panic!("expected reconnect"),
+        }
+    }
+
+    #[test]
+    fn a_resume_address_that_fails_gives_way_to_the_main_one() {
+        let mut shard = ready_shard();
+        let _ = shard.on_transport_error(10_000);
+        assert!(shard.resume_url().is_some());
+        assert_eq!(shard.poll_connect(11_000), Some(ShardConnect::Resume));
+        let _ = shard.on_transport_error(12_000);
+        assert!(shard.resume_url().is_none());
+        assert_eq!(shard.poll_connect(14_000), Some(ShardConnect::Resume));
+        let _ = shard.on_transport_error(15_000);
+        assert!(shard.resume_url().is_some());
+        assert_eq!(shard.poll_connect(19_000), Some(ShardConnect::Resume));
+        let _ = shard.on_transport_error(20_000);
+        assert!(shard.resume_url().is_none());
+        assert_eq!(shard.poll_connect(28_000), Some(ShardConnect::Resume));
+        assert!(shard.handle_payload(HELLO_41250, 28_000).is_ok());
+        assert!(shard.handle_payload(RESUMED, 28_000).is_ok());
+        assert!(shard.resume_url().is_some());
     }
 
     #[test]

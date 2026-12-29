@@ -4,20 +4,28 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ## [0.4.1] - 2026-12-29
 
-This version fixes how the library talks to Discord's REST API. Every function keeps its signature.
+Every bot should move to this version. Since 0.2.0, a shard drops its connection when Discord sends it a message larger than 4 KB, and the description of almost any server is larger than that. The bot connects again, identifies again and drops again. Discord allows 1000 identifies a day and resets the token of a bot that spends them.
+
+Every function keeps its signature.
 
 ### Added
 
+- A bot stops identifying when it has 10 identifies left, and waits until Discord renews them. `RuntimeEvent::Reconnecting` gives the wait.
+- `GatewaySocket::close` ends the session with Discord. A socket that is dropped keeps the session open for a resume.
 - `RestClient::post_form` sends a form without the bot's token, as Discord's OAuth2 token routes ask.
 - `DiscordApiError::retry_after_ms` says how long to wait after a rate limit. The printed error says it too.
 
 ### Changed
 
+- A connection that does not last waits longer each time before it comes back, up to a minute. A connection of a minute or more starts the count again.
 - A rate limit that asks for more than a minute comes back as a 429 with the time left, and the route stays closed until then. The client used to wait one minute and ask again too early, and Discord counts those requests against the bot.
 - `RestError` prints as words.
 
 ### Fixed
 
+- A shard receives messages of any size Discord sends. The limit of 4 KB belongs to the messages a bot sends.
+- A shard that reconnects resumes its session and receives the events it missed. It used to close the old connection with code 1000, which ends the session, so it had to identify again and lost those events. Voice reconnects the same way.
+- A shard that cannot reach the address Discord gave it to resume tries the main one. It used to try the same address without end.
 - The first request after a long silence works. It used to go out on a connection Discord had already closed.
 - An empty answer is a success, and gives `JsonValue::Null`. `api_create_interaction_response`, `api_execute_webhook`, `api_trigger_typing_indicator`, `api_create_channel_invite`, `api_add_guild_member`, `api_update_guild_member`, `api_add_group_dm_user` and `api_get_guild_new_member_welcome` used to do their work and then return an error. Versions ending in `_typed` that return a model still expect one: use the ones above when Discord sends no content.
 - A limit learned on one message holds for the whole channel. Each message used to count on its own, so editing or deleting many of them ran into 429 answers.

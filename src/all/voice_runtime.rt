@@ -294,7 +294,6 @@ fn parse_text(data: &[u8]) -> Result<VoiceGatewayPayload, VoiceGatewayError> {
     }
 }
 
-#[derive(Drop)]
 pub struct VoiceRuntime {
     server_id: String,
     channel_id: String,
@@ -931,7 +930,18 @@ impl VoiceRuntime {
         );
     }
 
+    fn hang_up(&mut self) {
+        match &self.ws {
+            Some(socket) => socket.close(),
+            None => {}
+        }
+        self.ws = None;
+    }
+
     fn begin_reconnect(&mut self, resumable: bool, now_ms: u64, out: &mut Vec<VoiceEvent>) {
+        if !resumable {
+            self.hang_up();
+        }
         self.ws = None;
         self.opened_at = None;
         if resumable {
@@ -953,12 +963,18 @@ impl VoiceRuntime {
     }
 
     fn shutdown(&mut self) {
-        self.ws = None;
+        self.hang_up();
         self.opened_at = None;
         self.encrypted = false;
         self.forget_session();
         self.phase = VoicePhase::Disconnected;
         self.reconnect_at = None;
+    }
+}
+
+impl Drop for VoiceRuntime {
+    fn drop(&mut self) {
+        self.hang_up();
     }
 }
 

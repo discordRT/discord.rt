@@ -18,6 +18,7 @@ pub const WS_OPCODE_PING: u8 = 0x9;
 pub const WS_OPCODE_PONG: u8 = 0xa;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WS_CLOSE_NORMAL: u16 = 1000;
 const MAX_HANDSHAKE_BYTES: usize = 65536;
 const MAX_HANDSHAKE_LINE_BYTES: usize = 16384;
 const MAX_HANDSHAKE_HEADERS: usize = 256;
@@ -867,12 +868,16 @@ impl WebSocketConnection {
     }
 
     pub fn close(&mut self, timeout_ms: u32) {
+        self.close_with(WS_CLOSE_NORMAL, timeout_ms);
+    }
+
+    pub fn close_with(&mut self, code: u16, timeout_ms: u32) {
         if self.closed {
             return;
         }
         if timeout_ms > 0 {
             let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
-            let payload = [0x03u8, 0xe8u8];
+            let payload = [(code >> 8) as u8, code as u8];
             let _ = self.send_frame(WS_OPCODE_CLOSE, &payload, deadline);
         }
         self.closed = true;

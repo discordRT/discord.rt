@@ -6,7 +6,10 @@ use std::sync::Mutex;
 
 use crate::websocket::{WebSocketConnection, WebSocketError, WebSocketMessage};
 
-pub const MAX_GATEWAY_MESSAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_GATEWAY_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
+
+const CLOSE_KEEPING_SESSION: u16 = 4000;
+const CLOSE_TIMEOUT_MS: u32 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GatewaySocketError {
@@ -167,6 +170,13 @@ impl GatewaySocket {
         }
     }
 
+    pub fn close(&self) {
+        match self.connection.lock() {
+            Ok(mut connection) => connection.close(CLOSE_TIMEOUT_MS),
+            Err(_) => {}
+        }
+    }
+
     pub fn in_message(&self) -> bool {
         match self.connection.lock() {
             Ok(connection) => connection.in_message(),
@@ -179,7 +189,7 @@ impl Drop for GatewaySocket {
     fn drop(&mut self) {
         match self.connection.lock() {
             Ok(mut connection) => {
-                connection.close(100);
+                connection.close_with(CLOSE_KEEPING_SESSION, CLOSE_TIMEOUT_MS);
             }
             Err(_) => {}
         }
