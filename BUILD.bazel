@@ -13,3 +13,9 @@ rattle_test(
     crate = ":discord",
     proved = False,
 )
+
+alias(
+    name = "discord_rt",
+    actual = ":discord",
+    visibility = ["//visibility:public"],
+)
