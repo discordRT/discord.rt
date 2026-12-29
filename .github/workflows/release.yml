@@ -4,29 +4,131 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to verify without publishing
+        required: true
 
-permissions:
-  contents: write
+env:
+  TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl ca-certificates
+
+      - name: Install Bazelisk
+        run: |
+          sudo curl -fsSL -o /usr/local/bin/bazel https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64
+          sudo chmod +x /usr/local/bin/bazel
+          bazel --version
+
+      - name: Checkout Rattle
+        uses: actions/checkout@v7
+        with:
+          repository: anthropics/rattle
+          path: rattle
+          fetch-depth: 1
+
+      - name: Download prebuilt Rattle compiler
+        run: |
+          mkdir -p rattle/rattle/build
+          curl -fsSL -o /tmp/rattle-compiler.tar.gz https://github.com/discordRT/discord.rt/releases/download/rattle-compiler-0.1.0/rattle-compiler.tar.gz
+          echo "0d1ad47ebce24fcaeec300d4c5682cafdac55e09aa35e29ea3e259f042005df5  /tmp/rattle-compiler.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/rattle-compiler.tar.gz -C rattle/rattle/build
+          mv rattle/rattle/build/rattle-bin rattle/rattle/build/rattle
+          chmod +x rattle/rattle/build/rattle
+          echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/rattle/build/rattle" | sha256sum -c -
+
+      - name: Checkout discord.rt
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          path: discord.rt
+          fetch-depth: 1
+
+      - name: Check the module version
+        working-directory: discord.rt
+        run: grep -qF "version = \"${TAG#v}\"" MODULE.bazel
+
+      - name: Check the changelog entry
+        working-directory: discord.rt
+        run: grep -qF "## [${TAG#v}]" CHANGELOG.md
+
+      - name: Bazel build
+        working-directory: discord.rt
+        run: bazel build //...
+
+      - name: Bazel test
+        working-directory: discord.rt
+        run: bazel test //:discord_test //codegen:codegen_test --test_output=errors
+
+      - name: Create an outside project that installs the tag
+        run: |
+          mkdir -p outside/src
+          cp discord.rt/.bazelversion outside/.bazelversion
+          cp discord.rt/examples/ping/src/main.rt outside/src/main.rt
+          cat > outside/MODULE.bazel <<EOF
+          module(name = "my_bot")
+
+          bazel_dep(name = "discord_rt")
+          git_override(
+              module_name = "discord_rt",
+              remote = "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git",
+              tag = "${TAG}",
+          )
+
+          bazel_dep(name = "rattle")
+          local_path_override(
+              module_name = "rattle",
+              path = "../rattle/rattle",
+          )
+          EOF
+          cat > outside/BUILD.bazel <<EOF
+          load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+          rattle_binary(
+              name = "my_bot",
+              proved = False,
+              deps = [
+                  "@discord_rt",
+                  "@rattle//library/std",
+              ],
+          )
+          EOF
+          cat outside/MODULE.bazel
+
+      - name: Build the outside project
+        working-directory: outside
+        run: |
+          bazel build //:my_bot
+          test -x bazel-bin/my_bot
+
+  release:
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: Checkout discord.rt
         uses: actions/checkout@v7
 
-      - name: Check the module version
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          grep -qF "version = \"$version\"" MODULE.bazel
-
       - name: Extract the release notes
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          awk -v heading="## [$version]" 'index($0, heading) == 1 { found = 1; next } found && index($0, "## [") == 1 { exit } found && index($0, "[") == 1 && index($0, "]: ") > 0 { next } found { print }' CHANGELOG.md > notes.md
+          version="${TAG#v}"
+          awk -v heading="## [$version]" 'index($0, heading) == 1 { found = 1; next } found && index($0, "## [") == 1 { exit } found { print }' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        run: gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag
