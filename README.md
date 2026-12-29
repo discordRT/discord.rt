@@ -1,7 +1,8 @@
 <div align="center">
   <br />
-  <img src="assets/banner-rt.png" width="546" alt="discord.rt banner">
-  <br />
+  <p>
+    <a href="https://github.com/discordRT/discord.rt"><img src="assets/banner-rt.png" width="546" alt="discord.rt" /></a>
+  </p>
   <br />
   <p>
     <a href="https://discord.gg/dnyfmZaqFa"><img src="https://img.shields.io/discord/1233782230858465371?color=5865F2&logo=discord&logoColor=white&label=discord" alt="Discord server"></a>
@@ -17,87 +18,95 @@
 
 ## About
 
-discord.rt is a [Rattle](https://github.com/anthropics/rattle) library for the [Discord API](https://docs.discord.com/developers). A single crate, [`discord`](https://github.com/discordRT/discord.rt/tree/main/src), runs the whole stack from the TLS socket to the slash command. It covers every REST operation, the Gateway and Voice, and ships through [releases](https://github.com/discordRT/discord.rt/releases).
+discord.rt is a [Rattle][rattle] library for the [Discord API][discord-api]. A single crate, [`discord`][source], runs the whole stack from the TLS socket to the slash command. It covers every REST operation, the Gateway and Voice, and ships through [releases][github-releases].
 
 > **Official repository:** [discordRT/discord.rt](https://github.com/discordRT/discord.rt) is the only official home of discord.rt, maintained by the `discordRT` organization. Other organizations, repositories, forks or packages using the discord.rt name are unofficial and not affiliated with this project.
 
 ## Modules
 
-Everything ships in one crate, `discord`. These are its parts:
+- `client` ([source][client-source]) - The entry point: connects, receives typed events and sends messages
+- `rest` ([source][rest-source]) - REST client with rate limiting, retries, file uploads and binary responses
+- `rest_generated` ([source][rest-generated-source]) - All 250 REST operations, generated from Discord's OpenAPI specification
+- `gateway_runtime` ([source][gateway-runtime-source]) - Gateway connection with heartbeats, resume and automatic sharding
+- `gateway_events` ([source][gateway-events-source]) - The 79 gateway events as typed values
+- `cache` ([source][cache-source]) - Optional cache for guilds, channels, roles, members and messages
+- `app_commands` ([source][app-commands-source]) - Slash command definitions and interaction option parsing
+- `components_v2` ([source][components-source]) - Builders for message components and modals
+- `voice_runtime` ([source][voice-runtime-source]) - Voice connection: gateway v8, UDP and packet encryption
+- `dave` ([source][dave-source]) - DAVE protocol and MLS for end-to-end encrypted voice
+- `tls` ([source][tls-source]) - TLS 1.3, HTTP and WebSocket, written in Rattle
+- `codegen` ([source][codegen-source]) - The generator that produces the REST layer from the specification
 
-- [`client`](src/all/client.rt) - The entry point: connects, receives typed events and sends messages
-- [`rest`](src/all/rest.rt) - REST client with rate limiting, retries, file uploads and binary responses
-- [`rest_generated`](src/all/rest_generated.rt) - All 250 REST operations, generated from Discord's OpenAPI specification
-- [`gateway_runtime`](src/all/gateway_runtime.rt) - Gateway connection with heartbeats, resume and automatic sharding
-- [`gateway_events`](src/all/gateway_events.rt) - The 79 gateway events as typed values
-- [`cache`](src/all/cache.rt) - Optional cache for guilds, channels, roles, members and messages
-- [`app_commands`](src/all/app_commands.rt) - Slash command definitions and interaction option parsing
-- [`components_v2`](src/all/components_v2.rt) - Builders for message components and modals
-- [`voice_runtime`](src/all/voice_runtime.rt) - Voice connection: gateway v8, UDP and packet encryption
-- [`dave`](src/all/dave.rt) - DAVE protocol and MLS for end-to-end encrypted voice
-- [`tls`](src/all/tls.rt) - TLS 1.3, HTTP and WebSocket, written in Rattle
-- [`codegen`](codegen) - The generator that produces the REST layer from the specification
+## Kickstart
+
+discord.rt builds on x86-64 Linux with AVX2. You need `gcc`, `curl` and [Bazelisk][bazelisk] installed as `bazel`. On Windows or macOS, work inside a Linux environment such as WSL2 or [GitHub Codespaces][codespaces].
+
+Get Rattle with its prebuilt compiler, and clone discord.rt next to it:
+
+```sh
+git clone --depth 1 https://github.com/anthropics/rattle.git
+mkdir -p rattle/rattle/build
+curl -fsSL -o rattle-compiler.tar.gz https://github.com/discordRT/discord.rt/releases/download/rattle-compiler-0.1.0/rattle-compiler.tar.gz
+echo "0d1ad47ebce24fcaeec300d4c5682cafdac55e09aa35e29ea3e259f042005df5  rattle-compiler.tar.gz" | sha256sum -c -
+tar -xzf rattle-compiler.tar.gz -C rattle/rattle/build
+mv rattle/rattle/build/rattle-bin rattle/rattle/build/rattle
+chmod +x rattle/rattle/build/rattle
+git clone https://github.com/discordRT/discord.rt.git
+```
+
+Enable the Message Content intent for your bot in the [Developer Portal][developer-portal], then run the ping bot with its token:
+
+```sh
+cd discord.rt
+DISCORD_TOKEN=your-token bazel run //examples/ping
+```
+
+Send `!ping` in a channel the bot can read and it answers `pong`. The [examples][examples] also cover slash commands and voice.
 
 ## Links
 
-- [Discord Server](https://discord.gg/dnyfmZaqFa)
-- [Discord API Docs](https://docs.discord.com/developers)
-- [GitHub](https://github.com/discordRT/discord.rt)
-- [Releases](https://github.com/discordRT/discord.rt/releases)
-
-## Quickstart
-
-Requirements: x86-64 Linux with AVX2, `bazel` (Bazelisk 9.3.1), `gcc`, `curl`, `libcurl`, `libsodium`, and a Rattle checkout at `../rattle/rattle` with the prebuilt compiler at `../rattle/rattle/build/rattle` (the exact setup is in [`.github/workflows/rattle-build.yml`](.github/workflows/rattle-build.yml)).
-
-```sh
-git clone https://github.com/discordRT/discord.rt.git
-cd discord.rt
-bazel build //...
-bazel test //:discord_test //codegen:codegen_test --test_output=errors
-```
-
-Regenerate the typed OpenAPI layer and verify that it matches the committed files:
-
-```sh
-git clone https://github.com/discord/discord-api-spec.git ../discord-api-spec
-git -C ../discord-api-spec checkout 860a27080be053cf05dc1a7f810eec5e0631ef43
-bazel run //codegen:generate -- "$PWD/../discord-api-spec/specs/openapi.json"
-git diff --exit-code -- src/all/model_generated.rt src/all/rest_generated.rt src/all/typed_generated.rt src/all/enums_generated.rt
-```
-
-Minimal REST client (full build file in [`examples/quickstart`](examples/quickstart)):
-
-```rattle
-use discord::*;
-
-fn main() {
-    let token = match std::env::var("DISCORD_TOKEN") {
-        Ok(value) => value,
-        Err(_) => {
-            println!("set DISCORD_TOKEN");
-            return;
-        }
-    };
-    let rest = DiscordRest::new(token.as_str()).unwrap();
-    let me = rest.get_current_user().unwrap();
-    println!("logged in as {}", me.username());
-
-    let channel = Snowflake::new(123456789012345678);
-    let message = MessageCreate::builder()
-        .content("hello from discord.rt")
-        .build()
-        .unwrap();
-    let sent = rest.create_message(channel, &message).unwrap();
-    println!("sent message {}", sent.id());
-}
-```
+- [Kickstart](#kickstart)
+- [Examples][examples] ([source][examples-source])
+- [Coverage][coverage]
+- [discord.rt Discord server][discord]
+- [Discord API documentation][discord-api]
+- [Rattle][rattle]
+- [GitHub][github]
+- [Releases][github-releases]
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request.
-For API changes, please [open an issue](https://github.com/discordRT/discord.rt/issues) first.
+Please read through our [contribution guidelines][contributing] and the [Code of Conduct][code-of-conduct] before starting a pull request. Bug reports, documentation and tests are as welcome as code. For a new feature or an API change, open an [issue][issues] first, and always check whether one already exists.
 
 ## Help
 
-Use [GitHub Issues](https://github.com/discordRT/discord.rt/issues) or join our [Discord Server](https://discord.gg/dnyfmZaqFa).
-For security reports, see [SECURITY.md](SECURITY.md). Never share a real bot token.
+If something in the library is unclear or is not working for you, join our [Discord server][discord] or open an [issue][issues]. Report security problems through the [security policy][security], and never share a real bot token.
+
+[rattle]: https://github.com/anthropics/rattle
+[discord-api]: https://docs.discord.com/developers
+[developer-portal]: https://discord.com/developers/applications
+[bazelisk]: https://bazel.build/install/bazelisk
+[codespaces]: https://github.com/features/codespaces
+[github]: https://github.com/discordRT/discord.rt
+[github-releases]: https://github.com/discordRT/discord.rt/releases
+[issues]: https://github.com/discordRT/discord.rt/issues
+[discord]: https://discord.gg/dnyfmZaqFa
+[source]: src
+[examples]: docs/EXAMPLES.md
+[examples-source]: examples
+[coverage]: COVERAGE.md
+[contributing]: CONTRIBUTING.md
+[code-of-conduct]: CODE_OF_CONDUCT.md
+[security]: SECURITY.md
+[client-source]: src/all/client.rt
+[rest-source]: src/all/rest.rt
+[rest-generated-source]: src/all/rest_generated.rt
+[gateway-runtime-source]: src/all/gateway_runtime.rt
+[gateway-events-source]: src/all/gateway_events.rt
+[cache-source]: src/all/cache.rt
+[app-commands-source]: src/all/app_commands.rt
+[components-source]: src/all/components_v2.rt
+[voice-runtime-source]: src/all/voice_runtime.rt
+[dave-source]: src/all/dave.rt
+[tls-source]: src/all/tls.rt
+[codegen-source]: codegen

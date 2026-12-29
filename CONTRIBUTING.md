@@ -17,7 +17,16 @@ bazel build //...
 bazel test //:discord_test //codegen:codegen_test
 ```
 
-See [README.md](README.md#quickstart) for regenerating the OpenAPI layer; CI also checks that the generated files match the pinned spec.
+To regenerate the OpenAPI layer and verify that it matches the committed files:
+
+```sh
+git clone https://github.com/discord/discord-api-spec.git ../discord-api-spec
+git -C ../discord-api-spec checkout 860a27080be053cf05dc1a7f810eec5e0631ef43
+bazel run //codegen:generate -- "$PWD/../discord-api-spec/specs/openapi.json"
+git diff --exit-code -- src/all/model_generated.rt src/all/rest_generated.rt src/all/typed_generated.rt src/all/enums_generated.rt
+```
+
+CI also checks that the generated files match the pinned spec. The [README](README.md#kickstart) shows how to get the Rattle compiler.
 
 ## Pull requests
 
