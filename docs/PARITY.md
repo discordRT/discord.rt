@@ -25,6 +25,7 @@ Estado honesto de la cobertura frente a Discord API v10 (REST, Gateway, Voice, D
 - Verificación de firma HTTP Ed25519 (`verify_discord_signature`, `verify_and_parse`) con formato timestamp+cuerpo.
 - Comandos de aplicación: `AppCommand`, `AppCommandOption`, `AppCommandSet` (JSON oficial de registro), parseo de opciones de interacción y sincronización contra REST (`sync_global_commands`, `sync_guild_commands`).
 - Runtime de Gateway: `GatewayRuntime` con sharding automático (`auto_runtime`/`connect_auto` desde GET /gateway/bot), identify limiter por `max_concurrency`, heartbeats, reconexión con backoff y eventos tipados por shard (`RuntimeEvent`, `TypedDispatch`).
+- Rate limit REST: buckets por `X-RateLimit-Bucket` y major parameters, reintentos de 429 con `Retry-After` (por ruta y global, incluyendo `X-RateLimit-Scope`), backoff para 5xx y acelerador global proactivo (`with_global_throughput`, 50 req/s por defecto) compartido entre shards.
 - Runtime de voz: `VoiceRuntime` sobre Voice Gateway v8 (HELLO/identify/resume, heartbeats con seq ack, READY → IP discovery UDP → SELECT_PROTOCOL → SESSION_DESCRIPTION), envío/recepción de Opus cifrado (`aead_aes256_gcm_rtpsize` y demás modos oficiales), `speaking`, tramas de silencio oficiales, reloj de audio a 20 ms (`AudioClock`) y `VoiceJoin` para emparejar VOICE_STATE_UPDATE + VOICE_SERVER_UPDATE.
 
 ## Componentes, embeds y helpers

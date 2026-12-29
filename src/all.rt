@@ -215,6 +215,7 @@ pub use json::{JsonError, JsonValue, MAX_JSON_DEPTH};
 pub use message_type::MessageType;
 pub use permissions::Permissions;
 pub use rest::{
+    DEFAULT_GLOBAL_REQUESTS_PER_SECOND,
     RestClient, RestError, RestHeader, MultipartFile, MultipartForm, RestResponse, API_BASE_URL,
     DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_TIMEOUT_MS, MAX_MULTIPART_FILES,
     MAX_MULTIPART_PARTS, MAX_RESPONSE_BYTES, MAX_RESPONSE_HEADER_BYTES, MAX_RESPONSE_HEADERS,
