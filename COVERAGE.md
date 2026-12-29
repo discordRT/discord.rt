@@ -532,7 +532,7 @@ Total REST listado: 250 operaciones.
 - [hecho] Primitivas criptográficas en Rattle puro verificadas contra vectores oficiales (FIPS 180, RFC 4231, RFC 5869, NIST GCM, RFC 8439, draft XChaCha20-Poly1305, RFC 7748, RFC 8032) y vectores oficiales MLS (crypto-basics, key-schedule, tree-math).
 - [hecho/parcial] Runtime MLS de grupo propio (`mls.rt`): HPKE base mode DHKEM(X25519, HKDF-SHA256)+HKDF-SHA256+AES-128-GCM, credenciales Basic, LeafNode/KeyPackage con firma Ed25519, ratchet tree (resolución, direct path, copath, tree hash, parent hashes, unmerged leaves, update path), key schedule RFC 9420, `MlsGroup` (create, propose/add/remove, commit+welcome, join_from_welcome, process_commit, mensajes de aplicación con sender ratchet) y `DaveMlsRuntime` para opcodes 25–31; tests de grupo de 2–4 miembros.
 - [hecho/parcial] Exporter DAVE (`Discord Secure Frames v0`, user id LE64, 16 bytes) y ratchet de sender keys con cache por generación + frames E2EE (ciphertext||tag8||ULEB128 nonce||supplemental_size||0xFAFA) en `dave.rt`.
-- [faltante] Interoperabilidad byte a byte con el formato binario real de DAVE/Discord y validación contra `welcome.json`/`messages.json`/vectores RFC 9420 completos (GroupInfo/Welcome/Commit/KeyPackage/MLSMessage exactos en wire format).
+- [hecho] Wire format RFC 9420 exacto (`mls_wire.rt`): MLSMessage/PublicMessage/PrivateMessage/Welcome/GroupInfo/KeyPackage/LeafNode/Commit/UpdatePath/Proposals/GroupSecrets/ratchet tree con encode/decode byte a byte, verificado contra los vectores oficiales `messages.json` (round-trip exacto de las 17 estructuras, 2 sets) y `welcome.json` suite 1 (`open_welcome`: KeyPackageRef por RefHash, HPKE `Welcome`, descifrado AEAD del GroupInfo, firma `GroupInfoTBS` y confirmation tag del key schedule).
 - [faltante] Protocolo de grupo MLS completo interoperable con cliente Discord (procesamiento real de mensajes DAVE en sesión de voz real, external sender/commit/welcome del gateway de Discord).
 
 ## Components V2, modales y multipart
@@ -562,7 +562,7 @@ Total REST listado: 250 operaciones.
 
 ## Pendientes principales (siguiente trabajo)
 - [hecho] Sustituir `ffi/rest_curl.c` y `ffi/gateway_ws.c` por implementaciones en Rattle puro (TLS 1.3, HTTP/1.1, WebSocket).
-- Completar interoperabilidad byte a byte MLS/DAVE (GroupInfo/Welcome/Commit/MLSMessage wire format) contra vectores `welcome.json`/`messages.json` y cliente Discord real.
+- Probar el runtime DAVE end-to-end contra un cliente Discord real en sesión de voz (los formatos binarios RFC 9420 ya están verificados contra los vectores oficiales).
 - Voz completa: Opus/MP3, mezcla, recepción/decodificación, speaking real, reconexión de llamada, API de alto nivel.
 - Capa de alto nivel: cliente con sharding integrado, eventos tipados de dominio, registro de comandos, voz integrada.
 - Mock de Discord en Rattle para tests de integración sin red; ejemplos ejecutables; pruebas formales AnTT donde aplique.

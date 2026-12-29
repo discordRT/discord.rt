@@ -1,0 +1,1951 @@
+use super::mls::{
+    decrypt_with_label, derive_secret_exact, expand_with_label_exact, read_vec_varint, ref_hash,
+    verify_with_label, write_vec_varint, HpkeCiphertext, MlsError,
+};
+use super::voice_crypto::{aes128_gcm_decrypt, hkdf_extract, VoiceCryptoError};
+use std::vec::Vec;
+
+fn wire_crypto(error: VoiceCryptoError) -> MlsError {
+    match error {
+        VoiceCryptoError::InvalidArgument => MlsError::InvalidArgument,
+        _ => MlsError::Crypto,
+    }
+}
+
+fn clone_bytes(input: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut index: usize = 0;
+    while index < input.len() {
+        out.push(input[index]);
+        index += 1;
+    }
+    out
+}
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < a.len() {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn write_u8(out: &mut Vec<u8>, value: u8) {
+    out.push(value);
+}
+
+fn write_u16(out: &mut Vec<u8>, value: u16) {
+    out.push((value >> 8) as u8);
+    out.push((value & 0xff) as u8);
+}
+
+fn write_u32(out: &mut Vec<u8>, value: u32) {
+    out.push((value >> 24) as u8);
+    out.push(((value >> 16) & 0xff) as u8);
+    out.push(((value >> 8) & 0xff) as u8);
+    out.push((value & 0xff) as u8);
+}
+
+fn write_u64(out: &mut Vec<u8>, value: u64) {
+    let mut shift: u32 = 64;
+    while shift > 0 {
+        shift -= 8;
+        out.push(((value >> shift) & 0xff) as u8);
+    }
+}
+
+fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8, MlsError> {
+    if *pos >= data.len() {
+        return Err(MlsError::InvalidEncoding);
+    }
+    let value = data[*pos];
+    *pos += 1;
+    Ok(value)
+}
+
+fn read_u16(data: &[u8], pos: &mut usize) -> Result<u16, MlsError> {
+    let hi = read_u8(data, pos)?;
+    let lo = read_u8(data, pos)?;
+    Ok(((hi as u16) << 8) | (lo as u16))
+}
+
+fn read_u32(data: &[u8], pos: &mut usize) -> Result<u32, MlsError> {
+    let hi = read_u16(data, pos)?;
+    let lo = read_u16(data, pos)?;
+    Ok(((hi as u32) << 16) | (lo as u32))
+}
+
+fn read_u64(data: &[u8], pos: &mut usize) -> Result<u64, MlsError> {
+    let hi = read_u32(data, pos)?;
+    let lo = read_u32(data, pos)?;
+    Ok(((hi as u64) << 32) | (lo as u64))
+}
+
+fn expect_end(data: &[u8], pos: usize) -> Result<(), MlsError> {
+    if pos != data.len() {
+        return Err(MlsError::InvalidEncoding);
+    }
+    Ok(())
+}
+
+#[derive(Drop)]
+pub enum WireCredential {
+    Basic(Vec<u8>),
+    X509(Vec<Vec<u8>>),
+}
+
+impl WireCredential {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            WireCredential::Basic(identity) => {
+                write_u16(out, 1);
+                write_vec_varint(out, identity.as_slice());
+            }
+            WireCredential::X509(certificates) => {
+                write_u16(out, 2);
+                let mut inner: Vec<u8> = Vec::new();
+                let mut index: usize = 0;
+                while index < certificates.len() {
+                    write_vec_varint(&mut inner, certificates[index].as_slice());
+                    index += 1;
+                }
+                write_vec_varint(out, inner.as_slice());
+            }
+        }
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireCredential, MlsError> {
+        let credential_type = read_u16(data, pos)?;
+        if credential_type == 1 {
+            let identity = read_vec_varint(data, pos)?;
+            return Ok(WireCredential::Basic(identity));
+        }
+        if credential_type == 2 {
+            let chain = read_vec_varint(data, pos)?;
+            let mut certificates: Vec<Vec<u8>> = Vec::new();
+            let mut inner: usize = 0;
+            while inner < chain.len() {
+                certificates.push(read_vec_varint(chain.as_slice(), &mut inner)?);
+            }
+            return Ok(WireCredential::X509(certificates));
+        }
+        Err(MlsError::InvalidEncoding)
+    }
+    pub fn identity(&self) -> Option<&[u8]> {
+        match self {
+            WireCredential::Basic(identity) => Some(identity.as_slice()),
+            WireCredential::X509(_) => None,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct WireCapabilities {
+    versions: Vec<u8>,
+    cipher_suites: Vec<u8>,
+    extensions: Vec<u8>,
+    proposals: Vec<u8>,
+    credentials: Vec<u8>,
+}
+
+impl WireCapabilities {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_vec_varint(out, self.versions.as_slice());
+        write_vec_varint(out, self.cipher_suites.as_slice());
+        write_vec_varint(out, self.extensions.as_slice());
+        write_vec_varint(out, self.proposals.as_slice());
+        write_vec_varint(out, self.credentials.as_slice());
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireCapabilities, MlsError> {
+        let versions = read_vec_varint(data, pos)?;
+        let cipher_suites = read_vec_varint(data, pos)?;
+        let extensions = read_vec_varint(data, pos)?;
+        let proposals = read_vec_varint(data, pos)?;
+        let credentials = read_vec_varint(data, pos)?;
+        Ok(WireCapabilities {
+            versions,
+            cipher_suites,
+            extensions,
+            proposals,
+            credentials,
+        })
+    }
+}
+
+#[derive(Drop)]
+pub struct WireLifetime {
+    not_before: u64,
+    not_after: u64,
+}
+
+impl WireLifetime {
+    pub fn not_before(&self) -> u64 {
+        self.not_before
+    }
+    pub fn not_after(&self) -> u64 {
+        self.not_after
+    }
+}
+
+#[derive(Drop)]
+pub struct WireLeafNode {
+    encryption_key: Vec<u8>,
+    signature_key: Vec<u8>,
+    credential: WireCredential,
+    capabilities: WireCapabilities,
+    source: u8,
+    lifetime: Option<WireLifetime>,
+    parent_hash: Option<Vec<u8>>,
+    extensions: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl WireLeafNode {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_vec_varint(out, self.encryption_key.as_slice());
+        write_vec_varint(out, self.signature_key.as_slice());
+        self.credential.encode(out);
+        self.capabilities.encode(out);
+        write_u8(out, self.source);
+        match &self.lifetime {
+            Some(lifetime) => {
+                write_u64(out, lifetime.not_before);
+                write_u64(out, lifetime.not_after);
+            }
+            None => {}
+        }
+        match &self.parent_hash {
+            Some(hash) => {
+                write_vec_varint(out, hash.as_slice());
+            }
+            None => {}
+        }
+        write_vec_varint(out, self.extensions.as_slice());
+        write_vec_varint(out, self.signature.as_slice());
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireLeafNode, MlsError> {
+        let encryption_key = read_vec_varint(data, pos)?;
+        let signature_key = read_vec_varint(data, pos)?;
+        let credential = WireCredential::decode(data, pos)?;
+        let capabilities = WireCapabilities::decode(data, pos)?;
+        let source = read_u8(data, pos)?;
+        if source != 1 && source != 2 && source != 3 {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let lifetime: Option<WireLifetime> = if source == 1 {
+            let not_before = read_u64(data, pos)?;
+            let not_after = read_u64(data, pos)?;
+            Some(WireLifetime {
+                not_before,
+                not_after,
+            })
+        } else {
+            None
+        };
+        let parent_hash: Option<Vec<u8>> = if source == 3 {
+            Some(read_vec_varint(data, pos)?)
+        } else {
+            None
+        };
+        let extensions = read_vec_varint(data, pos)?;
+        let signature = read_vec_varint(data, pos)?;
+        Ok(WireLeafNode {
+            encryption_key,
+            signature_key,
+            credential,
+            capabilities,
+            source,
+            lifetime,
+            parent_hash,
+            extensions,
+            signature,
+        })
+    }
+    pub fn from_bytes(data: &[u8]) -> Result<WireLeafNode, MlsError> {
+        let mut pos: usize = 0;
+        let leaf = WireLeafNode::decode(data, &mut pos)?;
+        expect_end(data, pos)?;
+        Ok(leaf)
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+    pub fn encryption_key(&self) -> &[u8] {
+        self.encryption_key.as_slice()
+    }
+    pub fn signature_key(&self) -> &[u8] {
+        self.signature_key.as_slice()
+    }
+    pub fn credential(&self) -> &WireCredential {
+        &self.credential
+    }
+    pub fn source(&self) -> u8 {
+        self.source
+    }
+    pub fn signature(&self) -> &[u8] {
+        self.signature.as_slice()
+    }
+}
+
+#[derive(Drop)]
+pub struct WireKeyPackage {
+    version: u16,
+    cipher_suite: u16,
+    init_key: Vec<u8>,
+    leaf_node: WireLeafNode,
+    extensions: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl WireKeyPackage {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_u16(out, self.version);
+        write_u16(out, self.cipher_suite);
+        write_vec_varint(out, self.init_key.as_slice());
+        self.leaf_node.encode(out);
+        write_vec_varint(out, self.extensions.as_slice());
+        write_vec_varint(out, self.signature.as_slice());
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireKeyPackage, MlsError> {
+        let version = read_u16(data, pos)?;
+        let cipher_suite = read_u16(data, pos)?;
+        let init_key = read_vec_varint(data, pos)?;
+        let leaf_node = WireLeafNode::decode(data, pos)?;
+        let extensions = read_vec_varint(data, pos)?;
+        let signature = read_vec_varint(data, pos)?;
+        Ok(WireKeyPackage {
+            version,
+            cipher_suite,
+            init_key,
+            leaf_node,
+            extensions,
+            signature,
+        })
+    }
+    pub fn from_bytes(data: &[u8]) -> Result<WireKeyPackage, MlsError> {
+        let mut pos: usize = 0;
+        let package = WireKeyPackage::decode(data, &mut pos)?;
+        expect_end(data, pos)?;
+        Ok(package)
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+    pub fn version(&self) -> u16 {
+        self.version
+    }
+    pub fn cipher_suite(&self) -> u16 {
+        self.cipher_suite
+    }
+    pub fn init_key(&self) -> &[u8] {
+        self.init_key.as_slice()
+    }
+    pub fn leaf_node(&self) -> &WireLeafNode {
+        &self.leaf_node
+    }
+    pub fn reference(&self) -> Result<Vec<u8>, MlsError> {
+        let encoded = self.to_bytes();
+        ref_hash("MLS 1.0 KeyPackage Reference", encoded.as_slice())
+    }
+}
+
+#[derive(Drop)]
+pub struct WireParentNode {
+    encryption_key: Vec<u8>,
+    parent_hash: Vec<u8>,
+    unmerged_leaves: Vec<u8>,
+}
+
+impl WireParentNode {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_vec_varint(out, self.encryption_key.as_slice());
+        write_vec_varint(out, self.parent_hash.as_slice());
+        write_vec_varint(out, self.unmerged_leaves.as_slice());
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireParentNode, MlsError> {
+        let encryption_key = read_vec_varint(data, pos)?;
+        let parent_hash = read_vec_varint(data, pos)?;
+        let unmerged_leaves = read_vec_varint(data, pos)?;
+        Ok(WireParentNode {
+            encryption_key,
+            parent_hash,
+            unmerged_leaves,
+        })
+    }
+    pub fn encryption_key(&self) -> &[u8] {
+        self.encryption_key.as_slice()
+    }
+    pub fn parent_hash(&self) -> &[u8] {
+        self.parent_hash.as_slice()
+    }
+}
+
+#[derive(Drop)]
+pub enum WireNode {
+    Leaf(WireLeafNode),
+    Parent(WireParentNode),
+}
+
+impl WireNode {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            WireNode::Leaf(leaf) => {
+                write_u8(out, 1);
+                leaf.encode(out);
+            }
+            WireNode::Parent(parent) => {
+                write_u8(out, 2);
+                parent.encode(out);
+            }
+        }
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireNode, MlsError> {
+        let node_type = read_u8(data, pos)?;
+        if node_type == 1 {
+            return Ok(WireNode::Leaf(WireLeafNode::decode(data, pos)?));
+        }
+        if node_type == 2 {
+            return Ok(WireNode::Parent(WireParentNode::decode(data, pos)?));
+        }
+        Err(MlsError::InvalidEncoding)
+    }
+}
+
+#[derive(Drop)]
+pub struct WireRatchetTree {
+    nodes: Vec<Option<WireNode>>,
+}
+
+impl WireRatchetTree {
+    pub fn from_bytes(data: &[u8]) -> Result<WireRatchetTree, MlsError> {
+        let mut pos: usize = 0;
+        let chain = read_vec_varint(data, &mut pos)?;
+        expect_end(data, pos)?;
+        let mut nodes: Vec<Option<WireNode>> = Vec::new();
+        let mut inner: usize = 0;
+        while inner < chain.len() {
+            let present = read_u8(chain.as_slice(), &mut inner)?;
+            if present == 0 {
+                nodes.push(None);
+            } else if present == 1 {
+                nodes.push(Some(WireNode::decode(chain.as_slice(), &mut inner)?));
+            } else {
+                return Err(MlsError::InvalidEncoding);
+            }
+        }
+        Ok(WireRatchetTree { nodes })
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut inner: Vec<u8> = Vec::new();
+        let mut index: usize = 0;
+        while index < self.nodes.len() {
+            match &self.nodes[index] {
+                Some(node) => {
+                    write_u8(&mut inner, 1);
+                    node.encode(&mut inner);
+                }
+                None => {
+                    write_u8(&mut inner, 0);
+                }
+            }
+            index += 1;
+        }
+        let mut out: Vec<u8> = Vec::new();
+        write_vec_varint(&mut out, inner.as_slice());
+        out
+    }
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn node(&self, index: usize) -> Option<&WireNode> {
+        if index >= self.nodes.len() {
+            return None;
+        }
+        match &self.nodes[index] {
+            Some(node) => Some(node),
+            None => None,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct WireGroupContext {
+    version: u16,
+    cipher_suite: u16,
+    group_id: Vec<u8>,
+    epoch: u64,
+    tree_hash: Vec<u8>,
+    confirmed_transcript_hash: Vec<u8>,
+    extensions: Vec<u8>,
+}
+
+impl WireGroupContext {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_u16(out, self.version);
+        write_u16(out, self.cipher_suite);
+        write_vec_varint(out, self.group_id.as_slice());
+        write_u64(out, self.epoch);
+        write_vec_varint(out, self.tree_hash.as_slice());
+        write_vec_varint(out, self.confirmed_transcript_hash.as_slice());
+        write_vec_varint(out, self.extensions.as_slice());
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireGroupContext, MlsError> {
+        let version = read_u16(data, pos)?;
+        let cipher_suite = read_u16(data, pos)?;
+        let group_id = read_vec_varint(data, pos)?;
+        let epoch = read_u64(data, pos)?;
+        let tree_hash = read_vec_varint(data, pos)?;
+        let confirmed_transcript_hash = read_vec_varint(data, pos)?;
+        let extensions = read_vec_varint(data, pos)?;
+        Ok(WireGroupContext {
+            version,
+            cipher_suite,
+            group_id,
+            epoch,
+            tree_hash,
+            confirmed_transcript_hash,
+            extensions,
+        })
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+    pub fn version(&self) -> u16 {
+        self.version
+    }
+    pub fn cipher_suite(&self) -> u16 {
+        self.cipher_suite
+    }
+    pub fn group_id(&self) -> &[u8] {
+        self.group_id.as_slice()
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn tree_hash(&self) -> &[u8] {
+        self.tree_hash.as_slice()
+    }
+    pub fn confirmed_transcript_hash(&self) -> &[u8] {
+        self.confirmed_transcript_hash.as_slice()
+    }
+}
+
+#[derive(Drop)]
+pub struct WireGroupInfo {
+    group_context: WireGroupContext,
+    extensions: Vec<u8>,
+    confirmation_tag: Vec<u8>,
+    signer: u32,
+    signature: Vec<u8>,
+}
+
+impl WireGroupInfo {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.group_context.encode(out);
+        write_vec_varint(out, self.extensions.as_slice());
+        write_vec_varint(out, self.confirmation_tag.as_slice());
+        write_u32(out, self.signer);
+        write_vec_varint(out, self.signature.as_slice());
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireGroupInfo, MlsError> {
+        let group_context = WireGroupContext::decode(data, pos)?;
+        let extensions = read_vec_varint(data, pos)?;
+        let confirmation_tag = read_vec_varint(data, pos)?;
+        let signer = read_u32(data, pos)?;
+        let signature = read_vec_varint(data, pos)?;
+        Ok(WireGroupInfo {
+            group_context,
+            extensions,
+            confirmation_tag,
+            signer,
+            signature,
+        })
+    }
+    pub fn from_bytes(data: &[u8]) -> Result<WireGroupInfo, MlsError> {
+        let mut pos: usize = 0;
+        let info = WireGroupInfo::decode(data, &mut pos)?;
+        expect_end(data, pos)?;
+        Ok(info)
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+    pub fn tbs(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.group_context.encode(&mut out);
+        write_vec_varint(&mut out, self.extensions.as_slice());
+        write_vec_varint(&mut out, self.confirmation_tag.as_slice());
+        write_u32(&mut out, self.signer);
+        out
+    }
+    pub fn verify(&self, signer_public: &[u8]) -> bool {
+        let tbs = self.tbs();
+        verify_with_label(signer_public, "GroupInfoTBS", tbs.as_slice(), self.signature.as_slice())
+    }
+    pub fn group_context(&self) -> &WireGroupContext {
+        &self.group_context
+    }
+    pub fn confirmation_tag(&self) -> &[u8] {
+        self.confirmation_tag.as_slice()
+    }
+    pub fn signer(&self) -> u32 {
+        self.signer
+    }
+    pub fn signature(&self) -> &[u8] {
+        self.signature.as_slice()
+    }
+}
+
+#[derive(Drop)]
+pub struct WirePreSharedKeyId {
+    psk_type: u8,
+    psk_id: Vec<u8>,
+    usage: u8,
+    psk_group_id: Vec<u8>,
+    psk_epoch: u64,
+    psk_nonce: Vec<u8>,
+}
+
+impl WirePreSharedKeyId {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_u8(out, self.psk_type);
+        if self.psk_type == 1 {
+            write_vec_varint(out, self.psk_id.as_slice());
+        } else {
+            write_u8(out, self.usage);
+            write_vec_varint(out, self.psk_group_id.as_slice());
+            write_u64(out, self.psk_epoch);
+        }
+        write_vec_varint(out, self.psk_nonce.as_slice());
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WirePreSharedKeyId, MlsError> {
+        let psk_type = read_u8(data, pos)?;
+        if psk_type == 1 {
+            let psk_id = read_vec_varint(data, pos)?;
+            let psk_nonce = read_vec_varint(data, pos)?;
+            return Ok(WirePreSharedKeyId {
+                psk_type,
+                psk_id,
+                usage: 0,
+                psk_group_id: Vec::new(),
+                psk_epoch: 0,
+                psk_nonce,
+            });
+        }
+        if psk_type == 2 {
+            let usage = read_u8(data, pos)?;
+            let psk_group_id = read_vec_varint(data, pos)?;
+            let psk_epoch = read_u64(data, pos)?;
+            let psk_nonce = read_vec_varint(data, pos)?;
+            return Ok(WirePreSharedKeyId {
+                psk_type,
+                psk_id: Vec::new(),
+                usage,
+                psk_group_id,
+                psk_epoch,
+                psk_nonce,
+            });
+        }
+        Err(MlsError::InvalidEncoding)
+    }
+    pub fn psk_type(&self) -> u8 {
+        self.psk_type
+    }
+    pub fn psk_nonce(&self) -> &[u8] {
+        self.psk_nonce.as_slice()
+    }
+}
+
+#[derive(Drop)]
+pub struct WireGroupSecrets {
+    joiner_secret: Vec<u8>,
+    path_secret: Option<Vec<u8>>,
+    psks: Vec<WirePreSharedKeyId>,
+}
+
+impl WireGroupSecrets {
+    pub fn from_bytes(data: &[u8]) -> Result<WireGroupSecrets, MlsError> {
+        let mut pos: usize = 0;
+        let joiner_secret = read_vec_varint(data, &mut pos)?;
+        let present = read_u8(data, &mut pos)?;
+        let path_secret: Option<Vec<u8>> = if present == 1 {
+            Some(read_vec_varint(data, &mut pos)?)
+        } else if present == 0 {
+            None
+        } else {
+            return Err(MlsError::InvalidEncoding);
+        };
+        let chain = read_vec_varint(data, &mut pos)?;
+        expect_end(data, pos)?;
+        let mut psks: Vec<WirePreSharedKeyId> = Vec::new();
+        let mut inner: usize = 0;
+        while inner < chain.len() {
+            psks.push(WirePreSharedKeyId::decode(chain.as_slice(), &mut inner)?);
+        }
+        Ok(WireGroupSecrets {
+            joiner_secret,
+            path_secret,
+            psks,
+        })
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_vec_varint(&mut out, self.joiner_secret.as_slice());
+        match &self.path_secret {
+            Some(secret) => {
+                write_u8(&mut out, 1);
+                write_vec_varint(&mut out, secret.as_slice());
+            }
+            None => {
+                write_u8(&mut out, 0);
+            }
+        }
+        let mut inner: Vec<u8> = Vec::new();
+        let mut index: usize = 0;
+        while index < self.psks.len() {
+            self.psks[index].encode(&mut inner);
+            index += 1;
+        }
+        write_vec_varint(&mut out, inner.as_slice());
+        out
+    }
+    pub fn joiner_secret(&self) -> &[u8] {
+        self.joiner_secret.as_slice()
+    }
+    pub fn path_secret(&self) -> Option<&[u8]> {
+        match &self.path_secret {
+            Some(secret) => Some(secret.as_slice()),
+            None => None,
+        }
+    }
+    pub fn psk_count(&self) -> usize {
+        self.psks.len()
+    }
+}
+
+#[derive(Drop)]
+pub struct WireEncryptedGroupSecrets {
+    new_member: Vec<u8>,
+    kem_output: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+impl WireEncryptedGroupSecrets {
+    pub fn new_member(&self) -> &[u8] {
+        self.new_member.as_slice()
+    }
+    pub fn kem_output(&self) -> &[u8] {
+        self.kem_output.as_slice()
+    }
+    pub fn ciphertext(&self) -> &[u8] {
+        self.ciphertext.as_slice()
+    }
+}
+
+#[derive(Drop)]
+pub struct WireWelcome {
+    cipher_suite: u16,
+    secrets: Vec<WireEncryptedGroupSecrets>,
+    encrypted_group_info: Vec<u8>,
+}
+
+impl WireWelcome {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_u16(out, self.cipher_suite);
+        let mut inner: Vec<u8> = Vec::new();
+        let mut index: usize = 0;
+        while index < self.secrets.len() {
+            write_vec_varint(&mut inner, self.secrets[index].new_member.as_slice());
+            write_vec_varint(&mut inner, self.secrets[index].kem_output.as_slice());
+            write_vec_varint(&mut inner, self.secrets[index].ciphertext.as_slice());
+            index += 1;
+        }
+        write_vec_varint(out, inner.as_slice());
+        write_vec_varint(out, self.encrypted_group_info.as_slice());
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireWelcome, MlsError> {
+        let cipher_suite = read_u16(data, pos)?;
+        let chain = read_vec_varint(data, pos)?;
+        let mut secrets: Vec<WireEncryptedGroupSecrets> = Vec::new();
+        let mut inner: usize = 0;
+        while inner < chain.len() {
+            let new_member = read_vec_varint(chain.as_slice(), &mut inner)?;
+            let kem_output = read_vec_varint(chain.as_slice(), &mut inner)?;
+            let ciphertext = read_vec_varint(chain.as_slice(), &mut inner)?;
+            secrets.push(WireEncryptedGroupSecrets {
+                new_member,
+                kem_output,
+                ciphertext,
+            });
+        }
+        let encrypted_group_info = read_vec_varint(data, pos)?;
+        Ok(WireWelcome {
+            cipher_suite,
+            secrets,
+            encrypted_group_info,
+        })
+    }
+    pub fn cipher_suite(&self) -> u16 {
+        self.cipher_suite
+    }
+    pub fn secrets(&self) -> &[WireEncryptedGroupSecrets] {
+        self.secrets.as_slice()
+    }
+    pub fn encrypted_group_info(&self) -> &[u8] {
+        self.encrypted_group_info.as_slice()
+    }
+    pub fn secret_for(&self, reference: &[u8]) -> Option<&WireEncryptedGroupSecrets> {
+        let mut index: usize = 0;
+        while index < self.secrets.len() {
+            if bytes_eq(self.secrets[index].new_member.as_slice(), reference) {
+                return Some(&self.secrets[index]);
+            }
+            index += 1;
+        }
+        None
+    }
+}
+
+#[derive(Drop)]
+pub struct WireReInit {
+    group_id: Vec<u8>,
+    version: u16,
+    cipher_suite: u16,
+    extensions: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub enum WireProposal {
+    Add(WireKeyPackage),
+    Update(WireLeafNode),
+    Remove(u32),
+    PreSharedKey(WirePreSharedKeyId),
+    ReInit(WireReInit),
+    ExternalInit(Vec<u8>),
+    GroupContextExtensions(Vec<u8>),
+}
+
+impl WireProposal {
+    pub fn proposal_type(&self) -> u16 {
+        match self {
+            WireProposal::Add(_) => 1,
+            WireProposal::Update(_) => 2,
+            WireProposal::Remove(_) => 3,
+            WireProposal::PreSharedKey(_) => 4,
+            WireProposal::ReInit(_) => 5,
+            WireProposal::ExternalInit(_) => 6,
+            WireProposal::GroupContextExtensions(_) => 7,
+        }
+    }
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_u16(out, self.proposal_type());
+        self.encode_body(out);
+    }
+    fn encode_body(&self, out: &mut Vec<u8>) {
+        match self {
+            WireProposal::Add(package) => {
+                package.encode(out);
+            }
+            WireProposal::Update(leaf) => {
+                leaf.encode(out);
+            }
+            WireProposal::Remove(removed) => {
+                write_u32(out, *removed);
+            }
+            WireProposal::PreSharedKey(psk) => {
+                psk.encode(out);
+            }
+            WireProposal::ReInit(re_init) => {
+                write_vec_varint(out, re_init.group_id.as_slice());
+                write_u16(out, re_init.version);
+                write_u16(out, re_init.cipher_suite);
+                write_vec_varint(out, re_init.extensions.as_slice());
+            }
+            WireProposal::ExternalInit(kem_output) => {
+                write_vec_varint(out, kem_output.as_slice());
+            }
+            WireProposal::GroupContextExtensions(extensions) => {
+                write_vec_varint(out, extensions.as_slice());
+            }
+        }
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireProposal, MlsError> {
+        let proposal_type = read_u16(data, pos)?;
+        WireProposal::decode_body(proposal_type, data, pos)
+    }
+    fn decode_body(proposal_type: u16, data: &[u8], pos: &mut usize) -> Result<WireProposal, MlsError> {
+        if proposal_type == 1 {
+            return Ok(WireProposal::Add(WireKeyPackage::decode(data, pos)?));
+        }
+        if proposal_type == 2 {
+            return Ok(WireProposal::Update(WireLeafNode::decode(data, pos)?));
+        }
+        if proposal_type == 3 {
+            return Ok(WireProposal::Remove(read_u32(data, pos)?));
+        }
+        if proposal_type == 4 {
+            return Ok(WireProposal::PreSharedKey(WirePreSharedKeyId::decode(data, pos)?));
+        }
+        if proposal_type == 5 {
+            let group_id = read_vec_varint(data, pos)?;
+            let version = read_u16(data, pos)?;
+            let cipher_suite = read_u16(data, pos)?;
+            let extensions = read_vec_varint(data, pos)?;
+            return Ok(WireProposal::ReInit(WireReInit {
+                group_id,
+                version,
+                cipher_suite,
+                extensions,
+            }));
+        }
+        if proposal_type == 6 {
+            return Ok(WireProposal::ExternalInit(read_vec_varint(data, pos)?));
+        }
+        if proposal_type == 7 {
+            return Ok(WireProposal::GroupContextExtensions(read_vec_varint(data, pos)?));
+        }
+        Err(MlsError::InvalidEncoding)
+    }
+    pub fn from_bytes(data: &[u8]) -> Result<WireProposal, MlsError> {
+        let mut pos: usize = 0;
+        let proposal = WireProposal::decode(data, &mut pos)?;
+        expect_end(data, pos)?;
+        Ok(proposal)
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+}
+
+#[derive(Drop)]
+pub enum WireProposalOrRef {
+    Proposal(WireProposal),
+    Reference(Vec<u8>),
+}
+
+impl WireProposalOrRef {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            WireProposalOrRef::Proposal(proposal) => {
+                write_u8(out, 1);
+                proposal.encode(out);
+            }
+            WireProposalOrRef::Reference(reference) => {
+                write_u8(out, 2);
+                write_vec_varint(out, reference.as_slice());
+            }
+        }
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireProposalOrRef, MlsError> {
+        let kind = read_u8(data, pos)?;
+        if kind == 1 {
+            return Ok(WireProposalOrRef::Proposal(WireProposal::decode(data, pos)?));
+        }
+        if kind == 2 {
+            return Ok(WireProposalOrRef::Reference(read_vec_varint(data, pos)?));
+        }
+        Err(MlsError::InvalidEncoding)
+    }
+}
+
+#[derive(Drop)]
+pub struct WireUpdatePathNode {
+    encryption_key: Vec<u8>,
+    encrypted_path_secrets: Vec<HpkeCiphertext>,
+}
+
+impl WireUpdatePathNode {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_vec_varint(out, self.encryption_key.as_slice());
+        let mut inner: Vec<u8> = Vec::new();
+        let mut index: usize = 0;
+        while index < self.encrypted_path_secrets.len() {
+            write_vec_varint(&mut inner, self.encrypted_path_secrets[index].enc());
+            write_vec_varint(&mut inner, self.encrypted_path_secrets[index].ciphertext());
+            index += 1;
+        }
+        write_vec_varint(out, inner.as_slice());
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireUpdatePathNode, MlsError> {
+        let encryption_key = read_vec_varint(data, pos)?;
+        let chain = read_vec_varint(data, pos)?;
+        let mut encrypted_path_secrets: Vec<HpkeCiphertext> = Vec::new();
+        let mut inner: usize = 0;
+        while inner < chain.len() {
+            let enc = read_vec_varint(chain.as_slice(), &mut inner)?;
+            let ciphertext = read_vec_varint(chain.as_slice(), &mut inner)?;
+            encrypted_path_secrets.push(HpkeCiphertext::new(enc, ciphertext));
+        }
+        Ok(WireUpdatePathNode {
+            encryption_key,
+            encrypted_path_secrets,
+        })
+    }
+}
+
+#[derive(Drop)]
+pub struct WireUpdatePath {
+    leaf_node: WireLeafNode,
+    nodes: Vec<WireUpdatePathNode>,
+}
+
+impl WireUpdatePath {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.leaf_node.encode(out);
+        let mut inner: Vec<u8> = Vec::new();
+        let mut index: usize = 0;
+        while index < self.nodes.len() {
+            self.nodes[index].encode(&mut inner);
+            index += 1;
+        }
+        write_vec_varint(out, inner.as_slice());
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireUpdatePath, MlsError> {
+        let leaf_node = WireLeafNode::decode(data, pos)?;
+        let chain = read_vec_varint(data, pos)?;
+        let mut nodes: Vec<WireUpdatePathNode> = Vec::new();
+        let mut inner: usize = 0;
+        while inner < chain.len() {
+            nodes.push(WireUpdatePathNode::decode(chain.as_slice(), &mut inner)?);
+        }
+        Ok(WireUpdatePath { leaf_node, nodes })
+    }
+}
+
+#[derive(Drop)]
+pub struct WireCommit {
+    proposals: Vec<WireProposalOrRef>,
+    path: Option<WireUpdatePath>,
+}
+
+impl WireCommit {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let mut inner: Vec<u8> = Vec::new();
+        let mut index: usize = 0;
+        while index < self.proposals.len() {
+            self.proposals[index].encode(&mut inner);
+            index += 1;
+        }
+        write_vec_varint(out, inner.as_slice());
+        match &self.path {
+            Some(path) => {
+                write_u8(out, 1);
+                path.encode(out);
+            }
+            None => {
+                write_u8(out, 0);
+            }
+        }
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireCommit, MlsError> {
+        let chain = read_vec_varint(data, pos)?;
+        let mut proposals: Vec<WireProposalOrRef> = Vec::new();
+        let mut inner: usize = 0;
+        while inner < chain.len() {
+            proposals.push(WireProposalOrRef::decode(chain.as_slice(), &mut inner)?);
+        }
+        let present = read_u8(data, pos)?;
+        let path: Option<WireUpdatePath> = if present == 1 {
+            Some(WireUpdatePath::decode(data, pos)?)
+        } else if present == 0 {
+            None
+        } else {
+            return Err(MlsError::InvalidEncoding);
+        };
+        Ok(WireCommit { proposals, path })
+    }
+    pub fn from_bytes(data: &[u8]) -> Result<WireCommit, MlsError> {
+        let mut pos: usize = 0;
+        let commit = WireCommit::decode(data, &mut pos)?;
+        expect_end(data, pos)?;
+        Ok(commit)
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+    pub fn proposal_count(&self) -> usize {
+        self.proposals.len()
+    }
+    pub fn has_path(&self) -> bool {
+        match &self.path {
+            Some(_) => true,
+            None => false,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct WireSender {
+    sender_type: u8,
+    index: u32,
+}
+
+impl WireSender {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_u8(out, self.sender_type);
+        if self.sender_type == 1 || self.sender_type == 2 {
+            write_u32(out, self.index);
+        }
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireSender, MlsError> {
+        let sender_type = read_u8(data, pos)?;
+        if sender_type == 1 || sender_type == 2 {
+            let index = read_u32(data, pos)?;
+            return Ok(WireSender { sender_type, index });
+        }
+        if sender_type == 3 || sender_type == 4 {
+            return Ok(WireSender {
+                sender_type,
+                index: 0,
+            });
+        }
+        Err(MlsError::InvalidEncoding)
+    }
+    pub fn sender_type(&self) -> u8 {
+        self.sender_type
+    }
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+}
+
+#[derive(Drop)]
+pub enum WireFramedContentBody {
+    Application(Vec<u8>),
+    Proposal(WireProposal),
+    Commit(WireCommit),
+}
+
+impl WireFramedContentBody {
+    pub fn content_type(&self) -> u8 {
+        match self {
+            WireFramedContentBody::Application(_) => 1,
+            WireFramedContentBody::Proposal(_) => 2,
+            WireFramedContentBody::Commit(_) => 3,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct WireFramedContent {
+    group_id: Vec<u8>,
+    epoch: u64,
+    sender: WireSender,
+    authenticated_data: Vec<u8>,
+    body: WireFramedContentBody,
+}
+
+impl WireFramedContent {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_vec_varint(out, self.group_id.as_slice());
+        write_u64(out, self.epoch);
+        self.sender.encode(out);
+        write_vec_varint(out, self.authenticated_data.as_slice());
+        write_u8(out, self.body.content_type());
+        match &self.body {
+            WireFramedContentBody::Application(data) => {
+                write_vec_varint(out, data.as_slice());
+            }
+            WireFramedContentBody::Proposal(proposal) => {
+                proposal.encode(out);
+            }
+            WireFramedContentBody::Commit(commit) => {
+                commit.encode(out);
+            }
+        }
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WireFramedContent, MlsError> {
+        let group_id = read_vec_varint(data, pos)?;
+        let epoch = read_u64(data, pos)?;
+        let sender = WireSender::decode(data, pos)?;
+        let authenticated_data = read_vec_varint(data, pos)?;
+        let content_type = read_u8(data, pos)?;
+        if content_type == 1 {
+            let body = WireFramedContentBody::Application(read_vec_varint(data, pos)?);
+            return Ok(WireFramedContent {
+                group_id,
+                epoch,
+                sender,
+                authenticated_data,
+                body,
+            });
+        }
+        if content_type == 2 {
+            let body = WireFramedContentBody::Proposal(WireProposal::decode(data, pos)?);
+            return Ok(WireFramedContent {
+                group_id,
+                epoch,
+                sender,
+                authenticated_data,
+                body,
+            });
+        }
+        if content_type == 3 {
+            let body = WireFramedContentBody::Commit(WireCommit::decode(data, pos)?);
+            return Ok(WireFramedContent {
+                group_id,
+                epoch,
+                sender,
+                authenticated_data,
+                body,
+            });
+        }
+        Err(MlsError::InvalidEncoding)
+    }
+    pub fn group_id(&self) -> &[u8] {
+        self.group_id.as_slice()
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn sender(&self) -> &WireSender {
+        &self.sender
+    }
+    pub fn body(&self) -> &WireFramedContentBody {
+        &self.body
+    }
+}
+
+#[derive(Drop)]
+pub struct WirePublicMessage {
+    content: WireFramedContent,
+    signature: Vec<u8>,
+    confirmation_tag: Option<Vec<u8>>,
+    membership_tag: Option<Vec<u8>>,
+}
+
+impl WirePublicMessage {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.content.encode(out);
+        write_vec_varint(out, self.signature.as_slice());
+        match &self.confirmation_tag {
+            Some(tag) => {
+                write_vec_varint(out, tag.as_slice());
+            }
+            None => {}
+        }
+        match &self.membership_tag {
+            Some(tag) => {
+                write_vec_varint(out, tag.as_slice());
+            }
+            None => {}
+        }
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WirePublicMessage, MlsError> {
+        let content = WireFramedContent::decode(data, pos)?;
+        let signature = read_vec_varint(data, pos)?;
+        let confirmation_tag: Option<Vec<u8>> = if content.body.content_type() == 3 {
+            Some(read_vec_varint(data, pos)?)
+        } else {
+            None
+        };
+        let membership_tag: Option<Vec<u8>> = if content.sender.sender_type == 1 {
+            Some(read_vec_varint(data, pos)?)
+        } else {
+            None
+        };
+        Ok(WirePublicMessage {
+            content,
+            signature,
+            confirmation_tag,
+            membership_tag,
+        })
+    }
+    pub fn content(&self) -> &WireFramedContent {
+        &self.content
+    }
+    pub fn signature(&self) -> &[u8] {
+        self.signature.as_slice()
+    }
+}
+
+#[derive(Drop)]
+pub struct WirePrivateMessage {
+    group_id: Vec<u8>,
+    epoch: u64,
+    content_type: u8,
+    authenticated_data: Vec<u8>,
+    encrypted_sender_data: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+impl WirePrivateMessage {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_vec_varint(out, self.group_id.as_slice());
+        write_u64(out, self.epoch);
+        write_u8(out, self.content_type);
+        write_vec_varint(out, self.authenticated_data.as_slice());
+        write_vec_varint(out, self.encrypted_sender_data.as_slice());
+        write_vec_varint(out, self.ciphertext.as_slice());
+    }
+    fn decode(data: &[u8], pos: &mut usize) -> Result<WirePrivateMessage, MlsError> {
+        let group_id = read_vec_varint(data, pos)?;
+        let epoch = read_u64(data, pos)?;
+        let content_type = read_u8(data, pos)?;
+        if content_type < 1 || content_type > 3 {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let authenticated_data = read_vec_varint(data, pos)?;
+        let encrypted_sender_data = read_vec_varint(data, pos)?;
+        let ciphertext = read_vec_varint(data, pos)?;
+        Ok(WirePrivateMessage {
+            group_id,
+            epoch,
+            content_type,
+            authenticated_data,
+            encrypted_sender_data,
+            ciphertext,
+        })
+    }
+    pub fn group_id(&self) -> &[u8] {
+        self.group_id.as_slice()
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn content_type(&self) -> u8 {
+        self.content_type
+    }
+    pub fn ciphertext(&self) -> &[u8] {
+        self.ciphertext.as_slice()
+    }
+}
+
+#[derive(Drop)]
+pub enum WireMlsMessageBody {
+    Public(WirePublicMessage),
+    Private(WirePrivateMessage),
+    Welcome(WireWelcome),
+    GroupInfo(WireGroupInfo),
+    KeyPackage(WireKeyPackage),
+}
+
+#[derive(Drop)]
+pub struct WireMlsMessage {
+    version: u16,
+    body: WireMlsMessageBody,
+}
+
+impl WireMlsMessage {
+    pub fn from_bytes(data: &[u8]) -> Result<WireMlsMessage, MlsError> {
+        let mut pos: usize = 0;
+        let version = read_u16(data, &mut pos)?;
+        if version != 1 {
+            return Err(MlsError::InvalidEncoding);
+        }
+        let wire_format = read_u16(data, &mut pos)?;
+        if wire_format == 1 {
+            let message = WirePublicMessage::decode(data, &mut pos)?;
+            expect_end(data, pos)?;
+            return Ok(WireMlsMessage {
+                version,
+                body: WireMlsMessageBody::Public(message),
+            });
+        }
+        if wire_format == 2 {
+            let message = WirePrivateMessage::decode(data, &mut pos)?;
+            expect_end(data, pos)?;
+            return Ok(WireMlsMessage {
+                version,
+                body: WireMlsMessageBody::Private(message),
+            });
+        }
+        if wire_format == 3 {
+            let welcome = WireWelcome::decode(data, &mut pos)?;
+            expect_end(data, pos)?;
+            return Ok(WireMlsMessage {
+                version,
+                body: WireMlsMessageBody::Welcome(welcome),
+            });
+        }
+        if wire_format == 4 {
+            let info = WireGroupInfo::decode(data, &mut pos)?;
+            expect_end(data, pos)?;
+            return Ok(WireMlsMessage {
+                version,
+                body: WireMlsMessageBody::GroupInfo(info),
+            });
+        }
+        if wire_format == 5 {
+            let package = WireKeyPackage::decode(data, &mut pos)?;
+            expect_end(data, pos)?;
+            return Ok(WireMlsMessage {
+                version,
+                body: WireMlsMessageBody::KeyPackage(package),
+            });
+        }
+        Err(MlsError::InvalidEncoding)
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        write_u16(&mut out, self.version);
+        write_u16(&mut out, self.wire_format());
+        match &self.body {
+            WireMlsMessageBody::Public(message) => {
+                message.encode(&mut out);
+            }
+            WireMlsMessageBody::Private(message) => {
+                message.encode(&mut out);
+            }
+            WireMlsMessageBody::Welcome(welcome) => {
+                welcome.encode(&mut out);
+            }
+            WireMlsMessageBody::GroupInfo(info) => {
+                info.encode(&mut out);
+            }
+            WireMlsMessageBody::KeyPackage(package) => {
+                package.encode(&mut out);
+            }
+        }
+        out
+    }
+    pub fn version(&self) -> u16 {
+        self.version
+    }
+    pub fn wire_format(&self) -> u16 {
+        match &self.body {
+            WireMlsMessageBody::Public(_) => 1,
+            WireMlsMessageBody::Private(_) => 2,
+            WireMlsMessageBody::Welcome(_) => 3,
+            WireMlsMessageBody::GroupInfo(_) => 4,
+            WireMlsMessageBody::KeyPackage(_) => 5,
+        }
+    }
+    pub fn body(&self) -> &WireMlsMessageBody {
+        &self.body
+    }
+    pub fn welcome(&self) -> Option<&WireWelcome> {
+        match &self.body {
+            WireMlsMessageBody::Welcome(welcome) => Some(welcome),
+            _ => None,
+        }
+    }
+    pub fn group_info(&self) -> Option<&WireGroupInfo> {
+        match &self.body {
+            WireMlsMessageBody::GroupInfo(info) => Some(info),
+            _ => None,
+        }
+    }
+    pub fn key_package(&self) -> Option<&WireKeyPackage> {
+        match &self.body {
+            WireMlsMessageBody::KeyPackage(package) => Some(package),
+            _ => None,
+        }
+    }
+    pub fn public_message(&self) -> Option<&WirePublicMessage> {
+        match &self.body {
+            WireMlsMessageBody::Public(message) => Some(message),
+            _ => None,
+        }
+    }
+    pub fn private_message(&self) -> Option<&WirePrivateMessage> {
+        match &self.body {
+            WireMlsMessageBody::Private(message) => Some(message),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct WireWelcomeJoin {
+    group_secrets: WireGroupSecrets,
+    group_info: WireGroupInfo,
+}
+
+impl WireWelcomeJoin {
+    pub fn group_secrets(&self) -> &WireGroupSecrets {
+        &self.group_secrets
+    }
+    pub fn group_info(&self) -> &WireGroupInfo {
+        &self.group_info
+    }
+}
+
+pub fn welcome_secret_from_joiner(joiner_secret: &[u8]) -> Result<Vec<u8>, MlsError> {
+    let zeros: Vec<u8> = clone_bytes(&[0u8; 32]);
+    let extracted = match hkdf_extract(joiner_secret, zeros.as_slice()) {
+        Ok(value) => value,
+        Err(error) => return Err(wire_crypto(error)),
+    };
+    derive_secret_exact(extracted.as_slice(), "welcome")
+}
+
+fn decrypt_group_info(welcome: &WireWelcome, joiner_secret: &[u8]) -> Result<Vec<u8>, MlsError> {
+    let welcome_secret = welcome_secret_from_joiner(joiner_secret)?;
+    let key = expand_with_label_exact(welcome_secret.as_slice(), "key", b"", 16)?;
+    let nonce = expand_with_label_exact(welcome_secret.as_slice(), "nonce", b"", 12)?;
+    let data = welcome.encrypted_group_info.as_slice();
+    if data.len() < 16 {
+        return Err(MlsError::WelcomeInvalid);
+    }
+    let end = data.len();
+    let split = end - 16;
+    let ciphertext = &data[0..split];
+    let tag = &data[split..end];
+    match aes128_gcm_decrypt(key.as_slice(), nonce.as_slice(), b"", ciphertext, tag) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(wire_crypto(error)),
+    }
+}
+
+pub fn open_welcome(
+    welcome: &WireWelcome,
+    key_package: &WireKeyPackage,
+    init_secret_key: &[u8],
+) -> Result<WireWelcomeJoin, MlsError> {
+    let reference = key_package.reference()?;
+    let secret = match welcome.secret_for(reference.as_slice()) {
+        Some(value) => value,
+        None => return Err(MlsError::UnknownMember),
+    };
+    let group_secrets_bytes = decrypt_with_label(
+        secret.kem_output.as_slice(),
+        init_secret_key,
+        "Welcome",
+        welcome.encrypted_group_info.as_slice(),
+        secret.ciphertext.as_slice(),
+    )?;
+    let group_secrets = WireGroupSecrets::from_bytes(group_secrets_bytes.as_slice())?;
+    let group_info_bytes = decrypt_group_info(welcome, group_secrets.joiner_secret())?;
+    let group_info = WireGroupInfo::from_bytes(group_info_bytes.as_slice())?;
+    Ok(WireWelcomeJoin {
+        group_secrets,
+        group_info,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        open_welcome, WireCapabilities, WireCommit, WireCredential, WireFramedContent,
+        WireFramedContentBody, WireGroupSecrets, WireKeyPackage, WireLeafNode, WireMlsMessage,
+        WireMlsMessageBody, WireNode, WireParentNode, WirePreSharedKeyId, WireProposal,
+        WireProposalOrRef, WirePublicMessage, WireRatchetTree, WireReInit, WireSender,
+    };
+    use crate::mls::{MlsGroupContext, MlsKeySchedule};
+    use std::string::String;
+    use std::vec::Vec;
+
+    const V0_MLS_WELCOME: &str = "000100030001409820b476143a05c9998ec979b6238fee883a9f465ed4b6ea2c694b2258e51dba7d5f20e1410ed962d691c2df6625d4ce889f322ae9ebdeff7a20cca524968e78d41c0140544245da924c89675bbc415e713ba2daf036bdab200d1dad416de001089cbf99918fb57f26658f117df2e8925aeb60a009636d6f64fab5b66debf02aeefbd0a7e1927196f9bfd2796a1706586b7d0bc39d11d47a0b4102117b239baf2f747e56ac7f8b2868966ef5507fff8dcf31aaca212734fd903b73f3b4eac307ba16d00afe4e8714ddb9af0e313287b8786df09ed99447bcedc8b8fdaa5fff19339f7a176801c1224a0e0c1f701dcc7fe9183a632b88b5f91f2c5780be8f9c2a40ed9157dd57ebb729733cbdece565f6e00bb59406b531775c66d6c52491de29dd1b64e293046d06c68477e0ecd1b22d704d1cdc4615b03f98bde98535ac9f0eee6b7c7a0ccb8ac39157aa846be24dcffcb05a5f048b346f0479f83bcf3bfa23c6a3bb3b7652f565d52295598ccd4714fead52ca595a6d613b907c322079325cd3af24eda3544457aa76d2930c43c1e40e22d290a57f8f3a9dd6121a7b";
+    const V0_MLS_GROUP_INFO: &str = "00010004000100011057f89bad9b38b906d15100f720422e900000000000000000204791deb51610ceeee4333b92eb02dbaeff2f29809ba66bfa105233e478f0b7072000000000000000000000000000000000000000000000000000000000000000000600030300000040d5000240ad40ab010120d64aa6e8d92e72e40f5ee1e4530c5f15e8b1088fdb27191807ea682dce8722232038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001020001000002000101000000006408842400000000647750340040409126d4860e4813c5cfddc8943406bcf5a6052ee28f48e41d1feebdd6f833cfc9cffcb3d25cb6306060f86273abce10b21d73c8b48f1868ca0d7311507899a7000004212046f72a2aadd9061959785bde73e922df0de3bae3c6aefc29a1e2e7b0f4f4987d203466c4297e35375676e20ccc765b1e46973e9468c1679da707be06be0971be8500000000404022f616969d2bc9bbf0aa710e211c4e695be3383a3485c31857dcb7cadc40cb690bf12d9a3eb460134f3b414e8b7a0ebcdd37de2c1c52fb97bb8e376ade02de0b";
+    const V0_MLS_KEY_PACKAGE: &str = "000100050001000120c749ea08b3d33784ecf799c150ed8a43580e1cc12a1a893822547ba3c021ac76201e44ee2a27540d5c65a3f1e07bcb2ba558959ad22168d4de7f180201a9b666222038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001060001000200030200010c00010002000300040005000702000101000000006408842400000000647750340040404cdfef1fdc8d04758353f3f07c2fe7282fa0215ddc72441a33124ef5106df858f86f57aefe08f255450df1243b630b8dd3912cbf2d94af7612fa4a07420cb70d004040136da188e3b773e12e76c9be654f7b51fc94bb8f7d53059e7ce2421d9226e8d1637209d3d65ed1ab0a198e1e63e2052dfdae85609f7d06951cf62ef66a12b300";
+    const V0_RATCHET_TREE: &str = "40ab010120d64aa6e8d92e72e40f5ee1e4530c5f15e8b1088fdb27191807ea682dce8722232038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001020001000002000101000000006408842400000000647750340040409126d4860e4813c5cfddc8943406bcf5a6052ee28f48e41d1feebdd6f833cfc9cffcb3d25cb6306060f86273abce10b21d73c8b48f1868ca0d7311507899a700";
+    const V0_GROUP_SECRETS: &str = "202eb97ae1eb1dc7d2edc7abedc1806d51586fd809158efd35750ec0bba07597bb01208e8d7b33c44685790983f63d6369e27ecc736e5d2dd01d3c0cabef2c024d7bee40430120e3d4395d880476e1e06489bf690796b79a773ed975fc9af065c0c6d06560346d208c09533add638383daea1225c51ae1b7963eb7ee94a006b1af72655d8c093785";
+    const V0_ADD_PROPOSAL: &str = "000100012014daaedfec3b04ca1b49695697b85e1e278c2b5851d031afe35ff0611aaec9602024a768c73a100ccceb3e062790bca6f17d95ae5567c0bfbdd9ba52bbd84e9a18203170de95c16a387572fe5bc68757c56b68537f336ece7262b192c8be238da980000103426f62020001060001000200030200010c0001000200030004000500070200010100000000640884240000000064775034004040f40844a8d907c710f5da6423d30b4a0161924242931cc213bb2aff6f953550887f16f12d72248690e1cc15045d51b5796a1afc5f521e8f2cf9975ed38ffaa307004040b0ffdb7f714e1a040e43f0e493f08eac215269b52b321112edb66a4bd2bd2136c8bf55dd9adbf3fc2a27395647bc74760d5b5b36c8a19050ad4f7c377b0b1d0e";
+    const V0_UPDATE_PROPOSAL: &str = "204a0d03e2b803722c73418e923a97dbf75702074f293e71a9c8d734c83be15c312038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001060001000200030002000802000102004040a78f1a35840ad3bb1371ffc6282a6673e4d625eb3ce62c113792262f59cc93534aa8a6eb1605c7bc7f73525635b2869d289cddf1e97bf156c47722f0da94b208";
+    const V0_REMOVE_PROPOSAL: &str = "24575cdb";
+    const V0_PRE_SHARED_KEY_PROPOSAL: &str = "01206abe22e1c5874f6e362918f2aa9a177f68160fe18a66edefc390ba9a5a8dfa0e204b9f39b63b44d92b57f7152036e334386f15622a02ec07d5dd8abdbd4912da7a";
+    const V0_RE_INIT_PROPOSAL: &str = "1057f89bad9b38b906d15100f720422e900001000140b1000240ad40ab010120d64aa6e8d92e72e40f5ee1e4530c5f15e8b1088fdb27191807ea682dce8722232038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001020001000002000101000000006408842400000000647750340040409126d4860e4813c5cfddc8943406bcf5a6052ee28f48e41d1feebdd6f833cfc9cffcb3d25cb6306060f86273abce10b21d73c8b48f1868ca0d7311507899a700";
+    const V0_EXTERNAL_INIT_PROPOSAL: &str = "2052da70eb3b5d45faa2c8cee9caa1e2cc5e7ebbb625904c90d5c33eac64ece803";
+    const V0_GROUP_CONTEXT_EXTENSIONS_PROPOSAL: &str = "00";
+    const V0_COMMIT: &str = "220220667a257d4ee521993fefc37ec3b43c8dd5572503134330219943cfcfc1a5a95201207098e821eef3e503ce5f2a54bfce94cf78b1aac590be0fe685e8dcbc7696d4452038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001020001000002000103202e6efd75b8b34836db7d525c7eeb65dcc11a918f21b5a9724ba63de99ef3b1820040404833e2b7ce5740d84e06dfb6e9bb8c2fa3cec86baf43b0ed6459e9e4910d6fcd1dda761fb4e43d2a3c70fcf045f95ee86dc7bad9078501c774c0f3cf275d170f22209ee6d8a7d342c383b16379beb6b4f7d3ce871973b1a3cee77f190fe11fbc394b00";
+    const V0_PUBLIC_MESSAGE_APPLICATION: &str = "000100011057f89bad9b38b906d15100f720422e90000000000000000101000000000361616401036d7367404069d1761429c48259525c1a7bdda1e92837a8e5f124f37f008ed1f0d9927cc197a708569fd1daccdbe79b5b9fb2d3eeb0e2da0ae7d3471cc8d85e7063dafda309206c278f9cb0f2bfc369623ed9bb6ed25eccd17037f9a9d4939a2e8c2960194259";
+    const V0_PUBLIC_MESSAGE_PROPOSAL: &str = "000100011057f89bad9b38b906d15100f720422e900000000000000000010000000003616164020001000100012014daaedfec3b04ca1b49695697b85e1e278c2b5851d031afe35ff0611aaec9602024a768c73a100ccceb3e062790bca6f17d95ae5567c0bfbdd9ba52bbd84e9a18203170de95c16a387572fe5bc68757c56b68537f336ece7262b192c8be238da980000103426f62020001060001000200030200010c0001000200030004000500070200010100000000640884240000000064775034004040f40844a8d907c710f5da6423d30b4a0161924242931cc213bb2aff6f953550887f16f12d72248690e1cc15045d51b5796a1afc5f521e8f2cf9975ed38ffaa307004040b0ffdb7f714e1a040e43f0e493f08eac215269b52b321112edb66a4bd2bd2136c8bf55dd9adbf3fc2a27395647bc74760d5b5b36c8a19050ad4f7c377b0b1d0e404022d70b9eb5620721c5962b1114270fc6d55fc3b082dff3498075bd5c581dd5834d71fd6aa32da7676b6aee108f0e4128f13da7ac4ac2a1806e04ecbd6befba07206c278f9cb0f2bfc369623ed9bb6ed25eccd17037f9a9d4939a2e8c2960194259";
+    const V0_PUBLIC_MESSAGE_COMMIT: &str = "000100011057f89bad9b38b906d15100f720422e90000000000000000001000000000361616403220220667a257d4ee521993fefc37ec3b43c8dd5572503134330219943cfcfc1a5a95201207098e821eef3e503ce5f2a54bfce94cf78b1aac590be0fe685e8dcbc7696d4452038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001020001000002000103202e6efd75b8b34836db7d525c7eeb65dcc11a918f21b5a9724ba63de99ef3b1820040404833e2b7ce5740d84e06dfb6e9bb8c2fa3cec86baf43b0ed6459e9e4910d6fcd1dda761fb4e43d2a3c70fcf045f95ee86dc7bad9078501c774c0f3cf275d170f22209ee6d8a7d342c383b16379beb6b4f7d3ce871973b1a3cee77f190fe11fbc394b0040402d8a2583d18875921992fc08a922ac9eb8fafbb5d7dc7550011d6885fd083f2bdb4fe08dc3b28489dce11aa0500b176cce5c43970a4a01e1163fb4a5362c390220fd07c4baa82036fe87fe89a47024628e3a1cf1a7f5c76b4782f9ed5a353cc99b206c278f9cb0f2bfc369623ed9bb6ed25eccd17037f9a9d4939a2e8c2960194259";
+    const V0_PRIVATE_MESSAGE: &str = "000100021057f89bad9b38b906d15100f720422e90000000000000000002036161641c2faa013da0b943a55ef506081fb419a69b3210d57c9eaaf3279a97fa419f1c5d62527b15ed33031cae6db5146ada19ce847ad0a381c9b13d36a78a34aa0c7bd98c4d4a17e40a47cda275121a7ef5b0e6d16aad03937f4b0bc0a4f62527108c9995005e67c618e7d46bb82e78c5ac528cd4f89dbba5f2565fac926f49a94c48e99ac0ff87cbb7de8289e37c5d77acafbe4ba140d6184fecd1a93ea9ac54119b7ed513d7f5c65541d8d9e8bea13278a4ee97edafe026961063333d69269e636e14873b40f85f39c12ff44db701a651dd873d2361eaccf5ef231eab42270b0af14c9f1adf5b03db2cb20cac503ca030512df27c4acd828f9be579ee54fdd840b6953d73a149c347f116a0abd0dcb5bcd3e118f52e18cace30f5e3c233cf16cc4edab69ee98f739b806f48a158e508a17a0d9275d926e9bcc1e88182d8ba14e1997e982b989422389485b47152a4a26313d90f7af326f7bb2d4b8f51d0190e1e33411337df1758ce95e499c8908ccc5f888024a62449ffbb7a7052ba4a31328655ddd92630b271069bbc2d97a4959ca4227f12ec95bad5c732ced7370a594eec366eabd6f5becdafbf1cd72e8883138a917544bce9d93c2c09cc4e591ed94c";
+    const V1_MLS_WELCOME: &str = "000100030001409820328d982076aaa8e9d58177e0a7caa02e247d6cf0fc8f32a7a807371b6ef3269c20a02d8a4a27f9be96cf3f2db2d7488e377b19beab7c5ac786f111a5ca806e122b4054f81d5e3858f163d0fd4d4443e83d09c5bfbf4f4a72469fb6f60aca232de34a6fb41d547557559449948268377ade218df2eb6beaa40bbafa2d5cb04ac9ae53491379efd87b290e04cf03dcf4235b86a3cc8e81e441021cd52596d382bd1b4ce017f699f3593388649c4638a4f3175f30c5331add2fdb628762260bad05021552752029bc3a2a7a069c9fc28f8acb0db0be2bcdf3e8d139902f700f9e2cb31ff894ccecfe12ffb4eba7f329a2aa5ff60b3a7f0db0e9a75c20d0a312ec0502b63b3570640c39374b0e2713aa9077df80c3aa8bff6f8a9713167cd2e421941382a359924b3b173ca15880238c8a69ac2836db9ed302e1ddbca1b32e4d26890bd537b1f50446f6ed770415a59a2e71cb79ece5c0e1f6c9c7d21d70094fbb804ee66ddbb2ad6fd9473f674e3bf36b892448ff10d88a3692e9b3ad878ec500bf470c7d42184f7f4ed60ee0b9638a276946535e988b3643fd7d4520";
+    const V1_MLS_GROUP_INFO: &str = "000100040001000110f981b8f284442237b1e1d1506e51e7be0000000000000000200ef298263d97ac2186953b187c710afa3bb1af29ad1159f4baeda098d99c11bd2000000000000000000000000000000000000000000000000000000000000000000600030300000040d5000240ad40ab0101201df6810827e3b46c64691012521b71c5fa2134433b1c718f9919796d1e14ec6520745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c69636502000102000100000200010100000000640884240000000064775034004040f7d4667c6b29a2bfff476e28afee110a9f2f5b22f75925aad74ff6b35d39a370c3555153028b8633f552a412ea54516bc279f88edc58549d29899399f70ffc0d00042120e3fffcd267dad9b67bc0b55311bc62d66f609a4a4728f21a8ebf29ecc83bb27c205d43db35fdc1ea53c49a146bbada4fdbb67d05a59f1fb920cd8c3a5d73f43b61000000004040f5f1d1264bdf7d9741543d16d15ae8fac701edf86714d22948fd9c328d75ff3bfdfbf45c2ff83b18f1fb1217866a0ec3a6b2db49ffd9be4904604f08ec9b480f";
+    const V1_MLS_KEY_PACKAGE: &str = "0001000500010001205cdfb5d5c43d19b31971fc5f87ce8acbdd1c4184e7234afbcc75f02f924c686320dc698945721de67ee6954988ee2964ed2452aea80c278679b7698765c2a3c71e20745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c696365020001060001000200030200010c0001000200030004000500070200010100000000640884240000000064775034004040a74c69339c71381a1f8058018846e89f95d118f8b389ad7832a43ba991e253986d0abe754bc011373ead298a589927dacdd093764acb282056ba10cf266e670b004040e9ec3813d20728ba58245e8a85a52f4496fecd5acf6c7c54419725199d47aab5e9421c1edab91ad99767fc34f6f1a2b00959263840588b9589fe4e3212e8020e";
+    const V1_RATCHET_TREE: &str = "40ab0101201df6810827e3b46c64691012521b71c5fa2134433b1c718f9919796d1e14ec6520745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c69636502000102000100000200010100000000640884240000000064775034004040f7d4667c6b29a2bfff476e28afee110a9f2f5b22f75925aad74ff6b35d39a370c3555153028b8633f552a412ea54516bc279f88edc58549d29899399f70ffc0d";
+    const V1_GROUP_SECRETS: &str = "2020aadddc00700add2a616a9dd898a336e2b6dcd07e8f95ab61fabf219ac9f541012076e094c8cf31f4caedc36ebcaaddd20e456913612329712d83443ba41539d97440430120984eaccc35b1beecb213cee0ad0a67b2d92eab424dbd63b25e5378e956ec8e0e20a31c3079b7f7b8418bb1d756632f355b1fa7382c1afd7507402183ee63f63c05";
+    const V1_ADD_PROPOSAL: &str = "000100012012d1042a25a1b6b0a6206521d3aca438265ce32c8bfd25e3aee9ecf4e2760262208d0fbf79711473f870bf9e7c526241e3de6a41b8e654af9d86bba732b1c226322076a4868858bffb529ebaed857aa9f45015a214780baf0a0124f129a652263232000103426f62020001060001000200030200010c00010002000300040005000702000101000000006408842400000000647750340040404741f586fda3f77af3c42e2788db637f78879e9f38f99486f38f866328bc50ff86b7a3061e0f80c48929b47f719dfe03137864fe988d25b12be2c05fb8ec4c0a004040de0bc08387ecfcdc8343990c9a54be08f7f3bd2d3fedacdeecf97b533b7875a23f0976407b6798951209cecfaed8350cfcaac8c731d893ef1be7e52006a42803";
+    const V1_UPDATE_PROPOSAL: &str = "20b3a9c23dc7eeaf796625af06fe2136003942bc2c39d4fda50a4a045c22fb3e0820745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c696365020001060001000200030002000802000102004040dc3abd3979ae27f01e282521a9f0923639ef489323ac50e5862e285ee6ecab411fec2ef2a94f8324cae7fae8dc94cd06869a59f88dc604eb653ed7974cccfd09";
+    const V1_REMOVE_PROPOSAL: &str = "8726eca6";
+    const V1_PRE_SHARED_KEY_PROPOSAL: &str = "0120ebe30880fcfae66ed80599ef01a4bf2c61f41dc899f7670d8d67bc40f9a06a9520ef47eaa8d1fcdfebe9272824c7dc61cb15fd01dd505daa4f5ac5388072581e6f";
+    const V1_RE_INIT_PROPOSAL: &str = "10f981b8f284442237b1e1d1506e51e7be0001000140b1000240ad40ab0101201df6810827e3b46c64691012521b71c5fa2134433b1c718f9919796d1e14ec6520745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c69636502000102000100000200010100000000640884240000000064775034004040f7d4667c6b29a2bfff476e28afee110a9f2f5b22f75925aad74ff6b35d39a370c3555153028b8633f552a412ea54516bc279f88edc58549d29899399f70ffc0d";
+    const V1_EXTERNAL_INIT_PROPOSAL: &str = "20ca88e459d5942bf13d09f28449e53d1697c34a6ddc002cce4b13a8e98bec59ff";
+    const V1_GROUP_CONTEXT_EXTENSIONS_PROPOSAL: &str = "00";
+    const V1_COMMIT: &str = "220220d208bfafcb6cfd2c9fba0b9e9891b3264408e1f8507aa8f8c9aee93008f584d7012069d212a853c045bb5ce09a0093dfc1885e20d380c4aabeeb29a1d4c15ff2a33120745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c69636502000102000100000200010320d589ea76d1d96438d91e346f64e4d8c19b54c4853da1c1314a67fc5c70c3654e0040400abf12bb3ba64c4eab600d6c0420ee72367da92871696fcd983e185073246b6f5dff9356b40415053553ff0e0a704150855f54adb798d6845bd2eed4a8b6ba012220322f255e4409ad3345dfc9e688f8f8767e51f808bbc6b70808f922f21832d53000";
+    const V1_PUBLIC_MESSAGE_APPLICATION: &str = "0001000110f981b8f284442237b1e1d1506e51e7be000000000000000101000000000361616401036d73674040018e8c23cf4ea8e8b8dc5ce24e6a5312e63263e8bc2fe02b40fa66482e10a74e3c6a7767ef9eca7c2ae92fc543a5c7b34aa87a28d90c62df4de374a4ab5c290e2090b35137b43918c930311eaac258f97de55d75e514d16142e898af34e12ada40";
+    const V1_PUBLIC_MESSAGE_PROPOSAL: &str = "0001000110f981b8f284442237b1e1d1506e51e7be0000000000000000010000000003616164020001000100012012d1042a25a1b6b0a6206521d3aca438265ce32c8bfd25e3aee9ecf4e2760262208d0fbf79711473f870bf9e7c526241e3de6a41b8e654af9d86bba732b1c226322076a4868858bffb529ebaed857aa9f45015a214780baf0a0124f129a652263232000103426f62020001060001000200030200010c00010002000300040005000702000101000000006408842400000000647750340040404741f586fda3f77af3c42e2788db637f78879e9f38f99486f38f866328bc50ff86b7a3061e0f80c48929b47f719dfe03137864fe988d25b12be2c05fb8ec4c0a004040de0bc08387ecfcdc8343990c9a54be08f7f3bd2d3fedacdeecf97b533b7875a23f0976407b6798951209cecfaed8350cfcaac8c731d893ef1be7e52006a428034040cb8ee739734e7c49dce7258eb5ccf46f6792d3754d9f9c117427c1fc1f38c04b1dee9b9ad32139ae5d69c2fdff03c9bc495e6b87d8380388251527edb72249062090b35137b43918c930311eaac258f97de55d75e514d16142e898af34e12ada40";
+    const V1_PUBLIC_MESSAGE_COMMIT: &str = "0001000110f981b8f284442237b1e1d1506e51e7be000000000000000001000000000361616403220220d208bfafcb6cfd2c9fba0b9e9891b3264408e1f8507aa8f8c9aee93008f584d7012069d212a853c045bb5ce09a0093dfc1885e20d380c4aabeeb29a1d4c15ff2a33120745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c69636502000102000100000200010320d589ea76d1d96438d91e346f64e4d8c19b54c4853da1c1314a67fc5c70c3654e0040400abf12bb3ba64c4eab600d6c0420ee72367da92871696fcd983e185073246b6f5dff9356b40415053553ff0e0a704150855f54adb798d6845bd2eed4a8b6ba012220322f255e4409ad3345dfc9e688f8f8767e51f808bbc6b70808f922f21832d5300040400ac5bd6182a989b1fad8230eb7af5b8d9d371c9a4f5c7f441039f95d3e15486811cef1a51b764dad8ceff5e274c97b95aa4d3146cc4eaf693534be6da3f0da03203891ac391c55caebce671d9c1a81d06075b65678d1222e8a757722f98b1c85612090b35137b43918c930311eaac258f97de55d75e514d16142e898af34e12ada40";
+    const V1_PRIVATE_MESSAGE: &str = "0001000210f981b8f284442237b1e1d1506e51e7be000000000000000003036161641cda3b2706984e09617833d8c6627500db125b5ac1fb0f3262c3b5085c417790099778fb5b246e82c2ffb42d4cc67d006c1adcee6550d98cffab5bf66e9003be9163ca46ecc2b4a215d1245617fb11a28fd9069a0e37402972f850c77b4353701b05ecbfca941d89246a50ddebfc65922d90c6f43de6ac8507f5e3b08e463d5f21798f723c4da3d02e9e645d6ce18c29936ccfe93b3bd8699c79e186ebbc039481955544c6c2a60c123809ce529809cb46be715432337040fb5ff6aea8c8d0b111812735f4bf221828a3aeba5544d88657cb9b8712f40b0a8ef0489518b58f5ae0a5dc9690635b8f2cc80450937f0fb61b8edf55b07269e9e923c081f48db5ca6bbbacd209db2b09d8c6312362673dd7f716030d57323f5dc0bb857e80564d437ca54f2015ae558da357f376ac3ba0f99e3297f208e7349342e4d41a877c54db615403160a1dbc43ad70bdf52d64aef348d43e2fe210323f967f68b3c88e4d205832b6c33d03f0f6baf9276f3cd5558ec9d40565ebedd66b353b236489eb25ff326ca71fdeb7f0c2f6f3d2c99d438ae2e47de10e763e";
+    const W1_INIT_PRIV: &str = "c697caf7ae54f695f9411d9dc81a206b91fabcaac62a13763213a045ecd72b1e";
+    const W1_SIGNER_PUB: &str = "4e61ed19803e994259745f59aabd3f0be3c171ae99d49a29974b5a5cee134241";
+    const W1_KEY_PACKAGE: &str = "00010005000100012028b2cd6417984dc4708c61a1cce7c0f11d181bd36d6f7a610ea21cb96f79ba6020275d9e6337b11a5e21ba755f2353053a500103efa1c5ac7c07d3a78f8817ad2d203de79c7e370156ce25a88d897a8ea7c8f90fea1f71fbeb5f31855312d8750007000120b640fbb0df8e646b29c83c5ed08aea89f72ab108922827ea76cd3b917d6d99420200010c00010002000300040005000600000400010002010000000000000000ffffffffffffffff004040fd81837a40a9ba774bb44db665081f4d0ff2a8f680ce5c902b17acc4ae6d9a14b9d4e9b4f8e7d74af8ff42032ec9caadf267e85931b550eebbe480150d4b9b0a0040401ec696ab731d5a7b1092b0db9912fe35086e188ce2946996bdf3cec463849f1a32f653b6e246b8b85a486ce3f604891501052c3d7bbee2155fff6a367e5a1f03";
+    const W1_WELCOME: &str = "0001000300014076208e1faada70f08b91ef7f7f79ed1da917d9ce3cea5e5ce22e4a8b10f4311559dd20a87de170e9dc54bd4a8a48f38cd5c949f0cc82fce8ea72232417975ec6bad95033f6701d639694cbb51a4b2d0191f432add5267eea7b33f3c0c7edc65a28650adb0008f08b84a420bf1070516cb079a8e5c4159a40e80bee12b78b86d125155b035f52e8a131469cf1b9645d70e270d3aa21c04945fa80b7fea30ccfceb436e4df23558cdc1a6cd435db3199314795b7c488b4bf0855cb589ad9c7eb43ea8bc9edef6b85ad1c97451b706e5de27aabe664dca132a288b3fc091b9100e470fb506833aaa4ab279a44c92c21e34dd295b6e49978d8c93cf20537bebc1a467177500d7fe6b127d5b3d13bf038cd2e8ec00937db6fd4996b2f2e416b810d0822b77bd71b59bf1e486c1ad74da0de9872f839b63928a03ae11e4dfacb7cf27ea2c35ae233d9c63fe901ddd4e7be7e643912bb39ad8a728792753bc8314317388e";
+
+    fn hex_val(c: u8) -> u8 {
+        if c >= b'0' && c <= b'9' {
+            c - b'0'
+        } else if c >= b'a' && c <= b'f' {
+            c - b'a' + 10
+        } else {
+            c - b'A' + 10
+        }
+    }
+
+    fn hex_decode(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i + 1 < bytes.len() {
+            out.push((hex_val(bytes[i]) << 4) | hex_val(bytes[i + 1]));
+            i += 2;
+        }
+        out
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        let digits = b"0123456789abcdef";
+        let mut out = String::new();
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            out.push(digits[(bytes[i] >> 4) as usize] as char);
+            out.push(digits[(bytes[i] & 15) as usize] as char);
+            i += 1;
+        }
+        out
+    }
+
+    fn filled(byte: u8, len: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < len {
+            out.push(byte);
+            i += 1;
+        }
+        out
+    }
+
+    fn assert_message_round_trip(hex: &str) {
+        let bytes = hex_decode(hex);
+        let message = WireMlsMessage::from_bytes(bytes.as_slice()).unwrap();
+        assert_eq!(hex_encode(message.to_bytes().as_slice()), String::from(hex));
+    }
+
+    fn assert_proposal_round_trip(proposal_type: u16, hex: &str) {
+        let bytes = hex_decode(hex);
+        let mut pos: usize = 0;
+        let proposal = WireProposal::decode_body(proposal_type, bytes.as_slice(), &mut pos).unwrap();
+        assert_eq!(pos, bytes.len());
+        assert_eq!(proposal.proposal_type(), proposal_type);
+        let mut out: Vec<u8> = Vec::new();
+        proposal.encode_body(&mut out);
+        assert_eq!(hex_encode(out.as_slice()), String::from(hex));
+    }
+
+    fn assert_vector_set(
+        mls_welcome: &str,
+        mls_group_info: &str,
+        mls_key_package: &str,
+        ratchet_tree: &str,
+        group_secrets: &str,
+        add_proposal: &str,
+        update_proposal: &str,
+        remove_proposal: &str,
+        pre_shared_key_proposal: &str,
+        re_init_proposal: &str,
+        external_init_proposal: &str,
+        group_context_extensions_proposal: &str,
+        commit: &str,
+        public_message_application: &str,
+        public_message_proposal: &str,
+        public_message_commit: &str,
+        private_message: &str,
+    ) {
+        assert_message_round_trip(mls_welcome);
+        assert_message_round_trip(mls_group_info);
+        assert_message_round_trip(mls_key_package);
+        assert_message_round_trip(public_message_application);
+        assert_message_round_trip(public_message_proposal);
+        assert_message_round_trip(public_message_commit);
+        assert_message_round_trip(private_message);
+        let tree_bytes = hex_decode(ratchet_tree);
+        let tree = WireRatchetTree::from_bytes(tree_bytes.as_slice()).unwrap();
+        assert_eq!(hex_encode(tree.to_bytes().as_slice()), String::from(ratchet_tree));
+        let secrets_bytes = hex_decode(group_secrets);
+        let secrets = WireGroupSecrets::from_bytes(secrets_bytes.as_slice()).unwrap();
+        assert_eq!(hex_encode(secrets.to_bytes().as_slice()), String::from(group_secrets));
+        assert_proposal_round_trip(1, add_proposal);
+        assert_proposal_round_trip(2, update_proposal);
+        assert_proposal_round_trip(3, remove_proposal);
+        assert_proposal_round_trip(4, pre_shared_key_proposal);
+        assert_proposal_round_trip(5, re_init_proposal);
+        assert_proposal_round_trip(6, external_init_proposal);
+        assert_proposal_round_trip(7, group_context_extensions_proposal);
+        let commit_bytes = hex_decode(commit);
+        let parsed_commit = WireCommit::from_bytes(commit_bytes.as_slice()).unwrap();
+        assert_eq!(hex_encode(parsed_commit.to_bytes().as_slice()), String::from(commit));
+    }
+
+    #[test]
+    fn official_messages_vectors_round_trip() {
+        assert_vector_set(
+            V0_MLS_WELCOME,
+            V0_MLS_GROUP_INFO,
+            V0_MLS_KEY_PACKAGE,
+            V0_RATCHET_TREE,
+            V0_GROUP_SECRETS,
+            V0_ADD_PROPOSAL,
+            V0_UPDATE_PROPOSAL,
+            V0_REMOVE_PROPOSAL,
+            V0_PRE_SHARED_KEY_PROPOSAL,
+            V0_RE_INIT_PROPOSAL,
+            V0_EXTERNAL_INIT_PROPOSAL,
+            V0_GROUP_CONTEXT_EXTENSIONS_PROPOSAL,
+            V0_COMMIT,
+            V0_PUBLIC_MESSAGE_APPLICATION,
+            V0_PUBLIC_MESSAGE_PROPOSAL,
+            V0_PUBLIC_MESSAGE_COMMIT,
+            V0_PRIVATE_MESSAGE,
+        );
+        assert_vector_set(
+            V1_MLS_WELCOME,
+            V1_MLS_GROUP_INFO,
+            V1_MLS_KEY_PACKAGE,
+            V1_RATCHET_TREE,
+            V1_GROUP_SECRETS,
+            V1_ADD_PROPOSAL,
+            V1_UPDATE_PROPOSAL,
+            V1_REMOVE_PROPOSAL,
+            V1_PRE_SHARED_KEY_PROPOSAL,
+            V1_RE_INIT_PROPOSAL,
+            V1_EXTERNAL_INIT_PROPOSAL,
+            V1_GROUP_CONTEXT_EXTENSIONS_PROPOSAL,
+            V1_COMMIT,
+            V1_PUBLIC_MESSAGE_APPLICATION,
+            V1_PUBLIC_MESSAGE_PROPOSAL,
+            V1_PUBLIC_MESSAGE_COMMIT,
+            V1_PRIVATE_MESSAGE,
+        );
+    }
+
+    #[test]
+    fn official_welcome_vector_joins() {
+        let welcome_bytes = hex_decode(W1_WELCOME);
+        let welcome_message = WireMlsMessage::from_bytes(welcome_bytes.as_slice()).unwrap();
+        let welcome = welcome_message.welcome().unwrap();
+        assert_eq!(welcome.cipher_suite(), 1);
+        let package_bytes = hex_decode(W1_KEY_PACKAGE);
+        let package_message = WireMlsMessage::from_bytes(package_bytes.as_slice()).unwrap();
+        let package = package_message.key_package().unwrap();
+        assert_eq!(package.cipher_suite(), 1);
+        let init_priv = hex_decode(W1_INIT_PRIV);
+        let join = open_welcome(welcome, package, init_priv.as_slice()).unwrap();
+        let signer_pub = hex_decode(W1_SIGNER_PUB);
+        assert!(join.group_info().verify(signer_pub.as_slice()));
+        let context_bytes = join.group_info().group_context().to_bytes();
+        let context = MlsGroupContext::decode(context_bytes.as_slice()).unwrap();
+        assert_eq!(context.epoch(), join.group_info().group_context().epoch());
+        let schedule =
+            MlsKeySchedule::from_joiner_secret(join.group_secrets().joiner_secret(), &context)
+                .unwrap();
+        let tag = schedule
+            .confirmation_tag(join.group_info().group_context().confirmed_transcript_hash())
+            .unwrap();
+        assert_eq!(
+            hex_encode(tag.as_slice()),
+            hex_encode(join.group_info().confirmation_tag())
+        );
+    }
+
+    fn sample_capabilities() -> WireCapabilities {
+        WireCapabilities {
+            versions: hex_decode("0001"),
+            cipher_suites: hex_decode("0001"),
+            extensions: Vec::new(),
+            proposals: Vec::new(),
+            credentials: hex_decode("0001"),
+        }
+    }
+
+    fn sample_leaf(source: u8, credential: WireCredential) -> WireLeafNode {
+        let parent_hash: Option<Vec<u8>> = if source == 3 {
+            Some(filled(0x33, 32))
+        } else {
+            None
+        };
+        WireLeafNode {
+            encryption_key: filled(0x11, 32),
+            signature_key: filled(0x22, 32),
+            credential,
+            capabilities: sample_capabilities(),
+            source,
+            lifetime: None,
+            parent_hash,
+            extensions: Vec::new(),
+            signature: filled(0x44, 64),
+        }
+    }
+
+    fn resumption_psk() -> WirePreSharedKeyId {
+        WirePreSharedKeyId {
+            psk_type: 2,
+            psk_id: Vec::new(),
+            usage: 1,
+            psk_group_id: filled(0x55, 16),
+            psk_epoch: 7,
+            psk_nonce: filled(0x66, 32),
+        }
+    }
+
+    #[test]
+    fn round_trips_constructed_branches() {
+        let mut certificates: Vec<Vec<u8>> = Vec::new();
+        certificates.push(filled(0xaa, 40));
+        certificates.push(filled(0xbb, 24));
+        let x509_leaf = sample_leaf(2, WireCredential::X509(certificates));
+        let encoded_leaf = x509_leaf.to_bytes();
+        let decoded_leaf = WireLeafNode::from_bytes(encoded_leaf.as_slice()).unwrap();
+        assert_eq!(
+            hex_encode(decoded_leaf.to_bytes().as_slice()),
+            hex_encode(encoded_leaf.as_slice())
+        );
+
+        let mut nodes: Vec<Option<WireNode>> = Vec::new();
+        nodes.push(Some(WireNode::Leaf(sample_leaf(
+            3,
+            WireCredential::Basic(filled(0x77, 8)),
+        ))));
+        nodes.push(None);
+        nodes.push(Some(WireNode::Parent(WireParentNode {
+            encryption_key: filled(0x88, 32),
+            parent_hash: filled(0x99, 32),
+            unmerged_leaves: hex_decode("00000001"),
+        })));
+        let tree = WireRatchetTree { nodes };
+        let encoded_tree = tree.to_bytes();
+        let decoded_tree = WireRatchetTree::from_bytes(encoded_tree.as_slice()).unwrap();
+        assert_eq!(decoded_tree.node_count(), 3);
+        assert_eq!(
+            hex_encode(decoded_tree.to_bytes().as_slice()),
+            hex_encode(encoded_tree.as_slice())
+        );
+
+        let mut proposals: Vec<WireProposalOrRef> = Vec::new();
+        proposals.push(WireProposalOrRef::Proposal(WireProposal::Remove(9)));
+        proposals.push(WireProposalOrRef::Proposal(WireProposal::PreSharedKey(
+            resumption_psk(),
+        )));
+        proposals.push(WireProposalOrRef::Proposal(WireProposal::ReInit(WireReInit {
+            group_id: filled(0x12, 16),
+            version: 1,
+            cipher_suite: 1,
+            extensions: Vec::new(),
+        })));
+        proposals.push(WireProposalOrRef::Proposal(WireProposal::ExternalInit(
+            filled(0x13, 32),
+        )));
+        proposals.push(WireProposalOrRef::Proposal(
+            WireProposal::GroupContextExtensions(Vec::new()),
+        ));
+        proposals.push(WireProposalOrRef::Proposal(WireProposal::Update(
+            sample_leaf(2, WireCredential::Basic(filled(0x14, 4))),
+        )));
+        let commit = WireCommit {
+            proposals,
+            path: None,
+        };
+        let encoded_commit = commit.to_bytes();
+        let decoded_commit = WireCommit::from_bytes(encoded_commit.as_slice()).unwrap();
+        assert_eq!(decoded_commit.proposal_count(), 6);
+        assert!(!decoded_commit.has_path());
+        assert_eq!(
+            hex_encode(decoded_commit.to_bytes().as_slice()),
+            hex_encode(encoded_commit.as_slice())
+        );
+
+        let external_message = WireMlsMessage {
+            version: 1,
+            body: WireMlsMessageBody::Public(WirePublicMessage {
+                content: WireFramedContent {
+                    group_id: filled(0x15, 8),
+                    epoch: 3,
+                    sender: WireSender {
+                        sender_type: 2,
+                        index: 7,
+                    },
+                    authenticated_data: Vec::new(),
+                    body: WireFramedContentBody::Proposal(WireProposal::Remove(4)),
+                },
+                signature: filled(0x16, 64),
+                confirmation_tag: None,
+                membership_tag: None,
+            }),
+        };
+        let encoded_external = external_message.to_bytes();
+        let decoded_external = WireMlsMessage::from_bytes(encoded_external.as_slice()).unwrap();
+        assert_eq!(
+            hex_encode(decoded_external.to_bytes().as_slice()),
+            hex_encode(encoded_external.as_slice())
+        );
+        let public = decoded_external.public_message().unwrap();
+        assert_eq!(public.content().sender().sender_type(), 2);
+        assert_eq!(public.content().sender().index(), 7);
+
+        let new_member_commit = WireMlsMessage {
+            version: 1,
+            body: WireMlsMessageBody::Public(WirePublicMessage {
+                content: WireFramedContent {
+                    group_id: filled(0x17, 8),
+                    epoch: 4,
+                    sender: WireSender {
+                        sender_type: 4,
+                        index: 0,
+                    },
+                    authenticated_data: filled(0x18, 3),
+                    body: WireFramedContentBody::Commit(WireCommit {
+                        proposals: Vec::new(),
+                        path: None,
+                    }),
+                },
+                signature: filled(0x19, 64),
+                confirmation_tag: Some(filled(0x1a, 32)),
+                membership_tag: None,
+            }),
+        };
+        let encoded_commit_message = new_member_commit.to_bytes();
+        let decoded_commit_message =
+            WireMlsMessage::from_bytes(encoded_commit_message.as_slice()).unwrap();
+        assert_eq!(
+            hex_encode(decoded_commit_message.to_bytes().as_slice()),
+            hex_encode(encoded_commit_message.as_slice())
+        );
+
+        let mut psks: Vec<WirePreSharedKeyId> = Vec::new();
+        psks.push(WirePreSharedKeyId {
+            psk_type: 1,
+            psk_id: filled(0x1b, 12),
+            usage: 0,
+            psk_group_id: Vec::new(),
+            psk_epoch: 0,
+            psk_nonce: filled(0x1c, 32),
+        });
+        psks.push(resumption_psk());
+        let secrets = WireGroupSecrets {
+            joiner_secret: filled(0x1d, 32),
+            path_secret: None,
+            psks,
+        };
+        let encoded_secrets = secrets.to_bytes();
+        let decoded_secrets = WireGroupSecrets::from_bytes(encoded_secrets.as_slice()).unwrap();
+        assert_eq!(decoded_secrets.psk_count(), 2);
+        assert_eq!(
+            hex_encode(decoded_secrets.to_bytes().as_slice()),
+            hex_encode(encoded_secrets.as_slice())
+        );
+
+        let kp_bytes = hex_decode(V0_ADD_PROPOSAL);
+        let package = WireKeyPackage::from_bytes(kp_bytes.as_slice()).unwrap();
+        let reference = package.reference().unwrap();
+        assert_eq!(reference.len(), 32);
+    }
+}

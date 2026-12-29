@@ -51,5 +51,6 @@ Estado honesto de la cobertura frente a Discord API v10 (REST, Gateway, Voice, D
 - [x] Sustituir el transporte C (`ffi/rest_curl.c`, `gateway_ws.c`) por implementaciones en Rattle puro (TLS 1.3, HTTP, WebSocket); FFI C eliminado por completo. Payload compression y `zlib-stream` transport compression soportadas con inflador DEFLATE/zlib en Rattle puro (`inflate.rt`, RFC 1951/1950 con adler32; `ZlibStream` con ventana compartida de 32 KB, `open_compressed`, `set_transport_compression`). Pendiente menor: `permessage-deflate` (extensión WS; no la exige el Gateway v10 JSON).
 - [ ] Voz completa: audio Opus/MP3, mezcla, escucha, reconexión de llamada.
 - [ ] Mock de Discord para tests sin token, ejemplos y guías de uso.
-- [ ] Interoperabilidad byte a byte MLS/DAVE con el cliente real de Discord (vectores `messages.json`/`welcome.json`).
+- [x] Interoperabilidad binaria RFC 9420 (`mls_wire.rt`): round-trip byte a byte de MLSMessage/Welcome/GroupInfo/KeyPackage/Commit/Proposals/GroupSecrets/ratchet tree contra `messages.json`, y `open_welcome` completo contra `welcome.json` suite 1 (HPKE + AEAD + firma + confirmation tag).
+- [ ] Validación end-to-end contra el cliente real de Discord en una sesión de voz con DAVE activo.
 - [ ] Pruebas formales (specs AnTT) de módulos puros.

@@ -36,6 +36,7 @@ pub mod message_create;
 pub mod model;
 pub mod model_generated;
 pub mod mls;
+pub mod mls_wire;
 pub mod client;
 pub mod markdown;
 pub mod app_commands;
@@ -128,6 +129,14 @@ pub use modal_components::{
     ChoiceOptionBuilder, ColorPicker, ColorPickerBuilder, FileUpload, FileUploadBuilder,
     RadioGroup, RadioGroupBuilder, MAX_CHOICE_OPTIONS, MAX_FILE_TYPES, MAX_FILE_TYPE_LENGTH,
     MAX_OPTION_TEXT_LENGTH, MIN_RADIO_OPTIONS,
+};
+pub use mls_wire::{
+    open_welcome, welcome_secret_from_joiner, WireCapabilities, WireCommit, WireCredential,
+    WireEncryptedGroupSecrets, WireFramedContent, WireFramedContentBody, WireGroupContext,
+    WireGroupInfo, WireGroupSecrets, WireKeyPackage, WireLeafNode, WireLifetime, WireMlsMessage,
+    WireMlsMessageBody, WireNode, WireParentNode, WirePreSharedKeyId, WirePrivateMessage,
+    WireProposal, WireProposalOrRef, WirePublicMessage, WireRatchetTree, WireReInit, WireSender,
+    WireUpdatePath, WireUpdatePathNode, WireWelcome, WireWelcomeJoin,
 };
 pub use mls::{
     decode_proposals, derive_secret_exact, derive_tree_secret_exact, encrypt_context_bytes,
