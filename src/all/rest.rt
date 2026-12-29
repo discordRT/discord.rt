@@ -1,5 +1,6 @@
 
 use core::str::from_utf8;
+use std::fmt;
 use std::string::String;
 use std::sync::Mutex;
 use std::thread;
@@ -7,7 +8,9 @@ use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use crate::http::{encode_multipart, HttpClient, HttpError, HttpHeader, HttpResponse, MultipartPart};
-use crate::{MessageCreate, OrderedMap, Routes, Snowflake};
+use super::rate_limits::{LimitAnswer, Pause, RateLimits, RouteLimit};
+use crate::routes::percent_encode;
+use crate::{MessageCreate, Routes, Snowflake};
 
 pub const API_BASE_URL: &str = "https://discord.com/api/v10";
 
@@ -27,7 +30,7 @@ pub const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 
 pub const MAX_RESPONSE_HEADERS: usize = 256;
 
-pub const REST_USER_AGENT: &str = "DiscordBot (https://github.com/discordRT/discord.rt, 0.2.0)";
+pub const REST_USER_AGENT: &str = "DiscordBot (https://github.com/discordRT/discord.rt, 0.4.1)";
 
 pub const MAX_MULTIPART_FILES: usize = 10;
 
@@ -59,6 +62,30 @@ pub enum RestError {
     TooManyParts,
 }
 
+impl fmt::Display for RestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = match self {
+            RestError::InvalidToken => "the token is empty or has characters a token cannot have",
+            RestError::InvalidBaseUrl => "the address of the API is not valid",
+            RestError::InvalidRoute => "the route is not valid",
+            RestError::InvalidTimeout => "the timeout has to be longer than zero",
+            RestError::OutOfMemory => "there is no memory left",
+            RestError::ResponseTooLarge => "the answer is larger than the client accepts",
+            RestError::HeadersTooLarge => "the headers of the answer are larger than the client accepts",
+            RestError::InvalidUtf8 => "the answer is not valid text",
+            RestError::InvalidResponse => "the answer does not follow HTTP",
+            RestError::Timeout => "Discord did not answer in time",
+            RestError::Tls => "the secure connection failed",
+            RestError::ConnectionFailed => "there is no connection to Discord",
+            RestError::Transport(code) if *code == ERR_INVALID_ARGUMENT => "the request has a value HTTP does not accept",
+            RestError::Transport(_) => "the connection closed before the answer",
+            RestError::InvalidMultipart => "the form has a part that is not valid",
+            RestError::TooManyParts => "the form has too many parts",
+        };
+        write!(f, "{}", reason)
+    }
+}
+
 #[derive(Drop, PartialEq, Eq)]
 pub struct RestHeader {
     name: String,
@@ -66,6 +93,14 @@ pub struct RestHeader {
 }
 
 impl RestHeader {
+    pub(crate) fn new(name: &str, value: &str) -> RestHeader {
+        RestHeader { name: String::from(name), value: String::from(value) }
+    }
+
+    pub(crate) fn is(&self, name: &str) -> bool {
+        ascii_eq_ignore_case(self.name.as_str(), name)
+    }
+
     pub fn name(&self) -> &str {
         self.name.as_str()
     }
@@ -308,31 +343,13 @@ fn find_header<'a>(headers: &'a [RestHeader], name: &str) -> Option<&'a str> {
     None
 }
 
-#[derive(Drop)]
-struct BucketState {
-    remaining: Option<u64>,
-    reset_at: Option<Instant>,
-}
-
-#[derive(Drop)]
-struct RateLimitState {
-    global_until: Option<Instant>,
-    window_start: Option<Instant>,
-    window_count: u32,
-    buckets: OrderedMap<String, BucketState>,
-    route_buckets: OrderedMap<String, String>,
-}
-
-impl RateLimitState {
-    fn new() -> RateLimitState {
-        RateLimitState {
-            global_until: None,
-            window_start: None,
-            window_count: 0,
-            buckets: OrderedMap::new(),
-            route_buckets: OrderedMap::new(),
-        }
-    }
+struct Outgoing<'a> {
+    method: &'a str,
+    route: &'a str,
+    content_type: Option<&'a str>,
+    body: &'a [u8],
+    reason: &'a str,
+    signed: bool,
 }
 
 #[derive(Drop)]
@@ -346,9 +363,9 @@ pub struct RestClient {
     max_retries: u32,
     retry_base_ms: u32,
     allow_http: bool,
-    global_requests_per_second: u32,
     http: HttpClient,
-    rate_limits: Mutex<RateLimitState>,
+    clock: Instant,
+    limits: Mutex<RateLimits>,
 }
 
 impl RestClient {
@@ -394,7 +411,7 @@ impl RestClient {
     }
 
     pub fn with_global_throughput(mut self, requests_per_second: u32) -> RestClient {
-        self.global_requests_per_second = requests_per_second;
+        self.limits = Mutex::new(RateLimits::new(requests_per_second));
         self
     }
 
@@ -425,9 +442,9 @@ impl RestClient {
             max_retries,
             retry_base_ms,
             allow_http,
-            global_requests_per_second: DEFAULT_GLOBAL_REQUESTS_PER_SECOND,
             http: HttpClient::new(),
-            rate_limits: Mutex::new(RateLimitState::new()),
+            clock: Instant::now(),
+            limits: Mutex::new(RateLimits::new(DEFAULT_GLOBAL_REQUESTS_PER_SECOND)),
         })
     }
 
@@ -554,521 +571,167 @@ impl RestClient {
     }
 
     fn perform_with_reason(&self, method: &str, route: &str, body: &str, reason: &str) -> Result<RestResponse, RestError> {
-        validate_route(route)?;
+        let content_type = if body.is_empty() { None } else { Some("application/json") };
+        read_text(self.execute(&Outgoing {
+            method,
+            route,
+            content_type,
+            body: body.as_bytes(),
+            reason,
+            signed: true,
+        })?)
+    }
+
+    pub fn post_form(&self, route: &str, form: &str) -> Result<RestResponse, RestError> {
+        read_text(self.execute(&Outgoing {
+            method: "POST",
+            route,
+            content_type: Some("application/x-www-form-urlencoded"),
+            body: form.as_bytes(),
+            reason: "",
+            signed: false,
+        })?)
+    }
+
+    pub fn get_binary(&self, route: &str) -> Result<RestBinaryResponse, RestError> {
+        self.execute(&Outgoing {
+            method: "GET",
+            route,
+            content_type: None,
+            body: b"",
+            reason: "",
+            signed: true,
+        })
+    }
+
+    fn perform_multipart_with_reason(&self, method: &str, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
+        if form.is_empty() {
+            return Err(RestError::InvalidMultipart);
+        }
+        let encoded = match encode_multipart(form.parts.as_slice()) {
+            Ok(value) => value,
+            Err(error) => return Err(map_http_error(error)),
+        };
+        let content_type = format!("multipart/form-data; boundary={}", encoded.boundary());
+        read_text(self.execute(&Outgoing {
+            method,
+            route,
+            content_type: Some(content_type.as_str()),
+            body: encoded.body(),
+            reason,
+            signed: true,
+        })?)
+    }
+
+    fn execute(&self, request: &Outgoing<'_>) -> Result<RestBinaryResponse, RestError> {
+        validate_route(request.route)?;
+        let url = format!("{}{}", self.base_url.as_str(), request.route);
+        let headers = self.build_request_headers(request);
+        let limit = RouteLimit::of(request.method, request.route);
+        let mut refused: Option<RestBinaryResponse> = None;
         let mut retries: u32 = 0;
         loop {
-            let wait = self.wait_for_capacity(method, route);
-            if !wait.is_zero() {
-                thread::sleep(wait);
-                continue;
-            }
-
-            let response = self.perform_once(method, route, body, reason)?;
-            let status = response.status();
-            self.update_rate_limit_state(method, route, status, response.headers());
-
-            if status == 429 {
-                if retries >= self.max_retries {
-                    return Ok(response);
+            match self.next_turn(&limit) {
+                Some(pause) if pause.ms() > MAX_RETRY_DELAY_MS => {
+                    return Ok(match refused {
+                        Some(answer) => answer,
+                        None => rate_limited(&pause),
+                    });
                 }
-                retries += 1;
-                continue;
-            }
-
-            if is_retryable_server_status(status) && is_repeatable_method(method) {
-                if retries >= self.max_retries {
-                    return Ok(response);
-                }
-                let retry_index = retries;
-                retries += 1;
-                let delay = self.retry_backoff(retry_index);
-                if !delay.is_zero() {
-                    thread::sleep(delay);
-                }
-                continue;
-            }
-
-            return Ok(response);
-        }
-    }
-
-    fn wait_for_capacity(&self, method: &str, route: &str) -> Duration {
-        let now = Instant::now();
-        let mut state = self.rate_limits.lock().unwrap();
-
-        let mut global_wait = Duration::ZERO;
-        if self.global_requests_per_second > 0 {
-            let window = Duration::from_secs(1);
-            match state.window_start {
-                Some(start) => {
-                    if now - start >= window {
-                        state.window_start = Some(now);
-                        state.window_count = 0;
-                    } else if state.window_count >= self.global_requests_per_second {
-                        let throttle = window - (now - start);
-                        if throttle > global_wait {
-                            global_wait = throttle;
-                        }
-                    }
-                }
-                None => {
-                    state.window_start = Some(now);
-                    state.window_count = 0;
-                }
-            }
-        }
-        let global_until = state.global_until;
-        match global_until {
-            Some(until) => {
-                if until > now {
-                    global_wait = until - now;
-                } else {
-                    state.global_until = None;
-                }
-            }
-            None => {}
-        }
-
-        let route_key = format!("{} {}", method, route);
-        let bucket_key: String = match state.route_buckets.get(&route_key) {
-            Some(mapped) => String::from(mapped.as_str()),
-            None => String::from(route_key.as_str()),
-        };
-
-        let mut bucket_wait = Duration::ZERO;
-        let mut expired = false;
-        match state.buckets.get(&bucket_key) {
-            Some(bucket) => {
-                match bucket.remaining {
-                    Some(0) => match bucket.reset_at {
-                        Some(reset) => {
-                            if reset > now {
-                                bucket_wait = reset - now;
-                            } else {
-                                expired = true;
-                            }
-                        }
-                        None => {}
-                    },
-                    _ => {}
-                }
-                match bucket.reset_at {
-                    Some(reset) => {
-                        if reset <= now {
-                            expired = true;
-                        }
-                    }
-                    None => {}
-                }
-            }
-            None => {}
-        }
-
-        let wait = if global_wait > bucket_wait {
-            global_wait
-        } else {
-            bucket_wait
-        };
-        if !wait.is_zero() {
-            return wait;
-        }
-
-        match state.buckets.get_mut(&bucket_key) {
-            Some(bucket) => {
-                if expired {
-                    bucket.remaining = None;
-                    bucket.reset_at = None;
-                } else {
-                    match bucket.remaining {
-                        Some(1) => {
-                            bucket.remaining = Some(0);
-                        }
-                        Some(n) => {
-                            if n > 1 {
-                                bucket.remaining = Some(n - 1);
-                            }
-                        }
-                        None => {}
-                    }
-                }
-            }
-            None => {}
-        }
-        if self.global_requests_per_second > 0 {
-            state.window_count += 1;
-        }
-        Duration::ZERO
-    }
-
-    fn update_rate_limit_state(&self, method: &str, route: &str, status: u16, headers: &[RestHeader]) {
-        let remaining_header = find_header(headers, "x-ratelimit-remaining");
-        let reset_after_header = find_header(headers, "x-ratelimit-reset-after");
-        let retry_after_header = find_header(headers, "retry-after");
-        let bucket_header = find_header(headers, "x-ratelimit-bucket");
-        let global_header = find_header(headers, "x-ratelimit-global");
-        let scope_header = find_header(headers, "x-ratelimit-scope");
-
-        let remaining: Option<u64> = match remaining_header {
-            Some(text) => parse_u64(text),
-            None => None,
-        };
-        let reset_after_ms: Option<u64> = match reset_after_header {
-            Some(text) => parse_seconds_to_ms(text),
-            None => None,
-        };
-        let retry_after_ms: Option<u64> = match retry_after_header {
-            Some(text) => parse_seconds_to_ms(text),
-            None => None,
-        };
-        let has_bucket: bool = match bucket_header {
-            Some(text) => text.len() > 0,
-            None => false,
-        };
-        let global_flag = match global_header {
-            Some(text) => ascii_eq_ignore_case(text, "true"),
-            None => false,
-        };
-        let scope_global = match scope_header {
-            Some(text) => ascii_eq_ignore_case(text, "global"),
-            None => false,
-        };
-        let is_global = global_flag || scope_global;
-
-        if status != 429 && !has_bucket && remaining.is_none() && reset_after_ms.is_none() {
-            return;
-        }
-
-        let now = Instant::now();
-        let route_key = format!("{} {}", method, route);
-        let mut state = self.rate_limits.lock().unwrap();
-        let mapped_bucket: Option<String> = match state.route_buckets.get(&route_key) {
-            Some(mapped) => Some(String::from(mapped.as_str())),
-            None => None,
-        };
-        let bucket_key: String = if has_bucket {
-            let hash = match bucket_header {
-                Some(text) => text,
-                None => "",
-            };
-            let major = major_parameter(route);
-            let key = format!("{}|{}", major.as_str(), hash);
-            drop(state.route_buckets.insert(route_key, key.clone()));
-            key
-        } else {
-            match mapped_bucket {
-                Some(key) => key,
-                None => String::from(route_key.as_str()),
-            }
-        };
-
-        if status == 429 {
-            let delay_ms = match retry_after_ms {
-                Some(ms) => ms,
-                None => match reset_after_ms {
-                    Some(ms) => ms,
-                    None => self.retry_base_ms as u64,
-                },
-            };
-            let reset = now + capped_delay(delay_ms);
-            if is_global {
-                state.global_until = Some(reset);
-            } else if state.buckets.contains_key(&bucket_key) {
-                match state.buckets.get_mut(&bucket_key) {
-                    Some(bucket) => {
-                        bucket.remaining = Some(0);
-                        bucket.reset_at = Some(reset);
-                    }
-                    None => {}
-                }
-            } else {
-                drop(state.buckets.insert(
-                    bucket_key.clone(),
-                    BucketState {
-                        remaining: Some(0),
-                        reset_at: Some(reset),
-                    },
-                ));
-            }
-            return;
-        }
-
-        if remaining.is_none() && reset_after_ms.is_none() {
-            return;
-        }
-        let reset_at = match reset_after_ms {
-            Some(ms) => Some(now + capped_delay(ms)),
-            None => None,
-        };
-        if state.buckets.contains_key(&bucket_key) {
-            match state.buckets.get_mut(&bucket_key) {
-                Some(bucket) => {
-                    if remaining.is_some() {
-                        bucket.remaining = remaining;
-                    }
-                    if reset_at.is_some() {
-                        bucket.reset_at = reset_at;
-                    }
+                Some(pause) => {
+                    thread::sleep(Duration::from_millis(pause.ms()));
+                    continue;
                 }
                 None => {}
             }
-        } else {
-            drop(state.buckets.insert(
-                bucket_key.clone(),
-                BucketState {
-                    remaining,
-                    reset_at,
-                },
-            ));
+            let response = match self.http.perform(
+                request.method,
+                url.as_str(),
+                headers.as_slice(),
+                request.body,
+                self.timeout_ms,
+                self.max_response_bytes,
+                self.max_header_bytes,
+                self.max_header_count,
+                self.allow_http,
+            ) {
+                Ok(value) => value,
+                Err(error) => return Err(map_http_error(error)),
+            };
+            let answer = read_answer(&response)?;
+            self.learn(&limit, &answer);
+            if retries >= self.max_retries {
+                return Ok(answer);
+            }
+            if answer.status == 429 {
+                retries += 1;
+                refused = Some(answer);
+                continue;
+            }
+            if is_retryable_server_status(answer.status) && is_repeatable_method(request.method) {
+                thread::sleep(self.retry_backoff(retries));
+                retries += 1;
+                continue;
+            }
+            return Ok(answer);
         }
+    }
+
+    fn next_turn(&self, limit: &RouteLimit) -> Option<Pause> {
+        let now = self.clock.elapsed().as_millis() as u64;
+        let mut limits = self.limits.lock().unwrap();
+        limits.take(now, limit)
+    }
+
+    fn learn(&self, limit: &RouteLimit, answer: &RestBinaryResponse) {
+        let found = LimitAnswer::read(answer.headers());
+        let now = self.clock.elapsed().as_millis() as u64 + 1;
+        let mut limits = self.limits.lock().unwrap();
+        limits.learn(now, limit, answer.status(), &found);
     }
 
     fn retry_backoff(&self, retry_index: u32) -> Duration {
         let mut delay = self.retry_base_ms as u64;
         let mut remaining = retry_index;
         while remaining > 0 && delay < MAX_RETRY_DELAY_MS {
-            if delay > MAX_RETRY_DELAY_MS / 2 {
-                delay = MAX_RETRY_DELAY_MS;
-            } else {
-                delay = delay * 2;
-            }
+            delay *= 2;
             remaining -= 1;
         }
-        if delay > MAX_RETRY_DELAY_MS {
-            delay = MAX_RETRY_DELAY_MS;
-        }
-        Duration::from_millis(delay)
+        Duration::from_millis(delay.min(MAX_RETRY_DELAY_MS))
     }
 
-    fn perform_once(
-        &self,
-        method: &str,
-        route: &str,
-        body: &str,
-        reason: &str,
-    ) -> Result<RestResponse, RestError> {
-        let mut url = String::with_capacity(self.base_url.len() + route.len());
-        url.push_str(self.base_url.as_str());
-        url.push_str(route);
-
-        let is_json_body = method == "POST" || method == "PATCH" || method == "PUT";
-        let content_type: Option<&str> = if is_json_body {
-            Some("application/json")
-        } else {
-            None
-        };
-        let headers = self.build_request_headers(reason, content_type)?;
-        let response = match self.http.perform(
-            method,
-            url.as_str(),
-            headers.as_slice(),
-            body.as_bytes(),
-            self.timeout_ms,
-            self.max_response_bytes,
-            self.max_header_bytes,
-            self.max_header_count,
-            self.allow_http,
-        ) {
-            Ok(value) => value,
-            Err(error) => return Err(map_http_error(error)),
-        };
-        convert_http_response(response)
-    }
-
-    pub fn get_binary(&self, route: &str) -> Result<RestBinaryResponse, RestError> {
-        validate_route(route)?;
-        let mut retries: u32 = 0;
-        loop {
-            let wait = self.wait_for_capacity("GET", route);
-            if !wait.is_zero() {
-                thread::sleep(wait);
-                continue;
-            }
-            let response = self.perform_once_binary("GET", route)?;
-            let status = response.status();
-            self.update_rate_limit_state("GET", route, status, response.headers());
-            if status == 429 {
-                if retries >= self.max_retries {
-                    return Ok(response);
-                }
-                retries += 1;
-                continue;
-            }
-            if is_retryable_server_status(status) {
-                if retries >= self.max_retries {
-                    return Ok(response);
-                }
-                let retry_index = retries;
-                retries += 1;
-                let delay = self.retry_backoff(retry_index);
-                if !delay.is_zero() {
-                    thread::sleep(delay);
-                }
-                continue;
-            }
-            return Ok(response);
-        }
-    }
-
-    fn perform_once_binary(&self, method: &str, route: &str) -> Result<RestBinaryResponse, RestError> {
-        let mut url = String::with_capacity(self.base_url.len() + route.len());
-        url.push_str(self.base_url.as_str());
-        url.push_str(route);
-        let headers = self.build_request_headers("", None)?;
-        let response = match self.http.perform(
-            method,
-            url.as_str(),
-            headers.as_slice(),
-            b"",
-            self.timeout_ms,
-            self.max_response_bytes,
-            self.max_header_bytes,
-            self.max_header_count,
-            self.allow_http,
-        ) {
-            Ok(value) => value,
-            Err(error) => return Err(map_http_error(error)),
-        };
-        let mut response_headers: Vec<RestHeader> = Vec::new();
-        let raw_headers = response.headers();
-        let mut index: usize = 0;
-        while index < raw_headers.len() {
-            let name = match from_utf8(raw_headers[index].name()) {
-                Ok(value) => value,
-                Err(_) => return Err(RestError::InvalidResponse),
-            };
-            let value = match from_utf8(raw_headers[index].value()) {
-                Ok(value) => value,
-                Err(_) => return Err(RestError::InvalidResponse),
-            };
-            response_headers.push(RestHeader {
-                name: String::from(name),
-                value: String::from(value),
-            });
-            index += 1;
-        }
-        let mut body: Vec<u8> = Vec::new();
-        body.extend_from_slice(response.body());
-        Ok(RestBinaryResponse {
-            status: response.status(),
-            body,
-            headers: response_headers,
-        })
-    }
-
-    fn build_request_headers(
-        &self,
-        reason: &str,
-        content_type: Option<&str>,
-    ) -> Result<Vec<HttpHeader>, RestError> {
+    fn build_request_headers(&self, request: &Outgoing<'_>) -> Vec<HttpHeader> {
         let mut headers: Vec<HttpHeader> = Vec::new();
-        let authorization = format!("Bot {}", self.token.as_str());
-        headers.push(HttpHeader::new("Authorization", authorization.as_str()));
+        if request.signed {
+            let authorization = format!("Bot {}", self.token.as_str());
+            headers.push(HttpHeader::new("Authorization", authorization.as_str()));
+        }
         headers.push(HttpHeader::new("User-Agent", REST_USER_AGENT));
         headers.push(HttpHeader::new("Accept", "application/json"));
-        if reason.len() > 0 {
-            if !valid_reason(reason) {
-                return Err(RestError::Transport(ERR_INVALID_ARGUMENT));
-            }
-            headers.push(HttpHeader::new("X-Audit-Log-Reason", reason));
+        if !request.reason.is_empty() {
+            headers.push(HttpHeader::new("X-Audit-Log-Reason", percent_encode(request.reason).as_str()));
         }
-        match content_type {
-            Some(value) => {
-                headers.push(HttpHeader::new("Content-Type", value));
-                headers.push(HttpHeader::new("Expect", ""));
-            }
+        match request.content_type {
+            Some(value) => headers.push(HttpHeader::new("Content-Type", value)),
             None => {}
         }
-        Ok(headers)
-    }
-
-    fn perform_multipart_with_reason(&self, method: &str, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
-        if method != "POST" && method != "PATCH" && method != "PUT" {
-            return Err(RestError::InvalidMultipart);
-        }
-        if form.is_empty() {
-            return Err(RestError::InvalidMultipart);
-        }
-        validate_route(route)?;
-        let mut retries: u32 = 0;
-        loop {
-            let wait = self.wait_for_capacity(method, route);
-            if !wait.is_zero() {
-                thread::sleep(wait);
-                continue;
-            }
-
-            let response = self.perform_multipart_once(method, route, form, reason)?;
-            let status = response.status();
-            self.update_rate_limit_state(method, route, status, response.headers());
-
-            if status == 429 {
-                if retries >= self.max_retries {
-                    return Ok(response);
-                }
-                retries += 1;
-                continue;
-            }
-
-            if is_retryable_server_status(status) && is_repeatable_method(method) {
-                if retries >= self.max_retries {
-                    return Ok(response);
-                }
-                let retry_index = retries;
-                retries += 1;
-                let delay = self.retry_backoff(retry_index);
-                if !delay.is_zero() {
-                    thread::sleep(delay);
-                }
-                continue;
-            }
-
-            return Ok(response);
-        }
-    }
-
-    fn perform_multipart_once(&self, method: &str, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
-        let mut url = String::with_capacity(self.base_url.len() + route.len());
-        url.push_str(self.base_url.as_str());
-        url.push_str(route);
-
-        let encoded = match encode_multipart(form.parts.as_slice()) {
-            Ok(value) => value,
-            Err(error) => return Err(map_http_error(error)),
-        };
-        let content_type = format!("multipart/form-data; boundary={}", encoded.boundary());
-        let headers = self.build_request_headers(reason, Some(content_type.as_str()))?;
-        let response = match self.http.perform(
-            method,
-            url.as_str(),
-            headers.as_slice(),
-            encoded.body(),
-            self.timeout_ms,
-            self.max_response_bytes,
-            self.max_header_bytes,
-            self.max_header_count,
-            self.allow_http,
-        ) {
-            Ok(value) => value,
-            Err(error) => return Err(map_http_error(error)),
-        };
-        convert_http_response(response)
+        headers
     }
 }
 
-fn valid_reason(reason: &str) -> bool {
-    let bytes = reason.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    let mut index: usize = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte < 0x20 || byte > 0x7e {
-            return false;
-        }
-        index += 1;
-    }
-    true
+fn rate_limited(pause: &Pause) -> RestBinaryResponse {
+    let ms = pause.ms();
+    let text = format!(
+        "{{\"message\":\"You are being rate limited.\",\"retry_after\":{}.{:03},\"global\":{}}}",
+        ms / 1_000,
+        ms % 1_000,
+        pause.is_global(),
+    );
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(text.as_bytes());
+    let mut headers: Vec<RestHeader> = Vec::new();
+    headers.push(RestHeader::new("Retry-After", (ms / 1_000 + 1).to_string().as_str()));
+    RestBinaryResponse { status: 429, body, headers }
 }
 
 fn map_http_error(error: HttpError) -> RestError {
@@ -1086,35 +749,28 @@ fn map_http_error(error: HttpError) -> RestError {
     }
 }
 
-fn convert_http_response(response: HttpResponse) -> Result<RestResponse, RestError> {
-    let body = match from_utf8(response.body()) {
+fn read_answer(response: &HttpResponse) -> Result<RestBinaryResponse, RestError> {
+    let mut headers: Vec<RestHeader> = Vec::with_capacity(response.headers().len());
+    for header in response.headers() {
+        match (from_utf8(header.name()), from_utf8(header.value())) {
+            (Ok(name), Ok(value)) => headers.push(RestHeader::new(name, value)),
+            _ => return Err(RestError::InvalidUtf8),
+        }
+    }
+    let mut body: Vec<u8> = Vec::with_capacity(response.body().len());
+    body.extend_from_slice(response.body());
+    Ok(RestBinaryResponse { status: response.status(), body, headers })
+}
+
+fn read_text(answer: RestBinaryResponse) -> Result<RestResponse, RestError> {
+    let body = match from_utf8(answer.body()) {
         Ok(text) => String::from(text),
         Err(_) => return Err(RestError::InvalidUtf8),
     };
-    let source_headers = response.headers();
-    let mut headers: Vec<RestHeader> = Vec::with_capacity(source_headers.len());
-    let mut index: usize = 0;
-    while index < source_headers.len() {
-        let header = &source_headers[index];
-        let name = match from_utf8(header.name()) {
-            Ok(text) => String::from(text),
-            Err(_) => return Err(RestError::InvalidUtf8),
-        };
-        let value = match from_utf8(header.value()) {
-            Ok(text) => String::from(text),
-            Err(_) => return Err(RestError::InvalidUtf8),
-        };
-        headers.push(RestHeader { name, value });
-        index += 1;
-    }
-    Ok(RestResponse {
-        status: response.status(),
-        body,
-        headers,
-    })
+    Ok(RestResponse { status: answer.status, body, headers: answer.headers })
 }
 
-fn ascii_eq_ignore_case(left: &str, right: &str) -> bool {
+pub(crate) fn ascii_eq_ignore_case(left: &str, right: &str) -> bool {
     let a = left.as_bytes();
     let b = right.as_bytes();
     if a.len() != b.len() {
@@ -1138,108 +794,6 @@ fn ascii_eq_ignore_case(left: &str, right: &str) -> bool {
     true
 }
 
-fn parse_u64(raw: &str) -> Option<u64> {
-    let text = raw.trim();
-    if text.len() == 0 {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    let mut value: u64 = 0;
-    let mut index: usize = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte < b'0' || byte > b'9' {
-            return None;
-        }
-        let digit = (byte - b'0') as u64;
-        if value > (u64::MAX - digit) / 10 {
-            return None;
-        }
-        value = value * 10 + digit;
-        index += 1;
-    }
-    Some(value)
-}
-
-fn parse_seconds_to_ms(raw: &str) -> Option<u64> {
-    let text = raw.trim();
-    if text.len() == 0 {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    let mut index: usize = 0;
-    let mut whole: u64 = 0;
-    let mut whole_digits: usize = 0;
-    while index < bytes.len() && bytes[index] != b'.' {
-        let byte = bytes[index];
-        if byte < b'0' || byte > b'9' {
-            return None;
-        }
-        let digit = (byte - b'0') as u64;
-        if whole > (u64::MAX - digit) / 10 {
-            whole = u64::MAX;
-        } else {
-            whole = whole * 10 + digit;
-        }
-        whole_digits += 1;
-        index += 1;
-    }
-
-    let mut frac_ms: u64 = 0;
-    let mut frac_digits: usize = 0;
-    let mut extra_nonzero = false;
-    if index < bytes.len() {
-        index += 1;
-        while index < bytes.len() {
-            let byte = bytes[index];
-            if byte < b'0' || byte > b'9' {
-                return None;
-            }
-            let digit = (byte - b'0') as u64;
-            if frac_digits < 3 {
-                frac_ms = frac_ms * 10 + digit;
-                frac_digits += 1;
-            } else if digit != 0 {
-                extra_nonzero = true;
-            }
-            index += 1;
-        }
-        if frac_digits == 0 && whole_digits == 0 {
-            return None;
-        }
-        while frac_digits < 3 {
-            frac_ms *= 10;
-            frac_digits += 1;
-        }
-    } else if whole_digits == 0 {
-        return None;
-    }
-
-    let mut total: u64 = if whole > u64::MAX / 1000 {
-        u64::MAX
-    } else {
-        let scaled = whole * 1000;
-        if scaled > u64::MAX - frac_ms {
-            u64::MAX
-        } else {
-            scaled + frac_ms
-        }
-    };
-    if extra_nonzero && total < u64::MAX {
-        total += 1;
-    }
-    Some(total)
-}
-
-fn capped_delay(milliseconds: u64) -> Duration {
-    let bounded = if milliseconds > MAX_RETRY_DELAY_MS {
-        MAX_RETRY_DELAY_MS
-    } else {
-        milliseconds
-    };
-    Duration::from_millis(bounded)
-}
-
 fn is_retryable_server_status(status: u16) -> bool {
     match status {
         500 | 502 | 503 | 504 => true,
@@ -1249,61 +803,6 @@ fn is_retryable_server_status(status: u16) -> bool {
 
 fn is_repeatable_method(method: &str) -> bool {
     method == "GET" || method == "PUT" || method == "DELETE"
-}
-
-fn major_parameter(route: &str) -> String {
-    let bytes = route.as_bytes();
-    if bytes.len() == 0 || bytes[0] != b'/' {
-        return String::from("/");
-    }
-    let mut first_end: usize = 1;
-    while first_end < bytes.len() && bytes[first_end] != b'/' {
-        first_end += 1;
-    }
-    let first_len = first_end - 1;
-    let is_major_scope = (first_len == 8 && ascii_range_eq(bytes, 1, b"channels")) ||
-        (first_len == 6 && ascii_range_eq(bytes, 1, b"guilds")) ||
-        (first_len == 8 && ascii_range_eq(bytes, 1, b"webhooks"));
-    if !is_major_scope || first_end >= bytes.len() {
-        return String::from("/");
-    }
-    let second_start = first_end + 1;
-    let mut second_end = second_start;
-    while second_end < bytes.len() && bytes[second_end] != b'/' {
-        second_end += 1;
-    }
-    if second_end == second_start {
-        return String::from("/");
-    }
-    let mut index = second_start;
-    while index < second_end {
-        let byte = bytes[index];
-        if byte < b'0' || byte > b'9' {
-            return String::from("/");
-        }
-        index += 1;
-    }
-    let mut result = String::with_capacity(second_end);
-    let mut copied: usize = 0;
-    while copied < second_end {
-        result.push(bytes[copied] as char);
-        copied += 1;
-    }
-    result
-}
-
-fn ascii_range_eq(bytes: &[u8], start: usize, expected: &[u8]) -> bool {
-    if start + expected.len() > bytes.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < expected.len() {
-        if bytes[start + index] != expected[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
 }
 
 fn validate_token(token: &str) -> Result<(), RestError> {
@@ -1416,8 +915,8 @@ fn validate_route(route: &str) -> Result<(), RestError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        major_parameter, parse_seconds_to_ms, parse_u64, MultipartFile, MultipartForm, RestClient,
-        RestError, MAX_MULTIPART_FILES, MAX_MULTIPART_PARTS, MAX_RESPONSE_HEADERS,
+        MultipartFile, MultipartForm, RestClient, RestError, MAX_MULTIPART_FILES,
+        MAX_MULTIPART_PARTS, MAX_RESPONSE_HEADERS, REST_USER_AGENT,
     };
     use crate::{MessageCreate, Snowflake};
     use core::str::from_utf8;
@@ -1628,10 +1127,8 @@ mod tests {
             request.as_str(),
             "\r\nContent-Type: application/json\r\n"
         ));
-        assert!(contains_text(
-            request.as_str(),
-            "\r\nUser-Agent: DiscordBot (https://github.com/discordRT/discord.rt, 0.2.0)\r\n"
-        ));
+        let agent = format!("\r\nUser-Agent: {}\r\n", REST_USER_AGENT);
+        assert!(contains_text(request.as_str(), agent.as_str()));
         assert!(contains_text(
             request.as_str(),
             "\r\n\r\n{\"content\":\"hola desde discord.rt\"}"
@@ -2208,45 +1705,109 @@ mod tests {
     }
 
     #[test]
-    fn parses_rate_limit_headers_and_major_parameters() {
-        assert_eq!(parse_seconds_to_ms("0.25"), Some(250));
-        assert_eq!(parse_seconds_to_ms("0.5"), Some(500));
-        assert_eq!(parse_seconds_to_ms(".5"), Some(500));
-        assert_eq!(parse_seconds_to_ms("1."), Some(1000));
-        assert_eq!(parse_seconds_to_ms(" 2 "), Some(2000));
-        assert_eq!(parse_seconds_to_ms("0.0001"), Some(1));
-        assert_eq!(parse_seconds_to_ms("1.0001"), Some(1001));
-        assert_eq!(parse_seconds_to_ms("999999999999999999999999999999"), Some(u64::MAX));
-        assert_eq!(parse_seconds_to_ms(""), None);
-        assert_eq!(parse_seconds_to_ms("."), None);
-        assert_eq!(parse_seconds_to_ms("-1"), None);
-        assert_eq!(parse_seconds_to_ms("+1"), None);
-        assert_eq!(parse_seconds_to_ms("1.2.3"), None);
-        assert_eq!(parse_seconds_to_ms("NaN"), None);
-        assert_eq!(parse_seconds_to_ms("0.5x"), None);
+    fn a_limit_holds_for_every_message_of_a_channel() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(http_response(
+            "204 No Content",
+            "X-RateLimit-Bucket: deletes\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 0.3\r\n",
+            "",
+        ));
+        responses.push(http_response(
+            "204 No Content",
+            "X-RateLimit-Bucket: deletes\r\nX-RateLimit-Remaining: 4\r\nX-RateLimit-Reset-After: 1.0\r\n",
+            "",
+        ));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+        assert_eq!(client.delete("/channels/1/messages/10").unwrap().status(), 204);
+        let started = Instant::now();
+        assert_eq!(client.delete("/channels/1/messages/11").unwrap().status(), 204);
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        handle.join().unwrap();
+    }
 
-        assert_eq!(parse_u64("0"), Some(0));
-        assert_eq!(parse_u64(" 42 "), Some(42));
-        assert_eq!(parse_u64("18446744073709551615"), Some(u64::MAX));
-        assert_eq!(parse_u64("18446744073709551616"), None);
-        assert_eq!(parse_u64(""), None);
-        assert_eq!(parse_u64("4x"), None);
+    #[test]
+    fn a_long_limit_is_answered_without_asking_again() {
+        let body = "{\"message\":\"You are being rate limited.\",\"retry_after\":120.0,\"global\":false}";
+        let (port, handle) = spawn_server(http_response(
+            "429 Too Many Requests",
+            "Retry-After: 120\r\nX-RateLimit-Bucket: edits\r\nX-RateLimit-Scope: user\r\n",
+            body,
+        ));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+        let started = Instant::now();
+        let first = client.patch_json("/channels/1", "{\"name\":\"a\"}").unwrap();
+        assert_eq!(first.status(), 429);
+        assert_eq!(first.body(), body);
+        handle.join().unwrap();
+        let second = client.patch_json("/channels/1", "{\"name\":\"b\"}").unwrap();
+        assert_eq!(second.status(), 429);
+        assert!(second.body().starts_with("{\"message\":\"You are being rate limited.\",\"retry_after\":1"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
-        assert_eq!(
-            major_parameter("/channels/123/messages").as_str(),
-            "/channels/123"
-        );
-        assert_eq!(major_parameter("/guilds/456").as_str(), "/guilds/456");
-        assert_eq!(
-            major_parameter("/webhooks/789/token").as_str(),
-            "/webhooks/789"
-        );
-        assert_eq!(
-            major_parameter("/channels/123abc/messages").as_str(),
-            "/"
-        );
-        assert_eq!(major_parameter("/gateway/bot").as_str(), "/");
-        assert_eq!(major_parameter("channels/123").as_str(), "/");
+    #[test]
+    fn interaction_answers_do_not_wait_for_the_global_limit() {
+        let mut responses: Vec<String> = Vec::new();
+        responses.push(http_response(
+            "429 Too Many Requests",
+            "Retry-After: 2\r\nX-RateLimit-Global: true\r\nX-RateLimit-Scope: global\r\n",
+            "{\"message\":\"You are being rate limited.\",\"retry_after\":2.0,\"global\":true}",
+        ));
+        responses.push(http_response("204 No Content", "", ""));
+        let (port, handle) = spawn_response_sequence(responses);
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client =
+            RestClient::for_test_with_retries(base_url.as_str(), "test-token", 5_000, 1024, 0, 1)
+                .unwrap();
+        assert_eq!(client.get("/users/@me").unwrap().status(), 429);
+        let started = Instant::now();
+        assert_eq!(client.post_json("/interactions/1/token/callback", "{\"type\":5}").unwrap().status(), 204);
+        assert!(started.elapsed() < Duration::from_millis(1_500));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_reason_in_any_language_reaches_discord() {
+        let (port, handle) = spawn_server(json_response("200 OK", "{}"));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+        assert!(client.delete_with_reason("/guilds/1/members/2", "expulsi\u{F3}n").is_ok());
+        let request = handle.join().unwrap();
+        assert!(contains_text(request.as_str(), "X-Audit-Log-Reason: expulsi%C3%B3n\r\n"));
+    }
+
+    #[test]
+    fn a_request_without_a_body_has_no_content_type() {
+        let (port, handle) = spawn_server(http_response("204 No Content", "", ""));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+        client.post_json("/channels/1/typing", "").unwrap();
+        let request = handle.join().unwrap();
+        assert!(!contains_text(request.as_str(), "Content-Type"));
+        assert!(!contains_text(request.as_str(), "Expect"));
+        assert!(contains_text(request.as_str(), "Content-Length: 0\r\n"));
+    }
+
+    #[test]
+    fn a_form_travels_without_the_token_of_the_bot() {
+        let (port, handle) = spawn_server(json_response("200 OK", "{}"));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let client = RestClient::for_test(base_url.as_str(), "test-token", 5_000, 1024).unwrap();
+        client.post_form("/oauth2/token", "grant_type=client_credentials&scope=identify").unwrap();
+        let request = handle.join().unwrap();
+        assert!(contains_text(request.as_str(), "Content-Type: application/x-www-form-urlencoded\r\n"));
+        assert!(!contains_text(request.as_str(), "Authorization"));
+        assert!(request.ends_with("\r\n\r\ngrant_type=client_credentials&scope=identify"));
+    }
+
+    #[test]
+    fn errors_say_what_happened() {
+        assert_eq!(RestError::Timeout.to_string().as_str(), "Discord did not answer in time");
+        assert_eq!(RestError::Transport(56).to_string().as_str(), "the connection closed before the answer");
+        assert_eq!(RestError::Transport(-3).to_string().as_str(), "the request has a value HTTP does not accept");
     }
 
     #[test]
@@ -2405,5 +1966,4 @@ mod tests {
         assert_eq!(client.create_message_files(Snowflake::new(1), "{}", &files).err(), Some(RestError::TooManyParts));
         assert_eq!(client.edit_message_files(Snowflake::new(1), Snowflake::new(2), "{}", &files).err(), Some(RestError::TooManyParts));
     }
-
 }

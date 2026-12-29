@@ -454,9 +454,8 @@ impl DiscordRest {
         self.request_empty("POST", Routes::interaction_callback(interaction_id, token).as_str(), Some(body))
     }
 
-    /// GET /interactions/{interaction.id}/{interaction.token}/messages/@original — fetches original response.
-    pub fn get_original_interaction_response(&self, interaction_id: Snowflake, token: &str) -> Result<Message, ApiFailure> {
-        let route = format!("/interactions/{}/{}/messages/@original", interaction_id, token);
+    pub fn get_original_interaction_response(&self, application_id: Snowflake, token: &str) -> Result<Message, ApiFailure> {
+        let route = Routes::webhook_message(application_id, token, None);
         let value = self.request_json("GET", route.as_str(), None)?;
         match Message::from_json(&value) {
             Ok(message) => Ok(message),
@@ -464,9 +463,8 @@ impl DiscordRest {
         }
     }
 
-    /// PATCH /interactions/{interaction.id}/{interaction.token}/messages/@original — edits original response.
-    pub fn edit_original_interaction_response(&self, interaction_id: Snowflake, token: &str, body: &str) -> Result<Message, ApiFailure> {
-        let route = format!("/interactions/{}/{}/messages/@original", interaction_id, token);
+    pub fn edit_original_interaction_response(&self, application_id: Snowflake, token: &str, body: &str) -> Result<Message, ApiFailure> {
+        let route = Routes::webhook_message(application_id, token, None);
         let value = self.request_json("PATCH", route.as_str(), Some(body))?;
         match Message::from_json(&value) {
             Ok(message) => Ok(message),
@@ -474,9 +472,8 @@ impl DiscordRest {
         }
     }
 
-    /// DELETE /interactions/{interaction.id}/{interaction.token}/messages/@original — deletes original response.
-    pub fn delete_original_interaction_response(&self, interaction_id: Snowflake, token: &str) -> Result<(), ApiFailure> {
-        let route = format!("/interactions/{}/{}/messages/@original", interaction_id, token);
+    pub fn delete_original_interaction_response(&self, application_id: Snowflake, token: &str) -> Result<(), ApiFailure> {
+        let route = Routes::webhook_message(application_id, token, None);
         self.request_empty("DELETE", route.as_str(), None)
     }
 

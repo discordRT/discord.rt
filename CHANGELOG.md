@@ -2,6 +2,32 @@
 
 All notable changes to discord.rt are recorded here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.4.1] - 2026-12-29
+
+This version fixes how the library talks to Discord's REST API. Every function keeps its signature.
+
+### Added
+
+- `RestClient::post_form` sends a form without the bot's token, as Discord's OAuth2 token routes ask.
+- `DiscordApiError::retry_after_ms` says how long to wait after a rate limit. The printed error says it too.
+
+### Changed
+
+- A rate limit that asks for more than a minute comes back as a 429 with the time left, and the route stays closed until then. The client used to wait one minute and ask again too early, and Discord counts those requests against the bot.
+- `RestError` prints as words.
+
+### Fixed
+
+- The first request after a long silence works. It used to go out on a connection Discord had already closed.
+- An empty answer is a success, and gives `JsonValue::Null`. `api_create_interaction_response`, `api_execute_webhook`, `api_trigger_typing_indicator`, `api_create_channel_invite`, `api_add_guild_member`, `api_update_guild_member`, `api_add_group_dm_user` and `api_get_guild_new_member_welcome` used to do their work and then return an error. Versions ending in `_typed` that return a model still expect one: use the ones above when Discord sends no content.
+- A limit learned on one message holds for the whole channel. Each message used to count on its own, so editing or deleting many of them ran into 429 answers.
+- Answers to interactions no longer wait for the global limit. Discord leaves them out of it.
+- The generated reaction operations, such as `api_add_my_message_reaction`, take an emoji as it is written.
+- `get_original_interaction_response`, `edit_original_interaction_response` and `delete_original_interaction_response` use the route Discord documents. Their first argument is the application id.
+- `modify_guild_incident_actions` sends `PUT`, and `exchange_oauth2_token` and `revoke_oauth2_token` send a form.
+- Audit log reasons can be written in any language.
+- An answer without a length is read until the connection closes.
+
 ## [0.4.0] - 2026-12-29
 
 Every bot on 0.3 should move to this version:
@@ -133,7 +159,8 @@ loop {
 - A catalog of Discord REST routes.
 - A REST transport with rate-limit handling and retries.
 
-[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/discordRT/discord.rt/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/discordRT/discord.rt/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/discordRT/discord.rt/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/discordRT/discord.rt/compare/v0.2.0...v0.3.0

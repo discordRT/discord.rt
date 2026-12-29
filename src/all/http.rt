@@ -10,6 +10,7 @@ use std::vec::Vec;
 use crate::tls::{connect as tls_connect, TlsConnection, TlsError};
 
 const MAX_CONNECTIONS_PER_ORIGIN: usize = 4;
+const MAX_IDLE_SECONDS: u64 = 180;
 const READ_BUFFER_BYTES: usize = 8192;
 const DEFAULT_HTTPS_PORT: u16 = 443;
 const DEFAULT_HTTP_PORT: u16 = 80;
@@ -296,6 +297,7 @@ struct BufferedConnection {
     buffer: Vec<u8>,
     start: usize,
     end: usize,
+    idle_since: Instant,
 }
 
 impl BufferedConnection {
@@ -312,6 +314,21 @@ impl BufferedConnection {
             buffer,
             start: 0,
             end: 0,
+            idle_since: Instant::now(),
+        }
+    }
+
+    fn is_reusable(&mut self) -> bool {
+        if self.start < self.end || self.idle_since.elapsed() >= Duration::from_secs(MAX_IDLE_SECONDS) {
+            return false;
+        }
+        if self.transport.set_timeout_ms(1).is_err() {
+            return false;
+        }
+        let mut probe = [0u8; 1];
+        match self.transport.read(&mut probe) {
+            Err(HttpError::Timeout) => true,
+            _ => false,
         }
     }
 
@@ -472,22 +489,34 @@ impl HttpClient {
     }
 
     fn take_connection(&self, origin: &str) -> Option<BufferedConnection> {
+        loop {
+            let mut connection = match self.pooled_connection(origin) {
+                Some(value) => value,
+                None => return None,
+            };
+            if connection.is_reusable() {
+                return Some(connection);
+            }
+        }
+    }
+
+    fn pooled_connection(&self, origin: &str) -> Option<BufferedConnection> {
         let mut pool = match self.pool.lock() {
             Ok(value) => value,
             Err(_) => return None,
         };
-        let mut index: usize = 0;
-        while index < pool.len() {
+        let mut index: usize = pool.len();
+        while index > 0 {
+            index -= 1;
             if pool[index].origin.as_str() == origin {
-                let entry = pool.remove(index);
-                return Some(entry);
+                return Some(pool.remove(index));
             }
-            index += 1;
         }
         None
     }
 
-    fn put_connection(&self, connection: BufferedConnection) {
+    fn put_connection(&self, mut connection: BufferedConnection) {
+        connection.idle_since = Instant::now();
         let mut pool = match self.pool.lock() {
             Ok(value) => value,
             Err(_) => return,
@@ -986,7 +1015,9 @@ fn read_line(
     loop {
         let byte = match connection.read_byte(deadline)? {
             Some(value) => value,
-            None => return Err(HttpError::InvalidResponse),
+            None => {
+                return Err(if line.is_empty() { HttpError::Closed } else { HttpError::InvalidResponse });
+            }
         };
         if byte == b'\n' {
             if line.is_empty() || line[line.len() - 1] != b'\r' {
@@ -1452,8 +1483,6 @@ fn perform_on(
                 None => 0,
             };
             body = read_fixed_body(connection, deadline, length, max_response_bytes)?;
-        } else if keep_alive {
-            return Err(HttpError::InvalidResponse);
         } else {
             body = read_eof_body(connection, deadline, max_response_bytes)?;
             keep_alive = false;
@@ -1466,5 +1495,161 @@ fn perform_on(
             keep_alive,
         };
         return Ok((response, keep_alive));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HttpClient, HttpError, HttpResponse};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::string::String;
+    use std::thread;
+    use std::time::Duration;
+    use std::vec::Vec;
+
+    const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut seen: Vec<u8> = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(1) => seen.push(byte[0]),
+                _ => break,
+            }
+            let len = seen.len();
+            if len >= 4 && seen[len - 4] == 13 && seen[len - 3] == 10 && seen[len - 2] == 13 && seen[len - 1] == 10 {
+                break;
+            }
+        }
+        String::from(core::str::from_utf8(seen.as_slice()).unwrap())
+    }
+
+    fn listen() -> (TcpListener, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    fn accept(listener: &TcpListener) -> TcpStream {
+        match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(_) => panic!("no connection"),
+        }
+    }
+
+    fn send(client: &HttpClient, method: &str, port: u16) -> Result<HttpResponse, HttpError> {
+        let url = format!("http://127.0.0.1:{}/", port);
+        client.perform(method, url.as_str(), &[], b"", 5_000, 1024, 1024, 16, true)
+    }
+
+    fn succeeds(client: &HttpClient, method: &str, port: u16) -> bool {
+        match send(client, method, port) {
+            Ok(response) => response.is_success(),
+            Err(_) => false,
+        }
+    }
+
+    #[test]
+    fn an_open_connection_is_used_again() {
+        let (listener, port) = listen();
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            let first = read_request(&mut stream);
+            let _ = stream.write_all(ANSWER);
+            let second = read_request(&mut stream);
+            let _ = stream.write_all(ANSWER);
+            first.starts_with("GET ") && second.starts_with("POST ")
+        });
+        let client = HttpClient::new();
+        assert!(succeeds(&client, "GET", port));
+        assert!(succeeds(&client, "POST", port));
+        assert!(server.join().unwrap());
+    }
+
+    fn after_an_idle_close(method: &'static str) -> bool {
+        let (listener, port) = listen();
+        let server = thread::spawn(move || {
+            {
+                let mut stream = accept(&listener);
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(ANSWER);
+            }
+            let mut stream = accept(&listener);
+            let request = read_request(&mut stream);
+            let _ = stream.write_all(ANSWER);
+            request.starts_with(method)
+        });
+        let client = HttpClient::new();
+        assert!(succeeds(&client, "GET", port));
+        thread::sleep(Duration::from_millis(100));
+        succeeds(&client, method, port) && server.join().unwrap()
+    }
+
+    #[test]
+    fn a_post_after_an_idle_close_opens_a_new_connection() {
+        assert!(after_an_idle_close("POST"));
+    }
+
+    #[test]
+    fn a_get_after_an_idle_close_opens_a_new_connection() {
+        assert!(after_an_idle_close("GET"));
+    }
+
+    #[test]
+    fn a_get_lost_with_its_connection_is_sent_again() {
+        let (listener, port) = listen();
+        let server = thread::spawn(move || {
+            {
+                let mut stream = accept(&listener);
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(ANSWER);
+                let _ = read_request(&mut stream);
+            }
+            let mut stream = accept(&listener);
+            let request = read_request(&mut stream);
+            let _ = stream.write_all(ANSWER);
+            request.starts_with("GET ")
+        });
+        let client = HttpClient::new();
+        assert!(succeeds(&client, "GET", port));
+        assert!(succeeds(&client, "GET", port));
+        assert!(server.join().unwrap());
+    }
+
+    #[test]
+    fn a_post_lost_with_its_connection_is_not_sent_twice() {
+        let (listener, port) = listen();
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            let _ = read_request(&mut stream);
+            let _ = stream.write_all(ANSWER);
+            read_request(&mut stream).starts_with("POST ")
+        });
+        let client = HttpClient::new();
+        assert!(succeeds(&client, "GET", port));
+        match send(&client, "POST", port) {
+            Err(HttpError::Closed) => {}
+            _ => panic!("the connection was closed before the answer"),
+        }
+        assert!(server.join().unwrap());
+    }
+
+    #[test]
+    fn an_answer_without_a_length_ends_with_the_connection() {
+        let (listener, port) = listen();
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            let _ = read_request(&mut stream);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nwhole answer");
+        });
+        let client = HttpClient::new();
+        match send(&client, "GET", port) {
+            Ok(response) => assert_eq!(response.body(), b"whole answer"),
+            Err(_) => panic!("the answer is complete when the connection closes"),
+        }
+        server.join().unwrap();
     }
 }

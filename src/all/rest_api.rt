@@ -26,7 +26,7 @@ pub enum ApiFailure {
 impl fmt::Display for ApiFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ApiFailure::Transport(error) => write!(f, "the request failed: {:?}", error),
+            ApiFailure::Transport(error) => write!(f, "the request failed: {}", error),
             ApiFailure::InvalidJson(error) => write!(f, "the answer is not valid JSON: {:?}", error),
             ApiFailure::InvalidModel(error) => write!(f, "the answer could not be read: {}", error),
             ApiFailure::Discord(error) => write!(f, "{}", error),
@@ -833,6 +833,13 @@ impl DiscordRest {
         ensure_success(&response)
     }
 
+    pub(crate) fn request_form(&self, route: &str, form: &str) -> Result<JsonValue, ApiFailure> {
+        match self.client.post_form(route, form) {
+            Ok(response) => decode_response(&response),
+            Err(error) => Err(ApiFailure::Transport(error)),
+        }
+    }
+
     pub fn request_binary(&self, route: &str) -> Result<Vec<u8>, ApiFailure> {
         let response = match self.client.get_binary(route) {
             Ok(value) => value,
@@ -877,6 +884,9 @@ fn failure_of(status: u16, body: &str) -> ApiFailure {
 fn decode_response(response: &RestResponse) -> Result<JsonValue, ApiFailure> {
     if !response.is_success() {
         return Err(failure_of(response.status(), response.body()));
+    }
+    if response.body().trim().is_empty() {
+        return Ok(JsonValue::Null);
     }
     match parse(response.body()) {
         Ok(value) => Ok(value),
@@ -1357,6 +1367,8 @@ mod tests {
         let error = DiscordApiError::from_json_text(limited).unwrap();
         assert_eq!(error.code(), 0);
         assert_eq!(error.message(), "You are being rate limited.");
+        assert_eq!(error.retry_after_ms(), Some(64_570));
+        assert_eq!(error.to_string().as_str(), "You are being rate limited. Try again in 65 s");
     }
 
     #[test]
@@ -1381,11 +1393,62 @@ mod tests {
         );
         assert_eq!(
             ApiFailure::Transport(RestError::Timeout).to_string().as_str(),
-            "the request failed: Timeout"
+            "the request failed: Discord did not answer in time"
         );
         assert_eq!(
             ApiFailure::InvalidModel(ModelError::MissingField(String::from("id"))).to_string().as_str(),
             "the answer could not be read: missing field id"
         );
+    }
+
+    #[test]
+    fn an_empty_answer_is_a_success() {
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        let answer = api.api_create_interaction_response(Snowflake::new(1), "token", "", Some("{\"type\":5}"));
+        assert!(answer.is_ok_and(|value| value.is_null()));
+        assert!(handle.join().unwrap().starts_with("POST /interactions/1/token/callback HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn generated_operations_encode_the_text_of_a_route() {
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        assert!(api.api_add_my_message_reaction(Snowflake::new(1), Snowflake::new(2), "\u{1F525}").is_ok());
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("PUT /channels/1/messages/2/reactions/%F0%9F%94%A5/@me HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn the_original_interaction_response_belongs_to_the_application() {
+        let (port, handle) = spawn_server(http_response("204 No Content", ""));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        assert!(api.delete_original_interaction_response(Snowflake::new(9), "token").is_ok());
+        assert!(handle.join().unwrap().starts_with("DELETE /webhooks/9/token/messages/@original HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn incident_actions_are_put() {
+        let (port, handle) = spawn_server(http_response("200 OK", "{}"));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        assert!(api.modify_guild_incident_actions(Snowflake::new(1), "{\"dms_disabled_until\":null}").is_ok());
+        assert!(handle.join().unwrap().starts_with("PUT /guilds/1/incident-actions HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn oauth2_tokens_are_exchanged_with_a_form() {
+        let (port, handle) = spawn_server(http_response("200 OK", "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":604800,\"scope\":\"identify\"}"));
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let api = DiscordRest::for_test(base_url.as_str()).unwrap();
+        let token = api.exchange_oauth2_token("grant_type=client_credentials&client_id=9&client_secret=s").unwrap();
+        assert_eq!(token.access_token(), "a");
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("POST /oauth2/token HTTP/1.1\r\n"));
+        assert!(request.contains("Content-Type: application/x-www-form-urlencoded\r\n"));
+        assert!(!request.contains("Authorization"));
     }
 }

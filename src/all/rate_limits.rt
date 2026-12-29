@@ -1,0 +1,557 @@
+use crate::rest::{ascii_eq_ignore_case, RestHeader};
+use std::collections::{HashMap, VecDeque};
+use std::string::String;
+use std::vec::Vec;
+
+const WINDOW_MS: u64 = 1_000;
+const UNKNOWN_WAIT_MS: u64 = 1_000;
+const BUCKETS_BEFORE_SWEEP: usize = 256;
+
+#[derive(Drop)]
+pub(crate) struct RouteLimit {
+    route: String,
+    resource: String,
+    global: bool,
+}
+
+impl RouteLimit {
+    pub(crate) fn of(method: &str, route: &str) -> RouteLimit {
+        let path = match route.find('?') {
+            Some(end) => &route[..end],
+            None => route,
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for part in path.split('/') {
+            parts.push(part);
+        }
+        let mut template = String::from(method);
+        template.push(' ');
+        let mut index: usize = 1;
+        while index < parts.len() {
+            template.push('/');
+            if is_variable(parts.as_slice(), index) {
+                template.push_str("{}");
+            } else {
+                template.push_str(parts[index]);
+            }
+            index += 1;
+        }
+        RouteLimit {
+            route: template,
+            resource: resource_of(parts.as_slice()),
+            global: parts.len() < 2 || parts[1] != "interactions",
+        }
+    }
+}
+
+fn is_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        if bytes[index] < b'0' || bytes[index] > b'9' {
+            return false;
+        }
+        index += 1;
+    }
+    !bytes.is_empty()
+}
+
+fn is_variable(parts: &[&str], index: usize) -> bool {
+    if is_number(parts[index]) {
+        return true;
+    }
+    match parts[index - 1] {
+        "reactions" | "invites" | "templates" | "activity-instances" => return true,
+        _ => {}
+    }
+    index == 3 && (parts[1] == "interactions" || parts[1] == "webhooks")
+}
+
+fn resource_of(parts: &[&str]) -> String {
+    if parts.len() < 3 || !is_number(parts[2]) {
+        return String::new();
+    }
+    match parts[1] {
+        "channels" | "guilds" => format!("{}/{}", parts[1], parts[2]),
+        "webhooks" if parts.len() > 3 => format!("{}/{}/{}", parts[1], parts[2], parts[3]),
+        "webhooks" => format!("{}/{}", parts[1], parts[2]),
+        _ => String::new(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LimitScope {
+    Route,
+    Global,
+    Address,
+}
+
+#[derive(Drop)]
+pub(crate) struct LimitAnswer {
+    bucket: Option<String>,
+    remaining: Option<u64>,
+    reset_after_ms: Option<u64>,
+    retry_after_ms: Option<u64>,
+    scope: LimitScope,
+}
+
+impl LimitAnswer {
+    pub(crate) fn read(headers: &[RestHeader]) -> LimitAnswer {
+        let mut bucket: Option<String> = None;
+        let mut remaining: Option<u64> = None;
+        let mut reset_after_ms: Option<u64> = None;
+        let mut retry_after_ms: Option<u64> = None;
+        let mut scope = LimitScope::Address;
+        for header in headers {
+            let value = header.value();
+            if header.is("x-ratelimit-bucket") {
+                bucket = Some(String::from(value));
+                if scope == LimitScope::Address {
+                    scope = LimitScope::Route;
+                }
+            } else if header.is("x-ratelimit-remaining") {
+                remaining = parse_count(value);
+            } else if header.is("x-ratelimit-reset-after") {
+                reset_after_ms = seconds_to_ms(value);
+            } else if header.is("retry-after") {
+                retry_after_ms = seconds_to_ms(value);
+            } else if header.is("x-ratelimit-global") || header.is("x-ratelimit-scope") {
+                if ascii_eq_ignore_case(value, "true") || ascii_eq_ignore_case(value, "global") {
+                    scope = LimitScope::Global;
+                } else if scope == LimitScope::Address {
+                    scope = LimitScope::Route;
+                }
+            }
+        }
+        LimitAnswer { bucket, remaining, reset_after_ms, retry_after_ms, scope }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Pause {
+    ms: u64,
+    global: bool,
+}
+
+impl Pause {
+    pub(crate) fn ms(&self) -> u64 {
+        self.ms
+    }
+
+    pub(crate) fn is_global(&self) -> bool {
+        self.global
+    }
+}
+
+#[derive(Drop)]
+struct Bucket {
+    remaining: u64,
+    reset_at: u64,
+}
+
+#[derive(Drop)]
+pub(crate) struct RateLimits {
+    per_second: usize,
+    sent: VecDeque<u64>,
+    global_until: u64,
+    blocked_until: u64,
+    routes: HashMap<String, String>,
+    buckets: HashMap<String, Bucket>,
+    sweep_at: usize,
+}
+
+impl RateLimits {
+    pub(crate) fn new(per_second: u32) -> RateLimits {
+        RateLimits {
+            per_second: per_second as usize,
+            sent: VecDeque::new(),
+            global_until: 0,
+            blocked_until: 0,
+            routes: HashMap::new(),
+            buckets: HashMap::new(),
+            sweep_at: BUCKETS_BEFORE_SWEEP,
+        }
+    }
+
+    pub(crate) fn take(&mut self, now: u64, limit: &RouteLimit) -> Option<Pause> {
+        let mut everyone = self.blocked_until;
+        if limit.global {
+            everyone = everyone.max(self.global_until).max(self.next_slot(now));
+        }
+        let mut until = everyone;
+        let key = self.key(limit);
+        match self.buckets.get(&key) {
+            Some(bucket) if bucket.remaining == 0 => until = until.max(bucket.reset_at),
+            _ => {}
+        }
+        if until > now {
+            return Some(Pause { ms: until - now, global: until == everyone });
+        }
+        match self.buckets.get_mut(&key) {
+            Some(bucket) if bucket.remaining > 0 => bucket.remaining -= 1,
+            _ => {}
+        }
+        if limit.global && self.per_second > 0 {
+            self.sent.push_back(now);
+        }
+        None
+    }
+
+    pub(crate) fn learn(&mut self, now: u64, limit: &RouteLimit, status: u16, answer: &LimitAnswer) {
+        match &answer.bucket {
+            Some(bucket) => {
+                self.routes.insert(limit.route.clone(), bucket.clone());
+            }
+            None => {}
+        }
+        if status == 429 {
+            let wait = match answer.retry_after_ms {
+                Some(ms) => ms,
+                None => answer.reset_after_ms.unwrap_or(UNKNOWN_WAIT_MS),
+            };
+            let until = now.saturating_add(wait);
+            match answer.scope {
+                LimitScope::Global => self.global_until = self.global_until.max(until),
+                LimitScope::Address => self.blocked_until = self.blocked_until.max(until),
+                LimitScope::Route => self.set(now, limit, 0, until),
+            }
+            return;
+        }
+        match (answer.remaining, answer.reset_after_ms) {
+            (Some(remaining), Some(ms)) => self.set(now, limit, remaining, now.saturating_add(ms)),
+            _ => {}
+        }
+    }
+
+    fn next_slot(&mut self, now: u64) -> u64 {
+        loop {
+            match self.sent.front() {
+                Some(first) if *first + WINDOW_MS <= now => {}
+                _ => break,
+            }
+            self.sent.pop_front();
+        }
+        if self.per_second == 0 || self.sent.len() < self.per_second {
+            return 0;
+        }
+        self.sent[0] + WINDOW_MS
+    }
+
+    fn key(&self, limit: &RouteLimit) -> String {
+        let bucket = match self.routes.get(&limit.route) {
+            Some(known) => known.as_str(),
+            None => limit.route.as_str(),
+        };
+        format!("{} {}", bucket, limit.resource.as_str())
+    }
+
+    fn set(&mut self, now: u64, limit: &RouteLimit, remaining: u64, reset_at: u64) {
+        if self.buckets.len() >= self.sweep_at {
+            self.buckets.retain(|_, bucket| bucket.reset_at > now);
+            self.sweep_at = (self.buckets.len() * 2).max(BUCKETS_BEFORE_SWEEP);
+        }
+        let key = self.key(limit);
+        self.buckets.insert(key, Bucket { remaining, reset_at });
+    }
+}
+
+fn parse_count(raw: &str) -> Option<u64> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as u64;
+        if value > (u64::MAX - digit) / 10 {
+            return None;
+        }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    Some(value)
+}
+
+pub(crate) fn seconds_to_ms(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    if text.len() == 0 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut index: usize = 0;
+    let mut whole: u64 = 0;
+    let mut whole_digits: usize = 0;
+    while index < bytes.len() && bytes[index] != b'.' {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as u64;
+        if whole > (u64::MAX - digit) / 10 {
+            whole = u64::MAX;
+        } else {
+            whole = whole * 10 + digit;
+        }
+        whole_digits += 1;
+        index += 1;
+    }
+
+    let mut frac_ms: u64 = 0;
+    let mut frac_digits: usize = 0;
+    let mut extra_nonzero = false;
+    if index < bytes.len() {
+        index += 1;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte < b'0' || byte > b'9' {
+                return None;
+            }
+            let digit = (byte - b'0') as u64;
+            if frac_digits < 3 {
+                frac_ms = frac_ms * 10 + digit;
+                frac_digits += 1;
+            } else if digit != 0 {
+                extra_nonzero = true;
+            }
+            index += 1;
+        }
+        if frac_digits == 0 && whole_digits == 0 {
+            return None;
+        }
+        while frac_digits < 3 {
+            frac_ms *= 10;
+            frac_digits += 1;
+        }
+    } else if whole_digits == 0 {
+        return None;
+    }
+
+    let mut total: u64 = if whole > u64::MAX / 1000 {
+        u64::MAX
+    } else {
+        let scaled = whole * 1000;
+        if scaled > u64::MAX - frac_ms {
+            u64::MAX
+        } else {
+            scaled + frac_ms
+        }
+    };
+    if extra_nonzero && total < u64::MAX {
+        total += 1;
+    }
+    Some(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_count, seconds_to_ms, LimitAnswer, Pause, RateLimits, RouteLimit, BUCKETS_BEFORE_SWEEP};
+    use crate::rest::RestHeader;
+    use std::vec::Vec;
+
+    fn answer(lines: &[(&str, &str)]) -> LimitAnswer {
+        let mut headers: Vec<RestHeader> = Vec::new();
+        for line in lines {
+            headers.push(RestHeader::new(line.0, line.1));
+        }
+        LimitAnswer::read(headers.as_slice())
+    }
+
+    fn limit(bucket: &str, remaining: &str, reset_after: &str) -> LimitAnswer {
+        answer(&[
+            ("X-RateLimit-Limit", "5"),
+            ("X-RateLimit-Remaining", remaining),
+            ("X-RateLimit-Reset-After", reset_after),
+            ("X-RateLimit-Bucket", bucket),
+        ])
+    }
+
+    fn wait(limits: &mut RateLimits, now: u64, route: &RouteLimit) -> u64 {
+        match limits.take(now, route) {
+            Some(pause) => pause.ms(),
+            None => 0,
+        }
+    }
+
+    #[test]
+    fn routes_are_grouped_by_shape_and_resource() {
+        let cases = [
+            ("/gateway/bot", "GET /gateway/bot", ""),
+            ("/users/@me/guilds", "GET /users/@me/guilds", ""),
+            ("/channels/1/messages?limit=5", "GET /channels/{}/messages", "channels/1"),
+            ("/channels/1/messages/20", "GET /channels/{}/messages/{}", "channels/1"),
+            ("/channels/1/messages/20/reactions/%F0%9F%94%A5/@me", "GET /channels/{}/messages/{}/reactions/{}/@me", "channels/1"),
+            ("/guilds/7/members/30/roles/40", "GET /guilds/{}/members/{}/roles/{}", "guilds/7"),
+            ("/guilds/templates/abc", "GET /guilds/templates/{}", ""),
+            ("/invites/rattle/target-users", "GET /invites/{}/target-users", ""),
+            ("/applications/5/activity-instances/i-1-gc-2", "GET /applications/{}/activity-instances/{}", ""),
+            ("/interactions/1/aW50/callback", "GET /interactions/{}/{}/callback", ""),
+            ("/webhooks/9", "GET /webhooks/{}", "webhooks/9"),
+            ("/webhooks/9/tok/messages/@original", "GET /webhooks/{}/{}/messages/@original", "webhooks/9/tok"),
+        ];
+        for case in cases {
+            let found = RouteLimit::of("GET", case.0);
+            assert_eq!(found.route.as_str(), case.1);
+            assert_eq!(found.resource.as_str(), case.2);
+        }
+    }
+
+    #[test]
+    fn a_limit_learned_on_one_message_holds_for_the_next() {
+        let mut limits = RateLimits::new(50);
+        let first = RouteLimit::of("DELETE", "/channels/1/messages/10");
+        let next = RouteLimit::of("DELETE", "/channels/1/messages/11");
+        let elsewhere = RouteLimit::of("DELETE", "/channels/2/messages/12");
+        assert_eq!(limits.take(0, &first), None);
+        limits.learn(100, &first, 204, &limit("deletes", "0", "1.5"));
+        assert_eq!(limits.take(200, &next), Some(Pause { ms: 1_400, global: false }));
+        assert_eq!(limits.take(200, &elsewhere), None);
+        assert_eq!(wait(&mut limits, 1_599, &next), 1);
+        assert_eq!(limits.take(1_600, &next), None);
+    }
+
+    #[test]
+    fn the_requests_left_are_counted() {
+        let mut limits = RateLimits::new(50);
+        let route = RouteLimit::of("POST", "/channels/1/messages");
+        limits.learn(0, &route, 200, &limit("creates", "2", "5"));
+        assert_eq!(limits.take(10, &route), None);
+        assert_eq!(limits.take(20, &route), None);
+        assert_eq!(wait(&mut limits, 30, &route), 4_970);
+        assert_eq!(limits.take(5_000, &route), None);
+    }
+
+    #[test]
+    fn routes_with_the_same_bucket_share_its_limit() {
+        let mut limits = RateLimits::new(50);
+        let reading = RouteLimit::of("GET", "/guilds/1/roles");
+        let writing = RouteLimit::of("PATCH", "/guilds/1/roles/2");
+        limits.learn(0, &reading, 200, &limit("roles", "9", "10"));
+        limits.learn(0, &writing, 200, &limit("roles", "0", "10"));
+        assert_eq!(wait(&mut limits, 1_000, &reading), 9_000);
+    }
+
+    #[test]
+    fn a_long_wait_is_kept_whole() {
+        let mut limits = RateLimits::new(50);
+        let route = RouteLimit::of("PATCH", "/channels/1");
+        let refused = answer(&[("Retry-After", "600"), ("X-RateLimit-Bucket", "edits"), ("X-RateLimit-Scope", "user")]);
+        limits.learn(0, &route, 429, &refused);
+        assert_eq!(wait(&mut limits, 60_000, &route), 540_000);
+        assert_eq!(limits.take(600_000, &route), None);
+    }
+
+    #[test]
+    fn a_shared_limit_follows_retry_after() {
+        let mut limits = RateLimits::new(50);
+        let route = RouteLimit::of("POST", "/channels/1/messages");
+        let shared = answer(&[
+            ("Retry-After", "1337"),
+            ("X-RateLimit-Remaining", "9"),
+            ("X-RateLimit-Reset-After", "64.57"),
+            ("X-RateLimit-Bucket", "abcd1234"),
+            ("X-RateLimit-Scope", "shared"),
+        ]);
+        limits.learn(0, &route, 429, &shared);
+        assert_eq!(limits.take(0, &route), Some(Pause { ms: 1_337_000, global: false }));
+    }
+
+    #[test]
+    fn interaction_answers_skip_the_global_limit() {
+        let mut limits = RateLimits::new(2);
+        let route = RouteLimit::of("GET", "/users/@me");
+        let interaction = RouteLimit::of("POST", "/interactions/1/token/callback");
+        assert_eq!(limits.take(0, &route), None);
+        assert_eq!(limits.take(0, &route), None);
+        assert_eq!(limits.take(0, &route), Some(Pause { ms: 1_000, global: true }));
+        assert_eq!(limits.take(0, &interaction), None);
+        let refused = answer(&[("Retry-After", "5"), ("X-RateLimit-Global", "true"), ("X-RateLimit-Scope", "global")]);
+        limits.learn(1_000, &route, 429, &refused);
+        assert_eq!(limits.take(2_000, &route), Some(Pause { ms: 4_000, global: true }));
+        assert_eq!(limits.take(2_000, &interaction), None);
+    }
+
+    #[test]
+    fn a_refusal_without_a_limit_stops_every_route() {
+        let mut limits = RateLimits::new(50);
+        let route = RouteLimit::of("GET", "/users/@me");
+        let interaction = RouteLimit::of("POST", "/interactions/1/token/callback");
+        limits.learn(0, &route, 429, &answer(&[("Retry-After", "3600")]));
+        assert_eq!(limits.take(0, &interaction), Some(Pause { ms: 3_600_000, global: true }));
+        assert_eq!(limits.take(3_600_000, &interaction), None);
+    }
+
+    #[test]
+    fn each_interaction_has_its_own_followup_limit() {
+        let mut limits = RateLimits::new(50);
+        let first = RouteLimit::of("PATCH", "/webhooks/9/one/messages/@original");
+        let second = RouteLimit::of("PATCH", "/webhooks/9/two/messages/@original");
+        limits.learn(0, &first, 200, &limit("followups", "0", "5"));
+        assert_eq!(wait(&mut limits, 0, &first), 5_000);
+        assert_eq!(limits.take(0, &second), None);
+    }
+
+    #[test]
+    fn no_second_holds_more_than_the_global_limit() {
+        let mut limits = RateLimits::new(3);
+        let route = RouteLimit::of("GET", "/users/@me");
+        let mut sent: Vec<u64> = Vec::new();
+        let mut now: u64 = 0;
+        while now < 5_000 {
+            if now % 7 == 0 && limits.take(now, &route).is_none() {
+                sent.push(now);
+            }
+            now += 1;
+        }
+        assert!(sent.len() >= 12);
+        let mut index: usize = 3;
+        while index < sent.len() {
+            assert!(sent[index] - sent[index - 3] >= 1_000);
+            index += 1;
+        }
+    }
+
+    #[test]
+    fn old_limits_are_forgotten() {
+        let mut limits = RateLimits::new(0);
+        let mut channel: u64 = 1;
+        while channel <= 5_000 {
+            let path = format!("/channels/{}/messages/{}", channel, channel + 7);
+            let route = RouteLimit::of("DELETE", path.as_str());
+            assert_eq!(limits.take(channel * 100, &route), None);
+            limits.learn(channel * 100, &route, 204, &limit("deletes", "0", "1"));
+            channel += 1;
+        }
+        assert_eq!(limits.routes.len(), 1);
+        assert!(limits.buckets.len() <= BUCKETS_BEFORE_SWEEP);
+    }
+
+    #[test]
+    fn reads_counts_and_seconds() {
+        assert_eq!(seconds_to_ms("0.25"), Some(250));
+        assert_eq!(seconds_to_ms("0.5"), Some(500));
+        assert_eq!(seconds_to_ms(".5"), Some(500));
+        assert_eq!(seconds_to_ms("1."), Some(1000));
+        assert_eq!(seconds_to_ms(" 2 "), Some(2000));
+        assert_eq!(seconds_to_ms("0.0001"), Some(1));
+        assert_eq!(seconds_to_ms("1.0001"), Some(1001));
+        assert_eq!(seconds_to_ms("999999999999999999999999999999"), Some(u64::MAX));
+        assert_eq!(seconds_to_ms(""), None);
+        assert_eq!(seconds_to_ms("."), None);
+        assert_eq!(seconds_to_ms("-1"), None);
+        assert_eq!(seconds_to_ms("+1"), None);
+        assert_eq!(seconds_to_ms("1.2.3"), None);
+        assert_eq!(seconds_to_ms("NaN"), None);
+        assert_eq!(seconds_to_ms("0.5x"), None);
+        assert_eq!(parse_count("0"), Some(0));
+        assert_eq!(parse_count(" 42 "), Some(42));
+        assert_eq!(parse_count("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_count("18446744073709551616"), None);
+        assert_eq!(parse_count(""), None);
+        assert_eq!(parse_count("4x"), None);
+    }
+}

@@ -5,6 +5,7 @@
 //! Unknown fields are ignored; missing required fields and type mismatches are
 //! reported as ModelError.
 
+use super::rate_limits::seconds_to_ms;
 use crate::{json::{parse, JsonError, JsonValue}, Snowflake};
 use std::fmt;
 use std::string::String;
@@ -42,6 +43,7 @@ pub struct DiscordApiError {
     code: u32,
     message: String,
     errors_json: Option<String>,
+    retry_after_ms: Option<u64>,
 }
 
 impl DiscordApiError {
@@ -71,6 +73,10 @@ impl DiscordApiError {
             },
             message: require_string(&value, "message")?,
             errors_json,
+            retry_after_ms: match value.get("retry_after") {
+                Some(JsonValue::Number(seconds)) => seconds_to_ms(seconds.as_str()),
+                _ => None,
+            },
         })
     }
 
@@ -84,6 +90,10 @@ impl DiscordApiError {
         self.message.as_str()
     }
 
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        self.retry_after_ms
+    }
+
     /// Raw JSON of the optional form-error details, when present.
     pub fn errors_json(&self) -> Option<&str> {
         match &self.errors_json {
@@ -95,6 +105,10 @@ impl DiscordApiError {
 
 impl fmt::Display for DiscordApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.retry_after_ms {
+            Some(ms) => return write!(f, "{} Try again in {} s", self.message.as_str(), ms.div_ceil(1_000)),
+            None => {}
+        }
         match &self.errors_json {
             Some(errors) => write!(f, "{} (code {}): {}", self.message.as_str(), self.code, errors.as_str()),
             None => write!(f, "{} (code {})", self.message.as_str(), self.code),

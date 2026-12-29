@@ -5,6 +5,7 @@
 //! rest_api.rs / rest_resources.rs / rest_resources_more.rs remain primary.
 //! Regenerate with bazel run //codegen:generate.
 
+use crate::routes::encode_path_segment;
 use crate::{ApiFailure, DiscordRest, JsonValue, Snowflake};
 use std::string::String;
 
@@ -316,32 +317,32 @@ impl DiscordRest {
 
     /// GET /channels/{channel_id}/messages/{message_id}/reactions/{emoji_name} - list_message_reactions_by_emoji (generated from official OpenAPI).
     pub fn api_list_message_reactions_by_emoji(&self, channel_id: Snowflake, message_id: Snowflake, emoji_name: &str, query: &str) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/channels/{}/messages/{}/reactions/{}", channel_id, message_id, emoji_name);
+        let route = format!("/channels/{}/messages/{}/reactions/{}", channel_id, message_id, encode_path_segment(emoji_name));
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_json("GET", route.as_str(), None)
     }
 
     /// DELETE /channels/{channel_id}/messages/{message_id}/reactions/{emoji_name} - delete_all_message_reactions_by_emoji (generated from official OpenAPI).
     pub fn api_delete_all_message_reactions_by_emoji(&self, channel_id: Snowflake, message_id: Snowflake, emoji_name: &str) -> Result<(), ApiFailure> {
-        let route = format!("/channels/{}/messages/{}/reactions/{}", channel_id, message_id, emoji_name);
+        let route = format!("/channels/{}/messages/{}/reactions/{}", channel_id, message_id, encode_path_segment(emoji_name));
         self.request_empty("DELETE", route.as_str(), None)
     }
 
     /// PUT /channels/{channel_id}/messages/{message_id}/reactions/{emoji_name}/@me - add_my_message_reaction (generated from official OpenAPI).
     pub fn api_add_my_message_reaction(&self, channel_id: Snowflake, message_id: Snowflake, emoji_name: &str) -> Result<(), ApiFailure> {
-        let route = format!("/channels/{}/messages/{}/reactions/{}/@me", channel_id, message_id, emoji_name);
+        let route = format!("/channels/{}/messages/{}/reactions/{}/@me", channel_id, message_id, encode_path_segment(emoji_name));
         self.request_empty("PUT", route.as_str(), None)
     }
 
     /// DELETE /channels/{channel_id}/messages/{message_id}/reactions/{emoji_name}/@me - delete_my_message_reaction (generated from official OpenAPI).
     pub fn api_delete_my_message_reaction(&self, channel_id: Snowflake, message_id: Snowflake, emoji_name: &str) -> Result<(), ApiFailure> {
-        let route = format!("/channels/{}/messages/{}/reactions/{}/@me", channel_id, message_id, emoji_name);
+        let route = format!("/channels/{}/messages/{}/reactions/{}/@me", channel_id, message_id, encode_path_segment(emoji_name));
         self.request_empty("DELETE", route.as_str(), None)
     }
 
     /// DELETE /channels/{channel_id}/messages/{message_id}/reactions/{emoji_name}/{user_id} - delete_user_message_reaction (generated from official OpenAPI).
     pub fn api_delete_user_message_reaction(&self, channel_id: Snowflake, message_id: Snowflake, emoji_name: &str, user_id: Snowflake) -> Result<(), ApiFailure> {
-        let route = format!("/channels/{}/messages/{}/reactions/{}/{}", channel_id, message_id, emoji_name, user_id);
+        let route = format!("/channels/{}/messages/{}/reactions/{}/{}", channel_id, message_id, encode_path_segment(emoji_name), user_id);
         self.request_empty("DELETE", route.as_str(), None)
     }
 
@@ -536,7 +537,7 @@ impl DiscordRest {
 
     /// GET /guilds/templates/{code} - get_guild_template (generated from official OpenAPI).
     pub fn api_get_guild_template(&self, code: &str) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/guilds/templates/{}", code);
+        let route = format!("/guilds/templates/{}", encode_path_segment(code));
         self.request_json("GET", route.as_str(), None)
     }
 
@@ -1011,19 +1012,19 @@ impl DiscordRest {
 
     /// PUT /guilds/{guild_id}/templates/{code} - sync_guild_template (generated from official OpenAPI).
     pub fn api_sync_guild_template(&self, guild_id: Snowflake, code: &str) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/guilds/{}/templates/{}", guild_id, code);
+        let route = format!("/guilds/{}/templates/{}", guild_id, encode_path_segment(code));
         self.request_json("PUT", route.as_str(), None)
     }
 
     /// PATCH /guilds/{guild_id}/templates/{code} - update_guild_template (generated from official OpenAPI).
     pub fn api_update_guild_template(&self, guild_id: Snowflake, code: &str, body: Option<&str>) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/guilds/{}/templates/{}", guild_id, code);
+        let route = format!("/guilds/{}/templates/{}", guild_id, encode_path_segment(code));
         self.request_json("PATCH", route.as_str(), body)
     }
 
     /// DELETE /guilds/{guild_id}/templates/{code} - delete_guild_template (generated from official OpenAPI).
     pub fn api_delete_guild_template(&self, guild_id: Snowflake, code: &str) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/guilds/{}/templates/{}", guild_id, code);
+        let route = format!("/guilds/{}/templates/{}", guild_id, encode_path_segment(code));
         self.request_json("DELETE", route.as_str(), None)
     }
 
@@ -1108,63 +1109,63 @@ impl DiscordRest {
 
     /// POST /interactions/{interaction_id}/{interaction_token}/callback - create_interaction_response (generated from official OpenAPI).
     pub fn api_create_interaction_response(&self, interaction_id: Snowflake, interaction_token: &str, query: &str, body: Option<&str>) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/interactions/{}/{}/callback", interaction_id, interaction_token);
+        let route = format!("/interactions/{}/{}/callback", interaction_id, encode_path_segment(interaction_token));
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_json("POST", route.as_str(), body)
     }
 
     /// GET /invites/{code} - invite_resolve (generated from official OpenAPI).
     pub fn api_invite_resolve(&self, code: &str, query: &str) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/invites/{}", code);
+        let route = format!("/invites/{}", encode_path_segment(code));
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_json("GET", route.as_str(), None)
     }
 
     /// DELETE /invites/{code} - invite_revoke (generated from official OpenAPI).
     pub fn api_invite_revoke(&self, code: &str) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/invites/{}", code);
+        let route = format!("/invites/{}", encode_path_segment(code));
         self.request_json("DELETE", route.as_str(), None)
     }
 
     /// GET /invites/{code}/target-users - get_invite_target_users (generated from official OpenAPI).
     pub fn api_get_invite_target_users(&self, code: &str) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/invites/{}/target-users", code);
+        let route = format!("/invites/{}/target-users", encode_path_segment(code));
         self.request_json("GET", route.as_str(), None)
     }
 
     /// PUT /invites/{code}/target-users - update_invite_target_users (generated from official OpenAPI).
     pub fn api_update_invite_target_users(&self, code: &str, body: Option<&str>) -> Result<(), ApiFailure> {
-        let route = format!("/invites/{}/target-users", code);
+        let route = format!("/invites/{}/target-users", encode_path_segment(code));
         self.request_empty("PUT", route.as_str(), body)
     }
 
     /// POST /invites/{code}/target-users/bulk-add - bulk_add_invite_target_users (generated from official OpenAPI).
     pub fn api_bulk_add_invite_target_users(&self, code: &str, body: Option<&str>) -> Result<(), ApiFailure> {
-        let route = format!("/invites/{}/target-users/bulk-add", code);
+        let route = format!("/invites/{}/target-users/bulk-add", encode_path_segment(code));
         self.request_empty("POST", route.as_str(), body)
     }
 
     /// POST /invites/{code}/target-users/bulk-delete - bulk_remove_invite_target_users (generated from official OpenAPI).
     pub fn api_bulk_remove_invite_target_users(&self, code: &str, body: Option<&str>) -> Result<(), ApiFailure> {
-        let route = format!("/invites/{}/target-users/bulk-delete", code);
+        let route = format!("/invites/{}/target-users/bulk-delete", encode_path_segment(code));
         self.request_empty("POST", route.as_str(), body)
     }
 
     /// GET /invites/{code}/target-users/job-status - get_invite_target_users_job_status (generated from official OpenAPI).
     pub fn api_get_invite_target_users_job_status(&self, code: &str) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/invites/{}/target-users/job-status", code);
+        let route = format!("/invites/{}/target-users/job-status", encode_path_segment(code));
         self.request_json("GET", route.as_str(), None)
     }
 
     /// PUT /invites/{code}/target-users/{user_id} - add_invite_target_user (generated from official OpenAPI).
     pub fn api_add_invite_target_user(&self, code: &str, user_id: Snowflake) -> Result<(), ApiFailure> {
-        let route = format!("/invites/{}/target-users/{}", code, user_id);
+        let route = format!("/invites/{}/target-users/{}", encode_path_segment(code), user_id);
         self.request_empty("PUT", route.as_str(), None)
     }
 
     /// DELETE /invites/{code}/target-users/{user_id} - remove_invite_target_user (generated from official OpenAPI).
     pub fn api_remove_invite_target_user(&self, code: &str, user_id: Snowflake) -> Result<(), ApiFailure> {
-        let route = format!("/invites/{}/target-users/{}", code, user_id);
+        let route = format!("/invites/{}/target-users/{}", encode_path_segment(code), user_id);
         self.request_empty("DELETE", route.as_str(), None)
     }
 
@@ -1285,7 +1286,7 @@ impl DiscordRest {
 
     /// PUT /partner-sdk/dms/{user_id_1}/{user_id_2}/messages/{message_id}/moderation-metadata - update_user_message_external_moderation_metadata (generated from official OpenAPI).
     pub fn api_update_user_message_external_moderation_metadata(&self, user_id_1: &str, user_id_2: &str, message_id: Snowflake, body: Option<&str>) -> Result<(), ApiFailure> {
-        let route = format!("/partner-sdk/dms/{}/{}/messages/{}/moderation-metadata", user_id_1, user_id_2, message_id);
+        let route = format!("/partner-sdk/dms/{}/{}/messages/{}/moderation-metadata", encode_path_segment(user_id_1), encode_path_segment(user_id_2), message_id);
         self.request_empty("PUT", route.as_str(), body)
     }
 
@@ -1475,81 +1476,81 @@ impl DiscordRest {
 
     /// GET /webhooks/{webhook_id}/{webhook_token} - get_webhook_by_token (generated from official OpenAPI).
     pub fn api_get_webhook_by_token(&self, webhook_id: Snowflake, webhook_token: &str) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/webhooks/{}/{}", webhook_id, webhook_token);
+        let route = format!("/webhooks/{}/{}", webhook_id, encode_path_segment(webhook_token));
         self.request_json("GET", route.as_str(), None)
     }
 
     /// POST /webhooks/{webhook_id}/{webhook_token} - execute_webhook (generated from official OpenAPI).
     pub fn api_execute_webhook(&self, webhook_id: Snowflake, webhook_token: &str, query: &str, body: Option<&str>) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/webhooks/{}/{}", webhook_id, webhook_token);
+        let route = format!("/webhooks/{}/{}", webhook_id, encode_path_segment(webhook_token));
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_json("POST", route.as_str(), body)
     }
 
     /// PATCH /webhooks/{webhook_id}/{webhook_token} - update_webhook_by_token (generated from official OpenAPI).
     pub fn api_update_webhook_by_token(&self, webhook_id: Snowflake, webhook_token: &str, body: Option<&str>) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/webhooks/{}/{}", webhook_id, webhook_token);
+        let route = format!("/webhooks/{}/{}", webhook_id, encode_path_segment(webhook_token));
         self.request_json("PATCH", route.as_str(), body)
     }
 
     /// DELETE /webhooks/{webhook_id}/{webhook_token} - delete_webhook_by_token (generated from official OpenAPI).
     pub fn api_delete_webhook_by_token(&self, webhook_id: Snowflake, webhook_token: &str) -> Result<(), ApiFailure> {
-        let route = format!("/webhooks/{}/{}", webhook_id, webhook_token);
+        let route = format!("/webhooks/{}/{}", webhook_id, encode_path_segment(webhook_token));
         self.request_empty("DELETE", route.as_str(), None)
     }
 
     /// POST /webhooks/{webhook_id}/{webhook_token}/github - execute_github_compatible_webhook (generated from official OpenAPI).
     pub fn api_execute_github_compatible_webhook(&self, webhook_id: Snowflake, webhook_token: &str, query: &str, body: Option<&str>) -> Result<(), ApiFailure> {
-        let route = format!("/webhooks/{}/{}/github", webhook_id, webhook_token);
+        let route = format!("/webhooks/{}/{}/github", webhook_id, encode_path_segment(webhook_token));
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_empty("POST", route.as_str(), body)
     }
 
     /// GET /webhooks/{webhook_id}/{webhook_token}/messages/@original - get_original_webhook_message (generated from official OpenAPI).
     pub fn api_get_original_webhook_message(&self, webhook_id: Snowflake, webhook_token: &str, query: &str) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/webhooks/{}/{}/messages/@original", webhook_id, webhook_token);
+        let route = format!("/webhooks/{}/{}/messages/@original", webhook_id, encode_path_segment(webhook_token));
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_json("GET", route.as_str(), None)
     }
 
     /// PATCH /webhooks/{webhook_id}/{webhook_token}/messages/@original - update_original_webhook_message (generated from official OpenAPI).
     pub fn api_update_original_webhook_message(&self, webhook_id: Snowflake, webhook_token: &str, query: &str, body: Option<&str>) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/webhooks/{}/{}/messages/@original", webhook_id, webhook_token);
+        let route = format!("/webhooks/{}/{}/messages/@original", webhook_id, encode_path_segment(webhook_token));
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_json("PATCH", route.as_str(), body)
     }
 
     /// DELETE /webhooks/{webhook_id}/{webhook_token}/messages/@original - delete_original_webhook_message (generated from official OpenAPI).
     pub fn api_delete_original_webhook_message(&self, webhook_id: Snowflake, webhook_token: &str, query: &str) -> Result<(), ApiFailure> {
-        let route = format!("/webhooks/{}/{}/messages/@original", webhook_id, webhook_token);
+        let route = format!("/webhooks/{}/{}/messages/@original", webhook_id, encode_path_segment(webhook_token));
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_empty("DELETE", route.as_str(), None)
     }
 
     /// GET /webhooks/{webhook_id}/{webhook_token}/messages/{message_id} - get_webhook_message (generated from official OpenAPI).
     pub fn api_get_webhook_message(&self, webhook_id: Snowflake, webhook_token: &str, message_id: Snowflake, query: &str) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/webhooks/{}/{}/messages/{}", webhook_id, webhook_token, message_id);
+        let route = format!("/webhooks/{}/{}/messages/{}", webhook_id, encode_path_segment(webhook_token), message_id);
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_json("GET", route.as_str(), None)
     }
 
     /// PATCH /webhooks/{webhook_id}/{webhook_token}/messages/{message_id} - update_webhook_message (generated from official OpenAPI).
     pub fn api_update_webhook_message(&self, webhook_id: Snowflake, webhook_token: &str, message_id: Snowflake, query: &str, body: Option<&str>) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/webhooks/{}/{}/messages/{}", webhook_id, webhook_token, message_id);
+        let route = format!("/webhooks/{}/{}/messages/{}", webhook_id, encode_path_segment(webhook_token), message_id);
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_json("PATCH", route.as_str(), body)
     }
 
     /// DELETE /webhooks/{webhook_id}/{webhook_token}/messages/{message_id} - delete_webhook_message (generated from official OpenAPI).
     pub fn api_delete_webhook_message(&self, webhook_id: Snowflake, webhook_token: &str, message_id: Snowflake, query: &str) -> Result<(), ApiFailure> {
-        let route = format!("/webhooks/{}/{}/messages/{}", webhook_id, webhook_token, message_id);
+        let route = format!("/webhooks/{}/{}/messages/{}", webhook_id, encode_path_segment(webhook_token), message_id);
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_empty("DELETE", route.as_str(), None)
     }
 
     /// POST /webhooks/{webhook_id}/{webhook_token}/slack - execute_slack_compatible_webhook (generated from official OpenAPI).
     pub fn api_execute_slack_compatible_webhook(&self, webhook_id: Snowflake, webhook_token: &str, query: &str, body: Option<&str>) -> Result<JsonValue, ApiFailure> {
-        let route = format!("/webhooks/{}/{}/slack", webhook_id, webhook_token);
+        let route = format!("/webhooks/{}/{}/slack", webhook_id, encode_path_segment(webhook_token));
         let route = if query.len() > 0 { let mut r = route; r.push_str("?"); r.push_str(query); r } else { route };
         self.request_json("POST", route.as_str(), body)
     }

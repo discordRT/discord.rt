@@ -57,7 +57,9 @@ jobs:
 
       - name: Check the module version
         working-directory: discord.rt
-        run: grep -qF "version = \"${TAG#v}\"" MODULE.bazel
+        run: |
+          grep -qF "version = \"${TAG#v}\"" MODULE.bazel
+          grep -qF "discord.rt, ${TAG#v})" src/all/rest.rt
 
       - name: Check the changelog entry
         working-directory: discord.rt

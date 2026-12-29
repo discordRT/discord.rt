@@ -225,6 +225,7 @@ pub fn gen_rest(spec: &JsonValue) -> Result<(String, u64), String> {
     push_line(&mut out, "//! rest_api.rs / rest_resources.rs / rest_resources_more.rs remain primary.");
     push_line(&mut out, "//! Regenerate with bazel run //codegen:generate.");
     push_line(&mut out, "");
+    push_line(&mut out, "use crate::routes::encode_path_segment;");
     push_line(&mut out, "use crate::{ApiFailure, DiscordRest, JsonValue, Snowflake};");
     push_line(&mut out, "use std::string::String;");
     push_line(&mut out, "");
@@ -265,15 +266,20 @@ pub fn gen_rest(spec: &JsonValue) -> Result<(String, u64), String> {
             let q = has_query(&merged);
             let has_body = json_obj_has(op, "requestBody");
             let mut sig = String::from("&self");
-            let mut arg_names: Vec<String> = Vec::new();
+            let mut route_args: Vec<String> = Vec::new();
             let mut ppi: usize = 0;
             while ppi < pparams.len() {
                 let rn = sanitize_field(pparams[ppi].as_str());
                 sig.push_str(", ");
                 sig.push_str(rn.as_str());
                 sig.push_str(": ");
-                sig.push_str(param_type(pparams[ppi].as_str()).as_str());
-                arg_names.push(rn);
+                let kind = param_type(pparams[ppi].as_str());
+                sig.push_str(kind.as_str());
+                if kind.as_str() == "&str" {
+                    route_args.push(format!("encode_path_segment({})", rn));
+                } else {
+                    route_args.push(rn);
+                }
                 ppi += 1;
             }
             if q { sig.push_str(", query: &str"); }
@@ -296,12 +302,12 @@ pub fn gen_rest(spec: &JsonValue) -> Result<(String, u64), String> {
             out.push_str(") -> Result<");
             out.push_str(ret);
             out.push_str(", ApiFailure> {\n");
-            if arg_names.len() > 0 {
+            if route_args.len() > 0 {
                 out.push_str("        let route = format!(\"");
                 out.push_str(fmt_path.as_str());
                 out.push_str("\"");
                 let mut ai: usize = 0;
-                while ai < arg_names.len() { out.push_str(", "); out.push_str(arg_names[ai].as_str()); ai += 1; }
+                while ai < route_args.len() { out.push_str(", "); out.push_str(route_args[ai].as_str()); ai += 1; }
                 out.push_str(");\n");
             } else {
                 out.push_str("        let route = String::from(\"");

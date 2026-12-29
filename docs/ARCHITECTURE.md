@@ -13,7 +13,8 @@
 
 ## REST
 
-- `rest.rt` - The client: rate limits, retries, file uploads and binary answers
+- `rest.rt` - The client: retries, file uploads and binary answers
+- `rate_limits.rt` - The limits Discord sets for each route, and the global one
 - `rest_generated.rt`, `typed_generated.rt`, `model_generated.rt`, `enums_generated.rt` - Written by the code generator
 - `rest_api.rt`, `rest_api_extra.rt`, `rest_resources.rt`, `rest_resources_more.rt`, `guild_requests.rt`, `webhooks_layer.rt` - Shorter helpers for everyday calls
 - `model.rt` - Domain models such as messages, channels, guilds and members

@@ -587,26 +587,49 @@ impl Routes {
     }
 }
 
-fn encode_path_segment(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
+    escape(value, false)
+}
+
+pub(crate) fn encode_path_segment(value: &str) -> String {
+    escape(value, true)
+}
+
+fn escape(value: &str, keep_escapes: bool) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = value.as_bytes();
     let mut output = String::new();
-    for byte in value.as_bytes().iter().copied() {
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'(' | b')' | b'\'' => output.push(byte as char),
+            b'%' if keep_escapes && is_hex(bytes, index + 1) && is_hex(bytes, index + 2) => output.push('%'),
             _ => {
                 output.push('%');
                 output.push(HEX[(byte >> 4) as usize] as char);
                 output.push(HEX[(byte & 0x0f) as usize] as char);
             }
         }
+        index += 1;
     }
     output
+}
+
+fn is_hex(bytes: &[u8], index: usize) -> bool {
+    if index >= bytes.len() {
+        return false;
+    }
+    match bytes[index] {
+        b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ArchivedThreadType, Routes, ThreadMemberTarget, WebhookPlatform, API_VERSION,
+        encode_path_segment, percent_encode, ArchivedThreadType, Routes, ThreadMemberTarget, WebhookPlatform, API_VERSION,
         REST_ROUTE_COUNT,
     };
     use crate::Snowflake;
@@ -615,6 +638,16 @@ mod tests {
     fn tracks_the_upstream_v10_route_surface() {
         assert_eq!(API_VERSION, "10");
         assert_eq!(REST_ROUTE_COUNT, 121);
+    }
+
+    #[test]
+    fn text_in_a_route_is_percent_encoded_once() {
+        assert_eq!(encode_path_segment("\u{1F525}").as_str(), "%F0%9F%94%A5");
+        assert_eq!(encode_path_segment("%F0%9F%94%A5").as_str(), "%F0%9F%94%A5");
+        assert_eq!(encode_path_segment("#\u{FE0F}\u{20E3}").as_str(), "%23%EF%B8%8F%E2%83%A3");
+        assert_eq!(encode_path_segment("rattle:41771983429993937").as_str(), "rattle%3A41771983429993937");
+        assert_eq!(encode_path_segment("100%").as_str(), "100%25");
+        assert_eq!(percent_encode("expulsi\u{F3}n: 100%25").as_str(), "expulsi%C3%B3n%3A%20100%2525");
     }
 
     #[test]

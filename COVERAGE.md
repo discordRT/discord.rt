@@ -6,7 +6,7 @@ From the socket to the slash command, everything lives in this repository: TLS 1
 
 This page says what the library covers, where its limits are and how each part was checked. The 250 REST operations are listed at the end.
 
-Status at version 0.4.0: 77 modules, 478 tests, 4 example programs.
+Status at version 0.4.1: 78 modules, 508 tests, 4 example programs.
 
 To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [examples](docs/EXAMPLES.md) are complete programs, and every build compiles them. [Architecture](docs/ARCHITECTURE.md) maps the modules.
 
@@ -15,7 +15,7 @@ To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [examples](docs/E
 | Area | Status | What it does |
 |---|---|---|
 | REST | 247 of 250 operations | Messages, channels, guilds, roles, webhooks, commands and the rest. The other three take a file, see [Limits](#limits). |
-| Rate limits | Complete | Follows Discord's limits by itself: buckets per route, 429 answers, the global limit and a ceiling of 50 requests per second. |
+| Rate limits | Complete | Follows Discord's limits by itself: the bucket of each channel, guild and webhook, the global limit and a ceiling of 50 requests per second. A limit longer than a minute comes back as an error with the time left. |
 | Files | Messages in channels | Sends attachments when a message is created or edited, and downloads binary answers. |
 | Gateway | Complete | Connects, keeps the heartbeat, reconnects and resumes by itself. Delivers the 79 official events already typed. |
 | Sharding | Complete | Splits the bot into as many connections as Discord asks for. |
@@ -39,7 +39,7 @@ To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [examples](docs/E
 
 ## How it was checked
 
-- **Every push** runs the 478 tests and the test of the code generator in GitHub Actions.
+- **Every push** runs the 508 tests and the test of the code generator in GitHub Actions.
 - **REST:** generated from Discord's specification (`discord/discord-api-spec`, commit `860a2708`: 157 routes, 250 operations, 552 schemas). CI generates the files again and fails when they differ from the committed ones.
 - **Connections:** simulated servers that go silent, refuse the token, split their messages, answer late or close with each kind of code.
 - **Cryptography:** official vectors from FIPS 180, NIST GCM and RFC 4231, 5869, 5903, 6979, 7748, 8032, 8439 and 9180.
