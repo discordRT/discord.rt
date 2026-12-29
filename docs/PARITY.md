@@ -1,6 +1,6 @@
 # discord.rt — Parity status
 
-Estado honesto de la cobertura frente a Discord API v10 (REST, Gateway, Voice, DAVE/MLS) y frente al alcance de una librería tipo discord.js. Se actualiza con cada bloque.
+Estado honesto de la cobertura frente a Discord API v10 (REST, Gateway, Voice, DAVE/MLS). Se actualiza con cada bloque.
 
 ## REST v10
 

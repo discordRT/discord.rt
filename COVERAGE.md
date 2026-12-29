@@ -1,10 +1,12 @@
 # COVERAGE.md
 
-## ¿Qué es esto?
+## discord.rt
 
-**Sí: `discord.rt` ya es una librería.** Sirve para escribir bots de Discord en Rattle, igual que `discord.js` sirve para escribirlos en JavaScript. No es un bot ni una app: es el código que tu bot importa para hablar con Discord.
+Librería de Discord escrita en Rattle puro. Cada función sale de la API oficial de Discord: REST desde su especificación OpenAPI, y Gateway, Voz y DAVE desde su documentación. No envuelve ni traduce otra librería.
 
-Este archivo responde tres preguntas: qué puede hacer la librería hoy, qué no hace, y cómo se comprobó. El listado completo de las 250 operaciones REST está al final, como apéndice.
+No hay código C ni dependencias nativas. TLS 1.3, HTTP, WebSocket, UDP, compresión y criptografía están escritos en Rattle dentro del mismo repositorio.
+
+Este archivo dice qué cubre la librería, qué queda fuera y cómo se comprobó cada parte. El listado de las 250 operaciones REST está al final, como apéndice.
 
 Estado al commit `b7a29c8`: 74 módulos, 380 tests pasando, 4 bots de ejemplo que compilan.
 
@@ -46,7 +48,7 @@ El fragmento está resumido; los programas completos y ejecutables están en `ex
 
 ## Qué no hace
 
-- **No codifica ni decodifica audio.** No trae Opus ni MP3. Para sonar en un canal de voz hay que darle tramas Opus hechas por otro lado. Es una decisión de alcance: el núcleo de discord.js tampoco lo trae.
+- **No codifica ni decodifica audio.** No trae Opus ni MP3. Para sonar en un canal de voz hay que darle tramas Opus hechas por otro lado. Es una decisión de alcance: un códec de audio no es parte de la API de Discord.
 - **DAVE no se ha probado contra Discord real.** Está verificado contra los vectores oficiales del estándar MLS (RFC 9420), pero nadie lo ha corrido todavía en una llamada de voz con personas conectadas. Hasta entonces, trátalo como no confirmado.
 - **Solo Linux x86_64, solo con Bazel.** No hay paquete publicado ni otro sistema de build.
 - **Tres funciones devuelven JSON sin tipar.** `get_invite_target_users` y `update_webhook` devuelven `JsonValue` porque la especificación oficial no define la forma de su respuesta.
