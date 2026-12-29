@@ -19,7 +19,7 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ### Changed
 
-- The README is organized as About, Modules, Links, Contributing and Help. Setup moved to the [Kickstart](docs/KICKSTART.md).
+- The README is organized as About, Modules, Links, Contributing and Help. Setup moved to the [Kickstart](https://github.com/discordRT/discord.rt/blob/main/docs/KICKSTART.md).
 
 ### Removed
 
