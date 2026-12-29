@@ -1,7 +1,3 @@
-//! Direct Discord API implementation for Rattle.
-//!
-//! Everything that the library exports comes from [`all`], which is in the
-//! Rust dialect for now.
 
 #![targets("x86_64-linux")]
 

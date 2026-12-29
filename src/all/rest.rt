@@ -1,160 +1,62 @@
-//! Blocking Discord REST transport backed by libcurl.
-//!
-//! Requests are HTTPS-only, authenticate with a bot token, verify TLS
-//! certificates, use a finite timeout, and bound response headers and body.
-//! The client tracks Discord rate-limit buckets in memory from response
-//! headers, waits for bucket and global resets, and retries 429 and selected
-//! 5xx responses. Non-2xx statuses that are not retried or whose retries are
-//! exhausted are returned as responses with their body and headers.
 
-use core::slice::from_raw_parts;
 use core::str::from_utf8;
-use std::ffi::{c_char, c_void};
 use std::string::String;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-use crate::{Collection, MessageCreate, Routes, Snowflake};
+use crate::http::{encode_multipart, HttpClient, HttpError, HttpHeader, HttpResponse, MultipartPart};
+use crate::{MessageCreate, OrderedMap, Routes, Snowflake};
 
-/// Base URL for Discord's REST API v10.
 pub const API_BASE_URL: &str = "https://discord.com/api/v10";
 
-/// Default deadline for one HTTP attempt, in milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u32 = 30_000;
 
-/// Default number of retries after the initial attempt.
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 
-/// Default exponential-backoff base for retryable 5xx responses, in milliseconds.
 pub const DEFAULT_RETRY_BASE_MS: u32 = 500;
 
-/// Largest delay honored from a retry header or backoff, in milliseconds.
 pub const MAX_RETRY_DELAY_MS: u64 = 60_000;
 
-/// Largest response body accepted, in bytes.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Largest aggregate response-header name and value bytes accepted.
 pub const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 
-/// Largest number of response-header fields accepted in one response.
 pub const MAX_RESPONSE_HEADERS: usize = 256;
 
-/// User agent sent with every request.
 pub const REST_USER_AGENT: &str = "DiscordBot (https://github.com/discordRT/discord.rt, 0.2.0)";
 
-/// Maximum number of files in one multipart message upload.
 pub const MAX_MULTIPART_FILES: usize = 10;
 
-/// Maximum number of parts (fields plus files) in a multipart form.
 pub const MAX_MULTIPART_PARTS: usize = 64;
 
-const ERR_OUT_OF_MEMORY: i32 = -1;
-const ERR_RESPONSE_TOO_LARGE: i32 = -2;
 const ERR_INVALID_ARGUMENT: i32 = -3;
-const ERR_INVALID_RESPONSE: i32 = -4;
-const ERR_HEADERS_TOO_LARGE: i32 = -5;
-const ERR_TOO_MANY_PARTS: i32 = -6;
 
 const HTTPS_PREFIX: &str = "https://";
 const LOOPBACK_V4_PREFIX: &str = "http://127.0.0.1:";
 const LOOPBACK_HOST_PREFIX: &str = "http://localhost:";
 const LOOPBACK_V6_PREFIX: &str = "http://[::1]:";
 
-unsafe extern "C" {
-    fn discord_rest_perform(
-        method: &[u8],
-        url: &[u8],
-        token: &[u8],
-        user_agent: &[u8],
-        body: &[u8],
-        timeout_ms: u32,
-        max_response_bytes: usize,
-        max_header_bytes: usize,
-        max_header_count: usize,
-        allow_http: i32,
-        reason: &[u8],
-    ) -> *mut c_void;
-
-    fn discord_rest_result_error(result: *mut c_void) -> i32;
-    fn discord_rest_result_status(result: *mut c_void) -> u16;
-    fn discord_rest_result_body(result: *mut c_void) -> *const c_char;
-    fn discord_rest_result_body_len(result: *mut c_void) -> usize;
-    fn discord_rest_result_header_count(result: *mut c_void) -> usize;
-    fn discord_rest_result_header_name(result: *mut c_void, index: usize) -> *const c_char;
-    fn discord_rest_result_header_name_len(result: *mut c_void, index: usize) -> usize;
-    fn discord_rest_result_header_value(result: *mut c_void, index: usize) -> *const c_char;
-    fn discord_rest_result_header_value_len(result: *mut c_void, index: usize) -> usize;
-    fn discord_rest_result_free(result: *mut c_void);
-
-    fn discord_rest_multipart_new() -> *mut c_void;
-    fn discord_rest_multipart_add_field(
-        form: *mut c_void,
-        name: &[u8],
-        value: &[u8],
-    ) -> i32;
-    fn discord_rest_multipart_add_file(
-        form: *mut c_void,
-        name: &[u8],
-        filename: &[u8],
-        content_type: &[u8],
-        data: &[u8],
-    ) -> i32;
-    fn discord_rest_multipart_count(form: *mut c_void) -> usize;
-    fn discord_rest_multipart_free(form: *mut c_void);
-    fn discord_rest_perform_multipart(
-        method: &[u8],
-        url: &[u8],
-        token: &[u8],
-        user_agent: &[u8],
-        form: *mut c_void,
-        timeout_ms: u32,
-        max_response_bytes: usize,
-        max_header_bytes: usize,
-        max_header_count: usize,
-        allow_http: i32,
-        reason: &[u8],
-    ) -> *mut c_void;
-}
-
-/// Why a REST request failed at the transport layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestError {
-    /// The bot token was empty or contained whitespace or non-ASCII characters.
     InvalidToken,
-    /// The base URL was not HTTPS, or a test-only loopback URL was malformed.
     InvalidBaseUrl,
-    /// A route was empty, did not start with '/', or contained unsafe characters.
     InvalidRoute,
-    /// A timeout of zero was requested.
     InvalidTimeout,
-    /// The request or response buffers could not be allocated.
     OutOfMemory,
-    /// The response body exceeded the configured response limit.
     ResponseTooLarge,
-    /// The response headers exceeded the configured byte or field-count limit.
     HeadersTooLarge,
-    /// A response body or header was not valid UTF-8.
     InvalidUtf8,
-    /// The transport did not return a usable HTTP status, body, or headers.
     InvalidResponse,
-    /// The request attempt exceeded its timeout.
     Timeout,
-    /// TLS negotiation or certificate verification failed.
     Tls,
-    /// The host could not be resolved or connected to.
     ConnectionFailed,
-    /// Another libcurl failure, as its CURLcode; negative values are internal errors.
     Transport(i32),
-    /// A multipart form was empty or contained an invalid part.
     InvalidMultipart,
-    /// A multipart form exceeded the part or file limit.
     TooManyParts,
 }
 
-/// One HTTP response header field, with its name and value trimmed.
 #[derive(Drop, PartialEq, Eq)]
 pub struct RestHeader {
     name: String,
@@ -162,18 +64,15 @@ pub struct RestHeader {
 }
 
 impl RestHeader {
-    /// The header field name as sent by the server.
     pub fn name(&self) -> &str {
         self.name.as_str()
     }
 
-    /// The header field value with surrounding optional whitespace removed.
     pub fn value(&self) -> &str {
         self.value.as_str()
     }
 }
 
-/// The raw HTTP response from a Discord REST request.
 #[derive(Drop, PartialEq, Eq)]
 pub struct RestResponse {
     status: u16,
@@ -182,27 +81,22 @@ pub struct RestResponse {
 }
 
 impl RestResponse {
-    /// The HTTP status code of the final attempt.
     pub fn status(&self) -> u16 {
         self.status
     }
 
-    /// The response body decoded as UTF-8; Discord normally returns JSON here.
     pub fn body(&self) -> &str {
         self.body.as_str()
     }
 
-    /// Whether the HTTP status code is in the 2xx range.
     pub fn is_success(&self) -> bool {
         self.status >= 200 && self.status < 300
     }
 
-    /// All response-header fields in the order received, including duplicates.
     pub fn headers(&self) -> &[RestHeader] {
         self.headers.as_slice()
     }
 
-    /// The first header whose name matches case-insensitively.
     pub fn header(&self, name: &str) -> Option<&str> {
         let mut index = 0;
         while index < self.headers.len() {
@@ -215,7 +109,6 @@ impl RestResponse {
     }
 }
 
-/// One file attached to a multipart REST request.
 #[derive(Drop)]
 pub struct MultipartFile {
     filename: String,
@@ -248,44 +141,44 @@ impl MultipartFile {
     pub fn size(&self) -> usize { self.data.len() }
 }
 
-/// A multipart/form-data body built incrementally for REST uploads.
 pub struct MultipartForm {
-    raw: *mut c_void,
-    parts: usize,
-}
-
-impl Drop for MultipartForm {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe { discord_rest_multipart_free(self.raw) };
-            self.raw = core::ptr::null_mut();
-        }
-    }
+    parts: Vec<MultipartPart>,
+    error: Option<RestError>,
 }
 
 impl MultipartForm {
     pub fn new() -> Result<MultipartForm, RestError> {
-        let raw = unsafe { discord_rest_multipart_new() };
-        if raw.is_null() {
-            return Err(RestError::OutOfMemory);
-        }
-        Ok(MultipartForm { raw, parts: 0 })
+        Ok(MultipartForm {
+            parts: Vec::new(),
+            error: None,
+        })
     }
 
     pub fn len(&self) -> usize {
-        self.parts
+        self.parts.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.parts == 0
+        self.parts.len() == 0
+    }
+
+    fn fail(&mut self, error: RestError) -> Result<(), RestError> {
+        self.error = Some(error);
+        Err(error)
     }
 
     pub fn add_field(&mut self, name: &str, value: &[u8]) -> Result<(), RestError> {
-        let code = unsafe { discord_rest_multipart_add_field(self.raw, name.as_bytes(), value) };
-        if code != 0 {
-            return Err(map_multipart_error(code));
+        match self.error {
+            Some(error) => return Err(error),
+            None => {}
         }
-        self.parts += 1;
+        if !valid_part_name(name.as_bytes()) {
+            return self.fail(RestError::InvalidMultipart);
+        }
+        if self.parts.len() >= MAX_MULTIPART_PARTS {
+            return self.fail(RestError::TooManyParts);
+        }
+        self.parts.push(MultipartPart::field(name, value));
         Ok(())
     }
 
@@ -294,31 +187,67 @@ impl MultipartForm {
     }
 
     pub fn add_file(&mut self, name: &str, filename: &str, content_type: &str, data: &[u8]) -> Result<(), RestError> {
-        let code = unsafe {
-            discord_rest_multipart_add_file(
-                self.raw,
-                name.as_bytes(),
-                filename.as_bytes(),
-                content_type.as_bytes(),
-                data,
-            )
-        };
-        if code != 0 {
-            return Err(map_multipart_error(code));
+        match self.error {
+            Some(error) => return Err(error),
+            None => {}
         }
-        self.parts += 1;
+        if !valid_part_name(name.as_bytes())
+            || !valid_part_filename(filename.as_bytes())
+            || !valid_part_content_type(content_type.as_bytes())
+        {
+            return self.fail(RestError::InvalidMultipart);
+        }
+        if self.parts.len() >= MAX_MULTIPART_PARTS {
+            return self.fail(RestError::TooManyParts);
+        }
+        self.parts.push(MultipartPart::file(name, filename, content_type, data));
         Ok(())
     }
 }
 
-fn map_multipart_error(code: i32) -> RestError {
-    if code == ERR_OUT_OF_MEMORY {
-        return RestError::OutOfMemory;
+fn valid_part_name(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 256 {
+        return false;
     }
-    if code == ERR_TOO_MANY_PARTS {
-        return RestError::TooManyParts;
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < 0x20 || byte == 0x7f || byte == 34 || byte == 92 {
+            return false;
+        }
+        index += 1;
     }
-    RestError::InvalidMultipart
+    true
+}
+
+fn valid_part_filename(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 255 {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < 0x20 || byte == 0x7f || byte == 34 || byte == 92 || byte == 47 {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn valid_part_content_type(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < 0x20 || byte > 0x7e || byte == 34 || byte == 92 {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 fn build_message_form(payload_json: &str, files: &Vec<MultipartFile>) -> Result<MultipartForm, RestError> {
@@ -346,28 +275,20 @@ struct BucketState {
 #[derive(Drop)]
 struct RateLimitState {
     global_until: Option<Instant>,
-    buckets: Collection<String, BucketState>,
-    route_buckets: Collection<String, String>,
+    buckets: OrderedMap<String, BucketState>,
+    route_buckets: OrderedMap<String, String>,
 }
 
 impl RateLimitState {
     fn new() -> RateLimitState {
         RateLimitState {
             global_until: None,
-            buckets: Collection::new(),
-            route_buckets: Collection::new(),
+            buckets: OrderedMap::new(),
+            route_buckets: OrderedMap::new(),
         }
     }
 }
 
-/// A blocking Discord REST client with automatic rate-limit and retry handling.
-///
-/// Each request attempt uses bot-token authentication, TLS verification, a
-/// finite timeout, and bounded response headers and body. The client learns
-/// Discord's bucket hashes from response headers, waits for exhausted bucket
-/// windows and global limits, honors numeric 'Retry-After' values, and retries
-/// rate-limited requests and 500/502/503/504 responses up to the configured
-/// retry count. Redirects are not followed and transport errors are not retried.
 #[derive(Drop)]
 pub struct RestClient {
     token: String,
@@ -379,11 +300,11 @@ pub struct RestClient {
     max_retries: u32,
     retry_base_ms: u32,
     allow_http: bool,
+    http: HttpClient,
     rate_limits: Mutex<RateLimitState>,
 }
 
 impl RestClient {
-    /// Creates a client for 'https://discord.com/api/v10' with default limits.
     pub fn new(token: &str) -> Result<RestClient, RestError> {
         RestClient::build_at(
             token,
@@ -396,7 +317,6 @@ impl RestClient {
         )
     }
 
-    /// Creates a Discord client whose request attempts must finish within 'timeout_ms'.
     pub fn with_timeout(token: &str, timeout_ms: u32) -> Result<RestClient, RestError> {
         RestClient::build_at(
             token,
@@ -409,11 +329,6 @@ impl RestClient {
         )
     }
 
-    /// Creates a Discord client with a custom attempt timeout and retry policy.
-    ///
-    /// 'max_retries' counts retries after the initial attempt. Retryable 5xx
-    /// responses use exponential backoff starting at 'retry_base_ms'; 429
-    /// responses wait for Discord's numeric retry headers when present.
     pub fn with_retry_policy(
         token: &str,
         timeout_ms: u32,
@@ -458,6 +373,7 @@ impl RestClient {
             max_retries,
             retry_base_ms,
             allow_http,
+            http: HttpClient::new(),
             rate_limits: Mutex::new(RateLimitState::new()),
         })
     }
@@ -498,96 +414,78 @@ impl RestClient {
         )
     }
 
-    /// Performs a GET request for a route that starts with '/'.
     pub fn get(&self, route: &str) -> Result<RestResponse, RestError> {
         self.perform("GET", route, "")
     }
 
-    /// Performs a POST request with a pre-serialized JSON body.
     pub fn post_json(&self, route: &str, body: &str) -> Result<RestResponse, RestError> {
         self.perform("POST", route, body)
     }
 
-    /// Performs a PATCH request with a pre-serialized JSON body.
     pub fn patch_json(&self, route: &str, body: &str) -> Result<RestResponse, RestError> {
         self.perform("PATCH", route, body)
     }
 
-    /// Performs a PUT request with a pre-serialized JSON body.
     pub fn put_json(&self, route: &str, body: &str) -> Result<RestResponse, RestError> {
         self.perform("PUT", route, body)
     }
 
-    /// Performs a DELETE request.
     pub fn delete(&self, route: &str) -> Result<RestResponse, RestError> {
         self.perform("DELETE", route, "")
     }
 
-    /// Performs a POST request with a pre-serialized JSON body and X-Audit-Log-Reason.
     pub fn post_json_with_reason(&self, route: &str, body: &str, reason: &str) -> Result<RestResponse, RestError> {
         self.perform_with_reason("POST", route, body, reason)
     }
 
-    /// Performs a PATCH request with a pre-serialized JSON body and X-Audit-Log-Reason.
     pub fn patch_json_with_reason(&self, route: &str, body: &str, reason: &str) -> Result<RestResponse, RestError> {
         self.perform_with_reason("PATCH", route, body, reason)
     }
 
-    /// Performs a PUT request with a pre-serialized JSON body and X-Audit-Log-Reason.
     pub fn put_json_with_reason(&self, route: &str, body: &str, reason: &str) -> Result<RestResponse, RestError> {
         self.perform_with_reason("PUT", route, body, reason)
     }
 
-    /// Performs a DELETE request with X-Audit-Log-Reason.
     pub fn delete_with_reason(&self, route: &str, reason: &str) -> Result<RestResponse, RestError> {
         self.perform_with_reason("DELETE", route, "", reason)
     }
 
-    /// Performs a POST multipart/form-data request.
     pub fn post_multipart(&self, route: &str, form: &MultipartForm) -> Result<RestResponse, RestError> {
         self.perform_multipart_with_reason("POST", route, form, "")
     }
 
-    /// Performs a PATCH multipart/form-data request.
     pub fn patch_multipart(&self, route: &str, form: &MultipartForm) -> Result<RestResponse, RestError> {
         self.perform_multipart_with_reason("PATCH", route, form, "")
     }
 
-    /// Performs a PUT multipart/form-data request.
     pub fn put_multipart(&self, route: &str, form: &MultipartForm) -> Result<RestResponse, RestError> {
         self.perform_multipart_with_reason("PUT", route, form, "")
     }
 
-    /// Performs a POST multipart request with X-Audit-Log-Reason.
     pub fn post_multipart_with_reason(&self, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
         self.perform_multipart_with_reason("POST", route, form, reason)
     }
 
-    /// Performs a PATCH multipart request with X-Audit-Log-Reason.
     pub fn patch_multipart_with_reason(&self, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
         self.perform_multipart_with_reason("PATCH", route, form, reason)
     }
 
-    /// Performs a PUT multipart request with X-Audit-Log-Reason.
     pub fn put_multipart_with_reason(&self, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
         self.perform_multipart_with_reason("PUT", route, form, reason)
     }
 
-    /// Posts a JSON payload with files to '/channels/{channel_id}/messages'.
     pub fn create_message_files(&self, channel_id: Snowflake, payload_json: &str, files: &Vec<MultipartFile>) -> Result<RestResponse, RestError> {
         let route = Routes::channel_messages(channel_id);
         let form = build_message_form(payload_json, files)?;
         self.post_multipart(route.as_str(), &form)
     }
 
-    /// Edits a message with a JSON payload and files.
     pub fn edit_message_files(&self, channel_id: Snowflake, message_id: Snowflake, payload_json: &str, files: &Vec<MultipartFile>) -> Result<RestResponse, RestError> {
         let route = Routes::channel_message(channel_id, message_id);
         let form = build_message_form(payload_json, files)?;
         self.patch_multipart(route.as_str(), &form)
     }
 
-    /// Posts a validated message payload to '/channels/{channel_id}/messages'.
     pub fn create_message(
         &self,
         channel_id: Snowflake,
@@ -779,7 +677,7 @@ impl RestClient {
             };
             let major = major_parameter(route);
             let key = format!("{}|{}", major.as_str(), hash);
-            drop(state.route_buckets.set(route_key, key.clone()));
+            drop(state.route_buckets.insert(route_key, key.clone()));
             key
         } else {
             match mapped_bucket {
@@ -799,7 +697,7 @@ impl RestClient {
             let reset = now + capped_delay(delay_ms);
             if is_global {
                 state.global_until = Some(reset);
-            } else if state.buckets.has(&bucket_key) {
+            } else if state.buckets.contains_key(&bucket_key) {
                 match state.buckets.get_mut(&bucket_key) {
                     Some(bucket) => {
                         bucket.remaining = Some(0);
@@ -808,7 +706,7 @@ impl RestClient {
                     None => {}
                 }
             } else {
-                drop(state.buckets.set(
+                drop(state.buckets.insert(
                     bucket_key.clone(),
                     BucketState {
                         remaining: Some(0),
@@ -826,7 +724,7 @@ impl RestClient {
             Some(ms) => Some(now + capped_delay(ms)),
             None => None,
         };
-        if state.buckets.has(&bucket_key) {
+        if state.buckets.contains_key(&bucket_key) {
             match state.buckets.get_mut(&bucket_key) {
                 Some(bucket) => {
                     if remaining.is_some() {
@@ -839,7 +737,7 @@ impl RestClient {
                 None => {}
             }
         } else {
-            drop(state.buckets.set(
+            drop(state.buckets.insert(
                 bucket_key.clone(),
                 BucketState {
                     remaining,
@@ -877,77 +775,54 @@ impl RestClient {
         url.push_str(self.base_url.as_str());
         url.push_str(route);
 
-        let allow_http = if self.allow_http { 1 } else { 0 };
-        let reason_bytes: &[u8] = reason.as_bytes();
-        let result = unsafe {
-            discord_rest_perform(
-                method.as_bytes(),
-                url.as_bytes(),
-                self.token.as_bytes(),
-                REST_USER_AGENT.as_bytes(),
-                body.as_bytes(),
-                self.timeout_ms,
-                self.max_response_bytes,
-                self.max_header_bytes,
-                self.max_header_count,
-                allow_http,
-                reason_bytes,
-            )
+        let is_json_body = method == "POST" || method == "PATCH" || method == "PUT";
+        let content_type: Option<&str> = if is_json_body {
+            Some("application/json")
+        } else {
+            None
         };
-        if result.is_null() {
-            return Err(RestError::OutOfMemory);
-        }
+        let headers = self.build_request_headers(reason, content_type)?;
+        let response = match self.http.perform(
+            method,
+            url.as_str(),
+            headers.as_slice(),
+            body.as_bytes(),
+            self.timeout_ms,
+            self.max_response_bytes,
+            self.max_header_bytes,
+            self.max_header_count,
+            self.allow_http,
+        ) {
+            Ok(value) => value,
+            Err(error) => return Err(map_http_error(error)),
+        };
+        convert_http_response(response)
+    }
 
-        let code = unsafe { discord_rest_result_error(result) };
-        if code != 0 {
-            unsafe { discord_rest_result_free(result) };
-            return Err(map_error(code));
-        }
-
-        let status = unsafe { discord_rest_result_status(result) };
-        let len = unsafe { discord_rest_result_body_len(result) };
-        let pointer = unsafe { discord_rest_result_body(result) };
-        let body_text = copy_ffi_string(pointer, len);
-        let header_count = unsafe { discord_rest_result_header_count(result) };
-        let mut headers: Vec<RestHeader> = Vec::with_capacity(header_count);
-        let mut header_error: Option<RestError> = None;
-        let mut index: usize = 0;
-        while index < header_count {
-            let name_pointer = unsafe { discord_rest_result_header_name(result, index) };
-            let name_len = unsafe { discord_rest_result_header_name_len(result, index) };
-            let value_pointer = unsafe { discord_rest_result_header_value(result, index) };
-            let value_len = unsafe { discord_rest_result_header_value_len(result, index) };
-            let name_result = copy_ffi_string(name_pointer, name_len);
-            let value_result = copy_ffi_string(value_pointer, value_len);
-            match name_result {
-                Ok(name) => match value_result {
-                    Ok(value) => headers.push(RestHeader { name, value }),
-                    Err(error) => {
-                        header_error = Some(error);
-                        break;
-                    }
-                },
-                Err(error) => {
-                    header_error = Some(error);
-                    break;
-                }
+    fn build_request_headers(
+        &self,
+        reason: &str,
+        content_type: Option<&str>,
+    ) -> Result<Vec<HttpHeader>, RestError> {
+        let mut headers: Vec<HttpHeader> = Vec::new();
+        let authorization = format!("Bot {}", self.token.as_str());
+        headers.push(HttpHeader::new("Authorization", authorization.as_str()));
+        headers.push(HttpHeader::new("User-Agent", REST_USER_AGENT));
+        headers.push(HttpHeader::new("Accept", "application/json"));
+        if reason.len() > 0 {
+            if !valid_reason(reason) {
+                return Err(RestError::Transport(ERR_INVALID_ARGUMENT));
             }
-            index += 1;
+            headers.push(HttpHeader::new("X-Audit-Log-Reason", reason));
         }
-        unsafe { discord_rest_result_free(result) };
-
-        match header_error {
-            Some(error) => return Err(error),
+        match content_type {
+            Some(value) => {
+                headers.push(HttpHeader::new("Content-Type", value));
+                headers.push(HttpHeader::new("Expect", ""));
+            }
             None => {}
         }
-        match body_text {
-            Ok(body) => Ok(RestResponse {
-                status,
-                body,
-                headers,
-            }),
-            Err(error) => Err(error),
-        }
+        Ok(headers)
     }
 
     fn perform_multipart_with_reason(&self, method: &str, route: &str, form: &MultipartForm, reason: &str) -> Result<RestResponse, RestError> {
@@ -1000,95 +875,87 @@ impl RestClient {
         url.push_str(self.base_url.as_str());
         url.push_str(route);
 
-        let allow_http = if self.allow_http { 1 } else { 0 };
-        let reason_bytes: &[u8] = reason.as_bytes();
-        let result = unsafe {
-            discord_rest_perform_multipart(
-                method.as_bytes(),
-                url.as_bytes(),
-                self.token.as_bytes(),
-                REST_USER_AGENT.as_bytes(),
-                form.raw,
-                self.timeout_ms,
-                self.max_response_bytes,
-                self.max_header_bytes,
-                self.max_header_count,
-                allow_http,
-                reason_bytes,
-            )
+        let encoded = match encode_multipart(form.parts.as_slice()) {
+            Ok(value) => value,
+            Err(error) => return Err(map_http_error(error)),
         };
-        if result.is_null() {
-            return Err(RestError::OutOfMemory);
-        }
-
-        let code = unsafe { discord_rest_result_error(result) };
-        if code != 0 {
-            unsafe { discord_rest_result_free(result) };
-            if code == ERR_TOO_MANY_PARTS {
-                return Err(RestError::TooManyParts);
-            }
-            return Err(map_error(code));
-        }
-
-        let status = unsafe { discord_rest_result_status(result) };
-        let len = unsafe { discord_rest_result_body_len(result) };
-        let pointer = unsafe { discord_rest_result_body(result) };
-        let body_text = copy_ffi_string(pointer, len);
-        let header_count = unsafe { discord_rest_result_header_count(result) };
-        let mut headers: Vec<RestHeader> = Vec::with_capacity(header_count);
-        let mut header_error: Option<RestError> = None;
-        let mut index: usize = 0;
-        while index < header_count {
-            let name_pointer = unsafe { discord_rest_result_header_name(result, index) };
-            let name_len = unsafe { discord_rest_result_header_name_len(result, index) };
-            let value_pointer = unsafe { discord_rest_result_header_value(result, index) };
-            let value_len = unsafe { discord_rest_result_header_value_len(result, index) };
-            let name_result = copy_ffi_string(name_pointer, name_len);
-            let value_result = copy_ffi_string(value_pointer, value_len);
-            match name_result {
-                Ok(name) => match value_result {
-                    Ok(value) => headers.push(RestHeader { name, value }),
-                    Err(error) => {
-                        header_error = Some(error);
-                        break;
-                    }
-                },
-                Err(error) => {
-                    header_error = Some(error);
-                    break;
-                }
-            }
-            index += 1;
-        }
-        unsafe { discord_rest_result_free(result) };
-
-        match header_error {
-            Some(error) => return Err(error),
-            None => {}
-        }
-        match body_text {
-            Ok(body) => Ok(RestResponse {
-                status,
-                body,
-                headers,
-            }),
-            Err(error) => Err(error),
-        }
+        let content_type = format!("multipart/form-data; boundary={}", encoded.boundary());
+        let headers = self.build_request_headers(reason, Some(content_type.as_str()))?;
+        let response = match self.http.perform(
+            method,
+            url.as_str(),
+            headers.as_slice(),
+            encoded.body(),
+            self.timeout_ms,
+            self.max_response_bytes,
+            self.max_header_bytes,
+            self.max_header_count,
+            self.allow_http,
+        ) {
+            Ok(value) => value,
+            Err(error) => return Err(map_http_error(error)),
+        };
+        convert_http_response(response)
     }
 }
 
-fn copy_ffi_string(pointer: *const c_char, len: usize) -> Result<String, RestError> {
-    if len == 0 {
-        return Ok(String::from(""));
+fn valid_reason(reason: &str) -> bool {
+    let bytes = reason.as_bytes();
+    if bytes.is_empty() {
+        return false;
     }
-    if pointer.is_null() {
-        return Err(RestError::InvalidResponse);
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < 0x20 || byte > 0x7e {
+            return false;
+        }
+        index += 1;
     }
-    let bytes = unsafe { from_raw_parts(pointer as *const u8, len) };
-    match from_utf8(bytes) {
-        Ok(text) => Ok(String::from(text)),
-        Err(_) => Err(RestError::InvalidUtf8),
+    true
+}
+
+fn map_http_error(error: HttpError) -> RestError {
+    match error {
+        HttpError::InvalidUrl => RestError::InvalidBaseUrl,
+        HttpError::InvalidRequest => RestError::Transport(ERR_INVALID_ARGUMENT),
+        HttpError::InvalidResponse => RestError::InvalidResponse,
+        HttpError::ResponseTooLarge => RestError::ResponseTooLarge,
+        HttpError::HeadersTooLarge => RestError::HeadersTooLarge,
+        HttpError::Timeout => RestError::Timeout,
+        HttpError::Tls => RestError::Tls,
+        HttpError::ConnectionFailed => RestError::ConnectionFailed,
+        HttpError::Closed => RestError::Transport(56),
+        HttpError::Io => RestError::Transport(56),
     }
+}
+
+fn convert_http_response(response: HttpResponse) -> Result<RestResponse, RestError> {
+    let body = match from_utf8(response.body()) {
+        Ok(text) => String::from(text),
+        Err(_) => return Err(RestError::InvalidUtf8),
+    };
+    let source_headers = response.headers();
+    let mut headers: Vec<RestHeader> = Vec::with_capacity(source_headers.len());
+    let mut index: usize = 0;
+    while index < source_headers.len() {
+        let header = &source_headers[index];
+        let name = match from_utf8(header.name()) {
+            Ok(text) => String::from(text),
+            Err(_) => return Err(RestError::InvalidUtf8),
+        };
+        let value = match from_utf8(header.value()) {
+            Ok(text) => String::from(text),
+            Err(_) => return Err(RestError::InvalidUtf8),
+        };
+        headers.push(RestHeader { name, value });
+        index += 1;
+    }
+    Ok(RestResponse {
+        status: response.status(),
+        body,
+        headers,
+    })
 }
 
 fn ascii_eq_ignore_case(left: &str, right: &str) -> bool {
@@ -1384,21 +1251,6 @@ fn validate_route(route: &str) -> Result<(), RestError> {
         index += 1;
     }
     Ok(())
-}
-
-fn map_error(code: i32) -> RestError {
-    match code {
-        ERR_OUT_OF_MEMORY => RestError::OutOfMemory,
-        ERR_RESPONSE_TOO_LARGE => RestError::ResponseTooLarge,
-        ERR_HEADERS_TOO_LARGE => RestError::HeadersTooLarge,
-        ERR_INVALID_RESPONSE => RestError::InvalidResponse,
-        6 | 7 => RestError::ConnectionFailed,
-        28 => RestError::Timeout,
-        35 | 51 | 53 | 54 | 58 | 59 | 60 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 | 98 => {
-            RestError::Tls
-        }
-        _ => RestError::Transport(code),
-    }
 }
 
 #[cfg(test)]

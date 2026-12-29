@@ -1,34 +1,7 @@
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
-
-cc_library(
-    name = "rest_curl",
-    srcs = ["ffi/rest_curl.c"],
-    copts = [
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-    ],
-    linkopts = ["-lcurl"],
-)
-
-cc_library(
-    name = "gateway_ws",
-    srcs = ["ffi/gateway_ws.c"],
-    copts = [
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-    ],
-    linkopts = ["-lcurl"],
-)
 
 rattle_library(
     name = "discord",
-    cc_deps = [
-        ":gateway_ws",
-        ":rest_curl",
-    ],
     deps = ["@rattle//library/std"],
     proved = False,
 )
@@ -37,9 +10,5 @@ rattle_test(
     name = "discord_test",
     size = "small",
     crate = ":discord",
-    cc_deps = [
-        ":gateway_ws",
-        ":rest_curl",
-    ],
     proved = False,
 )

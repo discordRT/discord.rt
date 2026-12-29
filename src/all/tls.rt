@@ -1,0 +1,1419 @@
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::linux::getrandom;
+use std::string::String;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+use crate::crypto_aead::{
+    aes_gcm_decrypt, aes_gcm_encrypt, chacha20_poly1305_decrypt, chacha20_poly1305_encrypt,
+};
+use crate::crypto_curve::{x25519_public_bytes, x25519_shared_bytes};
+use crate::crypto_hash::{hmac_sha256_bytes, hmac_sha384_bytes, sha256_bytes, sha384_bytes};
+use crate::crypto_rsa::HashAlg;
+use crate::x509::{
+    load_system_roots, unix_now, verify_server_chain, SignatureAlgorithm, X509Certificate,
+};
+
+const MAX_PLAINTEXT_BYTES: usize = 16384;
+const MAX_CIPHERTEXT_BYTES: usize = 16640;
+const MAX_HANDSHAKE_BYTES: usize = 1024 * 1024;
+const MAX_HANDSHAKE_MESSAGE_BYTES: usize = 1024 * 1024;
+
+const TLS_VERSION_1_2: u16 = 0x0303;
+const TLS_VERSION_1_3: u16 = 0x0304;
+
+const CONTENT_CHANGE_CIPHER_SPEC: u8 = 20;
+const CONTENT_ALERT: u8 = 21;
+const CONTENT_HANDSHAKE: u8 = 22;
+const CONTENT_APPLICATION_DATA: u8 = 23;
+
+const HANDSHAKE_CLIENT_HELLO: u8 = 1;
+const HANDSHAKE_SERVER_HELLO: u8 = 2;
+const HANDSHAKE_ENCRYPTED_EXTENSIONS: u8 = 8;
+const HANDSHAKE_CERTIFICATE: u8 = 11;
+const HANDSHAKE_CERTIFICATE_VERIFY: u8 = 15;
+const HANDSHAKE_FINISHED: u8 = 20;
+const HANDSHAKE_NEW_SESSION_TICKET: u8 = 4;
+const HANDSHAKE_KEY_UPDATE: u8 = 24;
+
+const EXT_SERVER_NAME: u16 = 0x0000;
+const EXT_SUPPORTED_GROUPS: u16 = 0x000a;
+const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
+const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
+const EXT_KEY_SHARE: u16 = 0x0033;
+
+const GROUP_X25519: u16 = 0x001d;
+
+const HRR_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+    0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+    0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsError {
+    InvalidArgument,
+    ConnectionFailed,
+    Timeout,
+    Io,
+    Protocol,
+    Certificate,
+    Crypto,
+    Alert(u8),
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CipherSuite {
+    Aes128GcmSha256,
+    Aes256GcmSha384,
+    ChaCha20Poly1305Sha256,
+}
+
+impl CipherSuite {
+    fn from_id(id: u16) -> Option<CipherSuite> {
+        match id {
+            0x1301 => Some(CipherSuite::Aes128GcmSha256),
+            0x1302 => Some(CipherSuite::Aes256GcmSha384),
+            0x1303 => Some(CipherSuite::ChaCha20Poly1305Sha256),
+            _ => None,
+        }
+    }
+
+    fn hash_len(&self) -> usize {
+        match self {
+            CipherSuite::Aes256GcmSha384 => 48,
+            _ => 32,
+        }
+    }
+
+    fn key_len(&self) -> usize {
+        match self {
+            CipherSuite::Aes128GcmSha256 => 16,
+            _ => 32,
+        }
+    }
+
+    fn is_sha384(&self) -> bool {
+        match self {
+            CipherSuite::Aes256GcmSha384 => true,
+            _ => false,
+        }
+    }
+}
+
+fn fill_random(out: &mut [u8]) -> Result<(), TlsError> {
+    let mut offset: usize = 0;
+    while offset < out.len() {
+        let got = getrandom(&mut out[offset..], 0);
+        if got <= 0 {
+            return Err(TlsError::Crypto);
+        }
+        offset += got as usize;
+    }
+    Ok(())
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.push(((value >> 8) & 0xff) as u8);
+    out.push((value & 0xff) as u8);
+}
+
+fn push_u24(out: &mut Vec<u8>, value: usize) {
+    out.push(((value >> 16) & 0xff) as u8);
+    out.push(((value >> 8) & 0xff) as u8);
+    out.push((value & 0xff) as u8);
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.push(((value >> 24) & 0xff) as u8);
+    out.push(((value >> 16) & 0xff) as u8);
+    out.push(((value >> 8) & 0xff) as u8);
+    out.push((value & 0xff) as u8);
+}
+
+fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8, TlsError> {
+    if *pos >= data.len() {
+        return Err(TlsError::Protocol);
+    }
+    let value = data[*pos];
+    *pos += 1;
+    Ok(value)
+}
+
+fn read_u16(data: &[u8], pos: &mut usize) -> Result<u16, TlsError> {
+    if *pos + 2 > data.len() {
+        return Err(TlsError::Protocol);
+    }
+    let value = ((data[*pos] as u16) << 8) | (data[*pos + 1] as u16);
+    *pos += 2;
+    Ok(value)
+}
+
+fn read_u24(data: &[u8], pos: &mut usize) -> Result<usize, TlsError> {
+    if *pos + 3 > data.len() {
+        return Err(TlsError::Protocol);
+    }
+    let value = ((data[*pos] as usize) << 16)
+        | ((data[*pos + 1] as usize) << 8)
+        | (data[*pos + 2] as usize);
+    *pos += 3;
+    Ok(value)
+}
+
+fn read_bytes<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], TlsError> {
+    if *pos > data.len() || len > data.len() - *pos {
+        return Err(TlsError::Protocol);
+    }
+    let slice = &data[*pos..*pos + len];
+    *pos += len;
+    Ok(slice)
+}
+
+fn hash_bytes(suite: CipherSuite, data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if suite.is_sha384() {
+        let digest = sha384_bytes(data);
+        out.extend_from_slice(digest.as_slice());
+    } else {
+        let digest = sha256_bytes(data);
+        out.extend_from_slice(digest.as_slice());
+    }
+    out
+}
+
+fn hmac_bytes(suite: CipherSuite, key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if suite.is_sha384() {
+        let digest = hmac_sha384_bytes(key, data);
+        out.extend_from_slice(digest.as_slice());
+    } else {
+        let digest = hmac_sha256_bytes(key, data);
+        out.extend_from_slice(digest.as_slice());
+    }
+    out
+}
+
+fn hkdf_extract(suite: CipherSuite, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    hmac_bytes(suite, salt, ikm)
+}
+
+fn hkdf_expand(suite: CipherSuite, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut previous: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while out.len() < len {
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(previous.as_slice());
+        input.extend_from_slice(info);
+        input.push(counter);
+        let block = hmac_bytes(suite, prk, input.as_slice());
+        let mut index: usize = 0;
+        while index < block.len() && out.len() < len {
+            out.push(block[index]);
+            index += 1;
+        }
+        previous = block;
+        counter += 1;
+    }
+    out
+}
+
+fn hkdf_expand_label(
+    suite: CipherSuite,
+    secret: &[u8],
+    label: &str,
+    context: &[u8],
+    len: usize,
+) -> Vec<u8> {
+    let mut info: Vec<u8> = Vec::new();
+    push_u16(&mut info, len as u16);
+    let full_label_len = 6 + label.len();
+    info.push(full_label_len as u8);
+    info.extend_from_slice(b"tls13 ");
+    info.extend_from_slice(label.as_bytes());
+    info.push(context.len() as u8);
+    info.extend_from_slice(context);
+    hkdf_expand(suite, secret, info.as_slice(), len)
+}
+
+fn derive_secret(
+    suite: CipherSuite,
+    secret: &[u8],
+    label: &str,
+    transcript_hash: &[u8],
+) -> Vec<u8> {
+    hkdf_expand_label(suite, secret, label, transcript_hash, suite.hash_len())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    let mut index: usize = 0;
+    while index < a.len() {
+        diff |= a[index] ^ b[index];
+        index += 1;
+    }
+    diff == 0
+}
+
+fn is_timeout_kind(kind: ErrorKind) -> bool {
+    match kind {
+        ErrorKind::TimedOut => true,
+        ErrorKind::WouldBlock => true,
+        _ => false,
+    }
+}
+
+fn is_closed_kind(kind: ErrorKind) -> bool {
+    match kind {
+        ErrorKind::UnexpectedEof => true,
+        ErrorKind::BrokenPipe => true,
+        ErrorKind::ConnectionReset => true,
+        ErrorKind::ConnectionAborted => true,
+        ErrorKind::NotConnected => true,
+        _ => false,
+    }
+}
+
+fn map_io_error(error: std::io::Error) -> TlsError {
+    let kind = error.kind();
+    if is_timeout_kind(kind) {
+        return TlsError::Timeout;
+    }
+    if is_closed_kind(kind) {
+        return TlsError::Closed;
+    }
+    TlsError::Io
+}
+
+fn remaining_timeout(deadline: Instant) -> Result<u32, TlsError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(TlsError::Timeout);
+    }
+    let remaining = deadline - now;
+    let millis = remaining.as_millis();
+    if millis == 0 {
+        return Ok(1);
+    }
+    if millis > 0xffffffffu128 {
+        return Ok(0xffffffffu32);
+    }
+    Ok(millis as u32)
+}
+
+fn write_all_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    data: &[u8],
+) -> Result<(), TlsError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let millis = remaining_timeout(deadline)?;
+    match stream.set_write_timeout(Some(Duration::from_millis(millis as u64))) {
+        Ok(_) => {}
+        Err(error) => return Err(map_io_error(error)),
+    }
+    match stream.write_all(data) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(map_io_error(error)),
+    }
+}
+
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    buffer: &mut [u8],
+) -> Result<(), TlsError> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    let millis = remaining_timeout(deadline)?;
+    match stream.set_read_timeout(Some(Duration::from_millis(millis as u64))) {
+        Ok(_) => {}
+        Err(error) => return Err(map_io_error(error)),
+    }
+    match stream.read_exact(buffer) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(map_io_error(error)),
+    }
+}
+
+fn write_all_timeout(stream: &mut TcpStream, timeout_ms: u32, data: &[u8]) -> Result<(), TlsError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    match stream.set_write_timeout(Some(Duration::from_millis(timeout_ms as u64))) {
+        Ok(_) => {}
+        Err(error) => return Err(map_io_error(error)),
+    }
+    match stream.write_all(data) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(map_io_error(error)),
+    }
+}
+
+fn read_exact_timeout(
+    stream: &mut TcpStream,
+    timeout_ms: u32,
+    buffer: &mut [u8],
+) -> Result<(), TlsError> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    match stream.set_read_timeout(Some(Duration::from_millis(timeout_ms as u64))) {
+        Ok(_) => {}
+        Err(error) => return Err(map_io_error(error)),
+    }
+    match stream.read_exact(buffer) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(map_io_error(error)),
+    }
+}
+
+fn valid_host(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    if bytes.is_empty() || bytes.len() > 253 {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte <= 0x20 || byte >= 0x7f {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn is_ip_literal(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut colon = false;
+    let mut digit_or_dot = true;
+    let mut dot = false;
+    let mut digit = false;
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b':' {
+            colon = true;
+        }
+        if byte == b'.' {
+            dot = true;
+        }
+        if byte >= b'0' && byte <= b'9' {
+            digit = true;
+        }
+        if !(byte == b'.' || byte == b':' || (byte >= b'0' && byte <= b'9')
+            || (byte >= b'a' && byte <= b'f') || (byte >= b'A' && byte <= b'F'))
+        {
+            digit_or_dot = false;
+        }
+        index += 1;
+    }
+    if colon {
+        return digit_or_dot;
+    }
+    digit_or_dot && dot && digit
+}
+
+fn build_client_hello(
+    host: &str,
+    random: &[u8; 32],
+    session_id: &[u8; 32],
+    client_public: &[u8; 32],
+) -> Result<Vec<u8>, TlsError> {
+    let mut extensions: Vec<u8> = Vec::new();
+
+    if !is_ip_literal(host) {
+        let host_bytes = host.as_bytes();
+        if host_bytes.len() == 0 || host_bytes.len() > 65535 {
+            return Err(TlsError::InvalidArgument);
+        }
+        let list_len = 1 + 2 + host_bytes.len();
+        push_u16(&mut extensions, EXT_SERVER_NAME);
+        push_u16(&mut extensions, (list_len + 2) as u16);
+        push_u16(&mut extensions, list_len as u16);
+        extensions.push(0);
+        push_u16(&mut extensions, host_bytes.len() as u16);
+        extensions.extend_from_slice(host_bytes);
+    }
+
+    push_u16(&mut extensions, EXT_SUPPORTED_GROUPS);
+    push_u16(&mut extensions, 4);
+    push_u16(&mut extensions, 2);
+    push_u16(&mut extensions, GROUP_X25519);
+
+    let signature_schemes: [u16; 6] = [0x0804, 0x0805, 0x0806, 0x0403, 0x0503, 0x0807];
+    push_u16(&mut extensions, EXT_SIGNATURE_ALGORITHMS);
+    push_u16(&mut extensions, (signature_schemes.len() * 2 + 2) as u16);
+    push_u16(&mut extensions, (signature_schemes.len() * 2) as u16);
+    let mut scheme_index: usize = 0;
+    while scheme_index < signature_schemes.len() {
+        push_u16(&mut extensions, signature_schemes[scheme_index]);
+        scheme_index += 1;
+    }
+
+    push_u16(&mut extensions, EXT_SUPPORTED_VERSIONS);
+    push_u16(&mut extensions, 3);
+    extensions.push(2);
+    push_u16(&mut extensions, TLS_VERSION_1_3);
+
+    push_u16(&mut extensions, EXT_KEY_SHARE);
+    push_u16(&mut extensions, 38);
+    push_u16(&mut extensions, 36);
+    push_u16(&mut extensions, GROUP_X25519);
+    push_u16(&mut extensions, 32);
+    extensions.extend_from_slice(client_public.as_slice());
+
+    let mut body: Vec<u8> = Vec::new();
+    push_u16(&mut body, TLS_VERSION_1_2);
+    body.extend_from_slice(random.as_slice());
+    body.push(session_id.len() as u8);
+    body.extend_from_slice(session_id.as_slice());
+    push_u16(&mut body, 6);
+    push_u16(&mut body, 0x1301);
+    push_u16(&mut body, 0x1302);
+    push_u16(&mut body, 0x1303);
+    body.push(1);
+    body.push(0);
+    push_u16(&mut body, extensions.len() as u16);
+    body.extend_from_slice(extensions.as_slice());
+
+    let mut message: Vec<u8> = Vec::new();
+    message.push(HANDSHAKE_CLIENT_HELLO);
+    push_u24(&mut message, body.len());
+    message.extend_from_slice(body.as_slice());
+    Ok(message)
+}
+
+fn build_plain_record(content_type: u8, version: u16, payload: &[u8]) -> Result<Vec<u8>, TlsError> {
+    if payload.len() > MAX_PLAINTEXT_BYTES {
+        return Err(TlsError::Protocol);
+    }
+    let mut record: Vec<u8> = Vec::new();
+    record.push(content_type);
+    push_u16(&mut record, version);
+    push_u16(&mut record, payload.len() as u16);
+    record.extend_from_slice(payload);
+    Ok(record)
+}
+
+struct RecordState {
+    suite: CipherSuite,
+    key: Vec<u8>,
+    iv: [u8; 12],
+    seq: u64,
+}
+
+impl RecordState {
+    fn from_secret(suite: CipherSuite, secret: &[u8]) -> Result<RecordState, TlsError> {
+        let key_len = suite.key_len();
+        let key = hkdf_expand_label(suite, secret, "key", b"", key_len);
+        let iv_bytes = hkdf_expand_label(suite, secret, "iv", b"", 12);
+        if key.len() != key_len || iv_bytes.len() != 12 {
+            return Err(TlsError::Crypto);
+        }
+        let mut iv = [0u8; 12];
+        let mut index: usize = 0;
+        while index < 12 {
+            iv[index] = iv_bytes[index];
+            index += 1;
+        }
+        Ok(RecordState {
+            suite,
+            key,
+            iv,
+            seq: 0,
+        })
+    }
+
+    fn nonce(&self) -> [u8; 12] {
+        let mut nonce = self.iv;
+        let seq = self.seq;
+        let mut index: usize = 0;
+        while index < 8 {
+            nonce[4 + index] ^= ((seq >> (56 - 8 * index)) & 0xff) as u8;
+            index += 1;
+        }
+        nonce
+    }
+
+    fn encrypt_record(&mut self, inner_type: u8, plaintext: &[u8]) -> Result<Vec<u8>, TlsError> {
+        if plaintext.len() > MAX_PLAINTEXT_BYTES {
+            return Err(TlsError::Protocol);
+        }
+        let mut inner: Vec<u8> = Vec::with_capacity(plaintext.len() + 1);
+        inner.extend_from_slice(plaintext);
+        inner.push(inner_type);
+        let cipher_len = inner.len() + 16;
+        if cipher_len > MAX_CIPHERTEXT_BYTES {
+            return Err(TlsError::Protocol);
+        }
+        let mut header = [0u8; 5];
+        header[0] = CONTENT_APPLICATION_DATA;
+        header[1] = 0x03;
+        header[2] = 0x03;
+        header[3] = ((cipher_len >> 8) & 0xff) as u8;
+        header[4] = (cipher_len & 0xff) as u8;
+        let nonce = self.nonce();
+        let body: Vec<u8> = match self.suite {
+            CipherSuite::Aes128GcmSha256 => {
+                aes_gcm_encrypt(self.key.as_slice(), nonce.as_slice(), header.as_slice(), inner.as_slice())
+            }
+            CipherSuite::Aes256GcmSha384 => {
+                aes_gcm_encrypt(self.key.as_slice(), nonce.as_slice(), header.as_slice(), inner.as_slice())
+            }
+            CipherSuite::ChaCha20Poly1305Sha256 => {
+                chacha20_poly1305_encrypt(self.key.as_slice(), nonce.as_slice(), header.as_slice(), inner.as_slice())
+            }
+        };
+        if body.len() != cipher_len {
+            return Err(TlsError::Crypto);
+        }
+        let mut record: Vec<u8> = Vec::with_capacity(cipher_len + 5);
+        record.extend_from_slice(header.as_slice());
+        record.extend_from_slice(body.as_slice());
+        self.seq += 1;
+        Ok(record)
+    }
+
+    fn decrypt_record(
+        &mut self,
+        header: &[u8; 5],
+        payload: &[u8],
+    ) -> Result<(u8, Vec<u8>), TlsError> {
+        if payload.len() < 17 || payload.len() > MAX_CIPHERTEXT_BYTES {
+            return Err(TlsError::Protocol);
+        }
+        if payload.len() != (((header[3] as usize) << 8) | (header[4] as usize)) {
+            return Err(TlsError::Protocol);
+        }
+        let nonce = self.nonce();
+        let plaintext: Vec<u8> = match self.suite {
+            CipherSuite::Aes128GcmSha256 => {
+                let ct_len = payload.len() - 16;
+                let ciphertext = &payload[0..ct_len];
+                let tag = &payload[ct_len..payload.len()];
+                match aes_gcm_decrypt(
+                    self.key.as_slice(),
+                    nonce.as_slice(),
+                    header.as_slice(),
+                    ciphertext,
+                    tag,
+                ) {
+                    Some(value) => value,
+                    None => return Err(TlsError::Crypto),
+                }
+            }
+            CipherSuite::Aes256GcmSha384 => {
+                let ct_len = payload.len() - 16;
+                let ciphertext = &payload[0..ct_len];
+                let tag = &payload[ct_len..payload.len()];
+                match aes_gcm_decrypt(
+                    self.key.as_slice(),
+                    nonce.as_slice(),
+                    header.as_slice(),
+                    ciphertext,
+                    tag,
+                ) {
+                    Some(value) => value,
+                    None => return Err(TlsError::Crypto),
+                }
+            }
+            CipherSuite::ChaCha20Poly1305Sha256 => {
+                match chacha20_poly1305_decrypt(
+                    self.key.as_slice(),
+                    nonce.as_slice(),
+                    header.as_slice(),
+                    payload,
+                ) {
+                    Some(value) => value,
+                    None => return Err(TlsError::Crypto),
+                }
+            }
+        };
+        self.seq += 1;
+        let mut end = plaintext.len();
+        while end > 0 && plaintext[end - 1] == 0 {
+            end -= 1;
+        }
+        if end == 0 {
+            return Err(TlsError::Protocol);
+        }
+        let inner_type = plaintext[end - 1];
+        let mut content: Vec<u8> = Vec::new();
+        content.extend_from_slice(&plaintext[0..end - 1]);
+        Ok((inner_type, content))
+    }
+}
+
+fn take_handshake_message(
+    buffer: &mut Vec<u8>,
+    pos: &mut usize,
+) -> Result<Option<Vec<u8>>, TlsError> {
+    if *pos > buffer.len() || buffer.len() - *pos < 4 {
+        return Ok(None);
+    }
+    let len = ((buffer[*pos + 1] as usize) << 16)
+        | ((buffer[*pos + 2] as usize) << 8)
+        | (buffer[*pos + 3] as usize);
+    if len > MAX_HANDSHAKE_MESSAGE_BYTES {
+        return Err(TlsError::Protocol);
+    }
+    if len + 4 > buffer.len() - *pos {
+        return Ok(None);
+    }
+    let mut message: Vec<u8> = Vec::new();
+    message.extend_from_slice(&buffer[*pos..*pos + 4 + len]);
+    *pos += 4 + len;
+    let _ = buffer.len() - *pos;
+    Ok(Some(message))
+}
+
+fn alert_error(payload: &[u8]) -> TlsError {
+    if payload.len() >= 2 {
+        TlsError::Alert(payload[1])
+    } else {
+        TlsError::Protocol
+    }
+}
+
+fn read_handshake_message(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    buffer: &mut Vec<u8>,
+    pos: &mut usize,
+    server_state: &mut Option<RecordState>,
+) -> Result<Vec<u8>, TlsError> {
+    loop {
+        match take_handshake_message(buffer, pos)? {
+            Some(message) => return Ok(message),
+            None => {}
+        }
+        let mut header = [0u8; 5];
+        read_exact_deadline(stream, deadline, &mut header)?;
+        let content_type = header[0];
+        let version = ((header[1] as u16) << 8) | (header[2] as u16);
+        if version != 0x0301 && version != 0x0303 {
+            return Err(TlsError::Protocol);
+        }
+        let len = ((header[3] as usize) << 8) | (header[4] as usize);
+        if len > MAX_CIPHERTEXT_BYTES {
+            return Err(TlsError::Protocol);
+        }
+        let mut payload: Vec<u8> = Vec::with_capacity(len);
+        let mut zero: usize = 0;
+        while zero < len {
+            payload.push(0);
+            zero += 1;
+        }
+        read_exact_deadline(stream, deadline, payload.as_mut_slice())?;
+        match content_type {
+            CONTENT_CHANGE_CIPHER_SPEC => {
+                if len != 1 || payload[0] != 1 {
+                    return Err(TlsError::Protocol);
+                }
+            }
+            CONTENT_ALERT => {
+                return Err(alert_error(payload.as_slice()));
+            }
+            CONTENT_HANDSHAKE => {
+                match server_state {
+                    Some(_) => return Err(TlsError::Protocol),
+                    None => {}
+                }
+                if buffer.len() + len > MAX_HANDSHAKE_BYTES {
+                    return Err(TlsError::Protocol);
+                }
+                buffer.extend_from_slice(payload.as_slice());
+            }
+            CONTENT_APPLICATION_DATA => {
+                let state = match server_state {
+                    Some(value) => value,
+                    None => return Err(TlsError::Protocol),
+                };
+                let (inner_type, content) = state.decrypt_record(&header, payload.as_slice())?;
+                match inner_type {
+                    CONTENT_HANDSHAKE => {
+                        if buffer.len() + content.len() > MAX_HANDSHAKE_BYTES {
+                            return Err(TlsError::Protocol);
+                        }
+                        buffer.extend_from_slice(content.as_slice());
+                    }
+                    CONTENT_ALERT => {
+                        return Err(alert_error(content.as_slice()));
+                    }
+                    _ => return Err(TlsError::Protocol),
+                }
+            }
+            _ => return Err(TlsError::Protocol),
+        }
+    }
+}
+
+fn parse_server_hello(
+    body: &[u8],
+    client_session_id: &[u8],
+) -> Result<(CipherSuite, Vec<u8>), TlsError> {
+    let mut pos: usize = 0;
+    let legacy_version = read_u16(body, &mut pos)?;
+    if legacy_version != TLS_VERSION_1_2 {
+        return Err(TlsError::Protocol);
+    }
+    let random = read_bytes(body, &mut pos, 32)?;
+    let mut hrr = true;
+    let mut index: usize = 0;
+    while index < 32 {
+        if random[index] != HRR_RANDOM[index] {
+            hrr = false;
+            break;
+        }
+        index += 1;
+    }
+    if hrr {
+        return Err(TlsError::Protocol);
+    }
+    let session_id_len = read_u8(body, &mut pos)? as usize;
+    let session_id = read_bytes(body, &mut pos, session_id_len)?;
+    if !constant_time_eq(session_id, client_session_id) {
+        return Err(TlsError::Protocol);
+    }
+    let cipher_id = read_u16(body, &mut pos)?;
+    let suite = match CipherSuite::from_id(cipher_id) {
+        Some(value) => value,
+        None => return Err(TlsError::Protocol),
+    };
+    let compression = read_u8(body, &mut pos)?;
+    if compression != 0 {
+        return Err(TlsError::Protocol);
+    }
+    let extensions_len = read_u16(body, &mut pos)? as usize;
+    let extensions = read_bytes(body, &mut pos, extensions_len)?;
+    if pos != body.len() {
+        return Err(TlsError::Protocol);
+    }
+    let mut ext_pos: usize = 0;
+    let mut saw_supported_version = false;
+    let mut server_key: Option<Vec<u8>> = None;
+    while ext_pos < extensions.len() {
+        let ext_type = read_u16(extensions, &mut ext_pos)?;
+        let ext_len = read_u16(extensions, &mut ext_pos)? as usize;
+        let ext_data = read_bytes(extensions, &mut ext_pos, ext_len)?;
+        if ext_type == EXT_SUPPORTED_VERSIONS {
+            if ext_len != 2 || saw_supported_version {
+                return Err(TlsError::Protocol);
+            }
+            let mut ep: usize = 0;
+            let selected = read_u16(ext_data, &mut ep)?;
+            if selected != TLS_VERSION_1_3 {
+                return Err(TlsError::Protocol);
+            }
+            saw_supported_version = true;
+        } else if ext_type == EXT_KEY_SHARE {
+            if server_key.is_some() {
+                return Err(TlsError::Protocol);
+            }
+            let mut ep: usize = 0;
+            let group = read_u16(ext_data, &mut ep)?;
+            if group != GROUP_X25519 {
+                return Err(TlsError::Protocol);
+            }
+            let key_len = read_u16(ext_data, &mut ep)? as usize;
+            if key_len != 32 {
+                return Err(TlsError::Protocol);
+            }
+            let key = read_bytes(ext_data, &mut ep, key_len)?;
+            if ep != ext_data.len() {
+                return Err(TlsError::Protocol);
+            }
+            let mut copy: Vec<u8> = Vec::new();
+            copy.extend_from_slice(key);
+            server_key = Some(copy);
+        }
+    }
+    if !saw_supported_version {
+        return Err(TlsError::Protocol);
+    }
+    let key = match server_key {
+        Some(value) => value,
+        None => return Err(TlsError::Protocol),
+    };
+    Ok((suite, key))
+}
+
+fn validate_encrypted_extensions(body: &[u8]) -> Result<(), TlsError> {
+    let mut pos: usize = 0;
+    let len = read_u16(body, &mut pos)? as usize;
+    let extensions = read_bytes(body, &mut pos, len)?;
+    if pos != body.len() {
+        return Err(TlsError::Protocol);
+    }
+    let mut ext_pos: usize = 0;
+    while ext_pos < extensions.len() {
+        let _ext_type = read_u16(extensions, &mut ext_pos)?;
+        let ext_len = read_u16(extensions, &mut ext_pos)? as usize;
+        let _data = read_bytes(extensions, &mut ext_pos, ext_len)?;
+    }
+    Ok(())
+}
+
+fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
+    let mut pos: usize = 0;
+    let context_len = read_u8(body, &mut pos)? as usize;
+    let _context = read_bytes(body, &mut pos, context_len)?;
+    if context_len != 0 {
+        return Err(TlsError::Certificate);
+    }
+    let list_len = read_u24(body, &mut pos)?;
+    let list_end = pos + list_len;
+    if list_end > body.len() {
+        return Err(TlsError::Protocol);
+    }
+    let mut chain: Vec<Vec<u8>> = Vec::new();
+    while pos < list_end {
+        let cert_len = read_u24(body, &mut pos)?;
+        if cert_len == 0 {
+            return Err(TlsError::Certificate);
+        }
+        let cert = read_bytes(body, &mut pos, cert_len)?;
+        let ext_len = read_u16(body, &mut pos)? as usize;
+        let _extensions = read_bytes(body, &mut pos, ext_len)?;
+        let mut owned: Vec<u8> = Vec::with_capacity(cert_len);
+        owned.extend_from_slice(cert);
+        chain.push(owned);
+    }
+    if pos != list_end || pos != body.len() {
+        return Err(TlsError::Protocol);
+    }
+    if chain.is_empty() {
+        return Err(TlsError::Certificate);
+    }
+    Ok(chain)
+}
+
+fn signature_algorithm_for_scheme(scheme: u16) -> Option<SignatureAlgorithm> {
+    match scheme {
+        0x0804 => Some(SignatureAlgorithm::RsaPss(HashAlg::Sha256, 32)),
+        0x0805 => Some(SignatureAlgorithm::RsaPss(HashAlg::Sha384, 48)),
+        0x0806 => Some(SignatureAlgorithm::RsaPss(HashAlg::Sha512, 64)),
+        0x0403 => Some(SignatureAlgorithm::Ecdsa(HashAlg::Sha256)),
+        0x0503 => Some(SignatureAlgorithm::Ecdsa(HashAlg::Sha384)),
+        0x0807 => Some(SignatureAlgorithm::Ed25519),
+        _ => None,
+    }
+}
+
+fn verify_certificate_verify(
+    body: &[u8],
+    leaf: &X509Certificate,
+    transcript: &[u8],
+    suite: CipherSuite,
+) -> Result<(), TlsError> {
+    let mut pos: usize = 0;
+    let scheme = read_u16(body, &mut pos)?;
+    let sig_len = read_u16(body, &mut pos)? as usize;
+    let signature = read_bytes(body, &mut pos, sig_len)?;
+    if pos != body.len() {
+        return Err(TlsError::Protocol);
+    }
+    let algorithm = match signature_algorithm_for_scheme(scheme) {
+        Some(value) => value,
+        None => return Err(TlsError::Certificate),
+    };
+    let mut signed: Vec<u8> = Vec::new();
+    let mut spaces: usize = 0;
+    while spaces < 64 {
+        signed.push(0x20);
+        spaces += 1;
+    }
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    signed.push(0);
+    let transcript_hash = hash_bytes(suite, transcript);
+    signed.extend_from_slice(transcript_hash.as_slice());
+    if leaf.public_key().verify(&algorithm, signed.as_slice(), signature) {
+        Ok(())
+    } else {
+        Err(TlsError::Certificate)
+    }
+}
+
+fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, TlsError> {
+    let addresses = match (host, port).to_socket_addrs() {
+        Ok(value) => value,
+        Err(_) => return Err(TlsError::ConnectionFailed),
+    };
+    let mut saw_timeout = false;
+    for address in addresses {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(TlsError::Timeout);
+        }
+        let remaining = deadline - now;
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(error) => {
+                if is_timeout_kind(error.kind()) {
+                    saw_timeout = true;
+                }
+            }
+        }
+    }
+    if saw_timeout {
+        Err(TlsError::Timeout)
+    } else {
+        Err(TlsError::ConnectionFailed)
+    }
+}
+
+fn connect_internal(
+    host: &str,
+    port: u16,
+    timeout_ms: u32,
+    custom_roots: Option<Vec<Vec<u8>>>,
+) -> Result<TlsConnection, TlsError> {
+    if timeout_ms == 0 || port == 0 || !valid_host(host) {
+        return Err(TlsError::InvalidArgument);
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let mut stream = connect_tcp(host, port, deadline)?;
+
+    let mut client_random = [0u8; 32];
+    let mut session_id = [0u8; 32];
+    let mut client_secret = [0u8; 32];
+    fill_random(&mut client_random)?;
+    fill_random(&mut session_id)?;
+    fill_random(&mut client_secret)?;
+    let client_public = x25519_public_bytes(client_secret.as_slice());
+    let client_hello = build_client_hello(host, &client_random, &session_id, &client_public)?;
+    let mut transcript: Vec<u8> = Vec::new();
+    transcript.extend_from_slice(client_hello.as_slice());
+    let client_hello_record = build_plain_record(CONTENT_HANDSHAKE, 0x0301, client_hello.as_slice())?;
+    write_all_deadline(&mut stream, deadline, client_hello_record.as_slice())?;
+
+    let mut hs_buffer: Vec<u8> = Vec::new();
+    let mut hs_pos: usize = 0;
+    let mut server_hs: Option<RecordState> = None;
+
+    let server_hello_msg = read_handshake_message(
+        &mut stream,
+        deadline,
+        &mut hs_buffer,
+        &mut hs_pos,
+        &mut server_hs,
+    )?;
+    if server_hello_msg[0] != HANDSHAKE_SERVER_HELLO {
+        return Err(TlsError::Protocol);
+    }
+    let (suite, server_public) = parse_server_hello(&server_hello_msg[4..], session_id.as_slice())?;
+    transcript.extend_from_slice(server_hello_msg.as_slice());
+    let shared_secret = match x25519_shared_bytes(client_secret.as_slice(), server_public.as_slice()) {
+        Some(value) => value,
+        None => return Err(TlsError::Crypto),
+    };
+
+    let hash_len = suite.hash_len();
+    let zeros = {
+        let mut vector: Vec<u8> = Vec::new();
+        let mut index: usize = 0;
+        while index < hash_len {
+            vector.push(0);
+            index += 1;
+        }
+        vector
+    };
+    let empty_hash = hash_bytes(suite, b"");
+    let early_secret = hkdf_extract(suite, zeros.as_slice(), zeros.as_slice());
+    let derived_early = derive_secret(suite, early_secret.as_slice(), "derived", empty_hash.as_slice());
+    let handshake_secret = hkdf_extract(suite, derived_early.as_slice(), shared_secret.as_slice());
+    let hello_hash = hash_bytes(suite, transcript.as_slice());
+    let server_hs_secret = derive_secret(suite, handshake_secret.as_slice(), "s hs traffic", hello_hash.as_slice());
+    let client_hs_secret = derive_secret(suite, handshake_secret.as_slice(), "c hs traffic", hello_hash.as_slice());
+    server_hs = Some(RecordState::from_secret(suite, server_hs_secret.as_slice())?);
+    let mut client_hs_state = RecordState::from_secret(suite, client_hs_secret.as_slice())?;
+
+    let encrypted_extensions_msg = read_handshake_message(
+        &mut stream,
+        deadline,
+        &mut hs_buffer,
+        &mut hs_pos,
+        &mut server_hs,
+    )?;
+    if encrypted_extensions_msg[0] != HANDSHAKE_ENCRYPTED_EXTENSIONS {
+        return Err(TlsError::Protocol);
+    }
+    validate_encrypted_extensions(&encrypted_extensions_msg[4..])?;
+    transcript.extend_from_slice(encrypted_extensions_msg.as_slice());
+
+    let certificate_msg = read_handshake_message(
+        &mut stream,
+        deadline,
+        &mut hs_buffer,
+        &mut hs_pos,
+        &mut server_hs,
+    )?;
+    if certificate_msg[0] != HANDSHAKE_CERTIFICATE {
+        return Err(TlsError::Protocol);
+    }
+    let chain = parse_certificate_message(&certificate_msg[4..])?;
+    transcript.extend_from_slice(certificate_msg.as_slice());
+    let roots = match custom_roots {
+        Some(value) => value,
+        None => load_system_roots(),
+    };
+    let leaf = match verify_server_chain(chain.as_slice(), roots.as_slice(), host, unix_now()) {
+        Ok(value) => value,
+        Err(_) => return Err(TlsError::Certificate),
+    };
+
+    let certificate_verify_msg = read_handshake_message(
+        &mut stream,
+        deadline,
+        &mut hs_buffer,
+        &mut hs_pos,
+        &mut server_hs,
+    )?;
+    if certificate_verify_msg[0] != HANDSHAKE_CERTIFICATE_VERIFY {
+        return Err(TlsError::Protocol);
+    }
+    verify_certificate_verify(
+        &certificate_verify_msg[4..],
+        &leaf,
+        transcript.as_slice(),
+        suite,
+    )?;
+    transcript.extend_from_slice(certificate_verify_msg.as_slice());
+
+    let finished_msg = read_handshake_message(
+        &mut stream,
+        deadline,
+        &mut hs_buffer,
+        &mut hs_pos,
+        &mut server_hs,
+    )?;
+    if finished_msg[0] != HANDSHAKE_FINISHED || finished_msg.len() != 4 + hash_len {
+        return Err(TlsError::Protocol);
+    }
+    let server_finished_key = hkdf_expand_label(suite, server_hs_secret.as_slice(), "finished", b"", hash_len);
+    let server_transcript_hash = hash_bytes(suite, transcript.as_slice());
+    let expected_server_finished = hmac_bytes(suite, server_finished_key.as_slice(), server_transcript_hash.as_slice());
+    if !constant_time_eq(&finished_msg[4..], expected_server_finished.as_slice()) {
+        return Err(TlsError::Crypto);
+    }
+    transcript.extend_from_slice(finished_msg.as_slice());
+    let server_finished_hash = hash_bytes(suite, transcript.as_slice());
+
+    let derived_handshake = derive_secret(suite, handshake_secret.as_slice(), "derived", empty_hash.as_slice());
+    let master_secret = hkdf_extract(suite, derived_handshake.as_slice(), zeros.as_slice());
+    let client_app_secret = derive_secret(suite, master_secret.as_slice(), "c ap traffic", server_finished_hash.as_slice());
+    let server_app_secret = derive_secret(suite, master_secret.as_slice(), "s ap traffic", server_finished_hash.as_slice());
+
+    let client_finished_key = hkdf_expand_label(suite, client_hs_secret.as_slice(), "finished", b"", hash_len);
+    let client_verify = hmac_bytes(suite, client_finished_key.as_slice(), server_finished_hash.as_slice());
+    let mut client_finished_msg: Vec<u8> = Vec::new();
+    client_finished_msg.push(HANDSHAKE_FINISHED);
+    push_u24(&mut client_finished_msg, hash_len);
+    client_finished_msg.extend_from_slice(client_verify.as_slice());
+    let ccs_record = build_plain_record(CONTENT_CHANGE_CIPHER_SPEC, TLS_VERSION_1_2, &[1])?;
+    write_all_deadline(&mut stream, deadline, ccs_record.as_slice())?;
+    let finished_record = client_hs_state.encrypt_record(CONTENT_HANDSHAKE, client_finished_msg.as_slice())?;
+    write_all_deadline(&mut stream, deadline, finished_record.as_slice())?;
+
+    let read_state = RecordState::from_secret(suite, server_app_secret.as_slice())?;
+    let write_state = RecordState::from_secret(suite, client_app_secret.as_slice())?;
+    Ok(TlsConnection {
+        stream,
+        timeout_ms,
+        suite,
+        read_state,
+        write_state,
+        read_secret: server_app_secret,
+        write_secret: client_app_secret,
+        plaintext: Vec::new(),
+        plaintext_pos: 0,
+        handshake_buffer: Vec::new(),
+        handshake_pos: 0,
+        closed: false,
+        eof: false,
+    })
+}
+
+pub fn connect(host: &str, port: u16, timeout_ms: u32) -> Result<TlsConnection, TlsError> {
+    connect_internal(host, port, timeout_ms, None)
+}
+
+pub fn connect_with_roots(
+    host: &str,
+    port: u16,
+    timeout_ms: u32,
+    roots: &[Vec<u8>],
+) -> Result<TlsConnection, TlsError> {
+    let mut copied: Vec<Vec<u8>> = Vec::new();
+    let mut index: usize = 0;
+    while index < roots.len() {
+        let mut item: Vec<u8> = Vec::new();
+        item.extend_from_slice(roots[index].as_slice());
+        copied.push(item);
+        index += 1;
+    }
+    connect_internal(host, port, timeout_ms, Some(copied))
+}
+
+pub struct TlsConnection {
+    stream: TcpStream,
+    timeout_ms: u32,
+    suite: CipherSuite,
+    read_state: RecordState,
+    write_state: RecordState,
+    read_secret: Vec<u8>,
+    write_secret: Vec<u8>,
+    plaintext: Vec<u8>,
+    plaintext_pos: usize,
+    handshake_buffer: Vec<u8>,
+    handshake_pos: usize,
+    closed: bool,
+    eof: bool,
+}
+
+impl TlsConnection {
+    pub fn set_timeout_ms(&mut self, timeout_ms: u32) -> Result<(), TlsError> {
+        if timeout_ms == 0 {
+            return Err(TlsError::InvalidArgument);
+        }
+        self.timeout_ms = timeout_ms;
+        Ok(())
+    }
+
+    pub fn timeout_ms(&self) -> u32 {
+        self.timeout_ms
+    }
+
+    fn rotate_read_secret(&mut self) -> Result<(), TlsError> {
+        let next = hkdf_expand_label(
+            self.suite,
+            self.read_secret.as_slice(),
+            "traffic upd",
+            b"",
+            self.suite.hash_len(),
+        );
+        let state = RecordState::from_secret(self.suite, next.as_slice())?;
+        self.read_secret = next;
+        self.read_state = state;
+        Ok(())
+    }
+
+    fn rotate_write_secret(&mut self) -> Result<(), TlsError> {
+        let next = hkdf_expand_label(
+            self.suite,
+            self.write_secret.as_slice(),
+            "traffic upd",
+            b"",
+            self.suite.hash_len(),
+        );
+        let state = RecordState::from_secret(self.suite, next.as_slice())?;
+        self.write_secret = next;
+        self.write_state = state;
+        Ok(())
+    }
+
+    fn send_key_update(&mut self, request_update: bool) -> Result<(), TlsError> {
+        let mut message: Vec<u8> = Vec::new();
+        message.push(HANDSHAKE_KEY_UPDATE);
+        push_u24(&mut message, 1);
+        if request_update {
+            message.push(1);
+        } else {
+            message.push(0);
+        }
+        let record = self.write_state.encrypt_record(CONTENT_HANDSHAKE, message.as_slice())?;
+        write_all_timeout(&mut self.stream, self.timeout_ms, record.as_slice())?;
+        self.rotate_write_secret()?;
+        Ok(())
+    }
+
+    fn process_post_handshake(&mut self) -> Result<(), TlsError> {
+        loop {
+            let message = match take_handshake_message(&mut self.handshake_buffer, &mut self.handshake_pos)? {
+                Some(value) => value,
+                None => return Ok(()),
+            };
+            if message[0] == HANDSHAKE_NEW_SESSION_TICKET {
+                continue;
+            }
+            if message[0] == HANDSHAKE_KEY_UPDATE {
+                if message.len() != 5 {
+                    return Err(TlsError::Protocol);
+                }
+                let request = message[4];
+                if request != 0 && request != 1 {
+                    return Err(TlsError::Protocol);
+                }
+                self.rotate_read_secret()?;
+                if request == 1 {
+                    self.send_key_update(false)?;
+                }
+                continue;
+            }
+            return Err(TlsError::Protocol);
+        }
+    }
+
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, TlsError> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.plaintext_pos < self.plaintext.len() {
+                let available = self.plaintext.len() - self.plaintext_pos;
+                let count = if available < out.len() { available } else { out.len() };
+                let mut index: usize = 0;
+                while index < count {
+                    out[index] = self.plaintext[self.plaintext_pos + index];
+                    index += 1;
+                }
+                self.plaintext_pos += count;
+                if self.plaintext_pos >= self.plaintext.len() {
+                    self.plaintext = Vec::new();
+                    self.plaintext_pos = 0;
+                }
+                return Ok(count);
+            }
+            if self.eof || self.closed {
+                return Ok(0);
+            }
+            let mut header = [0u8; 5];
+            read_exact_timeout(&mut self.stream, self.timeout_ms, &mut header)?;
+            let content_type = header[0];
+            let version = ((header[1] as u16) << 8) | (header[2] as u16);
+            if version != 0x0301 && version != 0x0303 {
+                return Err(TlsError::Protocol);
+            }
+            let len = ((header[3] as usize) << 8) | (header[4] as usize);
+            if len > MAX_CIPHERTEXT_BYTES {
+                return Err(TlsError::Protocol);
+            }
+            let mut payload: Vec<u8> = Vec::with_capacity(len);
+            let mut zero: usize = 0;
+            while zero < len {
+                payload.push(0);
+                zero += 1;
+            }
+            read_exact_timeout(&mut self.stream, self.timeout_ms, payload.as_mut_slice())?;
+            if content_type != CONTENT_APPLICATION_DATA {
+                if content_type == CONTENT_ALERT {
+                    if payload.len() >= 2 && payload[1] == 0 {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    return Err(alert_error(payload.as_slice()));
+                }
+                return Err(TlsError::Protocol);
+            }
+            let (inner_type, content) = self.read_state.decrypt_record(&header, payload.as_slice())?;
+            match inner_type {
+                CONTENT_APPLICATION_DATA => {
+                    if content.len() == 0 {
+                        continue;
+                    }
+                    if content.len() > MAX_PLAINTEXT_BYTES {
+                        return Err(TlsError::Protocol);
+                    }
+                    self.plaintext = content;
+                    self.plaintext_pos = 0;
+                }
+                CONTENT_HANDSHAKE => {
+                    if self.handshake_buffer.len() + content.len() > MAX_HANDSHAKE_BYTES {
+                        return Err(TlsError::Protocol);
+                    }
+                    self.handshake_buffer.extend_from_slice(content.as_slice());
+                    self.process_post_handshake()?;
+                }
+                CONTENT_ALERT => {
+                    if content.len() == 2 && content[1] == 0 {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    return Err(alert_error(content.as_slice()));
+                }
+                _ => return Err(TlsError::Protocol),
+            }
+        }
+    }
+
+    pub fn write_all(&mut self, data: &[u8]) -> Result<(), TlsError> {
+        if self.closed || self.eof {
+            return Err(TlsError::Closed);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut offset: usize = 0;
+        while offset < data.len() {
+            let remaining = data.len() - offset;
+            let chunk_len = if remaining > MAX_PLAINTEXT_BYTES {
+                MAX_PLAINTEXT_BYTES
+            } else {
+                remaining
+            };
+            let record = self.write_state.encrypt_record(
+                CONTENT_APPLICATION_DATA,
+                &data[offset..offset + chunk_len],
+            )?;
+            write_all_timeout(&mut self.stream, self.timeout_ms, record.as_slice())?;
+            offset += chunk_len;
+        }
+        Ok(())
+    }
+
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        let alert = [1u8, 0u8];
+        match self.write_state.encrypt_record(CONTENT_ALERT, alert.as_slice()) {
+            Ok(record) => {
+                let _ = write_all_timeout(&mut self.stream, self.timeout_ms, record.as_slice());
+            }
+            Err(_) => {}
+        }
+        self.closed = true;
+        self.eof = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed || self.eof
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect;
+
+    #[test]
+    fn real_handshake_probe() {
+        let mut connection = connect("discord.com", 443, 15_000).unwrap();
+        let request = "GET /api/v10/gateway HTTP/1.1\r\nHost: discord.com\r\nConnection: close\r\n\r\n";
+        connection.write_all(request.as_bytes()).unwrap();
+        let mut buffer = [0u8; 2048];
+        let count = connection.read(&mut buffer).unwrap();
+        assert!(count > 8);
+        assert_eq!(buffer[0], b'H');
+        assert_eq!(buffer[1], b'T');
+        assert_eq!(buffer[2], b'T');
+        assert_eq!(buffer[3], b'P');
+    }
+}

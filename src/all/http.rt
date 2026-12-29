@@ -1,0 +1,1470 @@
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::linux::getrandom;
+use std::string::String;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+use crate::tls::{connect as tls_connect, TlsConnection, TlsError};
+
+const MAX_CONNECTIONS_PER_ORIGIN: usize = 4;
+const READ_BUFFER_BYTES: usize = 8192;
+const DEFAULT_HTTPS_PORT: u16 = 443;
+const DEFAULT_HTTP_PORT: u16 = 80;
+const MULTIPART_BOUNDARY_PREFIX: &str = "----discordrt";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpError {
+    InvalidUrl,
+    InvalidRequest,
+    InvalidResponse,
+    ResponseTooLarge,
+    HeadersTooLarge,
+    Timeout,
+    Tls,
+    ConnectionFailed,
+    Closed,
+    Io,
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct HttpHeader {
+    name: Vec<u8>,
+    value: Vec<u8>,
+}
+
+impl HttpHeader {
+    pub fn new(name: &str, value: &str) -> HttpHeader {
+        let mut n: Vec<u8> = Vec::new();
+        n.extend_from_slice(name.as_bytes());
+        let mut v: Vec<u8> = Vec::new();
+        v.extend_from_slice(value.as_bytes());
+        HttpHeader { name: n, value: v }
+    }
+
+    pub fn name(&self) -> &[u8] {
+        self.name.as_slice()
+    }
+
+    pub fn value(&self) -> &[u8] {
+        self.value.as_slice()
+    }
+}
+
+#[derive(Drop, PartialEq, Eq)]
+pub struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+    headers: Vec<HttpHeader>,
+    keep_alive: bool,
+}
+
+impl HttpResponse {
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn body(&self) -> &[u8] {
+        self.body.as_slice()
+    }
+
+    pub fn headers(&self) -> &[HttpHeader] {
+        self.headers.as_slice()
+    }
+
+    pub fn header(&self, name: &str) -> Option<&[u8]> {
+        let wanted = name.as_bytes();
+        let mut index: usize = 0;
+        while index < self.headers.len() {
+            if ascii_eq_ignore_case(self.headers[index].name.as_slice(), wanted) {
+                return Some(self.headers[index].value.as_slice());
+            }
+            index += 1;
+        }
+        None
+    }
+
+    pub fn is_success(&self) -> bool {
+        self.status >= 200 && self.status < 300
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct MultipartPart {
+    name: String,
+    filename: Option<String>,
+    content_type: Option<String>,
+    data: Vec<u8>,
+}
+
+impl MultipartPart {
+    pub fn field(name: &str, value: &[u8]) -> MultipartPart {
+        let mut data: Vec<u8> = Vec::new();
+        data.extend_from_slice(value);
+        MultipartPart {
+            name: String::from(name),
+            filename: None,
+            content_type: None,
+            data,
+        }
+    }
+
+    pub fn file(name: &str, filename: &str, content_type: &str, data: &[u8]) -> MultipartPart {
+        let mut copied: Vec<u8> = Vec::new();
+        copied.extend_from_slice(data);
+        MultipartPart {
+            name: String::from(name),
+            filename: Some(String::from(filename)),
+            content_type: Some(String::from(content_type)),
+            data: copied,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub fn filename(&self) -> Option<&str> {
+        match &self.filename {
+            Some(value) => Some(value.as_str()),
+            None => None,
+        }
+    }
+
+    pub fn content_type(&self) -> Option<&str> {
+        match &self.content_type {
+            Some(value) => Some(value.as_str()),
+            None => None,
+        }
+    }
+
+    pub fn data(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+}
+
+#[derive(Drop)]
+pub struct MultipartBody {
+    boundary: String,
+    body: Vec<u8>,
+}
+
+impl MultipartBody {
+    pub fn boundary(&self) -> &str {
+        self.boundary.as_str()
+    }
+
+    pub fn body(&self) -> &[u8] {
+        self.body.as_slice()
+    }
+}
+
+fn hex_digit(value: u8) -> u8 {
+    if value < 10 {
+        b'0' + value
+    } else {
+        b'a' + (value - 10)
+    }
+}
+
+pub fn encode_multipart(parts: &[MultipartPart]) -> Result<MultipartBody, HttpError> {
+    if parts.is_empty() {
+        return Err(HttpError::InvalidRequest);
+    }
+    let mut random = [0u8; 16];
+    let mut offset: usize = 0;
+    while offset < random.len() {
+        let got = getrandom(&mut random[offset..], 0);
+        if got <= 0 {
+            return Err(HttpError::Io);
+        }
+        offset += got as usize;
+    }
+    let mut boundary = String::from(MULTIPART_BOUNDARY_PREFIX);
+    let mut index: usize = 0;
+    while index < 16 {
+        let byte = random[index];
+        boundary.push(hex_digit((byte >> 4) & 0x0f) as char);
+        boundary.push(hex_digit(byte & 0x0f) as char);
+        index += 1;
+    }
+    let boundary_bytes = boundary.as_bytes();
+    let mut body: Vec<u8> = Vec::new();
+    let mut part_index: usize = 0;
+    while part_index < parts.len() {
+        let part = &parts[part_index];
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary_bytes);
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"");
+        body.extend_from_slice(part.name.as_bytes());
+        body.push(b'"');
+        match &part.filename {
+            Some(filename) => {
+                body.extend_from_slice(b"; filename=\"");
+                body.extend_from_slice(filename.as_bytes());
+                body.push(b'"');
+            }
+            None => {}
+        }
+        body.extend_from_slice(b"\r\n");
+        match &part.content_type {
+            Some(content_type) => {
+                body.extend_from_slice(b"Content-Type: ");
+                body.extend_from_slice(content_type.as_bytes());
+                body.extend_from_slice(b"\r\n");
+            }
+            None => {}
+        }
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(part.data.as_slice());
+        body.extend_from_slice(b"\r\n");
+        part_index += 1;
+    }
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary_bytes);
+    body.extend_from_slice(b"--\r\n");
+    Ok(MultipartBody { boundary, body })
+}
+
+#[derive(Drop)]
+enum HttpTransport {
+    Plain(TcpStream),
+    Tls(TlsConnection),
+}
+
+impl HttpTransport {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, HttpError> {
+        match self {
+            HttpTransport::Plain(stream) => match stream.read(buffer) {
+                Ok(count) => Ok(count),
+                Err(error) => Err(map_io_error(error)),
+            },
+            HttpTransport::Tls(connection) => match connection.read(buffer) {
+                Ok(count) => Ok(count),
+                Err(error) => Err(map_tls_error(error)),
+            },
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> Result<(), HttpError> {
+        match self {
+            HttpTransport::Plain(stream) => match stream.write_all(data) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(map_io_error(error)),
+            },
+            HttpTransport::Tls(connection) => match connection.write_all(data) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(map_tls_error(error)),
+            },
+        }
+    }
+
+    fn set_timeout_ms(&mut self, timeout_ms: u32) -> Result<(), HttpError> {
+        match self {
+            HttpTransport::Plain(stream) => {
+                match stream.set_read_timeout(Some(Duration::from_millis(timeout_ms as u64))) {
+                    Ok(_) => {}
+                    Err(error) => return Err(map_io_error(error)),
+                }
+                match stream.set_write_timeout(Some(Duration::from_millis(timeout_ms as u64))) {
+                    Ok(_) => {}
+                    Err(error) => return Err(map_io_error(error)),
+                }
+                Ok(())
+            }
+            HttpTransport::Tls(connection) => match connection.set_timeout_ms(timeout_ms) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(map_tls_error(error)),
+            },
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            HttpTransport::Plain(_) => {}
+            HttpTransport::Tls(connection) => connection.close(),
+        }
+    }
+}
+
+struct BufferedConnection {
+    origin: String,
+    transport: HttpTransport,
+    buffer: Vec<u8>,
+    start: usize,
+    end: usize,
+}
+
+impl BufferedConnection {
+    fn new(origin: String, transport: HttpTransport) -> BufferedConnection {
+        let mut buffer: Vec<u8> = Vec::with_capacity(READ_BUFFER_BYTES);
+        let mut index: usize = 0;
+        while index < READ_BUFFER_BYTES {
+            buffer.push(0);
+            index += 1;
+        }
+        BufferedConnection {
+            origin,
+            transport,
+            buffer,
+            start: 0,
+            end: 0,
+        }
+    }
+
+    fn refresh_timeout(&mut self, deadline: Instant) -> Result<(), HttpError> {
+        let millis = remaining_ms(deadline)?;
+        self.transport.set_timeout_ms(millis)
+    }
+
+    fn write_all(&mut self, data: &[u8], deadline: Instant) -> Result<(), HttpError> {
+        self.refresh_timeout(deadline)?;
+        self.transport.write_all(data)
+    }
+
+    fn fill(&mut self, deadline: Instant) -> Result<bool, HttpError> {
+        if self.start < self.end {
+            return Ok(true);
+        }
+        self.start = 0;
+        self.end = 0;
+        self.refresh_timeout(deadline)?;
+        let count = match self.transport.read(self.buffer.as_mut_slice()) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            return Ok(false);
+        }
+        if count > self.buffer.len() {
+            return Err(HttpError::InvalidResponse);
+        }
+        self.end = count;
+        Ok(true)
+    }
+
+    fn read_byte(&mut self, deadline: Instant) -> Result<Option<u8>, HttpError> {
+        if !self.fill(deadline)? {
+            return Ok(None);
+        }
+        let value = self.buffer[self.start];
+        self.start += 1;
+        Ok(Some(value))
+    }
+
+    fn read_some_body(
+        &mut self,
+        out: &mut [u8],
+        deadline: Instant,
+    ) -> Result<usize, HttpError> {
+        if self.start < self.end {
+            let available = self.end - self.start;
+            let count = if available < out.len() { available } else { out.len() };
+            let mut index: usize = 0;
+            while index < count {
+                out[index] = self.buffer[self.start + index];
+                index += 1;
+            }
+            self.start += count;
+            return Ok(count);
+        }
+        if out.is_empty() {
+            return Ok(0);
+        }
+        self.refresh_timeout(deadline)?;
+        self.transport.read(out)
+    }
+
+    fn close(&mut self) {
+        self.transport.close();
+    }
+}
+
+impl Drop for BufferedConnection {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[derive(Drop)]
+pub struct HttpClient {
+    pool: Mutex<Vec<BufferedConnection>>,
+}
+
+impl HttpClient {
+    pub fn new() -> HttpClient {
+        HttpClient {
+            pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn perform(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[HttpHeader],
+        body: &[u8],
+        timeout_ms: u32,
+        max_response_bytes: usize,
+        max_header_bytes: usize,
+        max_header_count: usize,
+        allow_http: bool,
+    ) -> Result<HttpResponse, HttpError> {
+        if timeout_ms == 0
+            || max_response_bytes == 0
+            || max_header_bytes == 0
+            || max_header_count == 0
+            || !valid_method(method)
+        {
+            return Err(HttpError::InvalidRequest);
+        }
+        let parsed = parse_url(url, allow_http)?;
+        let request = build_request(method, &parsed, headers, body)?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+
+        let reused = self.take_connection(parsed.origin.as_str());
+        match reused {
+            Some(mut connection) => {
+                match perform_on(
+                    &mut connection,
+                    method,
+                    request.as_slice(),
+                    deadline,
+                    max_response_bytes,
+                    max_header_bytes,
+                    max_header_count,
+                ) {
+                    Ok((response, keep_alive)) => {
+                        if keep_alive {
+                            self.put_connection(connection);
+                        }
+                        return Ok(response);
+                    }
+                    Err(error) => {
+                        let retry = is_idempotent(method)
+                            && (error == HttpError::Closed || error == HttpError::Io);
+                        if !retry {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+
+        let mut connection = open_connection(&parsed, deadline)?;
+        let (response, keep_alive) = perform_on(
+            &mut connection,
+            method,
+            request.as_slice(),
+            deadline,
+            max_response_bytes,
+            max_header_bytes,
+            max_header_count,
+        )?;
+        if keep_alive {
+            self.put_connection(connection);
+        }
+        Ok(response)
+    }
+
+    fn take_connection(&self, origin: &str) -> Option<BufferedConnection> {
+        let mut pool = match self.pool.lock() {
+            Ok(value) => value,
+            Err(_) => return None,
+        };
+        let mut index: usize = 0;
+        while index < pool.len() {
+            if pool[index].origin.as_str() == origin {
+                let entry = pool.remove(index);
+                return Some(entry);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn put_connection(&self, connection: BufferedConnection) {
+        let mut pool = match self.pool.lock() {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        if pool.len() >= MAX_CONNECTIONS_PER_ORIGIN {
+            return;
+        }
+        pool.push(connection);
+    }
+}
+
+fn is_idempotent(method: &str) -> bool {
+    if method == "GET" || method == "HEAD" || method == "PUT" || method == "DELETE" || method == "OPTIONS" {
+        return true;
+    }
+    false
+}
+
+fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < a.len() {
+        let mut ca = a[index];
+        let mut cb = b[index];
+        if ca >= b'A' && ca <= b'Z' {
+            ca = ca + 32;
+        }
+        if cb >= b'A' && cb <= b'Z' {
+            cb = cb + 32;
+        }
+        if ca != cb {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn is_ows(byte: u8) -> bool {
+    byte == b' ' || byte == 0x09
+}
+
+fn trim_ows(input: &[u8]) -> &[u8] {
+    let mut start: usize = 0;
+    let mut end: usize = input.len();
+    while start < end && is_ows(input[start]) {
+        start += 1;
+    }
+    while end > start && is_ows(input[end - 1]) {
+        end -= 1;
+    }
+    &input[start..end]
+}
+
+fn is_timeout_kind(kind: ErrorKind) -> bool {
+    match kind {
+        ErrorKind::TimedOut => true,
+        ErrorKind::WouldBlock => true,
+        _ => false,
+    }
+}
+
+fn is_closed_kind(kind: ErrorKind) -> bool {
+    match kind {
+        ErrorKind::UnexpectedEof => true,
+        ErrorKind::BrokenPipe => true,
+        ErrorKind::ConnectionReset => true,
+        ErrorKind::ConnectionAborted => true,
+        ErrorKind::NotConnected => true,
+        _ => false,
+    }
+}
+
+fn map_io_error(error: std::io::Error) -> HttpError {
+    let kind = error.kind();
+    if is_timeout_kind(kind) {
+        return HttpError::Timeout;
+    }
+    if is_closed_kind(kind) {
+        return HttpError::Closed;
+    }
+    HttpError::Io
+}
+
+fn map_tls_error(error: TlsError) -> HttpError {
+    match error {
+        TlsError::Timeout => HttpError::Timeout,
+        TlsError::ConnectionFailed => HttpError::ConnectionFailed,
+        TlsError::Closed => HttpError::Closed,
+        TlsError::Io => HttpError::Io,
+        _ => HttpError::Tls,
+    }
+}
+
+fn remaining_ms(deadline: Instant) -> Result<u32, HttpError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(HttpError::Timeout);
+    }
+    let remaining = deadline - now;
+    let millis = remaining.as_millis();
+    if millis == 0 {
+        return Ok(1);
+    }
+    if millis > 0xffffffffu128 {
+        return Ok(0xffffffffu32);
+    }
+    Ok(millis as u32)
+}
+
+fn valid_method(method: &str) -> bool {
+    let bytes = method.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte <= 0x20 || byte >= 0x7f {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn valid_host_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 253 {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte <= 0x20 || byte >= 0x7f {
+            return false;
+        }
+        if byte == b'/' || byte == b'?' || byte == b'#' || byte == b'@' || byte == b'\\' || byte == b'[' || byte == b']' {
+            return false;
+        }
+        if byte == b':' {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn valid_ipv6_literal(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let ok = (byte >= b'0' && byte <= b'9')
+            || (byte >= b'a' && byte <= b'f')
+            || (byte >= b'A' && byte <= b'F')
+            || byte == b':'
+            || byte == b'.';
+        if !ok {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn starts_with_text(text: &str, prefix: &str) -> bool {
+    let bytes = text.as_bytes();
+    let prefix_bytes = prefix.as_bytes();
+    if bytes.len() < prefix_bytes.len() {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < prefix_bytes.len() {
+        if bytes[index] != prefix_bytes[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+struct ParsedUrl {
+    secure: bool,
+    host: String,
+    port: u16,
+    host_header: String,
+    path: String,
+    origin: String,
+}
+
+fn parse_port(bytes: &[u8]) -> Result<u16, HttpError> {
+    if bytes.is_empty() || bytes.len() > 5 {
+        return Err(HttpError::InvalidUrl);
+    }
+    let mut value: u32 = 0;
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < b'0' || byte > b'9' {
+            return Err(HttpError::InvalidUrl);
+        }
+        value = value * 10 + (byte - b'0') as u32;
+        index += 1;
+    }
+    if value == 0 || value > 65535 {
+        return Err(HttpError::InvalidUrl);
+    }
+    Ok(value as u16)
+}
+
+fn parse_url(url: &str, allow_http: bool) -> Result<ParsedUrl, HttpError> {
+    let raw = url.as_bytes();
+    if raw.is_empty() {
+        return Err(HttpError::InvalidUrl);
+    }
+    let mut index: usize = 0;
+    while index < raw.len() {
+        let byte = raw[index];
+        if byte <= 0x20 || byte >= 0x7f || byte == b'\\' {
+            return Err(HttpError::InvalidUrl);
+        }
+        index += 1;
+    }
+
+    let secure = if starts_with_text(url, "https://") {
+        true
+    } else if starts_with_text(url, "http://") {
+        if !allow_http {
+            return Err(HttpError::InvalidUrl);
+        }
+        false
+    } else {
+        return Err(HttpError::InvalidUrl);
+    };
+    let scheme_len = if secure { 8 } else { 7 };
+    if raw.len() <= scheme_len {
+        return Err(HttpError::InvalidUrl);
+    }
+
+    let mut path_start = raw.len();
+    let mut scan = scheme_len;
+    while scan < raw.len() {
+        if raw[scan] == b'/' {
+            path_start = scan;
+            break;
+        }
+        scan += 1;
+    }
+    let authority = &raw[scheme_len..path_start];
+    if authority.is_empty() {
+        return Err(HttpError::InvalidUrl);
+    }
+    let mut at: usize = 0;
+    while at < authority.len() {
+        if authority[at] == b'@' {
+            return Err(HttpError::InvalidUrl);
+        }
+        at += 1;
+    }
+
+    let mut host = String::from("");
+    let mut host_display = String::from("");
+    let mut port: u16 = if secure { DEFAULT_HTTPS_PORT } else { DEFAULT_HTTP_PORT };
+    let mut has_port = false;
+    if authority[0] == b'[' {
+        let mut close: usize = 1;
+        let mut found = false;
+        while close < authority.len() {
+            if authority[close] == b']' {
+                found = true;
+                break;
+            }
+            close += 1;
+        }
+        if !found {
+            return Err(HttpError::InvalidUrl);
+        }
+        let inside = &authority[1..close];
+        if !valid_ipv6_literal(inside) {
+            return Err(HttpError::InvalidUrl);
+        }
+        host = String::from(core::str::from_utf8(inside).map_err(|_| HttpError::InvalidUrl)?);
+        let mut shown = String::from("[");
+        shown.push_str(host.as_str());
+        shown.push(']');
+        host_display = shown;
+        let remainder = &authority[close + 1..authority.len()];
+        if !remainder.is_empty() {
+            if remainder[0] != b':' {
+                return Err(HttpError::InvalidUrl);
+            }
+            port = parse_port(&remainder[1..])?;
+            has_port = true;
+        }
+    } else {
+        let mut colon: Option<usize> = None;
+        let mut check: usize = 0;
+        while check < authority.len() {
+            if authority[check] == b':' {
+                if colon.is_some() {
+                    return Err(HttpError::InvalidUrl);
+                }
+                colon = Some(check);
+            }
+            check += 1;
+        }
+        let host_bytes = match colon {
+            Some(position) => {
+                port = parse_port(&authority[position + 1..])?;
+                has_port = true;
+                &authority[0..position]
+            }
+            None => authority,
+        };
+        if !valid_host_bytes(host_bytes) {
+            return Err(HttpError::InvalidUrl);
+        }
+        host = String::from(core::str::from_utf8(host_bytes).map_err(|_| HttpError::InvalidUrl)?);
+        host_display = host.clone();
+    }
+
+    if !allow_http && !secure {
+        return Err(HttpError::InvalidUrl);
+    }
+    if !secure {
+        let loopback = host.as_str() == "127.0.0.1"
+            || host.as_str() == "localhost"
+            || host.as_str() == "::1";
+        if !loopback {
+            return Err(HttpError::InvalidUrl);
+        }
+    }
+
+    let path = if path_start < raw.len() {
+        let candidate = &raw[path_start..raw.len()];
+        let mut pindex: usize = 0;
+        while pindex < candidate.len() {
+            let byte = candidate[pindex];
+            if byte <= 0x20 || byte >= 0x7f || byte == b'#' {
+                return Err(HttpError::InvalidUrl);
+            }
+            pindex += 1;
+        }
+        String::from(core::str::from_utf8(candidate).map_err(|_| HttpError::InvalidUrl)?)
+    } else {
+        String::from("/")
+    };
+
+    let mut host_header = host_display;
+    if has_port {
+        host_header.push(':');
+        let port_text = format!("{}", port);
+        host_header.push_str(port_text.as_str());
+    }
+
+    let mut origin = String::from(if secure { "https://" } else { "http://" });
+    origin.push_str(host.as_str());
+    origin.push(':');
+    let port_text = format!("{}", port);
+    origin.push_str(port_text.as_str());
+
+    Ok(ParsedUrl {
+        secure,
+        host,
+        port,
+        host_header,
+        path,
+        origin,
+    })
+}
+
+fn build_request(
+    method: &str,
+    url: &ParsedUrl,
+    headers: &[HttpHeader],
+    body: &[u8],
+) -> Result<Vec<u8>, HttpError> {
+    let mut request: Vec<u8> = Vec::new();
+    request.extend_from_slice(method.as_bytes());
+    request.push(b' ');
+    request.extend_from_slice(url.path.as_bytes());
+    request.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    request.extend_from_slice(url.host_header.as_bytes());
+    request.extend_from_slice(b"\r\n");
+    let mut index: usize = 0;
+    while index < headers.len() {
+        let header = &headers[index];
+        if !valid_request_header(header.name.as_slice(), header.value.as_slice()) {
+            return Err(HttpError::InvalidRequest);
+        }
+        request.extend_from_slice(header.name.as_slice());
+        request.extend_from_slice(b": ");
+        request.extend_from_slice(header.value.as_slice());
+        request.extend_from_slice(b"\r\n");
+        index += 1;
+    }
+    let has_body = body.len() > 0 || method == "POST" || method == "PATCH" || method == "PUT";
+    if has_body {
+        request.extend_from_slice(b"Content-Length: ");
+        let length_text = format!("{}", body.len());
+        request.extend_from_slice(length_text.as_bytes());
+        request.extend_from_slice(b"\r\n");
+    }
+    request.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
+    if body.len() > 0 {
+        request.extend_from_slice(body);
+    }
+    Ok(request)
+}
+
+fn valid_request_header(name: &[u8], value: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < name.len() {
+        let byte = name[index];
+        if byte <= 0x20 || byte >= 0x7f || byte == b':' {
+            return false;
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < value.len() {
+        let byte = value[index];
+        if byte == b'\r' || byte == b'\n' || byte == 0x7f || (byte < 0x20 && byte != 0x09) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn connect_plain(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, HttpError> {
+    let addresses = match (host, port).to_socket_addrs() {
+        Ok(value) => value,
+        Err(_) => return Err(HttpError::ConnectionFailed),
+    };
+    let mut saw_timeout = false;
+    for address in addresses {
+        let millis = match remaining_ms(deadline) {
+            Ok(value) => value,
+            Err(_) => return Err(HttpError::Timeout),
+        };
+        match TcpStream::connect_timeout(&address, Duration::from_millis(millis as u64)) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(error) => {
+                if is_timeout_kind(error.kind()) {
+                    saw_timeout = true;
+                }
+            }
+        }
+    }
+    if saw_timeout {
+        Err(HttpError::Timeout)
+    } else {
+        Err(HttpError::ConnectionFailed)
+    }
+}
+
+fn open_connection(url: &ParsedUrl, deadline: Instant) -> Result<BufferedConnection, HttpError> {
+    let millis = remaining_ms(deadline)?;
+    if url.secure {
+        let connection = match tls_connect(url.host.as_str(), url.port, millis) {
+            Ok(value) => value,
+            Err(error) => return Err(map_tls_error(error)),
+        };
+        Ok(BufferedConnection::new(
+            url.origin.clone(),
+            HttpTransport::Tls(connection),
+        ))
+    } else {
+        let stream = connect_plain(url.host.as_str(), url.port, deadline)?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(millis as u64)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(millis as u64)));
+        Ok(BufferedConnection::new(
+            url.origin.clone(),
+            HttpTransport::Plain(stream),
+        ))
+    }
+}
+
+fn read_line(
+    connection: &mut BufferedConnection,
+    deadline: Instant,
+    max_line_bytes: usize,
+) -> Result<Vec<u8>, HttpError> {
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let byte = match connection.read_byte(deadline)? {
+            Some(value) => value,
+            None => return Err(HttpError::InvalidResponse),
+        };
+        if byte == b'\n' {
+            if line.is_empty() || line[line.len() - 1] != b'\r' {
+                return Err(HttpError::InvalidResponse);
+            }
+            line.pop();
+            return Ok(line);
+        }
+        if line.len() >= max_line_bytes {
+            return Err(HttpError::HeadersTooLarge);
+        }
+        line.push(byte);
+    }
+}
+
+struct StatusLine {
+    status: u16,
+    http_11: bool,
+}
+
+fn parse_status_line(line: &[u8]) -> Result<StatusLine, HttpError> {
+    if line.len() < 12 {
+        return Err(HttpError::InvalidResponse);
+    }
+    if line[0] != b'H' || line[1] != b'T' || line[2] != b'T' || line[3] != b'P'
+        || line[4] != b'/' || line[5] != b'1' || line[6] != b'.'
+    {
+        return Err(HttpError::InvalidResponse);
+    }
+    let http_11 = if line[7] == b'1' {
+        true
+    } else if line[7] == b'0' {
+        false
+    } else {
+        return Err(HttpError::InvalidResponse);
+    };
+    if line[8] != b' ' {
+        return Err(HttpError::InvalidResponse);
+    }
+    if line[9] < b'0' || line[9] > b'9' || line[10] < b'0' || line[10] > b'9' || line[11] < b'0' || line[11] > b'9' {
+        return Err(HttpError::InvalidResponse);
+    }
+    let status = ((line[9] - b'0') as u16) * 100
+        + ((line[10] - b'0') as u16) * 10
+        + (line[11] - b'0') as u16;
+    if status < 100 {
+        return Err(HttpError::InvalidResponse);
+    }
+    if line.len() > 12 && line[12] != b' ' {
+        return Err(HttpError::InvalidResponse);
+    }
+    Ok(StatusLine { status, http_11 })
+}
+
+fn parse_response_header(
+    line: &[u8],
+    headers: &mut Vec<HttpHeader>,
+    used_bytes: &mut usize,
+    max_header_bytes: usize,
+    max_header_count: usize,
+) -> Result<(), HttpError> {
+    let mut colon: Option<usize> = None;
+    let mut index: usize = 0;
+    while index < line.len() {
+        if line[index] == b':' {
+            colon = Some(index);
+            break;
+        }
+        index += 1;
+    }
+    let colon_pos = match colon {
+        Some(value) => value,
+        None => return Err(HttpError::InvalidResponse),
+    };
+    let name = trim_ows(&line[0..colon_pos]);
+    let value = trim_ows(&line[colon_pos + 1..line.len()]);
+    if name.is_empty() {
+        return Err(HttpError::InvalidResponse);
+    }
+    let mut nindex: usize = 0;
+    while nindex < name.len() {
+        let byte = name[nindex];
+        if byte <= 0x20 || byte >= 0x7f || byte == b':' {
+            return Err(HttpError::InvalidResponse);
+        }
+        nindex += 1;
+    }
+    let mut vindex: usize = 0;
+    while vindex < value.len() {
+        let byte = value[vindex];
+        if (byte < 0x20 && byte != 0x09) || byte == 0x7f {
+            return Err(HttpError::InvalidResponse);
+        }
+        vindex += 1;
+    }
+    if headers.len() >= max_header_count {
+        return Err(HttpError::HeadersTooLarge);
+    }
+    if *used_bytes > max_header_bytes {
+        return Err(HttpError::HeadersTooLarge);
+    }
+    let available = max_header_bytes - *used_bytes;
+    if name.len() > available {
+        return Err(HttpError::HeadersTooLarge);
+    }
+    if value.len() > available - name.len() {
+        return Err(HttpError::HeadersTooLarge);
+    }
+    *used_bytes += name.len() + value.len();
+    let mut name_copy: Vec<u8> = Vec::new();
+    name_copy.extend_from_slice(name);
+    let mut value_copy: Vec<u8> = Vec::new();
+    value_copy.extend_from_slice(value);
+    headers.push(HttpHeader {
+        name: name_copy,
+        value: value_copy,
+    });
+    Ok(())
+}
+
+fn parse_content_length(value: &[u8], current: &mut Option<usize>) -> Result<(), HttpError> {
+    let trimmed = trim_ows(value);
+    if trimmed.is_empty() {
+        return Err(HttpError::InvalidResponse);
+    }
+    let mut result: usize = 0;
+    let mut saw_digit = false;
+    let mut index: usize = 0;
+    while index < trimmed.len() {
+        let byte = trimmed[index];
+        if byte < b'0' || byte > b'9' {
+            return Err(HttpError::InvalidResponse);
+        }
+        saw_digit = true;
+        let digit = (byte - b'0') as usize;
+        match result.checked_mul(10) {
+            Some(value) => result = value,
+            None => return Err(HttpError::InvalidResponse),
+        }
+        match result.checked_add(digit) {
+            Some(value) => result = value,
+            None => return Err(HttpError::InvalidResponse),
+        }
+        index += 1;
+    }
+    if !saw_digit {
+        return Err(HttpError::InvalidResponse);
+    }
+    match current {
+        Some(existing) => {
+            if *existing != result {
+                return Err(HttpError::InvalidResponse);
+            }
+        }
+        None => {
+            *current = Some(result);
+        }
+    }
+    Ok(())
+}
+
+fn header_contains_token(value: &[u8], wanted: &str) -> Result<bool, HttpError> {
+    let wanted_bytes = wanted.as_bytes();
+    let mut start: usize = 0;
+    while start <= value.len() {
+        let mut end = start;
+        while end < value.len() && value[end] != b',' {
+            end += 1;
+        }
+        let token = trim_ows(&value[start..end]);
+        if !token.is_empty() && ascii_eq_ignore_case(token, wanted_bytes) {
+            return Ok(true);
+        }
+        if end == value.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    Ok(false)
+}
+
+fn validate_transfer_encoding(value: &[u8]) -> Result<bool, HttpError> {
+    let mut saw_chunked = false;
+    let mut saw_other = false;
+    let mut last_was_chunked = false;
+    let mut start: usize = 0;
+    let mut token_count: usize = 0;
+    while start <= value.len() {
+        let mut end = start;
+        while end < value.len() && value[end] != b',' {
+            end += 1;
+        }
+        let token = trim_ows(&value[start..end]);
+        if token.is_empty() {
+            return Err(HttpError::InvalidResponse);
+        }
+        token_count += 1;
+        if ascii_eq_ignore_case(token, b"chunked") {
+            saw_chunked = true;
+            last_was_chunked = true;
+        } else {
+            saw_other = true;
+            last_was_chunked = false;
+        }
+        if end == value.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    if saw_other || !saw_chunked || !last_was_chunked || token_count != 1 {
+        return Err(HttpError::InvalidResponse);
+    }
+    Ok(true)
+}
+
+fn read_fixed_body(
+    connection: &mut BufferedConnection,
+    deadline: Instant,
+    length: usize,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, HttpError> {
+    if length > max_response_bytes {
+        return Err(HttpError::ResponseTooLarge);
+    }
+    let mut body: Vec<u8> = Vec::with_capacity(length);
+    let mut chunk: Vec<u8> = Vec::with_capacity(READ_BUFFER_BYTES);
+    let mut index: usize = 0;
+    while index < READ_BUFFER_BYTES {
+        chunk.push(0);
+        index += 1;
+    }
+    let mut remaining = length;
+    while remaining > 0 {
+        let wanted = if remaining < READ_BUFFER_BYTES { remaining } else { READ_BUFFER_BYTES };
+        let count = match connection.read_some_body(&mut chunk[0..wanted], deadline) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            return Err(HttpError::InvalidResponse);
+        }
+        if count > wanted {
+            return Err(HttpError::InvalidResponse);
+        }
+        body.extend_from_slice(&chunk[0..count]);
+        remaining -= count;
+    }
+    Ok(body)
+}
+
+fn read_eof_body(
+    connection: &mut BufferedConnection,
+    deadline: Instant,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, HttpError> {
+    let mut body: Vec<u8> = Vec::new();
+    let mut chunk: Vec<u8> = Vec::with_capacity(READ_BUFFER_BYTES);
+    let mut index: usize = 0;
+    while index < READ_BUFFER_BYTES {
+        chunk.push(0);
+        index += 1;
+    }
+    loop {
+        let count = match connection.read_some_body(chunk.as_mut_slice(), deadline) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            return Ok(body);
+        }
+        if count > chunk.len() || body.len() + count > max_response_bytes {
+            return Err(HttpError::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk[0..count]);
+    }
+}
+
+fn parse_hex_size(bytes: &[u8]) -> Result<usize, HttpError> {
+    let trimmed = trim_ows(bytes);
+    if trimmed.is_empty() {
+        return Err(HttpError::InvalidResponse);
+    }
+    let mut value: usize = 0;
+    let mut index: usize = 0;
+    while index < trimmed.len() {
+        let byte = trimmed[index];
+        let digit: usize = if byte >= b'0' && byte <= b'9' {
+            (byte - b'0') as usize
+        } else if byte >= b'a' && byte <= b'f' {
+            (byte - b'a' + 10) as usize
+        } else if byte >= b'A' && byte <= b'F' {
+            (byte - b'A' + 10) as usize
+        } else {
+            return Err(HttpError::InvalidResponse);
+        };
+        match value.checked_mul(16) {
+            Some(v) => value = v,
+            None => return Err(HttpError::ResponseTooLarge),
+        }
+        match value.checked_add(digit) {
+            Some(v) => value = v,
+            None => return Err(HttpError::ResponseTooLarge),
+        }
+        index += 1;
+    }
+    Ok(value)
+}
+
+fn read_chunked_body(
+    connection: &mut BufferedConnection,
+    deadline: Instant,
+    max_response_bytes: usize,
+    max_header_bytes: usize,
+    max_header_count: usize,
+) -> Result<Vec<u8>, HttpError> {
+    let mut body: Vec<u8> = Vec::new();
+    let mut chunk: Vec<u8> = Vec::with_capacity(READ_BUFFER_BYTES);
+    let mut index: usize = 0;
+    while index < READ_BUFFER_BYTES {
+        chunk.push(0);
+        index += 1;
+    }
+    loop {
+        let line = read_line(connection, deadline, max_header_bytes + 4)?;
+        let mut size_end = line.len();
+        let mut scan: usize = 0;
+        while scan < line.len() {
+            if line[scan] == b';' {
+                size_end = scan;
+                break;
+            }
+            scan += 1;
+        }
+        let size = parse_hex_size(&line[0..size_end])?;
+        if size == 0 {
+            let mut trailer_count: usize = 0;
+            loop {
+                let trailer = read_line(connection, deadline, max_header_bytes + 4)?;
+                if trailer.is_empty() {
+                    return Ok(body);
+                }
+                trailer_count += 1;
+                if trailer_count > max_header_count {
+                    return Err(HttpError::HeadersTooLarge);
+                }
+            }
+        }
+        if body.len() + size > max_response_bytes {
+            return Err(HttpError::ResponseTooLarge);
+        }
+        let mut remaining = size;
+        while remaining > 0 {
+            let wanted = if remaining < READ_BUFFER_BYTES { remaining } else { READ_BUFFER_BYTES };
+            let count = match connection.read_some_body(&mut chunk[0..wanted], deadline) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            if count == 0 || count > wanted {
+                return Err(HttpError::InvalidResponse);
+            }
+            body.extend_from_slice(&chunk[0..count]);
+            remaining -= count;
+        }
+        let cr = match connection.read_byte(deadline)? {
+            Some(value) => value,
+            None => return Err(HttpError::InvalidResponse),
+        };
+        let lf = match connection.read_byte(deadline)? {
+            Some(value) => value,
+            None => return Err(HttpError::InvalidResponse),
+        };
+        if cr != b'\r' || lf != b'\n' {
+            return Err(HttpError::InvalidResponse);
+        }
+    }
+}
+
+fn perform_on(
+    connection: &mut BufferedConnection,
+    method: &str,
+    request: &[u8],
+    deadline: Instant,
+    max_response_bytes: usize,
+    max_header_bytes: usize,
+    max_header_count: usize,
+) -> Result<(HttpResponse, bool), HttpError> {
+    connection.write_all(request, deadline)?;
+    let line_limit = max_header_bytes + 4;
+    loop {
+        let status_line = read_line(connection, deadline, line_limit)?;
+        let parsed_status = parse_status_line(status_line.as_slice())?;
+        let mut headers: Vec<HttpHeader> = Vec::new();
+        let mut used_bytes: usize = 0;
+        loop {
+            let line = read_line(connection, deadline, line_limit)?;
+            if line.is_empty() {
+                break;
+            }
+            parse_response_header(
+                line.as_slice(),
+                &mut headers,
+                &mut used_bytes,
+                max_header_bytes,
+                max_header_count,
+            )?;
+        }
+        if parsed_status.status >= 100 && parsed_status.status < 200 {
+            if parsed_status.status == 101 {
+                return Err(HttpError::InvalidResponse);
+            }
+            continue;
+        }
+
+        let mut chunked = false;
+        let mut transfer_encoding_seen = false;
+        let mut content_length: Option<usize> = None;
+        let mut saw_close = false;
+        let mut saw_keep_alive = false;
+        let mut header_index: usize = 0;
+        while header_index < headers.len() {
+            let header = &headers[header_index];
+            if ascii_eq_ignore_case(header.name.as_slice(), b"transfer-encoding") {
+                transfer_encoding_seen = true;
+                let _ = validate_transfer_encoding(header.value.as_slice())?;
+                chunked = true;
+            } else if ascii_eq_ignore_case(header.name.as_slice(), b"content-length") {
+                parse_content_length(header.value.as_slice(), &mut content_length)?;
+            } else if ascii_eq_ignore_case(header.name.as_slice(), b"connection") {
+                if header_contains_token(header.value.as_slice(), "close")? {
+                    saw_close = true;
+                }
+                if header_contains_token(header.value.as_slice(), "keep-alive")? {
+                    saw_keep_alive = true;
+                }
+            }
+            header_index += 1;
+        }
+        if transfer_encoding_seen && content_length.is_some() {
+            return Err(HttpError::InvalidResponse);
+        }
+        let mut keep_alive = if saw_close {
+            false
+        } else if parsed_status.http_11 {
+            true
+        } else {
+            saw_keep_alive
+        };
+
+        let body: Vec<u8>;
+        if method == "HEAD" || parsed_status.status == 204 || parsed_status.status == 304 {
+            body = Vec::new();
+        } else if chunked {
+            body = read_chunked_body(
+                connection,
+                deadline,
+                max_response_bytes,
+                max_header_bytes,
+                max_header_count,
+            )?;
+        } else if content_length.is_some() {
+            let length = match content_length {
+                Some(value) => value,
+                None => 0,
+            };
+            body = read_fixed_body(connection, deadline, length, max_response_bytes)?;
+        } else if keep_alive {
+            return Err(HttpError::InvalidResponse);
+        } else {
+            body = read_eof_body(connection, deadline, max_response_bytes)?;
+            keep_alive = false;
+        }
+
+        let response = HttpResponse {
+            status: parsed_status.status,
+            body,
+            headers,
+            keep_alive,
+        };
+        return Ok((response, keep_alive));
+    }
+}
