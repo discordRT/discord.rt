@@ -329,6 +329,11 @@ impl VoiceGatewayState {
     pub fn last_seq_ack(&self) -> Option<u32> { self.last_seq_ack }
     pub fn is_identified(&self) -> bool { self.identified }
     pub fn note_sequence(&mut self, sequence: u32) { self.last_seq_ack = Some(sequence); }
+    pub fn on_disconnected(&mut self) {
+        self.heartbeat_interval_ms = None;
+        self.last_heartbeat_ms = None;
+        self.last_ack_ms = None;
+    }
 
     /// Produces a Heartbeat payload when the official interval has elapsed.
     pub fn heartbeat_due(&mut self, now_ms: u64) -> Result<VoiceGatewayAction, VoiceGatewayError> {
@@ -344,6 +349,7 @@ impl VoiceGatewayState {
             return Ok(VoiceGatewayAction::None);
         }
         if self.last_ack_ms.is_none() || self.last_ack_ms.unwrap() < last {
+            self.on_disconnected();
             return Ok(VoiceGatewayAction::Reconnect(true));
         }
         self.last_heartbeat_ms = Some(now_ms);
@@ -550,13 +556,8 @@ impl VoiceGatewayState {
     }
 }
 
-/// Whether a Voice Gateway WebSocket close code permits resuming (official table).
 pub fn is_resumable_close(code: u16) -> bool {
-    match code {
-        4001 | 4002 | 4003 | 4005 | 4006 | 4009 | 4011 | 4012 | 4014 | 4015 | 4016 | 4020 | 4021 | 4022 => false,
-        1000 => false,
-        _ => true,
-    }
+    code == 4015 || code < 4000
 }
 
 /// Builds an Opcode 0 Identify payload.

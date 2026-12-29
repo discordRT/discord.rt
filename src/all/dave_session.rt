@@ -208,6 +208,7 @@ pub struct DaveSession {
     encrypting: bool,
     receivers: Vec<UserKeys>,
     plain_until: u64,
+    failure: Option<MlsError>,
 }
 
 impl DaveSession {
@@ -233,6 +234,7 @@ impl DaveSession {
             encrypting: false,
             receivers: Vec::new(),
             plain_until: ALWAYS,
+            failure: None,
         })
     }
 
@@ -285,6 +287,12 @@ impl DaveSession {
         self.encrypting = version > 0;
         self.plain_until = if version > 0 { 0 } else { ALWAYS };
         self.reset_group()
+    }
+
+    pub fn take_failure(&mut self) -> Option<MlsError> {
+        let failure = self.failure;
+        self.failure = None;
+        failure
     }
 
     pub fn user_connected(&mut self, user_id: u64) {
@@ -451,7 +459,10 @@ impl DaveSession {
                 self.install_receivers(now_ms)?;
                 self.prepare(transition_id, self.group_version, now_ms)
             }
-            Err(_) => self.reject(transition_id),
+            Err(error) => {
+                self.failure = Some(error);
+                self.reject(transition_id)
+            }
         }
     }
 
@@ -1120,6 +1131,8 @@ mod tests {
         let answer = first.handle_binary(29, with_transition(9, b"garbage").as_slice(), 0).unwrap();
         assert_eq!(answer.len(), 2);
         assert_eq!(answer[0], transition_message(31, 9));
+        assert!(first.take_failure().is_some());
+        assert!(first.take_failure().is_none());
         let _ = package_of(&answer);
         assert_eq!(first.epoch(), None);
         let ignored = first.handle_binary(29, with_transition(9, b"garbage").as_slice(), 0).unwrap();

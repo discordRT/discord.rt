@@ -16,6 +16,7 @@ use crate::x509::{
     load_system_roots, unix_now, verify_server_chain, SignatureAlgorithm, X509Certificate,
 };
 
+const RECORD_HEADER_BYTES: usize = 5;
 const MAX_PLAINTEXT_BYTES: usize = 16384;
 const MAX_CIPHERTEXT_BYTES: usize = 16640;
 const MAX_HANDSHAKE_BYTES: usize = 1024 * 1024;
@@ -355,24 +356,6 @@ fn write_all_timeout(stream: &mut TcpStream, timeout_ms: u32, data: &[u8]) -> Re
         Err(error) => return Err(map_io_error(error)),
     }
     match stream.write_all(data) {
-        Ok(_) => Ok(()),
-        Err(error) => Err(map_io_error(error)),
-    }
-}
-
-fn read_exact_timeout(
-    stream: &mut TcpStream,
-    timeout_ms: u32,
-    buffer: &mut [u8],
-) -> Result<(), TlsError> {
-    if buffer.is_empty() {
-        return Ok(());
-    }
-    match stream.set_read_timeout(Some(Duration::from_millis(timeout_ms as u64))) {
-        Ok(_) => {}
-        Err(error) => return Err(map_io_error(error)),
-    }
-    match stream.read_exact(buffer) {
         Ok(_) => Ok(()),
         Err(error) => Err(map_io_error(error)),
     }
@@ -1143,6 +1126,7 @@ fn connect_internal(
         write_state,
         read_secret: server_app_secret,
         write_secret: client_app_secret,
+        inbound: Vec::new(),
         plaintext: Vec::new(),
         plaintext_pos: 0,
         handshake_buffer: Vec::new(),
@@ -1181,6 +1165,7 @@ pub struct TlsConnection {
     write_state: RecordState,
     read_secret: Vec<u8>,
     write_secret: Vec<u8>,
+    inbound: Vec<u8>,
     plaintext: Vec<u8>,
     plaintext_pos: usize,
     handshake_buffer: Vec<u8>,
@@ -1272,6 +1257,47 @@ impl TlsConnection {
         }
     }
 
+    fn read_record(&mut self) -> Result<Vec<u8>, TlsError> {
+        let deadline = Instant::now() + Duration::from_millis(self.timeout_ms as u64);
+        loop {
+            let have = self.inbound.len();
+            let mut needed: usize = RECORD_HEADER_BYTES;
+            if have >= RECORD_HEADER_BYTES {
+                let version = ((self.inbound[1] as u16) << 8) | (self.inbound[2] as u16);
+                if version != 0x0301 && version != 0x0303 {
+                    return Err(TlsError::Protocol);
+                }
+                let len = ((self.inbound[3] as usize) << 8) | (self.inbound[4] as usize);
+                if len > MAX_CIPHERTEXT_BYTES {
+                    return Err(TlsError::Protocol);
+                }
+                needed = RECORD_HEADER_BYTES + len;
+                if have >= needed {
+                    let mut record: Vec<u8> = Vec::new();
+                    record.extend_from_slice(self.inbound.as_slice());
+                    self.inbound.clear();
+                    return Ok(record);
+                }
+            }
+            let mut chunk = [0u8; 4096];
+            let missing = needed - have;
+            let cap = if missing < chunk.len() { missing } else { chunk.len() };
+            let millis = remaining_timeout(deadline)?;
+            match self.stream.set_read_timeout(Some(Duration::from_millis(millis as u64))) {
+                Ok(_) => {}
+                Err(error) => return Err(map_io_error(error)),
+            }
+            let count = match self.stream.read(&mut chunk[0..cap]) {
+                Ok(value) => value,
+                Err(error) => return Err(map_io_error(error)),
+            };
+            if count == 0 {
+                return Err(TlsError::Closed);
+            }
+            self.inbound.extend_from_slice(&chunk[0..count]);
+        }
+    }
+
     pub fn read(&mut self, out: &mut [u8]) -> Result<usize, TlsError> {
         if out.is_empty() {
             return Ok(0);
@@ -1295,35 +1321,26 @@ impl TlsConnection {
             if self.eof || self.closed {
                 return Ok(0);
             }
+            let record = self.read_record()?;
             let mut header = [0u8; 5];
-            read_exact_timeout(&mut self.stream, self.timeout_ms, &mut header)?;
+            let mut copied: usize = 0;
+            while copied < RECORD_HEADER_BYTES {
+                header[copied] = record[copied];
+                copied += 1;
+            }
             let content_type = header[0];
-            let version = ((header[1] as u16) << 8) | (header[2] as u16);
-            if version != 0x0301 && version != 0x0303 {
-                return Err(TlsError::Protocol);
-            }
-            let len = ((header[3] as usize) << 8) | (header[4] as usize);
-            if len > MAX_CIPHERTEXT_BYTES {
-                return Err(TlsError::Protocol);
-            }
-            let mut payload: Vec<u8> = Vec::with_capacity(len);
-            let mut zero: usize = 0;
-            while zero < len {
-                payload.push(0);
-                zero += 1;
-            }
-            read_exact_timeout(&mut self.stream, self.timeout_ms, payload.as_mut_slice())?;
+            let payload = &record[RECORD_HEADER_BYTES..record.len()];
             if content_type != CONTENT_APPLICATION_DATA {
                 if content_type == CONTENT_ALERT {
                     if payload.len() >= 2 && payload[1] == 0 {
                         self.eof = true;
                         return Ok(0);
                     }
-                    return Err(alert_error(payload.as_slice()));
+                    return Err(alert_error(payload));
                 }
                 return Err(TlsError::Protocol);
             }
-            let (inner_type, content) = self.read_state.decrypt_record(&header, payload.as_slice())?;
+            let (inner_type, content) = self.read_state.decrypt_record(&header, payload)?;
             match inner_type {
                 CONTENT_APPLICATION_DATA => {
                     if content.len() == 0 {
@@ -1401,7 +1418,12 @@ impl TlsConnection {
 
 #[cfg(test)]
 mod tests {
-    use super::connect;
+    use super::{connect, CipherSuite, RecordState, TlsConnection, TlsError, CONTENT_APPLICATION_DATA};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::Duration;
+    use std::vec::Vec;
 
     #[test]
     fn real_handshake_probe() {
@@ -1415,5 +1437,57 @@ mod tests {
         assert_eq!(buffer[1], b'T');
         assert_eq!(buffer[2], b'T');
         assert_eq!(buffer[3], b'P');
+    }
+
+    #[test]
+    fn a_record_split_by_a_timeout_is_not_lost() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut state = RecordState::from_secret(CipherSuite::Aes128GcmSha256, &[7u8; 32]).unwrap();
+                    let record = state.encrypt_record(CONTENT_APPLICATION_DATA, b"one whole message").unwrap();
+                    let _ = stream.write_all(&record[0..3]);
+                    thread::sleep(Duration::from_millis(200));
+                    let _ = stream.write_all(&record[3..20]);
+                    thread::sleep(Duration::from_millis(200));
+                    let _ = stream.write_all(&record[20..record.len()]);
+                    thread::sleep(Duration::from_millis(200));
+                }
+                Err(_) => {}
+            }
+        });
+        let address = format!("127.0.0.1:{}", port);
+        let mut connection = TlsConnection {
+            stream: TcpStream::connect(address.as_str()).unwrap(),
+            timeout_ms: 50,
+            suite: CipherSuite::Aes128GcmSha256,
+            read_state: RecordState::from_secret(CipherSuite::Aes128GcmSha256, &[7u8; 32]).unwrap(),
+            write_state: RecordState::from_secret(CipherSuite::Aes128GcmSha256, &[8u8; 32]).unwrap(),
+            read_secret: Vec::new(),
+            write_secret: Vec::new(),
+            inbound: Vec::new(),
+            plaintext: Vec::new(),
+            plaintext_pos: 0,
+            handshake_buffer: Vec::new(),
+            handshake_pos: 0,
+            closed: false,
+            eof: false,
+        };
+        let mut out = [0u8; 64];
+        let mut received: usize = 0;
+        let mut timeouts: u32 = 0;
+        while received == 0 && timeouts < 100 {
+            match connection.read(&mut out) {
+                Ok(count) => received = count,
+                Err(TlsError::Timeout) => timeouts += 1,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(received, 17);
+        assert_eq!(&out[0..17], b"one whole message");
+        assert!(timeouts > 0);
+        handle.join().unwrap();
     }
 }

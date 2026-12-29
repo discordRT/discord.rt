@@ -17,6 +17,8 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 - End-to-end encrypted voice (DAVE): `VoiceRuntime` negotiates key packages, proposals, commits, Welcomes and transitions over the voice gateway and encrypts every Opus frame. `VoiceEvent::Encryption` and `is_encrypted` report the state, and `privacy_code` returns the 30 digits to compare in the call.
 - `VoiceRuntime::user_for_ssrc` maps an audio stream to the user who is speaking.
 - `GatewaySocket::send_binary` and `recv_raw` for binary WebSocket messages.
+- `VoiceEvent::EncryptionFailed` carries the reason when an encryption step from the call is refused.
+- `close_code` on `GatewaySocket` and `WebSocketConnection` returns the code the server closed with.
 
 ### Changed
 
@@ -25,6 +27,12 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 ### Fixed
 
 - Voice packets with RTP header extensions, contributing sources or padding are decoded correctly.
+- A shard whose connection goes silent reconnects. It used to postpone its own reconnect on every poll and stay offline.
+- A shard stops with `RuntimeEvent::Closed` when Discord closes the connection for a reason that reconnecting cannot solve, such as an invalid token (4004) or intents that are not allowed (4014). It used to reconnect without end.
+- Close codes 1000, 4007 and 4009 start a new session.
+- A TLS record or WebSocket frame that arrives in pieces across a receive timeout is kept. It used to be lost, and the connection with it.
+- A gateway that accepts the connection and never says Hello is given up on after 30 seconds, and after 15 for voice.
+- `VoiceEvent::Closed` reports that the bot was disconnected from the voice channel, and close code 4015 resumes the call. A voice Hello that takes longer than one poll no longer restarts the connection, and IP discovery is repeated until it is answered.
 
 ## [0.3.1] - 2026-12-29
 

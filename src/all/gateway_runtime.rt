@@ -235,8 +235,15 @@ impl GatewayRuntime {
                     }
                     Err(GatewaySocketError::Timeout) => {}
                     Err(_) => {
+                        let code = match &self.sockets[id as usize] {
+                            Some(socket) => socket.close_code(),
+                            None => None,
+                        };
                         self.sockets[id as usize] = None;
-                        self.fail_transport(id, now_ms, &mut out);
+                        match code {
+                            Some(value) => self.close_transport(id, value, now_ms, &mut out),
+                            None => self.fail_transport(id, now_ms, &mut out),
+                        }
                     }
                 }
             }
@@ -292,6 +299,16 @@ impl GatewayRuntime {
                 }
                 url
             }
+        }
+    }
+
+    fn close_transport(&mut self, id: u32, code: u16, now_ms: u64, out: &mut Vec<RuntimeEvent>) {
+        match self.manager.shard_mut(id) {
+            Some(shard) => {
+                let event = shard.on_socket_closed(code, now_ms);
+                push_shard_event(id, event, out);
+            }
+            None => {}
         }
     }
 
@@ -668,5 +685,57 @@ mod tests {
         let identify = handle.join().unwrap();
         assert!(contains_bytes(identify.as_slice(), b"valid.token"));
         assert!(contains_bytes(identify.as_slice(), b"\"shard\""));
+    }
+
+    #[test]
+    fn a_refused_token_stops_the_shard() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    assert!(perform_server_handshake(&mut stream));
+                    assert!(write_text_frame(
+                        &mut stream,
+                        b"{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}"
+                    ));
+                    let _ = read_client_text(&mut stream);
+                    let _ = stream.write_all(&[0x88u8, 2, 0x0f, 0xa4]);
+                    let mut rest = [0u8; 8];
+                    let _ = read_exact_stream(&mut stream, &mut rest);
+                }
+                Err(_) => {}
+            }
+        });
+        let url = format!("ws://127.0.0.1:{}/", port);
+        let mut runtime = GatewayRuntime::new("refused.token", Intents::default(), 1, 1)
+            .unwrap()
+            .with_gateway_url(url.as_str(), true);
+        runtime.set_recv_timeout_ms(100);
+        let mut now: u64 = 10;
+        let mut iterations: u32 = 0;
+        let mut closed: Option<u16> = None;
+        let mut reconnects: u32 = 0;
+        while iterations < 60 && closed.is_none() {
+            let events = runtime.poll(now);
+            let mut index: usize = 0;
+            while index < events.len() {
+                match &events[index] {
+                    RuntimeEvent::Closed(_, code) => closed = Some(*code),
+                    RuntimeEvent::Reconnecting(_, _, _) => reconnects += 1,
+                    _ => {}
+                }
+                index += 1;
+            }
+            now += 100;
+            iterations += 1;
+        }
+        assert_eq!(closed, Some(4004));
+        assert_eq!(reconnects, 0);
+        assert_eq!(runtime.shard_phase(0), Some(ShardPhase::Closed));
+        assert!(runtime.poll(now + 600_000).is_empty());
+        handle.join().unwrap();
     }
 }

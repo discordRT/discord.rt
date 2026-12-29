@@ -1,5 +1,6 @@
 use crate::gateway::{
-    GatewayAction, GatewayDispatch, GatewayError, GatewayPayload, GatewayState, MAX_GATEWAY_PAYLOAD_BYTES,
+    is_resumable_close, GatewayAction, GatewayDispatch, GatewayError, GatewayPayload, GatewayState,
+    MAX_GATEWAY_PAYLOAD_BYTES,
 };
 use crate::Intents;
 use std::string::String;
@@ -8,6 +9,7 @@ use std::vec::Vec;
 pub const DEFAULT_BACKOFF_BASE_MS: u64 = 1_000;
 pub const MAX_BACKOFF_MS: u64 = 60_000;
 pub const IDENTIFY_RATE_WINDOW_MS: u64 = 5_000;
+pub const HELLO_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShardError {
@@ -292,6 +294,7 @@ pub struct ShardRuntime {
     phase: ShardPhase,
     backoff: ReconnectBackoff,
     next_connect_ms: u64,
+    connecting_since_ms: u64,
     last_identify_ms: Option<u64>,
     pending_identify: Option<String>,
     fatal_code: Option<u16>,
@@ -309,6 +312,7 @@ impl ShardRuntime {
             phase: ShardPhase::Disconnected,
             backoff: ReconnectBackoff::default_policy(),
             next_connect_ms: 0,
+            connecting_since_ms: 0,
             last_identify_ms: None,
             pending_identify: None,
             fatal_code: None,
@@ -377,6 +381,7 @@ impl ShardRuntime {
             return None;
         }
         self.pending_identify = None;
+        self.connecting_since_ms = now_ms;
         self.phase = ShardPhase::Connecting;
         if self.can_resume() {
             Some(ShardConnect::Resume)
@@ -408,7 +413,9 @@ impl ShardRuntime {
         self.phase = ShardPhase::Reconnecting;
         self.next_connect_ms = saturating_add_ms(now_ms, delay);
         let resumable = resume && self.can_resume();
-        if !resumable {
+        if resumable {
+            self.state.on_disconnected();
+        } else {
             self.state.reset_session();
         }
         ShardEvent::Reconnecting(resumable, delay)
@@ -480,6 +487,14 @@ impl ShardRuntime {
             return Ok(Vec::new());
         }
         let mut out: Vec<ShardEvent> = Vec::new();
+        if self.phase == ShardPhase::Connecting
+            && self.state.heartbeat_interval_ms().is_none()
+            && now_ms >= saturating_add_ms(self.connecting_since_ms, HELLO_TIMEOUT_MS)
+        {
+            let event = self.schedule_reconnect(now_ms, true);
+            out.push(event);
+            return Ok(out);
+        }
         match self.state.heartbeat_due(now_ms) {
             Ok(action) => self.apply_action(action, now_ms, &mut out),
             Err(GatewayError::NoHeartbeatInterval) => {}
@@ -495,11 +510,7 @@ impl ShardRuntime {
             self.pending_identify = None;
             return ShardEvent::Closed(code);
         }
-        if code == 1000 {
-            self.state.reset_session();
-            return self.schedule_reconnect(now_ms, false);
-        }
-        self.schedule_reconnect(now_ms, true)
+        self.schedule_reconnect(now_ms, is_resumable_close(code))
     }
 
     pub fn on_transport_error(&mut self, now_ms: u64) -> ShardEvent {
@@ -659,6 +670,7 @@ impl ShardManager {
 mod tests {
     use super::{
         is_fatal_close_code, IdentifyLimiter, ReconnectBackoff, ShardConnect, ShardError,
+        HELLO_TIMEOUT_MS,
         ShardEvent, ShardManager, ShardPhase, ShardRuntime, ShardSpec,
     };
     use crate::gateway::GatewayDispatch;
@@ -966,5 +978,69 @@ mod tests {
         assert_eq!(dispatch.sequence(), 2);
         assert_eq!(shard.state().sequence(), Some(2));
         let _ = shard.handle_payload(ACK, 25).unwrap();
+    }
+
+    fn ready_shard() -> ShardRuntime {
+        let spec = ShardSpec::new(0, 1).unwrap();
+        let mut limiter = IdentifyLimiter::new(1).unwrap();
+        let mut shard = ShardRuntime::new("bot-token", Intents::default(), spec);
+        assert_eq!(shard.poll_connect(0), Some(ShardConnect::Fresh));
+        let _ = shard.handle_payload(HELLO_10, 0).unwrap();
+        let _ = shard.flush_identify(0, &mut limiter).unwrap();
+        let _ = shard.handle_payload(READY, 0).unwrap();
+        shard
+    }
+
+    #[test]
+    fn a_dead_connection_comes_back() {
+        let mut shard = ready_shard();
+        let _ = shard.tick(11).unwrap();
+        assert_eq!(shard.tick(22).unwrap().len(), 1);
+        let due = shard.next_connect_ms();
+        let mut now: u64 = 23;
+        while now < due {
+            assert!(shard.tick(now).unwrap().is_empty());
+            now += 100;
+        }
+        assert_eq!(shard.next_connect_ms(), due);
+        assert_eq!(shard.poll_connect(due), Some(ShardConnect::Resume));
+    }
+
+    #[test]
+    fn an_outage_longer_than_the_heartbeat_is_survived() {
+        let mut shard = ready_shard();
+        let _ = shard.on_transport_error(5);
+        let mut now: u64 = 5;
+        let mut attempts: u32 = 0;
+        while now < 600_000 {
+            if shard.poll_connect(now).is_some() {
+                attempts += 1;
+                let _ = shard.on_transport_error(now);
+            }
+            assert!(shard.tick(now).unwrap().is_empty());
+            now += 100;
+        }
+        assert!(attempts >= 8);
+        assert!(shard.can_resume());
+    }
+
+    #[test]
+    fn a_silent_gateway_is_given_up_on() {
+        let spec = ShardSpec::new(0, 1).unwrap();
+        let mut shard = ShardRuntime::new("bot-token", Intents::default(), spec);
+        assert_eq!(shard.poll_connect(0), Some(ShardConnect::Fresh));
+        assert!(shard.tick(HELLO_TIMEOUT_MS - 1).unwrap().is_empty());
+        assert_eq!(shard.tick(HELLO_TIMEOUT_MS).unwrap().len(), 1);
+        assert_eq!(shard.phase(), ShardPhase::Reconnecting);
+    }
+
+    #[test]
+    fn an_expired_session_starts_over() {
+        let mut shard = ready_shard();
+        match shard.on_socket_closed(4009, 5) {
+            ShardEvent::Reconnecting(resumable, _) => assert!(!resumable),
+            _ => panic!("expected a reconnect"),
+        }
+        assert_eq!(shard.poll_connect(600_000), Some(ShardConnect::Fresh));
     }
 }

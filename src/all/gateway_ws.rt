@@ -79,6 +79,13 @@ impl GatewaySocket {
         }
     }
 
+    pub fn close_code(&self) -> Option<u16> {
+        match self.connection.lock() {
+            Ok(connection) => connection.close_code(),
+            Err(_) => None,
+        }
+    }
+
     pub fn send_binary(&self, payload: &[u8], timeout_ms: u32) -> Result<(), GatewaySocketError> {
         let mut connection = match self.connection.lock() {
             Ok(value) => value,

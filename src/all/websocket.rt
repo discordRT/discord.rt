@@ -651,10 +651,31 @@ fn parse_handshake_response(
     Ok(())
 }
 
+fn frame_length(header: &[u8]) -> Result<u64, WebSocketError> {
+    let code = header[1] & 0x7f;
+    if code < 126 {
+        return Ok(code as u64);
+    }
+    let extended: usize = if code == 126 { 2 } else { 8 };
+    let shortest: u64 = if code == 126 { 126 } else { 65536 };
+    let mut length: u64 = 0;
+    let mut i: usize = 0;
+    while i < extended {
+        length = (length << 8) | (header[2 + i] as u64);
+        i += 1;
+    }
+    if length < shortest || (length >> 63) != 0 {
+        return Err(WebSocketError::Protocol);
+    }
+    Ok(length)
+}
+
 pub struct WebSocketConnection {
     transport: WsTransport,
     timeout_ms: u32,
     closed: bool,
+    close_code: Option<u16>,
+    inbound: Vec<u8>,
     fragment_opcode: u8,
     fragments: Vec<u8>,
 }
@@ -695,6 +716,8 @@ impl WebSocketConnection {
             transport,
             timeout_ms,
             closed: false,
+            close_code: None,
+            inbound: Vec::new(),
             fragment_opcode: 0,
             fragments: Vec::new(),
         };
@@ -728,6 +751,10 @@ impl WebSocketConnection {
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    pub fn close_code(&self) -> Option<u16> {
+        self.close_code
     }
 
     pub fn in_message(&self) -> bool {
@@ -854,6 +881,87 @@ impl WebSocketConnection {
         self.transport.close();
     }
 
+    fn fill(&mut self, missing: usize, deadline: Instant) -> Result<(), WebSocketError> {
+        let mut chunk = [0u8; 4096];
+        let cap = if missing < chunk.len() { missing } else { chunk.len() };
+        self.refresh_timeout(deadline)?;
+        let count = match self.transport.read(&mut chunk[0..cap]) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            return Err(WebSocketError::Closed);
+        }
+        if count > cap {
+            return Err(WebSocketError::Protocol);
+        }
+        self.inbound.extend_from_slice(&chunk[0..count]);
+        Ok(())
+    }
+
+    fn check_frame(&self, first: u8, length: u64, max_message_bytes: usize) -> Result<(), WebSocketError> {
+        let fin = (first & 0x80) != 0;
+        let opcode = first & 0x0f;
+        if opcode == WS_OPCODE_CLOSE || opcode == WS_OPCODE_PING || opcode == WS_OPCODE_PONG {
+            if !fin || length > 125 {
+                return Err(WebSocketError::Protocol);
+            }
+            return Ok(());
+        }
+        let mut projected: u64 = length;
+        if opcode == WS_OPCODE_CONTINUATION {
+            if self.fragment_opcode == 0 {
+                return Err(WebSocketError::Protocol);
+            }
+            projected = (self.fragments.len() as u64) + length;
+        } else if opcode == WS_OPCODE_TEXT || opcode == WS_OPCODE_BINARY {
+            if self.fragment_opcode != 0 {
+                return Err(WebSocketError::Protocol);
+            }
+        } else {
+            return Err(WebSocketError::Protocol);
+        }
+        if projected > max_message_bytes as u64 {
+            return Err(WebSocketError::MessageTooLarge);
+        }
+        Ok(())
+    }
+
+    fn read_frame(&mut self, deadline: Instant, max_message_bytes: usize) -> Result<(u8, Vec<u8>), WebSocketError> {
+        loop {
+            let have = self.inbound.len();
+            let mut needed: usize = 2;
+            if have >= 2 {
+                let first = self.inbound[0];
+                let second = self.inbound[1];
+                if (first & 0x70) != 0 || (second & 0x80) != 0 {
+                    return Err(WebSocketError::Protocol);
+                }
+                let code = second & 0x7f;
+                needed = if code == 126 {
+                    4
+                } else if code == 127 {
+                    10
+                } else {
+                    2
+                };
+                if have >= needed {
+                    let header = needed;
+                    let length = frame_length(self.inbound.as_slice())?;
+                    self.check_frame(first, length, max_message_bytes)?;
+                    needed = header + length as usize;
+                    if have >= needed {
+                        let mut payload: Vec<u8> = Vec::new();
+                        payload.extend_from_slice(&self.inbound[header..needed]);
+                        self.inbound.clear();
+                        return Ok((first, payload));
+                    }
+                }
+            }
+            self.fill(needed - have, deadline)?;
+        }
+    }
+
     pub fn recv_message(
         &mut self,
         timeout_ms: u32,
@@ -870,98 +978,24 @@ impl WebSocketConnection {
             if self.closed {
                 return Err(WebSocketError::Closed);
             }
-            let mut header = [0u8; 2];
-            self.read_exact_deadline(&mut header, deadline)?;
-            let first = header[0];
+            let (first, payload) = self.read_frame(deadline, max_message_bytes)?;
             let fin = (first & 0x80) != 0;
-            if (first & 0x70) != 0 {
-                return Err(WebSocketError::Protocol);
-            }
             let opcode = first & 0x0f;
-            let second = header[1];
-            if (second & 0x80) != 0 {
-                return Err(WebSocketError::Protocol);
-            }
-            let len_code = second & 0x7f;
-            let mut length: u64 = len_code as u64;
-            if len_code == 126 {
-                let mut ext = [0u8; 2];
-                self.read_exact_deadline(&mut ext, deadline)?;
-                length = ((ext[0] as u64) << 8) | (ext[1] as u64);
-                if length < 126 {
-                    return Err(WebSocketError::Protocol);
-                }
-            } else if len_code == 127 {
-                let mut ext = [0u8; 8];
-                self.read_exact_deadline(&mut ext, deadline)?;
-                if (ext[0] & 0x80) != 0 {
-                    return Err(WebSocketError::Protocol);
-                }
-                length = ((ext[0] as u64) << 56)
-                    | ((ext[1] as u64) << 48)
-                    | ((ext[2] as u64) << 40)
-                    | ((ext[3] as u64) << 32)
-                    | ((ext[4] as u64) << 24)
-                    | ((ext[5] as u64) << 16)
-                    | ((ext[6] as u64) << 8)
-                    | (ext[7] as u64);
-                if length <= 65535 {
-                    return Err(WebSocketError::Protocol);
-                }
-            }
-            let is_control = opcode >= 0x8;
-            if is_control && (!fin || length > 125) {
-                return Err(WebSocketError::Protocol);
-            }
-            let known = opcode == WS_OPCODE_CONTINUATION
-                || opcode == WS_OPCODE_TEXT
-                || opcode == WS_OPCODE_BINARY
-                || opcode == WS_OPCODE_CLOSE
-                || opcode == WS_OPCODE_PING
-                || opcode == WS_OPCODE_PONG;
-            if !known {
-                return Err(WebSocketError::Protocol);
-            }
-            let is_data = opcode == WS_OPCODE_CONTINUATION
-                || opcode == WS_OPCODE_TEXT
-                || opcode == WS_OPCODE_BINARY;
-            if is_data {
-                let mut projected: u64 = length;
-                if opcode == WS_OPCODE_CONTINUATION {
-                    if self.fragment_opcode == 0 {
-                        return Err(WebSocketError::Protocol);
-                    }
-                    projected = (self.fragments.len() as u64) + length;
-                } else if self.fragment_opcode != 0 {
-                    return Err(WebSocketError::Protocol);
-                }
-                if projected > max_message_bytes as u64 {
-                    return Err(WebSocketError::MessageTooLarge);
-                }
-            }
-            let mut payload: Vec<u8> = Vec::new();
-            let mut remaining = length as usize;
-            while remaining > 0 {
-                let chunk = if remaining > 4096 { 4096 } else { remaining };
-                let mut temp: Vec<u8> = Vec::new();
-                let mut zero: usize = 0;
-                while zero < chunk {
-                    temp.push(0);
-                    zero += 1;
-                }
-                self.read_exact_deadline(temp.as_mut_slice(), deadline)?;
-                payload.extend_from_slice(temp.as_slice());
-                remaining -= chunk;
-            }
             match opcode {
                 WS_OPCODE_PING => {
-                    self.send_frame(WS_OPCODE_PONG, payload.as_slice(), deadline)?;
+                    let reply_by = Instant::now() + Duration::from_millis(self.timeout_ms as u64);
+                    self.send_frame(WS_OPCODE_PONG, payload.as_slice(), reply_by)?;
                     continue;
                 }
                 WS_OPCODE_PONG => {
                     continue;
                 }
                 WS_OPCODE_CLOSE => {
+                    self.close_code = Some(if payload.len() >= 2 {
+                        ((payload[0] as u16) << 8) | (payload[1] as u16)
+                    } else {
+                        1005
+                    });
                     if payload.len() == 1 {
                         return Err(WebSocketError::Protocol);
                     }
@@ -1426,5 +1460,52 @@ mod tests {
         assert!(contains_bytes(message.data(), b"heartbeat_interval"));
         connection.close(1000);
     }
-}
 
+    #[test]
+    fn a_frame_split_by_a_timeout_is_not_lost() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    assert!(perform_server_handshake(&mut stream, false));
+                    let mut frame: Vec<u8> = Vec::new();
+                    frame.push(0x81);
+                    frame.push(126);
+                    frame.push(0);
+                    frame.push(200);
+                    let mut i: usize = 0;
+                    while i < 200 {
+                        frame.push(b'a');
+                        i += 1;
+                    }
+                    assert!(write_all_stream(&mut stream, &frame[0..3]));
+                    thread::sleep(Duration::from_millis(200));
+                    assert!(write_all_stream(&mut stream, &frame[3..90]));
+                    thread::sleep(Duration::from_millis(200));
+                    assert!(write_all_stream(&mut stream, &frame[90..204]));
+                    let mut last = [0u8; 1];
+                    let _ = read_exact_stream(&mut stream, &mut last);
+                }
+                Err(_) => {}
+            }
+        });
+        let url = format!("ws://127.0.0.1:{}/", port);
+        let mut connection = WebSocketConnection::connect(url.as_str(), 5000, true).unwrap();
+        let mut timeouts: u32 = 0;
+        let mut received: usize = 0;
+        while received == 0 && timeouts < 100 {
+            match connection.recv_message(50, 1024) {
+                Ok(message) => received = message.data().len(),
+                Err(WebSocketError::Timeout) => timeouts += 1,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(received, 200);
+        assert!(timeouts > 0);
+        connection.close(1000);
+        handle.join().unwrap();
+    }
+}

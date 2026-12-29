@@ -170,6 +170,7 @@ fn main() {
                             Some(code) if *encrypted => println!("end-to-end encrypted, privacy code {}", code),
                             _ => println!("end-to-end encryption off"),
                         },
+                        VoiceEvent::EncryptionFailed(error) => println!("encryption step refused: {:?}", error),
                         VoiceEvent::Closed(code) => {
                             println!("voice closed with code {}", code);
                             clock.stop();

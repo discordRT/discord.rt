@@ -312,6 +312,10 @@ impl GatewayState {
         self.resume_url = None;
         self.sequence = None;
         self.identified = false;
+        self.on_disconnected();
+    }
+
+    pub fn on_disconnected(&mut self) {
         self.heartbeat_interval_ms = None;
         self.last_heartbeat_ms = None;
         self.last_ack_ms = None;
@@ -339,6 +343,7 @@ impl GatewayState {
             return Ok(GatewayAction::None);
         }
         if self.last_ack_ms.is_none() || self.last_ack_ms.unwrap() < last {
+            self.on_disconnected();
             return Ok(GatewayAction::Reconnect(true));
         }
         self.last_heartbeat_ms = Some(now_ms);
@@ -433,7 +438,10 @@ impl GatewayState {
                 }
                 Ok(GatewayAction::None)
             }
-            OP_RECONNECT => Ok(GatewayAction::Reconnect(true)),
+            OP_RECONNECT => {
+                self.on_disconnected();
+                Ok(GatewayAction::Reconnect(true))
+            }
             OP_INVALID_SESSION => {
                 let resumable = match payload.data_json {
                     Some(ref text) => match parse(text.as_str()) {
@@ -448,6 +456,7 @@ impl GatewayState {
                     self.sequence = None;
                     self.identified = false;
                 }
+                self.on_disconnected();
                 Ok(GatewayAction::Reconnect(resumable))
             }
             _ => Ok(GatewayAction::None),
@@ -455,10 +464,9 @@ impl GatewayState {
     }
 }
 
-/// Whether a Gateway WebSocket close code permits resuming (official table).
 pub fn is_resumable_close(code: u16) -> bool {
     match code {
-        4004 | 4010 | 4011 | 4012 | 4013 | 4014 => false,
+        4004 | 4007 | 4009 | 4010 | 4011 | 4012 | 4013 | 4014 => false,
         1000 => false,
         _ => true,
     }
@@ -795,7 +803,9 @@ mod tests {
             _ => panic!("expected non-resumable reconnect"),
         }
         assert!(is_resumable_close(4000));
-        assert!(is_resumable_close(4009));
+        assert!(is_resumable_close(4008));
+        assert!(!is_resumable_close(4007));
+        assert!(!is_resumable_close(4009));
         assert!(!is_resumable_close(4004));
         assert!(!is_resumable_close(4014));
         assert!(!is_resumable_close(1000));
