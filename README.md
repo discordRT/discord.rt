@@ -13,6 +13,7 @@
     <a href="https://github.com/discordRT/discord.rt/graphs/contributors"><img src="https://img.shields.io/github/contributors/discordRT/discord.rt" alt="Contributors"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
     <a href="https://github.com/sponsors/ry8h"><img src="https://img.shields.io/badge/sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white" alt="GitHub Sponsors"></a>
+    <a href="https://bliphost.com"><img src="https://bliphost.com/img/badges/partner-shields.svg" alt="Partnered with Blip Host" width="218" height="20"></a>
   </p>
 </div>
 
