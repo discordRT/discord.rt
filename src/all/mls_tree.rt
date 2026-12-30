@@ -416,7 +416,33 @@ impl RatchetTree {
         while nodes.len() < full {
             nodes.push(None);
         }
-        Ok(RatchetTree { nodes })
+        let tree = RatchetTree { nodes };
+        if !tree.unmerged_leaves_exist() {
+            return Err(MlsError::TreeInvalid);
+        }
+        Ok(tree)
+    }
+
+    fn unmerged_leaves_exist(&self) -> bool {
+        let leaf_count = self.leaf_count();
+        let mut x: u32 = 1;
+        while x < self.node_count() {
+            match self.parent_node(x) {
+                Some(parent) => {
+                    let unmerged = parent.unmerged_leaves();
+                    let mut i: usize = 0;
+                    while i < unmerged.len() {
+                        if unmerged[i] >= leaf_count {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                }
+                None => {}
+            }
+            x += 2;
+        }
+        true
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -1255,11 +1281,12 @@ mod tests {
         copath, direct_path, node_left, node_parent, node_right, node_sibling, root_node, RatchetTree,
         TreePrivate,
     };
+    use crate::all::damage::Damage;
     use crate::mls_codec::MlsError;
     use crate::mls_crypto::{generate_hpke_key_pair, generate_signature_key_pair, MlsCipherSuite};
     use crate::mls_wire::{
-        WireCapabilities, WireCredential, WireGroupContext, WireLeafNode, WireLifetime, WireProposal,
-        WireUpdatePath,
+        WireCapabilities, WireCredential, WireGroupContext, WireLeafNode, WireLifetime, WireNode, WireParentNode,
+        WireProposal, WireUpdatePath,
     };
     use std::vec::Vec;
 
@@ -2227,5 +2254,78 @@ mod tests {
         let mut bytes = tree.to_bytes();
         bytes.push(0);
         assert!(RatchetTree::from_bytes(bytes.as_slice()).is_err());
+    }
+
+    #[test]
+    fn an_unmerged_leaf_outside_the_tree_is_refused() {
+        let suite = MlsCipherSuite::P256;
+        let outside = [2u32, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+        let mut i: usize = 0;
+        while i < outside.len() {
+            let mut nodes: Vec<Option<WireNode>> = Vec::new();
+            nodes.push(Some(WireNode::Leaf(fresh_leaf(suite, 1))));
+            nodes.push(Some(WireNode::Parent(WireParentNode::new(copy(&[4u8; 65]), Vec::new(), &[outside[i]]))));
+            nodes.push(Some(WireNode::Leaf(fresh_leaf(suite, 2))));
+            let sent = RatchetTree { nodes }.to_bytes();
+            let refused = match RatchetTree::from_bytes(sent.as_slice()) {
+                Ok(tree) => tree.validate(suite, b"group").is_err(),
+                Err(_) => true,
+            };
+            assert!(refused);
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn damaged_trees_and_paths_never_stop_the_program() {
+        let suite = MlsCipherSuite::P256;
+        let signer = generate_signature_key_pair(suite).unwrap();
+        let first = leaf_signed_by(suite, signer.secret_key(), signer.public_key(), 1);
+        let mut tree = RatchetTree::with_leaf(first);
+        let mut private = TreePrivate::new(0, b"placeholder key that is replaced");
+        let _ = tree.add_leaf(fresh_leaf(suite, 2));
+        let _ = tree.add_leaf(fresh_leaf(suite, 3));
+        let pending = tree.create_update_path(suite, &mut private, signer.secret_key(), b"group").unwrap();
+        let _ = tree.add_leaf(fresh_leaf(suite, 4));
+        let _ = tree.add_leaf(fresh_leaf(suite, 5));
+        let sealed = tree.seal_update_path(suite, &pending, b"context", &[3, 4]).unwrap();
+        let whole = tree.to_bytes();
+        let path = sealed.to_bytes();
+        let mut damage = Damage::new();
+        let mut read: usize = 0;
+        let mut round: usize = 0;
+        while round < 3000 {
+            match RatchetTree::from_bytes(damage.of(whole.as_slice()).as_slice()) {
+                Ok(mut other) => {
+                    read += 1;
+                    let _ = other.tree_hash();
+                    let _ = other.unmerged_leaves_valid();
+                    let _ = other.parent_hashes_valid();
+                    let _ = other.keys_unique();
+                    let _ = other.resolution(other.root());
+                    let _ = other.merge_update_path(0, &sealed);
+                    let _ = other.remove_leaf(1);
+                    let _ = other.add_leaf(tree.leaf(1).unwrap().clone());
+                }
+                Err(_) => {}
+            }
+            round += 1;
+        }
+        assert!(read > 100);
+        read = 0;
+        round = 0;
+        while round < 400 {
+            match WireUpdatePath::from_bytes(damage.of(path.as_slice()).as_slice()) {
+                Ok(other) => {
+                    read += 1;
+                    let _ = tree.clone().merge_update_path(0, &other);
+                    let mut mine = TreePrivate::new(1, signer.secret_key());
+                    let _ = tree.open_update_path(suite, &mut mine, 0, &other, b"context", &[3, 4]);
+                }
+                Err(_) => {}
+            }
+            round += 1;
+        }
+        assert!(read > 20);
     }
 }

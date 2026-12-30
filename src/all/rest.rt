@@ -30,7 +30,7 @@ pub const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 
 pub const MAX_RESPONSE_HEADERS: usize = 256;
 
-pub const REST_USER_AGENT: &str = "DiscordBot (https://github.com/discordRT/discord.rt, 0.4.3)";
+pub const REST_USER_AGENT: &str = "DiscordBot (https://github.com/discordRT/discord.rt, 0.4.4)";
 
 pub const MAX_MULTIPART_FILES: usize = 10;
 

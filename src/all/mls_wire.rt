@@ -2314,6 +2314,7 @@ mod tests {
         WireProposalOrRef, WirePublicMessage, WireRatchetTree, WireReInit, WireSender,
     };
     use crate::crypto_hash::hmac_sha256_bytes;
+    use crate::all::damage::Damage;
     use crate::mls_crypto::{
         generate_hpke_key_pair, generate_signature_key_pair, MlsCipherSuite, MlsEpochSecrets,
     };
@@ -3051,5 +3052,58 @@ mod tests {
         );
         let member_signature = member.sign(suite, signer.secret_key(), 1, b"context").unwrap();
         assert!(WirePublicMessage::assemble(member, member_signature, None, None, b"context").is_err());
+    }
+
+    #[test]
+    fn damaged_messages_never_stop_the_program() {
+        let samples = [
+            V0_MLS_WELCOME, V0_MLS_GROUP_INFO, V0_MLS_KEY_PACKAGE, V0_PUBLIC_MESSAGE_APPLICATION,
+            V0_PUBLIC_MESSAGE_PROPOSAL, V0_PUBLIC_MESSAGE_COMMIT, V0_PRIVATE_MESSAGE, V0_COMMIT,
+            V0_GROUP_SECRETS, V0_RATCHET_TREE, V0_ADD_PROPOSAL, V0_PRE_SHARED_KEY_PROPOSAL,
+        ];
+        let mut damage = Damage::new();
+        let mut read: usize = 0;
+        let mut round: usize = 0;
+        while round < 12000 {
+            let kind = round % samples.len();
+            let data = damage.of(hex_decode(samples[kind]).as_slice());
+            if kind < 7 {
+                match WireMlsMessage::from_bytes(data.as_slice()) {
+                    Ok(message) => {
+                        read += 1;
+                        let _ = message.to_bytes();
+                        match message.key_package() {
+                            Some(package) => {
+                                if round % 40 == 2 {
+                                    let _ = package.verify();
+                                }
+                                let _ = package.leaf_node().extensions_supported();
+                            }
+                            None => {}
+                        }
+                        match message.public_message() {
+                            Some(public) => {
+                                let _ = public.proposal_reference();
+                                let _ = public.confirmed_transcript_input();
+                                let _ = public.verify_membership(&[7u8; 32], b"context");
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(_) => {}
+                }
+            } else if kind == 7 {
+                let _ = WireCommit::from_bytes(data.as_slice());
+            } else if kind == 8 {
+                let _ = WireGroupSecrets::from_bytes(data.as_slice());
+            } else if kind == 9 {
+                let _ = WireRatchetTree::from_bytes(data.as_slice());
+            } else {
+                let mut pos: usize = 0;
+                let _ = WireProposal::decode_body(if kind == 10 { 1 } else { 4 }, data.as_slice(), &mut pos);
+            }
+            round += 1;
+        }
+        assert!(read > 500);
     }
 }

@@ -676,6 +676,7 @@ mod tests {
     };
     use crate::crypto_bigint::big_from_hex;
     use crate::crypto_hash::sha256_bytes;
+    use crate::all::damage::Damage;
     use std::vec::Vec;
 
     fn h(value: &str) -> super::BigUint {
@@ -889,5 +890,26 @@ mod tests {
         assert!(p256_shared_secret(rfc6979_secret().as_slice(), off_curve.as_slice()).is_none());
         let compressed = hex_to_bytes("0360fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6");
         assert!(p256_shared_secret(rfc6979_secret().as_slice(), compressed.as_slice()).is_none());
+    }
+
+    #[test]
+    fn damaged_keys_and_signatures_never_stop_the_program() {
+        let secret = [7u8; 32];
+        let public = p256_public_key(&secret).unwrap();
+        let signature = p256_sign_der_with_sha(&secret, b"message").unwrap();
+        let hash = sha256_bytes(b"message");
+        let mut damage = Damage::new();
+        let mut round: usize = 0;
+        while round < 20000 {
+            let _ = parse_der_signature(damage.of(signature.as_slice()).as_slice());
+            if round % 100 == 0 {
+                let key = damage.of(public.as_slice());
+                let other = damage.of(signature.as_slice());
+                let _ = ecdsa_verify_der(EcCurve::P256, key.as_slice(), hash.as_slice(), signature.as_slice());
+                let _ = ecdsa_verify_der(EcCurve::P256, public.as_slice(), hash.as_slice(), other.as_slice());
+                let _ = p256_shared_secret(&secret, key.as_slice());
+            }
+            round += 1;
+        }
     }
 }

@@ -1058,11 +1058,12 @@ impl WebSocketConnection {
 #[cfg(test)]
 mod tests {
     use super::{
-        ascii_eq_ignore_case, WebSocketConnection, WebSocketError, WS_OPCODE_BINARY,
+        ascii_eq_ignore_case, frame_length, parse_handshake_response, WebSocketConnection, WebSocketError, WS_OPCODE_BINARY,
         WS_OPCODE_CONTINUATION, WS_OPCODE_CLOSE, WS_OPCODE_PING, WS_OPCODE_PONG, WS_OPCODE_TEXT,
     };
     use crate::base64::encode_base64;
     use crate::crypto_hash::sha1_bytes;
+    use crate::all::damage::Damage;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::string::String;
@@ -1512,5 +1513,30 @@ mod tests {
         assert!(timeouts > 0);
         connection.close(1000);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn damaged_answers_never_stop_the_program() {
+        let answer = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: abc=\r\n\r\n";
+        assert!(parse_handshake_response(answer, "abc=").is_ok());
+        let marks = b"\r\n: ,\x00\xff";
+        let mut damage = Damage::new();
+        let mut round: usize = 0;
+        while round < 20000 {
+            let mut data = damage.of(answer);
+            if !data.is_empty() {
+                let place = damage.below(data.len());
+                data[place] = marks[damage.below(marks.len())];
+            }
+            let _ = parse_handshake_response(data.as_slice(), "abc=");
+            let mut header = [0u8; 14];
+            let mut i: usize = 0;
+            while i < header.len() {
+                header[i] = damage.below(256) as u8;
+                i += 1;
+            }
+            let _ = frame_length(&header);
+            round += 1;
+        }
     }
 }

@@ -611,6 +611,7 @@ mod tests {
     };
     use crate::base64::encode_base64;
     use crate::crypto_hash::sha1_bytes;
+    use crate::all::damage::Damage;
     use crate::gateway_ws::GatewaySocket;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -951,5 +952,30 @@ mod tests {
         let message = socket.recv_message(5_000).unwrap();
         assert_eq!(message.as_str(), "{\"op\":11}");
         assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn damaged_streams_never_stop_the_program() {
+        let whole = zlib_wrap(DYNAMIC_DEFLATE, DYNAMIC_ADLER);
+        let samples: [&[u8]; 4] = [FIXED_DEFLATE, DYNAMIC_DEFLATE, whole.as_slice(), STREAM_CHUNK1];
+        let mut damage = Damage::new();
+        let mut round: usize = 0;
+        while round < 8000 {
+            let kind = round % 4;
+            let data = damage.of(samples[kind]);
+            if kind < 2 {
+                match inflate_raw(data.as_slice(), 20000) {
+                    Ok(out) => assert!(out.len() <= 20000),
+                    Err(_) => {}
+                }
+            } else if kind == 2 {
+                let _ = zlib_decompress(data.as_slice(), 20000);
+            } else {
+                let mut stream = ZlibStream::new(20000);
+                let _ = stream.feed(data.as_slice());
+                let _ = stream.feed(STREAM_CHUNK2);
+            }
+            round += 1;
+        }
     }
 }

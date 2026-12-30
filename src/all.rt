@@ -20,6 +20,8 @@ pub mod color;
 pub mod component_type;
 pub mod components_v2;
 pub mod embed;
+#[cfg(test)]
+mod damage;
 pub mod dave;
 pub mod dave_frame;
 pub mod gateway;

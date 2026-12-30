@@ -559,6 +559,7 @@ fn parse_number(bytes: &[u8], index: &mut usize) -> Result<String, JsonError> {
 #[cfg(test)]
 mod tests {
     use super::{parse, JsonError, JsonValue, MAX_JSON_DEPTH};
+    use crate::all::damage::Damage;
     use std::string::String;
 
     #[test]
@@ -643,5 +644,33 @@ mod tests {
         let arr = value.get("b").unwrap().as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0].as_number().unwrap(), "2");
+    }
+
+    #[test]
+    fn damaged_json_never_stops_the_program() {
+        let sample = "{\"id\":\"18446744073709551615\",\"n\":-0.000123e+10,\"ok\":true,\"no\":false,\"nil\":null,\"list\":[1,2.0,\"\\u00e9\\uD83D\\uDE00\\n\"],\"in\":{\"a\":[[],{}],\"b\":\"señal\"}}";
+        let marks = b"\\\"{}[]:,u0-.eE+tfn ";
+        let mut damage = Damage::new();
+        let mut read: usize = 0;
+        let mut round: usize = 0;
+        while round < 30000 {
+            let mut data = damage.of(sample.as_bytes());
+            if !data.is_empty() {
+                let place = damage.below(data.len());
+                data[place] = marks[damage.below(marks.len())];
+            }
+            match String::from_utf8(data) {
+                Ok(text) => match parse(text.as_str()) {
+                    Ok(value) => {
+                        read += 1;
+                        let _ = value.get("list");
+                    }
+                    Err(_) => {}
+                },
+                Err(_) => {}
+            }
+            round += 1;
+        }
+        assert!(read > 100);
     }
 }

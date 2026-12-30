@@ -62,6 +62,7 @@ pub fn open_voice_packet(
 #[cfg(test)]
 mod tests {
     use super::{build_voice_packet, open_voice_packet};
+    use crate::all::damage::Damage;
     use crate::voice_crypto::encrypt_voice_packet;
     use crate::voice_rtp::RtpHeader;
 
@@ -91,6 +92,35 @@ mod tests {
         assert_eq!(h.sequence, 7);
         assert_eq!(h.ssrc, 42);
         assert_eq!(payload.as_slice(), b"opus");
+    }
+
+    #[test]
+    fn damaged_packets_never_stop_the_program() {
+        let modes = [
+            "aead_aes256_gcm_rtpsize", "aead_xchacha20_poly1305_rtpsize", "xsalsa20_poly1305_lite_rtpsize",
+            "xsalsa20_poly1305_suffix",
+        ];
+        let key = [5u8; 32];
+        let header = [
+            0xb1u8, 120, 0, 7, 0, 0, 3, 192, 0, 0, 0, 42, 0, 0, 0, 9, 0xbe, 0xde, 0, 2,
+        ];
+        let sealed = encrypt_voice_packet(modes[0], &key, &[0u8, 0, 0, 1], &header, b"extlong!opus\x00\x00\x03").unwrap();
+        let mut damage = Damage::new();
+        let mut round: usize = 0;
+        while round < 20000 {
+            let packet = damage.of(sealed.as_slice());
+            let _ = open_voice_packet(modes[round % 4], &key, packet.as_slice());
+            let inside = damage.of(b"extlong!opus\x00\x00\x03");
+            let mut other = header;
+            other[18 + damage.below(2)] = damage.below(6) as u8;
+            match encrypt_voice_packet(modes[0], &key, &[0u8, 0, 0, 1], &other, inside.as_slice()) {
+                Ok(valid) => {
+                    let _ = open_voice_packet(modes[0], &key, valid.as_slice());
+                }
+                Err(_) => {}
+            }
+            round += 1;
+        }
     }
 }
 

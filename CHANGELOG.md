@@ -4,6 +4,20 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-30
+
+Every bot that joins voice calls should move to this version. A damaged group message in an encrypted call could stop the whole program.
+
+Every function keeps its signature.
+
+### Security
+
+- A ratchet tree that names a leaf outside itself is refused with `MlsError::TreeInvalid`. Checking the tree used to overflow on such a number, and an overflow stops a Rattle program.
+
+### Added
+
+- The readers of JSON, compressed streams, WebSocket answers, voice packets, DAVE frames, MLS messages, keys and signatures run in the test suite against thousands of damaged inputs.
+
 ## [0.4.3] - 2026-12-30
 
 Every program that opens an address chosen by someone else should move to this version. A server could stop the whole program with one answer or one certificate.
@@ -218,7 +232,8 @@ loop {
 - A catalog of Discord REST routes.
 - A REST transport with rate-limit handling and retries.
 
-[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/discordRT/discord.rt/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/discordRT/discord.rt/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/discordRT/discord.rt/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/discordRT/discord.rt/compare/v0.4.0...v0.4.1

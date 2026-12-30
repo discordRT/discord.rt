@@ -923,6 +923,7 @@ impl DaveSession {
 #[cfg(test)]
 mod tests {
     use super::{big_endian, binary_message, displayable_code, transition_message, DaveMessage, DaveSession};
+    use crate::all::damage::Damage;
     use crate::dave_frame::DaveFrameError;
     use crate::mls_codec::write_vec_varint;
     use crate::mls_crypto::{generate_signature_key_pair, MlsCipherSuite, MlsSignatureKeyPair};
@@ -1302,5 +1303,39 @@ mod tests {
         let _ = next.handle_binary(30, with_transition(0, welcome.as_slice()).as_slice(), 0).unwrap();
         hears(&mut first, 1, &mut next, 0);
         hears(&mut next, 4, &mut first, 0);
+    }
+
+    #[test]
+    fn damaged_call_messages_never_stop_the_program() {
+        let service = generate_signature_key_pair(MlsCipherSuite::P256).unwrap();
+        let sender = sender_payload(&service);
+        let mut first = DaveSession::new(1, CHANNEL).unwrap();
+        let mut second = DaveSession::new(2, CHANNEL).unwrap();
+        let _ = first.handle_binary(25, sender.as_slice(), 0).unwrap();
+        let _ = second.handle_binary(25, sender.as_slice(), 0).unwrap();
+        let _ = first.start(1).unwrap();
+        let package = package_of(&second.start(1).unwrap());
+        first.user_connected(2);
+        second.user_connected(1);
+        let add = proposals(&service, 0, one(WireProposal::Add(package)));
+        let (commit, welcome) = split(&first.handle_binary(27, add.as_slice(), 0).unwrap());
+        let texts = [transition_body(7, 1), transition_body(65535, 0), String::from("{\"transition_id\":7,\"epoch\":1}")];
+        let mut damage = Damage::new();
+        let mut round: usize = 0;
+        while round < 160 {
+            let now = round as u64 * 500;
+            let _ = second.handle_binary(25, damage.of(sender.as_slice()).as_slice(), now);
+            let _ = second.handle_binary(27, damage.of(add.as_slice()).as_slice(), now);
+            let _ = second.handle_binary(29, damage.of(with_transition(7, commit.as_slice()).as_slice()).as_slice(), now);
+            let _ = second.handle_binary(30, damage.of(with_transition(7, welcome.as_slice()).as_slice()).as_slice(), now);
+            match String::from_utf8(damage.of(texts[round % 3].as_bytes())) {
+                Ok(text) => {
+                    let _ = second.handle_text(21 + (round % 4) as u8, text.as_str(), now);
+                }
+                Err(_) => {}
+            }
+            let _ = second.encrypt(b"opus packet");
+            round += 1;
+        }
     }
 }
