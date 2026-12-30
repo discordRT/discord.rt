@@ -6,7 +6,7 @@ From the socket to the slash command, everything lives in this repository: TLS 1
 
 This page says what the library covers, where its limits are and how each part was checked. The 250 REST operations are listed at the end.
 
-Status at version 0.4.2: 78 modules, 524 tests, 4 example programs.
+Status at version 0.4.3: 78 modules, 541 tests, 4 example programs.
 
 To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [examples](docs/EXAMPLES.md) are complete programs, and every build compiles them. [Architecture](docs/ARCHITECTURE.md) maps the modules.
 

@@ -10,6 +10,7 @@ use std::vec::Vec;
 use crate::tls::{connect as tls_connect, TlsConnection, TlsError};
 
 const MAX_CONNECTIONS_PER_ORIGIN: usize = 4;
+const MAX_CONNECTIONS: usize = 32;
 const MAX_IDLE_SECONDS: u64 = 180;
 const READ_BUFFER_BYTES: usize = 8192;
 const DEFAULT_HTTPS_PORT: u16 = 443;
@@ -517,12 +518,29 @@ impl HttpClient {
 
     fn put_connection(&self, mut connection: BufferedConnection) {
         connection.idle_since = Instant::now();
+        let mut retired: Vec<BufferedConnection> = Vec::new();
         let mut pool = match self.pool.lock() {
             Ok(value) => value,
             Err(_) => return,
         };
-        if pool.len() >= MAX_CONNECTIONS_PER_ORIGIN {
+        let mut same: usize = 0;
+        let mut index: usize = 0;
+        while index < pool.len() {
+            if pool[index].idle_since.elapsed() >= Duration::from_secs(MAX_IDLE_SECONDS) {
+                retired.push(pool.remove(index));
+                continue;
+            }
+            if pool[index].origin.as_str() == connection.origin.as_str() {
+                same += 1;
+            }
+            index += 1;
+        }
+        if same >= MAX_CONNECTIONS_PER_ORIGIN {
+            retired.push(connection);
             return;
+        }
+        if pool.len() >= MAX_CONNECTIONS {
+            retired.push(pool.remove(0));
         }
         pool.push(connection);
     }
@@ -1365,7 +1383,7 @@ fn read_chunked_body(
                 }
             }
         }
-        if body.len() + size > max_response_bytes {
+        if size > max_response_bytes - body.len() {
             return Err(HttpError::ResponseTooLarge);
         }
         let mut remaining = size;
@@ -1651,5 +1669,52 @@ mod tests {
             Err(_) => panic!("the answer is complete when the connection closes"),
         }
         server.join().unwrap();
+    }
+
+    fn answers(script: &'static [u8]) -> Result<HttpResponse, HttpError> {
+        let (listener, port) = listen();
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            let _ = read_request(&mut stream);
+            let _ = stream.write_all(script);
+        });
+        let client = HttpClient::new();
+        let answer = send(&client, "GET", port);
+        server.join().unwrap();
+        answer
+    }
+
+    #[test]
+    fn a_chunk_larger_than_any_memory_is_refused() {
+        let second = answers(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\nb");
+        assert!(second.err() == Some(HttpError::ResponseTooLarge));
+        let first = answers(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nb");
+        assert!(first.err() == Some(HttpError::ResponseTooLarge));
+        let longer = answers(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\nb");
+        assert!(longer.err() == Some(HttpError::ResponseTooLarge));
+    }
+
+    #[test]
+    fn many_origins_do_not_stop_a_connection_from_being_used_again() {
+        let client = HttpClient::new();
+        let mut servers = Vec::new();
+        let mut origin: usize = 0;
+        while origin < 6 {
+            let (listener, port) = listen();
+            servers.push(thread::spawn(move || {
+                let mut stream = accept(&listener);
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(ANSWER);
+                let second = read_request(&mut stream);
+                let _ = stream.write_all(ANSWER);
+                second.starts_with("POST ")
+            }));
+            assert!(succeeds(&client, "GET", port));
+            assert!(succeeds(&client, "POST", port));
+            origin += 1;
+        }
+        for server in servers {
+            assert!(server.join().unwrap());
+        }
     }
 }

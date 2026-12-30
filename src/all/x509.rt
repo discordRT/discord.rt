@@ -1,4 +1,6 @@
 use std::string::String;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use crate::base64::decode_base64;
@@ -9,6 +11,10 @@ use crate::crypto_der::{
 };
 use crate::crypto_ecdsa::{ecdsa_verify_der, EcCurve};
 use crate::crypto_rsa::{parse_rsa_public_key_pkcs1, HashAlg, RsaPublicKey};
+
+const MAX_CHAIN_CERTIFICATES: usize = 16;
+const MAX_SALT_BYTES: u64 = 64;
+const MIN_RSA_BITS: usize = 2048;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum SignatureAlgorithm {
@@ -44,6 +50,9 @@ pub struct X509Certificate {
     eku_server_auth: bool,
     san_dns: Vec<String>,
     common_name: Option<String>,
+    permitted_dns: Vec<String>,
+    excluded_dns: Vec<String>,
+    unknown_critical: bool,
 }
 
 pub enum X509Error {
@@ -54,6 +63,8 @@ pub enum X509Error {
     CertificateNotYetValid,
     NotServerCertificate,
     UntrustedRoot,
+    UnknownCriticalExtension,
+    WeakSignature,
 }
 
 fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -198,7 +209,11 @@ fn parse_signature_algorithm(alg_der: &[u8]) -> Option<SignatureAlgorithm> {
                 } else if t.tag == 0xa2 {
                     let inner = der_body(&pbody, t);
                     let itlv = der_single(inner.as_slice())?;
-                    salt_len = der_small_uint(inner.as_slice(), &itlv)? as usize;
+                    let wanted = der_small_uint(inner.as_slice(), &itlv)?;
+                    if wanted > MAX_SALT_BYTES {
+                        return None;
+                    }
+                    salt_len = wanted as usize;
                 } else if t.tag == 0xa3 {
                     let inner = der_body(&pbody, t);
                     let itlv = der_single(inner.as_slice())?;
@@ -242,6 +257,9 @@ fn parse_spki(spki_der: &[u8]) -> Option<PublicKey> {
     }
     if oid.as_str() == "1.2.840.113549.1.1.1" {
         let key = parse_rsa_public_key_pkcs1(bits.as_slice())?;
+        if key.modulus_bits() < MIN_RSA_BITS {
+            return None;
+        }
         return Some(PublicKey::Rsa(key));
     }
     if oid.as_str() == "1.2.840.10045.2.1" {
@@ -412,6 +430,82 @@ fn name_common_name(name_der: &[u8]) -> Option<String> {
     None
 }
 
+fn parse_subtrees(data: &[u8]) -> Option<Vec<String>> {
+    let kids = der_children(data)?;
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < kids.len() {
+        if kids[i].tag != 0x30 {
+            return None;
+        }
+        let body = der_body(data, &kids[i]);
+        let parts = der_children(&body)?;
+        if parts.len() != 1 {
+            return None;
+        }
+        if parts[0].tag == 0x82 {
+            let slice = &body[parts[0].body_start..parts[0].end];
+            let mut name = String::new();
+            let mut j: usize = 0;
+            while j < slice.len() {
+                if slice[j] <= 0x20 || slice[j] > 0x7e {
+                    return None;
+                }
+                name.push(slice[j] as char);
+                j += 1;
+            }
+            out.push(ascii_lower(name.as_str()));
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+fn parse_name_constraints(der: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
+    let outer = der_single(der)?;
+    if outer.tag != 0x30 {
+        return None;
+    }
+    let body = der_body(der, &outer);
+    let kids = der_children(&body)?;
+    let mut permitted: Vec<String> = Vec::new();
+    let mut excluded: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < kids.len() {
+        let inner = der_body(&body, &kids[i]);
+        if kids[i].tag == 0xa0 {
+            permitted = parse_subtrees(inner.as_slice())?;
+        } else if kids[i].tag == 0xa1 {
+            excluded = parse_subtrees(inner.as_slice())?;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((permitted, excluded))
+}
+
+fn host_in_subtree(host_lower: &str, base: &str) -> bool {
+    let hb = host_lower.as_bytes();
+    let bb = base.as_bytes();
+    if bb.is_empty() || bytes_eq(hb, bb) {
+        return true;
+    }
+    if hb.len() <= bb.len() || !bytes_eq(&hb[hb.len() - bb.len()..], bb) {
+        return false;
+    }
+    bb[0] == b'.' || hb[hb.len() - bb.len() - 1] == b'.'
+}
+
+fn is_weak(alg: &SignatureAlgorithm) -> bool {
+    match alg {
+        SignatureAlgorithm::RsaPkcs1v15(hash) => *hash == HashAlg::Sha1,
+        SignatureAlgorithm::RsaPss(hash, _) => *hash == HashAlg::Sha1,
+        SignatureAlgorithm::Ecdsa(hash) => *hash == HashAlg::Sha1,
+        SignatureAlgorithm::Ed25519 => false,
+    }
+}
+
 impl PublicKey {
     pub fn verify(&self, alg: &SignatureAlgorithm, message: &[u8], signature: &[u8]) -> bool {
         match self {
@@ -491,6 +585,49 @@ impl X509Certificate {
         }
     }
 
+    pub fn digital_signature_allowed(&self) -> bool {
+        match self.key_usage {
+            Some(mask) => (mask & 1) != 0,
+            None => true,
+        }
+    }
+
+    pub fn has_unknown_critical_extension(&self) -> bool {
+        self.unknown_critical
+    }
+
+    pub fn permits_hostname(&self, hostname: &str) -> bool {
+        let host = ascii_lower(hostname);
+        let mut i: usize = 0;
+        while i < self.excluded_dns.len() {
+            if host_in_subtree(host.as_str(), self.excluded_dns[i].as_str()) {
+                return false;
+            }
+            i += 1;
+        }
+        if self.permitted_dns.is_empty() {
+            return true;
+        }
+        let mut j: usize = 0;
+        while j < self.permitted_dns.len() {
+            if host_in_subtree(host.as_str(), self.permitted_dns[j].as_str()) {
+                return true;
+            }
+            j += 1;
+        }
+        false
+    }
+
+    fn may_issue(&self, hostname: &str, intermediates_below: usize, now_unix: i64) -> bool {
+        self.is_ca
+            && !self.unknown_critical
+            && self.key_cert_sign_allowed()
+            && self.server_auth_allowed()
+            && self.path_len_allows(intermediates_below)
+            && self.time_valid(now_unix)
+            && self.permits_hostname(hostname)
+    }
+
     pub fn server_auth_allowed(&self) -> bool {
         if !self.has_eku {
             return true;
@@ -507,20 +644,14 @@ impl X509Certificate {
 
     pub fn matches_hostname(&self, hostname: &str) -> bool {
         let host = ascii_lower(hostname);
-        if self.san_dns.len() > 0 {
-            let mut i: usize = 0;
-            while i < self.san_dns.len() {
-                if dns_pattern_matches(self.san_dns[i].as_str(), host.as_str()) {
-                    return true;
-                }
-                i += 1;
+        let mut i: usize = 0;
+        while i < self.san_dns.len() {
+            if dns_pattern_matches(self.san_dns[i].as_str(), host.as_str()) {
+                return true;
             }
-            return false;
+            i += 1;
         }
-        match &self.common_name {
-            Some(cn) => dns_pattern_matches(cn.as_str(), host.as_str()),
-            None => false,
-        }
+        false
     }
 
     pub fn verify_issued_by(&self, issuer: &X509Certificate) -> bool {
@@ -650,6 +781,10 @@ pub fn parse_certificate(der: &[u8]) -> Option<X509Certificate> {
     let mut has_eku = false;
     let mut eku_server_auth = false;
     let mut san_dns: Vec<String> = Vec::new();
+    let mut permitted_dns: Vec<String> = Vec::new();
+    let mut excluded_dns: Vec<String> = Vec::new();
+    let mut unknown_critical = false;
+    let mut known: Vec<String> = Vec::new();
     while idx < tbs_kids.len() {
         let t = &tbs_kids[idx];
         if t.tag == 0xa3 {
@@ -671,11 +806,21 @@ pub fn parse_certificate(der: &[u8]) -> Option<X509Certificate> {
                     return None;
                 }
                 let eoid = der_oid(&eb, &ek[0])?;
-                let mut val_idx: usize = 1;
-                if ek[1].tag == 0x01 {
-                    if ek.len() < 3 {
+                let mut seen: usize = 0;
+                while seen < known.len() {
+                    if known[seen] == eoid {
                         return None;
                     }
+                    seen += 1;
+                }
+                known.push(eoid.clone());
+                let mut critical = false;
+                let mut val_idx: usize = 1;
+                if ek[1].tag == 0x01 {
+                    if ek.len() < 3 || ek[1].end != ek[1].body_start + 1 {
+                        return None;
+                    }
+                    critical = eb[ek[1].body_start] != 0;
                     val_idx = 2;
                 }
                 if ek[val_idx].tag != 0x04 {
@@ -696,6 +841,12 @@ pub fn parse_certificate(der: &[u8]) -> Option<X509Certificate> {
                 } else if eoid.as_str() == "2.5.29.37" {
                     has_eku = true;
                     eku_server_auth = parse_eku(val.as_slice())?;
+                } else if eoid.as_str() == "2.5.29.30" {
+                    let parsed = parse_name_constraints(val.as_slice())?;
+                    permitted_dns = parsed.0;
+                    excluded_dns = parsed.1;
+                } else if critical && eoid.as_str() != "2.5.29.32" {
+                    unknown_critical = true;
                 }
                 ei += 1;
             }
@@ -719,6 +870,9 @@ pub fn parse_certificate(der: &[u8]) -> Option<X509Certificate> {
         eku_server_auth,
         san_dns,
         common_name,
+        permitted_dns,
+        excluded_dns,
+        unknown_critical,
     })
 }
 
@@ -792,20 +946,92 @@ pub fn load_pem_certificates(pem: &str) -> Vec<Vec<u8>> {
     out
 }
 
-pub fn load_system_roots() -> Vec<Vec<u8>> {
-    match std::fs::read_to_string("/etc/ssl/certs/ca-certificates.crt") {
-        Ok(pem) => return load_pem_certificates(pem.as_str()),
-        Err(_) => {}
+const ROOTS_SECONDS: u64 = 3600;
+
+struct LoadedRoots {
+    path: String,
+    loaded: Instant,
+    roots: Arc<Vec<X509Certificate>>,
+}
+
+static LOADED: Mutex<Option<LoadedRoots>> = Mutex::new(None);
+
+fn chosen_bundle() -> String {
+    match std::env::var("SSL_CERT_FILE") {
+        Ok(path) => path,
+        Err(_) => String::new(),
     }
-    match std::fs::read_to_string("/etc/pki/tls/certs/ca-bundle.crt") {
-        Ok(pem) => return load_pem_certificates(pem.as_str()),
-        Err(_) => {}
+}
+
+fn read_bundle(path: &str) -> Vec<Vec<u8>> {
+    match std::fs::read_to_string(path) {
+        Ok(pem) => load_pem_certificates(pem.as_str()),
+        Err(_) => Vec::new(),
     }
-    match std::fs::read_to_string("/etc/ssl/cert.pem") {
-        Ok(pem) => return load_pem_certificates(pem.as_str()),
-        Err(_) => {}
+}
+
+fn load_roots_from(chosen: &str) -> Vec<Vec<u8>> {
+    if !chosen.is_empty() {
+        return read_bundle(chosen);
+    }
+    let paths: [&str; 5] = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ];
+    let mut i: usize = 0;
+    while i < paths.len() {
+        let found = read_bundle(paths[i]);
+        if !found.is_empty() {
+            return found;
+        }
+        i += 1;
     }
     Vec::new()
+}
+
+pub fn load_system_roots() -> Vec<Vec<u8>> {
+    load_roots_from(chosen_bundle().as_str())
+}
+
+pub fn parse_roots(root_ders: &[Vec<u8>]) -> Vec<X509Certificate> {
+    let mut roots: Vec<X509Certificate> = Vec::new();
+    let mut i: usize = 0;
+    while i < root_ders.len() {
+        match parse_certificate(root_ders[i].as_slice()) {
+            Some(cert) => roots.push(cert),
+            None => {}
+        }
+        i += 1;
+    }
+    roots
+}
+
+pub fn system_roots() -> Arc<Vec<X509Certificate>> {
+    let path = chosen_bundle();
+    let mut loaded = match LOADED.lock() {
+        Ok(value) => value,
+        Err(_) => return Arc::new(parse_roots(load_roots_from(path.as_str()).as_slice())),
+    };
+    match &*loaded {
+        Some(known) => {
+            if known.path == path && known.loaded.elapsed() < Duration::from_secs(ROOTS_SECONDS) {
+                return known.roots.clone();
+            }
+        }
+        None => {}
+    }
+    let roots = Arc::new(parse_roots(load_roots_from(path.as_str()).as_slice()));
+    if !roots.is_empty() {
+        *loaded = Some(LoadedRoots {
+            path,
+            loaded: Instant::now(),
+            roots: roots.clone(),
+        });
+    }
+    roots
 }
 
 pub fn unix_now() -> i64 {
@@ -822,8 +1048,21 @@ pub fn verify_server_chain(
     hostname: &str,
     now_unix: i64,
 ) -> Result<X509Certificate, X509Error> {
+    let roots = parse_roots(root_ders);
+    verify_server_chain_with(chain_der, roots.as_slice(), hostname, now_unix)
+}
+
+pub fn verify_server_chain_with(
+    chain_der: &[Vec<u8>],
+    roots: &[X509Certificate],
+    hostname: &str,
+    now_unix: i64,
+) -> Result<X509Certificate, X509Error> {
     if chain_der.is_empty() {
         return Err(X509Error::EmptyChain);
+    }
+    if chain_der.len() > MAX_CHAIN_CERTIFICATES {
+        return Err(X509Error::MalformedCertificate);
     }
     let mut chain: Vec<X509Certificate> = Vec::new();
     let mut ci: usize = 0;
@@ -834,15 +1073,6 @@ pub fn verify_server_chain(
         }
         ci += 1;
     }
-    let mut roots: Vec<X509Certificate> = Vec::new();
-    let mut ri: usize = 0;
-    while ri < root_ders.len() {
-        match parse_certificate(root_ders[ri].as_slice()) {
-            Some(cert) => roots.push(cert),
-            None => {}
-        }
-        ri += 1;
-    }
     if now_unix < chain[0].not_before {
         return Err(X509Error::CertificateNotYetValid);
     }
@@ -852,57 +1082,47 @@ pub fn verify_server_chain(
     if !chain[0].matches_hostname(hostname) {
         return Err(X509Error::HostnameMismatch);
     }
-    if chain[0].is_ca || !chain[0].server_auth_allowed() {
+    if chain[0].is_ca || !chain[0].server_auth_allowed() || !chain[0].digital_signature_allowed() {
         return Err(X509Error::NotServerCertificate);
+    }
+    if chain[0].unknown_critical {
+        return Err(X509Error::UnknownCriticalExtension);
     }
     let mut current_index: usize = 0;
     let mut intermediates_below: usize = 0;
-    let mut depth: usize = 0;
-    while depth < 16 {
-        let issuer_name = chain[current_index].issuer.clone();
-        let alg = chain[current_index].signature_algorithm.clone();
-        let tbs = chain[current_index].tbs.clone();
-        let sig = chain[current_index].signature.clone();
+    while intermediates_below < chain.len() {
+        let current = &chain[current_index];
+        if is_weak(&current.signature_algorithm) {
+            return Err(X509Error::WeakSignature);
+        }
         let mut root_idx: usize = 0;
         while root_idx < roots.len() {
             let root = &roots[root_idx];
-            if bytes_eq(root.subject.as_slice(), issuer_name.as_slice())
-                && root.is_ca
-                && root.key_cert_sign_allowed()
-                && root.path_len_allows(intermediates_below)
-                && root.time_valid(now_unix)
-                && root.public_key.verify(&alg, tbs.as_slice(), sig.as_slice())
+            if bytes_eq(root.subject.as_slice(), current.issuer.as_slice())
+                && root.may_issue(hostname, intermediates_below, now_unix)
+                && current.verify_issued_by(root)
             {
                 return Ok(chain[0].clone());
             }
             root_idx += 1;
         }
         let mut found: usize = 0;
-        let mut has_found = false;
         let mut idx: usize = 1;
-        while idx < chain.len() {
-            if idx != current_index {
-                let cand = &chain[idx];
-                if !has_found
-                    && bytes_eq(cand.subject.as_slice(), issuer_name.as_slice())
-                    && cand.is_ca
-                    && cand.key_cert_sign_allowed()
-                    && cand.path_len_allows(intermediates_below)
-                    && cand.time_valid(now_unix)
-                    && cand.public_key.verify(&alg, tbs.as_slice(), sig.as_slice())
-                {
-                    found = idx;
-                    has_found = true;
-                }
+        while idx < chain.len() && found == 0 {
+            if idx != current_index
+                && bytes_eq(chain[idx].subject.as_slice(), current.issuer.as_slice())
+                && chain[idx].may_issue(hostname, intermediates_below, now_unix)
+                && current.verify_issued_by(&chain[idx])
+            {
+                found = idx;
             }
             idx += 1;
         }
-        if !has_found {
+        if found == 0 {
             return Err(X509Error::UntrustedRoot);
         }
         current_index = found;
         intermediates_below += 1;
-        depth += 1;
     }
     Err(X509Error::UntrustedRoot)
 }
@@ -910,12 +1130,14 @@ pub fn verify_server_chain(
 #[cfg(test)]
 mod tests {
     use super::{
-        load_pem_certificates, parse_certificate, parse_spki, verify_server_chain, PublicKey,
-        SignatureAlgorithm, X509Error,
+        load_pem_certificates, load_roots_from, parse_certificate, parse_spki, system_roots,
+        verify_server_chain, PublicKey, SignatureAlgorithm, X509Error,
     };
     use crate::base64::encode_base64;
+    use crate::crypto_ecdsa::{encode_der_signature, p256_public_key, p256_sign, p256_sign_der_with_sha};
     use crate::crypto_rsa::HashAlg;
     use std::string::String;
+    use std::sync::Arc;
     use std::vec::Vec;
 
     fn from_hex(text: &str) -> Vec<u8> {
@@ -1034,5 +1256,293 @@ mod tests {
         let parsed = load_pem_certificates(pem.as_str());
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].len(), root.len());
+    }
+
+    const OID_NAME: &[u8] = &[0x55, 0x04, 0x03];
+    const OID_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+    const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
+    const OID_BASIC: &[u8] = &[0x55, 0x1d, 0x13];
+    const OID_NAMES: &[u8] = &[0x55, 0x1d, 0x1e];
+    const OID_POLICIES: &[u8] = &[0x55, 0x1d, 0x20];
+    const OID_PURPOSE: &[u8] = &[0x55, 0x1d, 0x25];
+    const OID_UNKNOWN: &[u8] = &[0x2a, 0x03, 0x04];
+    const FOR_SERVERS: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+    const FOR_MAIL: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04];
+    const ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    const ECDSA_SHA1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01];
+    const HOST: &str = "bot.example.test";
+    const NOW: i64 = 1800000000;
+
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.push(tag);
+        if body.len() < 128 {
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.push((body.len() >> 8) as u8);
+            out.push((body.len() & 0xff) as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn join(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < parts.len() {
+            out.extend_from_slice(parts[i].as_slice());
+            i += 1;
+        }
+        out
+    }
+
+    fn named(text: &str) -> Vec<u8> {
+        let pair = tlv(0x30, join(&[tlv(0x06, OID_NAME), tlv(0x0c, text.as_bytes())]).as_slice());
+        tlv(0x30, tlv(0x31, pair.as_slice()).as_slice())
+    }
+
+    fn bits(body: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.push(0);
+        out.extend_from_slice(body);
+        tlv(0x03, out.as_slice())
+    }
+
+    fn extension(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        parts.push(tlv(0x06, oid));
+        if critical {
+            parts.push(tlv(0x01, &[0xff]));
+        }
+        parts.push(tlv(0x04, value));
+        tlv(0x30, join(parts.as_slice()).as_slice())
+    }
+
+    fn authority() -> Vec<u8> {
+        extension(OID_BASIC, true, &[0x30, 0x03, 0x01, 0x01, 0xff])
+    }
+
+    fn purpose(oid: &[u8]) -> Vec<u8> {
+        extension(OID_PURPOSE, false, tlv(0x30, tlv(0x06, oid).as_slice()).as_slice())
+    }
+
+    fn reaches(host: &str) -> Vec<u8> {
+        extension(OID_SAN, false, tlv(0x30, tlv(0x82, host.as_bytes()).as_slice()).as_slice())
+    }
+
+    fn limited(tag: u8, name: &str) -> Vec<u8> {
+        let base = tlv(0x30, tlv(0x82, name.as_bytes()).as_slice());
+        extension(OID_NAMES, true, tlv(0x30, tlv(tag, base.as_slice()).as_slice()).as_slice())
+    }
+
+    fn ec_key(secret: u8) -> Vec<u8> {
+        let public = p256_public_key(&[secret; 32]).unwrap();
+        let kind = tlv(
+            0x30,
+            &[
+                0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03,
+                0x01, 0x07,
+            ],
+        );
+        tlv(0x30, join(&[kind, bits(public.as_slice())]).as_slice())
+    }
+
+    fn unsigned(alg: &[u8], issuer: &str, subject: &str, key: &[u8], extensions: &[Vec<u8>]) -> Vec<u8> {
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        parts.push(tlv(0xa0, &[0x02, 0x01, 0x02]));
+        parts.push(tlv(0x02, &[0x01]));
+        let mut kind: Vec<u8> = Vec::new();
+        kind.extend_from_slice(alg);
+        parts.push(kind);
+        parts.push(named(issuer));
+        parts.push(tlv(0x30, join(&[tlv(0x17, b"200101000000Z"), tlv(0x17, b"400101000000Z")]).as_slice()));
+        parts.push(named(subject));
+        let mut owned: Vec<u8> = Vec::new();
+        owned.extend_from_slice(key);
+        parts.push(owned);
+        parts.push(tlv(0xa3, tlv(0x30, join(extensions).as_slice()).as_slice()));
+        tlv(0x30, join(parts.as_slice()).as_slice())
+    }
+
+    fn issue(signer: u8, issuer: &str, subject: &str, secret: u8, extensions: &[Vec<u8>]) -> Vec<u8> {
+        let alg = tlv(0x30, tlv(0x06, ECDSA_SHA256).as_slice());
+        let body = unsigned(alg.as_slice(), issuer, subject, ec_key(secret).as_slice(), extensions);
+        let signature = p256_sign_der_with_sha(&[signer; 32], body.as_slice()).unwrap();
+        tlv(0x30, join(&[body, alg, bits(signature.as_slice())]).as_slice())
+    }
+
+    fn check(chain: &[Vec<u8>], host: &str) -> Result<(), X509Error> {
+        let root = issue(1, "Root", "Root", 1, &[authority()]);
+        match verify_server_chain(chain, &[root], host, NOW) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn direct(extensions: &[Vec<u8>]) -> Result<(), X509Error> {
+        check(&[issue(1, "Root", "Bot", 2, extensions)], HOST)
+    }
+
+    fn through(extensions: &[Vec<u8>], host: &str) -> Result<(), X509Error> {
+        let middle = issue(1, "Root", "Middle", 3, extensions);
+        let leaf = issue(3, "Middle", "Bot", 2, &[reaches(host), purpose(FOR_SERVERS)]);
+        check(&[leaf, middle], host)
+    }
+
+    #[test]
+    fn a_plain_chain_is_accepted() {
+        assert!(direct(&[reaches(HOST)]).is_ok());
+        assert!(through(&[authority()], HOST).is_ok());
+        assert!(through(&[authority(), purpose(FOR_SERVERS)], HOST).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_critical_extension_is_refused() {
+        let unknown = extension(OID_UNKNOWN, true, &[0x05, 0x00]);
+        let ignored = extension(OID_UNKNOWN, false, &[0x05, 0x00]);
+        let policies = extension(OID_POLICIES, true, &[0x30, 0x04, 0x30, 0x02, 0x06, 0x00]);
+        assert!(matches!(direct(&[reaches(HOST), unknown.clone()]), Err(X509Error::UnknownCriticalExtension)));
+        assert!(direct(&[reaches(HOST), ignored]).is_ok());
+        assert!(direct(&[reaches(HOST), policies]).is_ok());
+        assert!(matches!(through(&[authority(), unknown], HOST), Err(X509Error::UntrustedRoot)));
+    }
+
+    #[test]
+    fn an_authority_for_mail_cannot_vouch_for_a_server() {
+        assert!(matches!(through(&[authority(), purpose(FOR_MAIL)], HOST), Err(X509Error::UntrustedRoot)));
+        assert!(matches!(direct(&[reaches(HOST), purpose(FOR_MAIL)]), Err(X509Error::NotServerCertificate)));
+    }
+
+    #[test]
+    fn an_authority_stays_inside_its_names() {
+        assert!(through(&[authority(), limited(0xa0, "example.test")], HOST).is_ok());
+        assert!(through(&[authority(), limited(0xa0, "example.test")], "example.test").is_ok());
+        assert!(through(&[authority(), limited(0xa0, "other.test")], HOST).is_err());
+        assert!(through(&[authority(), limited(0xa0, "example.test")], "badexample.test").is_err());
+        assert!(through(&[authority(), limited(0xa1, "example.test")], HOST).is_err());
+        assert!(through(&[authority(), limited(0xa1, "other.test")], HOST).is_ok());
+        assert!(through(&[authority(), limited(0xa1, "")], HOST).is_err());
+    }
+
+    #[test]
+    fn a_name_only_counts_as_an_alternative_name() {
+        let leaf = issue(1, "Root", HOST, 2, &[purpose(FOR_SERVERS)]);
+        assert!(matches!(check(&[leaf], HOST), Err(X509Error::HostnameMismatch)));
+    }
+
+    #[test]
+    fn a_server_key_must_be_allowed_to_sign() {
+        let signs = extension(OID_USAGE, true, &[0x03, 0x02, 0x07, 0x80]);
+        let wraps = extension(OID_USAGE, true, &[0x03, 0x02, 0x05, 0x20]);
+        assert!(direct(&[reaches(HOST), signs]).is_ok());
+        assert!(matches!(direct(&[reaches(HOST), wraps]), Err(X509Error::NotServerCertificate)));
+    }
+
+    #[test]
+    fn a_repeated_extension_is_malformed() {
+        assert!(matches!(direct(&[reaches(HOST), reaches("other.test")]), Err(X509Error::MalformedCertificate)));
+    }
+
+    #[test]
+    fn a_sha1_signature_is_refused() {
+        let alg = tlv(0x30, tlv(0x06, ECDSA_SHA1).as_slice());
+        let body = unsigned(alg.as_slice(), "Root", "Bot", ec_key(2).as_slice(), &[reaches(HOST)]);
+        let hash = HashAlg::Sha1.digest(body.as_slice());
+        let (r, s) = p256_sign(&[1u8; 32], hash.as_slice()).unwrap();
+        let leaf = tlv(0x30, join(&[body, alg, bits(encode_der_signature(&r, &s).as_slice())]).as_slice());
+        assert!(matches!(check(&[leaf], HOST), Err(X509Error::WeakSignature)));
+    }
+
+    fn rsa_key(modulus: usize, last: u8, exponent: &[u8]) -> Vec<u8> {
+        let mut n: Vec<u8> = Vec::new();
+        n.push(0);
+        while n.len() < modulus {
+            n.push(0xff);
+        }
+        n.push(last);
+        let kind = tlv(0x30, &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]);
+        let key = tlv(0x30, join(&[tlv(0x02, n.as_slice()), tlv(0x02, exponent)]).as_slice());
+        tlv(0x30, join(&[kind, bits(key.as_slice())]).as_slice())
+    }
+
+    #[test]
+    fn rsa_keys_out_of_range_are_refused() {
+        let usual: &[u8] = &[0x01, 0x00, 0x01];
+        assert!(parse_spki(rsa_key(256, 0xff, usual).as_slice()).is_some());
+        assert!(parse_spki(rsa_key(1024, 0xff, usual).as_slice()).is_some());
+        assert!(parse_spki(rsa_key(128, 0xff, usual).as_slice()).is_none());
+        assert!(parse_spki(rsa_key(1025, 0xff, usual).as_slice()).is_none());
+        assert!(parse_spki(rsa_key(16000, 0xff, usual).as_slice()).is_none());
+        assert!(parse_spki(rsa_key(256, 0xfe, usual).as_slice()).is_none());
+        assert!(parse_spki(rsa_key(256, 0xff, &[0x02]).as_slice()).is_none());
+        assert!(parse_spki(rsa_key(256, 0xff, &[0x01]).as_slice()).is_none());
+        assert!(parse_spki(rsa_key(256, 0xff, &[0x01, 0, 0, 0, 0x01]).as_slice()).is_none());
+    }
+
+    #[test]
+    fn a_giant_salt_does_not_stop_the_program() {
+        let sha256 = tlv(0x30, &[0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]);
+        let mask = tlv(
+            0x30,
+            join(&[tlv(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08]), sha256.clone()]).as_slice(),
+        );
+        let salt = tlv(0x02, &[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        let options = tlv(
+            0x30,
+            join(&[tlv(0xa0, sha256.as_slice()), tlv(0xa1, mask.as_slice()), tlv(0xa2, salt.as_slice())]).as_slice(),
+        );
+        let alg = tlv(
+            0x30,
+            join(&[tlv(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]), options]).as_slice(),
+        );
+        let body = unsigned(alg.as_slice(), "Middle", "Bot", ec_key(2).as_slice(), &[reaches(HOST)]);
+        let leaf = tlv(0x30, join(&[body, alg, bits(&[1u8; 256])]).as_slice());
+        let kind = tlv(0x30, tlv(0x06, ECDSA_SHA256).as_slice());
+        let key = rsa_key(256, 0xff, &[0x01, 0x00, 0x01]);
+        let inner = unsigned(kind.as_slice(), "Root", "Middle", key.as_slice(), &[authority()]);
+        let middle = tlv(0x30, join(&[inner, kind, bits(&[1u8; 8])]).as_slice());
+        assert!(check(&[leaf, middle], HOST).is_err());
+    }
+
+    #[test]
+    fn damaged_certificates_never_stop_the_program() {
+        let middle = issue(1, "Root", "Middle", 3, &[authority(), limited(0xa0, "example.test")]);
+        let samples: [Vec<u8>; 4] = [from_hex(ROOT_DER), from_hex(INT_DER), from_hex(LEAF_DER), middle];
+        let mut state: u32 = 0x2545f491;
+        let mut round: usize = 0;
+        while round < 20000 {
+            let mut copy = samples[round % 4].clone();
+            let mut edits: usize = 0;
+            while edits <= round % 3 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let place = (state as usize) % copy.len();
+                copy[place] = ((state >> 20) & 0xff) as u8;
+                edits += 1;
+            }
+            if round % 7 == 0 {
+                copy.truncate((state as usize) % copy.len());
+            }
+            match parse_certificate(copy.as_slice()) {
+                Some(cert) => {
+                    let _ = cert.matches_hostname(HOST);
+                    let _ = cert.permits_hostname(HOST);
+                }
+                None => {}
+            }
+            round += 1;
+        }
+    }
+
+    #[test]
+    fn the_system_bundle_is_read_and_kept() {
+        let first = system_roots();
+        assert!(first.len() > 50);
+        let second = system_roots();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(load_roots_from("/nowhere/bundle.pem").is_empty());
+        assert!(load_roots_from("").len() >= first.len());
     }
 }

@@ -6,6 +6,9 @@ use crate::crypto_der::{
 };
 use crate::crypto_hash::{sha1_bytes, sha256_bytes, sha384_bytes, sha512_bytes};
 
+const MAX_MODULUS_BYTES: usize = 1024;
+const MAX_EXPONENT_BYTES: usize = 4;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HashAlg {
     Sha1,
@@ -92,6 +95,12 @@ pub fn parse_rsa_public_key_pkcs1(der: &[u8]) -> Option<RsaPublicKey> {
     let n = BigUint::from_be_bytes(n_bytes.as_slice());
     let e = BigUint::from_be_bytes(e_bytes.as_slice());
     if n.is_zero() || e.is_zero() {
+        return None;
+    }
+    if n_bytes.len() > MAX_MODULUS_BYTES || n_bytes[n_bytes.len() - 1] & 1 == 0 {
+        return None;
+    }
+    if e_bytes.len() > MAX_EXPONENT_BYTES || e_bytes[e_bytes.len() - 1] & 1 == 0 || e_bytes.as_slice() == &[1u8] {
         return None;
     }
     let k = (n.bit_len() + 7) / 8;
@@ -231,7 +240,7 @@ impl RsaPublicKey {
         };
         let em = m.to_be_bytes_fixed(self.k);
         let h_len = hash.digest_len();
-        if self.k < h_len + salt_len + 2 {
+        if salt_len > self.k || self.k < h_len + salt_len + 2 {
             return false;
         }
         if em[self.k - 1] != 0xbc {
@@ -390,6 +399,21 @@ mod tests {
         while i2 < 40 {
             assert_eq!(out[i2], second[i2 - 32]);
             i2 += 1;
+        }
+    }
+
+    #[test]
+    fn a_salt_longer_than_the_key_is_refused() {
+        let spki = from_hex(RSA_SPKI);
+        let key = parse_rsa_public_key_spki(spki.as_slice()).unwrap();
+        let mut small: Vec<u8> = Vec::new();
+        while small.len() < 255 {
+            small.push(0);
+        }
+        small.push(1);
+        let lengths: [usize; 5] = [255, 1 << 32, usize::MAX - 34, usize::MAX - 33, usize::MAX];
+        for salt in lengths.iter() {
+            assert!(!key.verify_pss(HashAlg::Sha256, b"x", small.as_slice(), *salt));
         }
     }
 }

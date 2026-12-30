@@ -4,6 +4,34 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-30
+
+Every program that opens an address chosen by someone else should move to this version. A server could stop the whole program with one answer or one certificate.
+
+Every function keeps its signature.
+
+### Security
+
+- A chunked answer that announces a chunk larger than memory is refused with `HttpError::ResponseTooLarge`. The sum used to overflow, and an overflow stops a Rattle program.
+- A certificate signed with RSA-PSS and a giant salt is refused. It used to overflow in the same way, before the certificate was trusted.
+- The time limit of a request covers the whole of it. A server that sent a byte or an empty record from time to time could hold the connection without end.
+- Certificates follow more of RFC 5280. An unknown critical extension, a repeated extension, an authority that is not for servers, a name outside the names an authority may sign, a key that may not sign, a SHA-1 signature and an RSA key outside 2048 to 8192 bits are all refused.
+- A server name has to be in the alternative names of the certificate. The common name no longer counts.
+
+### Added
+
+- `SSL_CERT_FILE` chooses the file of trusted authorities.
+- The bundles of RHEL and openSUSE are found.
+
+### Changed
+
+- The trusted authorities stay in memory for an hour. Each connection used to read and decode the whole file.
+
+### Fixed
+
+- The client keeps up to 4 idle connections for each server, and 32 in all. It used to keep 4 in all, so a program that talked to several servers opened a new connection for almost every request.
+- A domain made only of digits and the letters a to f, such as `1a.de`, sends its name to the server.
+
 ## [0.4.2] - 2026-12-29
 
 This version comes out of the first run with a real bot on Discord. The gateway connects, receives events with and without compression, and resumes after a cut. REST creates channels, roles and commands and reads the audit log. The run and 1,066 sample answers built from Discord's specification found the decoding faults listed below.
@@ -190,7 +218,8 @@ loop {
 - A catalog of Discord REST routes.
 - A REST transport with rate-limit handling and retries.
 
-[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/discordRT/discord.rt/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/discordRT/discord.rt/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/discordRT/discord.rt/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/discordRT/discord.rt/compare/v0.3.1...v0.4.0
