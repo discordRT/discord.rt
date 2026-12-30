@@ -1,13 +1,13 @@
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::linux::getrandom;
 use std::string::String;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-use crate::tls::{connect as tls_connect, TlsConnection, TlsError};
+use crate::tls::{connect as tls_connect, connect_at as tls_connect_at, TlsConnection, TlsError};
 
 const MAX_CONNECTIONS_PER_ORIGIN: usize = 4;
 const MAX_CONNECTIONS: usize = 32;
@@ -294,6 +294,7 @@ impl HttpTransport {
 
 struct BufferedConnection {
     origin: String,
+    peer: Option<SocketAddr>,
     transport: HttpTransport,
     buffer: Vec<u8>,
     start: usize,
@@ -303,6 +304,10 @@ struct BufferedConnection {
 
 impl BufferedConnection {
     fn new(origin: String, transport: HttpTransport) -> BufferedConnection {
+        let peer = match &transport {
+            HttpTransport::Plain(stream) => stream.peer_addr().ok(),
+            HttpTransport::Tls(connection) => connection.peer_addr(),
+        };
         let mut buffer: Vec<u8> = Vec::with_capacity(READ_BUFFER_BYTES);
         let mut index: usize = 0;
         while index < READ_BUFFER_BYTES {
@@ -311,11 +316,20 @@ impl BufferedConnection {
         }
         BufferedConnection {
             origin,
+            peer,
             transport,
             buffer,
             start: 0,
             end: 0,
             idle_since: Instant::now(),
+        }
+    }
+
+    fn is_at(&self, addresses: Option<&[SocketAddr]>) -> bool {
+        match (addresses, self.peer) {
+            (None, _) => true,
+            (Some(addresses), Some(peer)) => addresses.contains(&peer),
+            (Some(_), None) => false,
         }
     }
 
@@ -431,6 +445,60 @@ impl HttpClient {
         max_header_count: usize,
         allow_http: bool,
     ) -> Result<HttpResponse, HttpError> {
+        self.perform_to(
+            None,
+            method,
+            url,
+            headers,
+            body,
+            timeout_ms,
+            max_response_bytes,
+            max_header_bytes,
+            max_header_count,
+            allow_http,
+        )
+    }
+
+    pub fn perform_at(
+        &self,
+        addresses: &[SocketAddr],
+        method: &str,
+        url: &str,
+        headers: &[HttpHeader],
+        body: &[u8],
+        timeout_ms: u32,
+        max_response_bytes: usize,
+        max_header_bytes: usize,
+        max_header_count: usize,
+        allow_http: bool,
+    ) -> Result<HttpResponse, HttpError> {
+        self.perform_to(
+            Some(addresses),
+            method,
+            url,
+            headers,
+            body,
+            timeout_ms,
+            max_response_bytes,
+            max_header_bytes,
+            max_header_count,
+            allow_http,
+        )
+    }
+
+    fn perform_to(
+        &self,
+        addresses: Option<&[SocketAddr]>,
+        method: &str,
+        url: &str,
+        headers: &[HttpHeader],
+        body: &[u8],
+        timeout_ms: u32,
+        max_response_bytes: usize,
+        max_header_bytes: usize,
+        max_header_count: usize,
+        allow_http: bool,
+    ) -> Result<HttpResponse, HttpError> {
         if timeout_ms == 0
             || max_response_bytes == 0
             || max_header_bytes == 0
@@ -443,7 +511,7 @@ impl HttpClient {
         let request = build_request(method, &parsed, headers, body)?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
 
-        let reused = self.take_connection(parsed.origin.as_str());
+        let reused = self.take_connection(parsed.origin.as_str(), addresses);
         match reused {
             Some(mut connection) => {
                 match perform_on(
@@ -473,7 +541,7 @@ impl HttpClient {
             None => {}
         }
 
-        let mut connection = open_connection(&parsed, deadline)?;
+        let mut connection = open_connection(&parsed, addresses, deadline)?;
         let (response, keep_alive) = perform_on(
             &mut connection,
             method,
@@ -489,9 +557,9 @@ impl HttpClient {
         Ok(response)
     }
 
-    fn take_connection(&self, origin: &str) -> Option<BufferedConnection> {
+    fn take_connection(&self, origin: &str, addresses: Option<&[SocketAddr]>) -> Option<BufferedConnection> {
         loop {
-            let mut connection = match self.pooled_connection(origin) {
+            let mut connection = match self.pooled_connection(origin, addresses) {
                 Some(value) => value,
                 None => return None,
             };
@@ -501,7 +569,7 @@ impl HttpClient {
         }
     }
 
-    fn pooled_connection(&self, origin: &str) -> Option<BufferedConnection> {
+    fn pooled_connection(&self, origin: &str, addresses: Option<&[SocketAddr]>) -> Option<BufferedConnection> {
         let mut pool = match self.pool.lock() {
             Ok(value) => value,
             Err(_) => return None,
@@ -509,7 +577,7 @@ impl HttpClient {
         let mut index: usize = pool.len();
         while index > 0 {
             index -= 1;
-            if pool[index].origin.as_str() == origin {
+            if pool[index].origin.as_str() == origin && pool[index].is_at(addresses) {
                 return Some(pool.remove(index));
             }
         }
@@ -972,11 +1040,7 @@ fn valid_request_header(name: &[u8], value: &[u8]) -> bool {
     true
 }
 
-fn connect_plain(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, HttpError> {
-    let addresses = match (host, port).to_socket_addrs() {
-        Ok(value) => value,
-        Err(_) => return Err(HttpError::ConnectionFailed),
-    };
+fn connect_plain(addresses: impl Iterator<Item = SocketAddr>, deadline: Instant) -> Result<TcpStream, HttpError> {
     let mut saw_timeout = false;
     for address in addresses {
         let millis = match remaining_ms(deadline) {
@@ -1002,10 +1066,18 @@ fn connect_plain(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, 
     }
 }
 
-fn open_connection(url: &ParsedUrl, deadline: Instant) -> Result<BufferedConnection, HttpError> {
+fn open_connection(
+    url: &ParsedUrl,
+    addresses: Option<&[SocketAddr]>,
+    deadline: Instant,
+) -> Result<BufferedConnection, HttpError> {
     let millis = remaining_ms(deadline)?;
     if url.secure {
-        let connection = match tls_connect(url.host.as_str(), url.port, millis) {
+        let opened = match addresses {
+            Some(addresses) => tls_connect_at(url.host.as_str(), addresses, millis),
+            None => tls_connect(url.host.as_str(), url.port, millis),
+        };
+        let connection = match opened {
             Ok(value) => value,
             Err(error) => return Err(map_tls_error(error)),
         };
@@ -1014,7 +1086,13 @@ fn open_connection(url: &ParsedUrl, deadline: Instant) -> Result<BufferedConnect
             HttpTransport::Tls(connection),
         ))
     } else {
-        let stream = connect_plain(url.host.as_str(), url.port, deadline)?;
+        let stream = match addresses {
+            Some(addresses) => connect_plain(addresses.iter().copied(), deadline)?,
+            None => match (url.host.as_str(), url.port).to_socket_addrs() {
+                Ok(found) => connect_plain(found, deadline)?,
+                Err(_) => return Err(HttpError::ConnectionFailed),
+            },
+        };
         let _ = stream.set_read_timeout(Some(Duration::from_millis(millis as u64)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(millis as u64)));
         Ok(BufferedConnection::new(
@@ -1520,7 +1598,7 @@ fn perform_on(
 mod tests {
     use super::{HttpClient, HttpError, HttpResponse};
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
     use std::string::String;
     use std::thread;
     use std::time::Duration;
@@ -1715,6 +1793,52 @@ mod tests {
         }
         for server in servers {
             assert!(server.join().unwrap());
+        }
+    }
+
+    fn at(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port)
+    }
+
+    fn body_from(client: &HttpClient, addresses: &[SocketAddr]) -> Result<Vec<u8>, HttpError> {
+        let response = client.perform_at(addresses, "GET", "http://localhost:1/", &[], b"", 5_000, 1024, 1024, 16, true)?;
+        Ok(Vec::from(response.body()))
+    }
+
+    #[test]
+    fn a_request_to_a_given_address_keeps_the_name() {
+        let (listener, port) = listen();
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            let request = read_request(&mut stream);
+            let _ = stream.write_all(ANSWER);
+            request.contains("\r\nHost: localhost:1\r\n")
+        });
+        let client = HttpClient::new();
+        assert!(body_from(&client, &[at(port)]) == Ok(Vec::from(b"ok")));
+        assert!(server.join().unwrap());
+        assert!(body_from(&client, &[]) == Err(HttpError::ConnectionFailed));
+    }
+
+    #[test]
+    fn a_connection_to_another_address_is_not_used_again() {
+        let client = HttpClient::new();
+        let mut addresses: Vec<SocketAddr> = Vec::new();
+        for answer in [b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1", b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n2"] {
+            let (listener, port) = listen();
+            addresses.push(at(port));
+            thread::spawn(move || {
+                let mut stream = accept(&listener);
+                loop {
+                    if read_request(&mut stream).is_empty() || stream.write_all(answer).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        for _ in 0..3 {
+            assert!(body_from(&client, &[addresses[0]]) == Ok(Vec::from(b"1")));
+            assert!(body_from(&client, &[addresses[1]]) == Ok(Vec::from(b"2")));
         }
     }
 }

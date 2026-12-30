@@ -1,6 +1,6 @@
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::linux::getrandom;
 use std::string::String;
 use std::sync::Arc;
@@ -945,11 +945,7 @@ fn verify_certificate_verify(
     }
 }
 
-fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, TlsError> {
-    let addresses = match (host, port).to_socket_addrs() {
-        Ok(value) => value,
-        Err(_) => return Err(TlsError::ConnectionFailed),
-    };
+fn connect_tcp(addresses: impl Iterator<Item = SocketAddr>, deadline: Instant) -> Result<TcpStream, TlsError> {
     let mut saw_timeout = false;
     for address in addresses {
         let now = Instant::now();
@@ -976,7 +972,7 @@ fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, Tl
     }
 }
 
-fn connect_internal(
+fn connect_named(
     host: &str,
     port: u16,
     timeout_ms: u32,
@@ -986,7 +982,20 @@ fn connect_internal(
         return Err(TlsError::InvalidArgument);
     }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
-    let mut stream = connect_tcp(host, port, deadline)?;
+    match (host, port).to_socket_addrs() {
+        Ok(addresses) => connect_internal(host, addresses, deadline, timeout_ms, custom_roots),
+        Err(_) => Err(TlsError::ConnectionFailed),
+    }
+}
+
+fn connect_internal(
+    host: &str,
+    addresses: impl Iterator<Item = SocketAddr>,
+    deadline: Instant,
+    timeout_ms: u32,
+    custom_roots: Option<Vec<Vec<u8>>>,
+) -> Result<TlsConnection, TlsError> {
+    let mut stream = connect_tcp(addresses, deadline)?;
 
     let mut client_random = [0u8; 32];
     let mut session_id = [0u8; 32];
@@ -1153,7 +1162,15 @@ fn connect_internal(
 }
 
 pub fn connect(host: &str, port: u16, timeout_ms: u32) -> Result<TlsConnection, TlsError> {
-    connect_internal(host, port, timeout_ms, None)
+    connect_named(host, port, timeout_ms, None)
+}
+
+pub fn connect_at(host: &str, addresses: &[SocketAddr], timeout_ms: u32) -> Result<TlsConnection, TlsError> {
+    if timeout_ms == 0 || !valid_host(host) {
+        return Err(TlsError::InvalidArgument);
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    connect_internal(host, addresses.iter().copied(), deadline, timeout_ms, None)
 }
 
 pub fn connect_with_roots(
@@ -1170,7 +1187,7 @@ pub fn connect_with_roots(
         copied.push(item);
         index += 1;
     }
-    connect_internal(host, port, timeout_ms, Some(copied))
+    connect_named(host, port, timeout_ms, Some(copied))
 }
 
 pub struct TlsConnection {
@@ -1197,6 +1214,10 @@ impl TlsConnection {
         }
         self.timeout_ms = timeout_ms;
         Ok(())
+    }
+
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.stream.peer_addr().ok()
     }
 
     pub fn timeout_ms(&self) -> u32 {
@@ -1441,11 +1462,11 @@ impl TlsConnection {
 #[cfg(test)]
 mod tests {
     use super::{
-        connect, read_exact_deadline, CipherSuite, RecordState, TlsConnection, TlsError,
+        connect, connect_at, read_exact_deadline, CipherSuite, RecordState, TlsConnection, TlsError,
         CONTENT_APPLICATION_DATA,
     };
     use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
     use std::thread;
     use std::time::{Duration, Instant};
     use std::vec::Vec;
@@ -1462,6 +1483,15 @@ mod tests {
         assert_eq!(buffer[1], b'T');
         assert_eq!(buffer[2], b'T');
         assert_eq!(buffer[3], b'P');
+    }
+
+    #[test]
+    fn a_given_address_needs_the_certificate_of_the_name() {
+        let discord: Vec<SocketAddr> = ("discord.com", 443).to_socket_addrs().unwrap().collect();
+        let other: Vec<SocketAddr> = ("github.com", 443).to_socket_addrs().unwrap().collect();
+        let connection = connect_at("discord.com", discord.as_slice(), 15_000).unwrap();
+        assert!(discord.contains(&connection.peer_addr().unwrap()));
+        assert_eq!(connect_at("discord.com", other.as_slice(), 15_000).err(), Some(TlsError::Certificate));
     }
 
     #[test]

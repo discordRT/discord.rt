@@ -4,6 +4,17 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-30
+
+For programs that open an address someone else wrote, such as a bot that downloads an image from a link in the chat.
+
+Every function keeps its signature.
+
+### Added
+
+- `HttpClient::perform_at` sends a request to the addresses you give it. The name stays in the `Host` header and in the check of the certificate. A program that looks up a name and refuses the private addresses can now connect to the same address it checked. Until now the name was looked up again to connect, and its owner could answer with another address the second time.
+- `tls::connect_at` does the same for a TLS connection, and `TlsConnection::peer_addr` tells which address it reached.
+
 ## [0.4.4] - 2026-12-30
 
 Every bot that joins voice calls should move to this version. A damaged group message in an encrypted call could stop the whole program.
@@ -232,7 +243,8 @@ loop {
 - A catalog of Discord REST routes.
 - A REST transport with rate-limit handling and retries.
 
-[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.5...HEAD
+[0.4.5]: https://github.com/discordRT/discord.rt/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/discordRT/discord.rt/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/discordRT/discord.rt/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/discordRT/discord.rt/compare/v0.4.1...v0.4.2
