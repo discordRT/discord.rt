@@ -323,6 +323,15 @@ fn saturating_add_ms(now_ms: u64, delay_ms: u64) -> u64 {
     }
 }
 
+fn earlier_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => if x < y { Some(x) } else { Some(y) },
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
 fn identify_prefix(text: &str) -> bool {
     text.starts_with("{\"op\":2")
 }
@@ -586,6 +595,28 @@ impl ShardRuntime {
     pub fn intents(&self) -> Intents {
         self.intents
     }
+
+    pub fn next_deadline_ms(&self, now_ms: u64, limiter: &IdentifyLimiter) -> Option<u64> {
+        match self.phase {
+            ShardPhase::Closed => None,
+            ShardPhase::Disconnected | ShardPhase::Reconnecting => Some(self.next_connect_ms),
+            ShardPhase::Connecting => {
+                if self.state.heartbeat_interval_ms().is_none() {
+                    Some(saturating_add_ms(self.connecting_since_ms, HELLO_TIMEOUT_MS))
+                } else {
+                    self.state.next_heartbeat_ms()
+                }
+            }
+            ShardPhase::AwaitingIdentify => {
+                let identify_at = match limiter.earliest_available_ms(now_ms) {
+                    Some(until) => Some(until),
+                    None => Some(now_ms),
+                };
+                earlier_deadline(self.state.next_heartbeat_ms(), identify_at)
+            }
+            ShardPhase::Identifying | ShardPhase::Ready => self.state.next_heartbeat_ms(),
+        }
+    }
 }
 
 #[derive(Drop)]
@@ -743,13 +774,23 @@ impl ShardManager {
             i += 1;
         }
     }
+
+    pub fn next_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            earliest = earlier_deadline(earliest, self.shards[i].next_deadline_ms(now_ms, &self.limiter));
+            i += 1;
+        }
+        earliest
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         is_fatal_close_code, IdentifyLimiter, ReconnectBackoff, ShardConnect, ShardError,
-        HELLO_TIMEOUT_MS, STEADY_CONNECTION_MS,
+        HELLO_TIMEOUT_MS, IDENTIFY_RATE_WINDOW_MS, STEADY_CONNECTION_MS,
         ShardEvent, ShardManager, ShardPhase, ShardRuntime, ShardSpec,
     };
     use crate::gateway::GatewayDispatch;
@@ -1213,5 +1254,35 @@ mod tests {
         let _ = shard.handle_payload(ACK, 40).unwrap();
         assert!(shard.tick(41).unwrap().is_empty());
         assert_eq!(shard.phase(), ShardPhase::Ready);
+    }
+
+    #[test]
+    fn manager_reports_earliest_deadline_across_phases() {
+        let mut manager = ShardManager::new("bot-token", Intents::default(), 2, 1).unwrap();
+        assert_eq!(manager.next_deadline_ms(10), Some(0));
+
+        let _ = manager.poll_connects(100);
+        assert_eq!(manager.next_deadline_ms(100), Some(100 + HELLO_TIMEOUT_MS));
+
+        let _ = manager.shard_mut(0).unwrap().handle_payload(HELLO_41250, 100).unwrap();
+        let _ = manager.shard_mut(1).unwrap().handle_payload(HELLO_41250, 100).unwrap();
+        assert_eq!(manager.next_deadline_ms(100), Some(100));
+
+        let flushed = manager.flush_identifies(100);
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(manager.next_deadline_ms(100), Some(100 + IDENTIFY_RATE_WINDOW_MS));
+
+        let flushed_second = manager.flush_identifies(100 + IDENTIFY_RATE_WINDOW_MS);
+        assert_eq!(flushed_second.len(), 1);
+        let _ = manager.shard_mut(0).unwrap().handle_payload(READY, 5_200).unwrap();
+        let _ = manager.shard_mut(1).unwrap().handle_payload(READY, 5_200).unwrap();
+        assert_eq!(manager.next_deadline_ms(5_200), Some(100 + 41_250));
+
+        let _ = manager.shard_mut(1).unwrap().on_transport_error(6_000);
+        let reconnect_at = manager.shard(1).unwrap().next_connect_ms();
+        assert_eq!(manager.next_deadline_ms(6_000), Some(reconnect_at));
+
+        manager.close_all();
+        assert_eq!(manager.next_deadline_ms(6_000), None);
     }
 }

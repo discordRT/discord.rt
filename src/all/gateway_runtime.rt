@@ -6,7 +6,7 @@ use crate::gateway_ws::{GatewaySocket, GatewaySocketError};
 use crate::model::GatewayBot;
 use crate::{ApiFailure, DiscordRest, Intents, Snowflake};
 use std::fmt;
-use std::os::linux::getrandom;
+use std::os::linux::{getrandom, poll as linux_poll};
 use std::string::String;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,6 +16,8 @@ pub const DEFAULT_POLL_TIMEOUT_MS: u32 = 100;
 pub const DEFAULT_SEND_TIMEOUT_MS: u32 = 10_000;
 
 const MESSAGES_PER_POLL: u32 = 64;
+const POLLIN: u16 = 0x0001;
+const MAX_POLL_TIMEOUT_MS: u32 = 2_147_483_647;
 
 #[derive(Drop)]
 pub enum RuntimeError {
@@ -57,7 +59,7 @@ pub struct GatewayRuntime {
     gateway_url: Option<String>,
     allow_loopback: bool,
     send_timeout_ms: u32,
-    recv_timeout_ms: u32,
+    recv_timeout_ms: Option<u32>,
     transport_compression: bool,
     started: Instant,
 }
@@ -85,7 +87,7 @@ impl GatewayRuntime {
             gateway_url: None,
             allow_loopback: false,
             send_timeout_ms: DEFAULT_SEND_TIMEOUT_MS,
-            recv_timeout_ms: DEFAULT_POLL_TIMEOUT_MS,
+            recv_timeout_ms: None,
             transport_compression: false,
             started: Instant::now(),
         })
@@ -114,7 +116,7 @@ impl GatewayRuntime {
 
     pub fn set_recv_timeout_ms(&mut self, value: u32) {
         if value > 0 {
-            self.recv_timeout_ms = value;
+            self.recv_timeout_ms = Some(value);
         }
     }
 
@@ -218,19 +220,114 @@ impl GatewayRuntime {
 
     pub fn poll(&mut self) -> Vec<RuntimeEvent> {
         let now_ms = self.started.elapsed().as_millis() as u64;
-        let events = self.poll_at(now_ms);
-        if events.is_empty() && self.open_sockets() == 0 {
-            thread::sleep(Duration::from_millis(self.recv_timeout_ms as u64));
-        }
-        events
+        self.poll_step(now_ms, self.recv_timeout_ms, true)
     }
 
     pub fn poll_at(&mut self, now_ms: u64) -> Vec<RuntimeEvent> {
+        let cap = match self.recv_timeout_ms {
+            Some(value) => Some(value),
+            None => Some(DEFAULT_POLL_TIMEOUT_MS),
+        };
+        self.poll_step(now_ms, cap, false)
+    }
+
+    fn wait_ms_for(&self, now_ms: u64, cap_ms: Option<u32>) -> u32 {
+        let deadline_wait: Option<u64> = match self.manager.next_deadline_ms(now_ms) {
+            Some(deadline) => Some(if deadline > now_ms { deadline - now_ms } else { 0 }),
+            None => None,
+        };
+        let wait_u64 = match (deadline_wait, cap_ms) {
+            (Some(d), Some(cap)) => {
+                if d < (cap as u64) {
+                    d
+                } else {
+                    cap as u64
+                }
+            }
+            (Some(d), None) => d,
+            (None, Some(cap)) => {
+                if self.open_sockets() > 0 {
+                    cap as u64
+                } else {
+                    0
+                }
+            }
+            (None, None) => 0,
+        };
+        if wait_u64 > (MAX_POLL_TIMEOUT_MS as u64) {
+            MAX_POLL_TIMEOUT_MS
+        } else {
+            wait_u64 as u32
+        }
+    }
+
+    fn wait_for_ready_shards(&self, wait_ms: u32) -> Vec<bool> {
+        let count = self.sockets.len();
+        let mut ready: Vec<bool> = Vec::new();
+        let mut poll_ids: Vec<usize> = Vec::new();
+        let mut poll_fds: Vec<i32> = Vec::new();
+        let mut any_buffered = false;
+        let mut index: usize = 0;
+        while index < count {
+            let mut is_ready = false;
+            match &self.sockets[index] {
+                Some(socket) => {
+                    if socket.has_buffered_data() {
+                        is_ready = true;
+                        any_buffered = true;
+                    }
+                    match socket.raw_fd() {
+                        Some(fd) if fd >= 0 => {
+                            poll_ids.push(index);
+                            poll_fds.push(fd);
+                        }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+            ready.push(is_ready);
+            index += 1;
+        }
+        if poll_fds.is_empty() {
+            return ready;
+        }
+        let nfds = poll_fds.len();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < nfds {
+            let fd_bytes = poll_fds[i].to_le_bytes();
+            buf.push(fd_bytes[0]);
+            buf.push(fd_bytes[1]);
+            buf.push(fd_bytes[2]);
+            buf.push(fd_bytes[3]);
+            let ev_bytes = POLLIN.to_le_bytes();
+            buf.push(ev_bytes[0]);
+            buf.push(ev_bytes[1]);
+            buf.push(0);
+            buf.push(0);
+            i += 1;
+        }
+        let effective_wait = if any_buffered { 0 } else { wait_ms };
+        let result = linux_poll(buf.as_mut_slice(), nfds as u32, effective_wait);
+        if result > 0 {
+            let mut slot: usize = 0;
+            while slot < nfds {
+                if pollfd_revents(buf.as_slice(), slot) != 0 {
+                    ready[poll_ids[slot]] = true;
+                }
+                slot += 1;
+            }
+        }
+        ready
+    }
+
+    fn poll_step(&mut self, start_now_ms: u64, cap_ms: Option<u32>, realtime: bool) -> Vec<RuntimeEvent> {
         let mut out: Vec<RuntimeEvent> = Vec::new();
-        for held in self.manager.hold_new_sessions(now_ms) {
+        for held in self.manager.hold_new_sessions(start_now_ms) {
             out.push(RuntimeEvent::Reconnecting(held.0, false, held.1));
         }
-        let connects = self.manager.poll_connects(now_ms);
+        let connects = self.manager.poll_connects(start_now_ms);
         let mut c: usize = 0;
         while c < connects.len() {
             let id = connects[c].0;
@@ -252,62 +349,101 @@ impl GatewayRuntime {
                     self.sockets[id as usize] = Some(socket);
                 }
                 Err(_) => {
-                    self.fail_transport(id, now_ms, &mut out);
+                    self.fail_transport(id, start_now_ms, &mut out);
                 }
             }
             c += 1;
         }
 
         let open = self.open_sockets();
-        let share = if open > 0 { self.recv_timeout_ms / open } else { 0 };
-        let wait = if share > 0 { share } else { 1 };
-        let count = self.manager.shard_count();
-        let mut id: u32 = 0;
-        while id < count {
-            let first_wait = if out.is_empty() { wait } else { 1 };
-            if self.read_shard(id, first_wait, now_ms, &mut out) {
-                let ticked = match self.manager.shard_mut(id) {
-                    Some(shard) => match shard.tick(now_ms) {
-                        Ok(events) => events,
-                        Err(_) => {
-                            let mut fallback: Vec<ShardEvent> = Vec::new();
-                            fallback.push(shard.on_transport_error(now_ms));
-                            fallback
-                        }
-                    },
-                    None => Vec::new(),
-                };
-                self.process_shard_events(id, ticked, now_ms, &mut out);
-            }
-            id += 1;
-        }
+        let wait_ms = if out.is_empty() {
+            self.wait_ms_for(start_now_ms, cap_ms)
+        } else {
+            0
+        };
 
-        let identifies = self.manager.flush_identifies(now_ms);
-        let mut i: usize = 0;
-        while i < identifies.len() {
-            let id = identifies[i].0;
-            let sent = match &self.sockets[id as usize] {
-                Some(socket) => match socket.send_text(identifies[i].1.as_str(), self.send_timeout_ms) {
-                    Ok(_) => true,
-                    Err(_) => false,
-                },
-                None => false,
+        if open > 0 {
+            let ready = self.wait_for_ready_shards(wait_ms);
+            let now_ms = if realtime {
+                self.started.elapsed().as_millis() as u64
+            } else {
+                start_now_ms
             };
-            if !sent {
-                self.sockets[id as usize] = None;
-                self.fail_transport(id, now_ms, &mut out);
+            let count = self.manager.shard_count();
+            let mut id: u32 = 0;
+            while id < count {
+                let caught_up = if ready[id as usize] {
+                    self.read_shard(id, now_ms, &mut out)
+                } else {
+                    true
+                };
+                if caught_up {
+                    let ticked = match self.manager.shard_mut(id) {
+                        Some(shard) => match shard.tick(now_ms) {
+                            Ok(events) => events,
+                            Err(_) => {
+                                let mut fallback: Vec<ShardEvent> = Vec::new();
+                                fallback.push(shard.on_transport_error(now_ms));
+                                fallback
+                            }
+                        },
+                        None => Vec::new(),
+                    };
+                    self.process_shard_events(id, ticked, now_ms, &mut out);
+                }
+                id += 1;
             }
-            i += 1;
+
+            let identifies = self.manager.flush_identifies(now_ms);
+            let mut i: usize = 0;
+            while i < identifies.len() {
+                let id = identifies[i].0;
+                let sent = match &self.sockets[id as usize] {
+                    Some(socket) => match socket.send_text(identifies[i].1.as_str(), self.send_timeout_ms) {
+                        Ok(_) => true,
+                        Err(_) => false,
+                    },
+                    None => false,
+                };
+                if !sent {
+                    self.sockets[id as usize] = None;
+                    self.fail_transport(id, now_ms, &mut out);
+                }
+                i += 1;
+            }
+        } else if realtime && out.is_empty() && wait_ms > 0 {
+            thread::sleep(Duration::from_millis(wait_ms as u64));
         }
         out
     }
 
-    fn read_shard(&mut self, id: u32, first_wait_ms: u32, now_ms: u64, out: &mut Vec<RuntimeEvent>) -> bool {
-        let mut wait = first_wait_ms;
+    fn read_shard(&mut self, id: u32, now_ms: u64, out: &mut Vec<RuntimeEvent>) -> bool {
+        let frame_wait = match self.recv_timeout_ms {
+            Some(value) if value < DEFAULT_POLL_TIMEOUT_MS => value,
+            _ => DEFAULT_POLL_TIMEOUT_MS,
+        };
         let mut taken: u32 = 0;
         while taken < MESSAGES_PER_POLL {
+            if taken > 0 {
+                let has_more = match &self.sockets[id as usize] {
+                    Some(socket) => {
+                        if socket.has_buffered_data() {
+                            true
+                        } else {
+                            match socket.raw_fd() {
+                                Some(fd) => fd_is_ready(fd),
+                                None => false,
+                            }
+                        }
+                    }
+                    None => false,
+                };
+                if !has_more {
+                    return true;
+                }
+            }
             let received = match &mut self.sockets[id as usize] {
-                Some(socket) => socket.recv_message(wait),
+                Some(socket) => socket.recv_message(frame_wait),
                 None => return true,
             };
             match received {
@@ -339,7 +475,6 @@ impl GatewayRuntime {
                     return true;
                 }
             }
-            wait = 1;
             taken += 1;
         }
         false
@@ -437,6 +572,25 @@ impl Drop for GatewayRuntime {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn pollfd_revents(buf: &[u8], slot: usize) -> u16 {
+    let base = slot * 8;
+    u16::from_le_bytes([buf[base + 6], buf[base + 7]])
+}
+
+fn fd_is_ready(fd: i32) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let fd_bytes = fd.to_le_bytes();
+    let ev_bytes = POLLIN.to_le_bytes();
+    let mut buf = [
+        fd_bytes[0], fd_bytes[1], fd_bytes[2], fd_bytes[3],
+        ev_bytes[0], ev_bytes[1], 0, 0,
+    ];
+    let ready = linux_poll(&mut buf, 1, 0);
+    ready > 0 && pollfd_revents(&buf, 0) != 0
 }
 
 fn random_share() -> u32 {
@@ -1081,5 +1235,123 @@ mod tests {
         assert!(took < Duration::from_millis(600));
         runtime.close();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn idle_poll_waits_for_the_next_heartbeat() {
+        let (url, handle) = gateway_that(|mut stream| {
+            assert!(write_text_frame(&mut stream, b"{\"op\":10,\"d\":{\"heartbeat_interval\":400}}"));
+            let _ = read_client_text(&mut stream);
+            assert!(write_text_frame(
+                &mut stream,
+                b"{\"t\":\"READY\",\"s\":1,\"op\":0,\"d\":{\"v\":10,\"session_id\":\"abc\",\"resume_gateway_url\":\"wss://gateway.discord.gg\"}}"
+            ));
+            let heartbeat = read_client_text(&mut stream);
+            assert!(contains_bytes(heartbeat.as_slice(), b"\"op\":1"));
+            wait_until_closed(&mut stream);
+        });
+        let mut runtime = GatewayRuntime::new("valid.token", Intents::default(), 1, 1)
+            .unwrap()
+            .with_gateway_url(url.as_str(), true);
+        let started = Instant::now();
+        let mut ready = false;
+        while !ready && started.elapsed() < Duration::from_secs(5) {
+            for event in runtime.poll() {
+                match event {
+                    RuntimeEvent::Event(_, TypedDispatch::Ready(_)) => ready = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(ready);
+        let wait_start = Instant::now();
+        let idle = runtime.poll();
+        let waited = wait_start.elapsed();
+        assert!(idle.is_empty());
+        assert!(waited >= Duration::from_millis(250));
+        assert!(waited < Duration::from_millis(1200));
+        runtime.close();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn event_on_later_shard_wakes_poll_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let mut streams: Vec<TcpStream> = Vec::new();
+            while streams.len() < 4 {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        assert!(perform_server_handshake(&mut stream));
+                        assert!(write_text_frame(&mut stream, b"{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}"));
+                        streams.push(stream);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let mut index: usize = 0;
+            while index < streams.len() {
+                let _ = read_client_text(&mut streams[index]);
+                assert!(write_text_frame(
+                    &mut streams[index],
+                    b"{\"t\":\"READY\",\"s\":1,\"op\":0,\"d\":{\"v\":10,\"session_id\":\"abc\",\"resume_gateway_url\":\"wss://gateway.discord.gg\"}}"
+                ));
+                index += 1;
+            }
+            thread::sleep(Duration::from_millis(50));
+            assert!(write_text_frame(
+                &mut streams[3],
+                b"{\"t\":\"SOMETHING_NEW\",\"s\":2,\"op\":0,\"d\":{}}"
+            ));
+            let mut close_index: usize = 0;
+            while close_index < streams.len() {
+                wait_until_closed(&mut streams[close_index]);
+                close_index += 1;
+            }
+        });
+        let url = format!("ws://127.0.0.1:{}/", port);
+        let mut runtime = GatewayRuntime::new("valid.token", Intents::default(), 4, 4)
+            .unwrap()
+            .with_gateway_url(url.as_str(), true);
+        runtime.set_recv_timeout_ms(2000);
+        let setup_start = Instant::now();
+        while !runtime.all_ready() && setup_start.elapsed() < Duration::from_secs(5) {
+            let _ = runtime.poll();
+        }
+        assert!(runtime.all_ready());
+        let wait_start = Instant::now();
+        let mut got_shard_three = false;
+        while !got_shard_three && wait_start.elapsed() < Duration::from_secs(2) {
+            for event in runtime.poll() {
+                match event {
+                    RuntimeEvent::Event(_, TypedDispatch::Ready(_)) => {}
+                    RuntimeEvent::Event(shard, _) if shard == 3 => {
+                        got_shard_three = true;
+                    }
+                    RuntimeEvent::Raw(shard, _) if shard == 3 => {
+                        got_shard_three = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let took = wait_start.elapsed();
+        assert!(got_shard_three);
+        assert!(took < Duration::from_millis(600));
+        runtime.close();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn closed_runtime_does_not_sleep_in_poll() {
+        let mut runtime = GatewayRuntime::new("valid.token", Intents::default(), 1, 1).unwrap();
+        runtime.set_recv_timeout_ms(500);
+        runtime.close();
+        let started = Instant::now();
+        assert!(runtime.poll().is_empty());
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 }

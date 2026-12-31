@@ -183,6 +183,26 @@ impl GatewaySocket {
             Err(_) => false,
         }
     }
+
+    pub(crate) fn raw_fd(&self) -> Option<i32> {
+        match self.connection.lock() {
+            Ok(connection) => {
+                if connection.is_closed() {
+                    None
+                } else {
+                    Some(connection.raw_fd())
+                }
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub(crate) fn has_buffered_data(&self) -> bool {
+        match self.connection.lock() {
+            Ok(connection) => connection.has_buffered_data(),
+            Err(_) => false,
+        }
+    }
 }
 
 impl Drop for GatewaySocket {
