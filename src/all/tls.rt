@@ -12,6 +12,9 @@ use crate::crypto_aead::{
     aes_gcm_decrypt, aes_gcm_encrypt, chacha20_poly1305_decrypt, chacha20_poly1305_encrypt,
 };
 use crate::crypto_curve::{x25519_public_bytes, x25519_shared_bytes};
+use crate::crypto_ecdsa::{
+    p256_public_key, p256_shared_secret, p384_public_key, p384_shared_secret,
+};
 use crate::crypto_hash::{hmac_sha256_bytes, hmac_sha384_bytes, sha256_bytes, sha384_bytes};
 use crate::crypto_rsa::HashAlg;
 use crate::x509::{
@@ -41,14 +44,20 @@ const HANDSHAKE_CERTIFICATE_VERIFY: u8 = 15;
 const HANDSHAKE_FINISHED: u8 = 20;
 const HANDSHAKE_NEW_SESSION_TICKET: u8 = 4;
 const HANDSHAKE_KEY_UPDATE: u8 = 24;
+const HANDSHAKE_MESSAGE_HASH: u8 = 254;
 
 const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_SUPPORTED_GROUPS: u16 = 0x000a;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
+const EXT_COOKIE: u16 = 0x002c;
 const EXT_KEY_SHARE: u16 = 0x0033;
 
+const GROUP_SECP256R1: u16 = 0x0017;
+const GROUP_SECP384R1: u16 = 0x0018;
 const GROUP_X25519: u16 = 0x001d;
+
+const MAX_COOKIE_BYTES: usize = 8192;
 
 const HRR_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
@@ -425,11 +434,147 @@ fn is_ip_literal(host: &str) -> bool {
     digit_or_dot && dot && digit && !letter
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NamedGroup {
+    X25519,
+    Secp256r1,
+    Secp384r1,
+}
+
+impl NamedGroup {
+    fn id(self) -> u16 {
+        match self {
+            NamedGroup::X25519 => GROUP_X25519,
+            NamedGroup::Secp256r1 => GROUP_SECP256R1,
+            NamedGroup::Secp384r1 => GROUP_SECP384R1,
+        }
+    }
+
+    fn from_id(id: u16) -> Option<NamedGroup> {
+        match id {
+            GROUP_X25519 => Some(NamedGroup::X25519),
+            GROUP_SECP256R1 => Some(NamedGroup::Secp256r1),
+            GROUP_SECP384R1 => Some(NamedGroup::Secp384r1),
+            _ => None,
+        }
+    }
+
+    fn public_key_len(self) -> usize {
+        match self {
+            NamedGroup::X25519 => 32,
+            NamedGroup::Secp256r1 => 65,
+            NamedGroup::Secp384r1 => 97,
+        }
+    }
+}
+
+#[derive(Drop)]
+struct EphemeralKeyPair {
+    group: NamedGroup,
+    secret: Vec<u8>,
+    public: Vec<u8>,
+}
+
+fn generate_key_pair(group: NamedGroup) -> Result<EphemeralKeyPair, TlsError> {
+    match group {
+        NamedGroup::X25519 => {
+            let mut secret = [0u8; 32];
+            fill_random(&mut secret)?;
+            let public_arr = x25519_public_bytes(secret.as_slice());
+            let mut secret_vec: Vec<u8> = Vec::with_capacity(32);
+            secret_vec.extend_from_slice(secret.as_slice());
+            let mut public_vec: Vec<u8> = Vec::with_capacity(32);
+            public_vec.extend_from_slice(public_arr.as_slice());
+            Ok(EphemeralKeyPair {
+                group,
+                secret: secret_vec,
+                public: public_vec,
+            })
+        }
+        NamedGroup::Secp256r1 => {
+            let mut attempts: usize = 0;
+            while attempts < 64 {
+                let mut secret = [0u8; 32];
+                fill_random(&mut secret)?;
+                match p256_public_key(secret.as_slice()) {
+                    Some(public) => {
+                        let mut secret_vec: Vec<u8> = Vec::with_capacity(32);
+                        secret_vec.extend_from_slice(secret.as_slice());
+                        return Ok(EphemeralKeyPair {
+                            group,
+                            secret: secret_vec,
+                            public,
+                        });
+                    }
+                    None => {}
+                }
+                attempts += 1;
+            }
+            Err(TlsError::Crypto)
+        }
+        NamedGroup::Secp384r1 => {
+            let mut attempts: usize = 0;
+            while attempts < 64 {
+                let mut secret = [0u8; 48];
+                fill_random(&mut secret)?;
+                match p384_public_key(secret.as_slice()) {
+                    Some(public) => {
+                        let mut secret_vec: Vec<u8> = Vec::with_capacity(48);
+                        secret_vec.extend_from_slice(secret.as_slice());
+                        return Ok(EphemeralKeyPair {
+                            group,
+                            secret: secret_vec,
+                            public,
+                        });
+                    }
+                    None => {}
+                }
+                attempts += 1;
+            }
+            Err(TlsError::Crypto)
+        }
+    }
+}
+
+fn compute_shared_secret(
+    key_pair: &EphemeralKeyPair,
+    server_public: &[u8],
+) -> Result<Vec<u8>, TlsError> {
+    if server_public.len() != key_pair.group.public_key_len() {
+        return Err(TlsError::Protocol);
+    }
+    match key_pair.group {
+        NamedGroup::X25519 => {
+            match x25519_shared_bytes(key_pair.secret.as_slice(), server_public) {
+                Some(value) => {
+                    let mut out: Vec<u8> = Vec::with_capacity(32);
+                    out.extend_from_slice(value.as_slice());
+                    Ok(out)
+                }
+                None => Err(TlsError::Crypto),
+            }
+        }
+        NamedGroup::Secp256r1 => {
+            match p256_shared_secret(key_pair.secret.as_slice(), server_public) {
+                Some(value) => Ok(value),
+                None => Err(TlsError::Crypto),
+            }
+        }
+        NamedGroup::Secp384r1 => {
+            match p384_shared_secret(key_pair.secret.as_slice(), server_public) {
+                Some(value) => Ok(value),
+                None => Err(TlsError::Crypto),
+            }
+        }
+    }
+}
+
 fn build_client_hello(
     host: &str,
     random: &[u8; 32],
     session_id: &[u8; 32],
-    client_public: &[u8; 32],
+    key_pair: &EphemeralKeyPair,
+    cookie: Option<&[u8]>,
 ) -> Result<Vec<u8>, TlsError> {
     let mut extensions: Vec<u8> = Vec::new();
 
@@ -448,9 +593,11 @@ fn build_client_hello(
     }
 
     push_u16(&mut extensions, EXT_SUPPORTED_GROUPS);
-    push_u16(&mut extensions, 4);
-    push_u16(&mut extensions, 2);
+    push_u16(&mut extensions, 8);
+    push_u16(&mut extensions, 6);
     push_u16(&mut extensions, GROUP_X25519);
+    push_u16(&mut extensions, GROUP_SECP256R1);
+    push_u16(&mut extensions, GROUP_SECP384R1);
 
     let signature_schemes: [u16; 6] = [0x0804, 0x0805, 0x0806, 0x0403, 0x0503, 0x0807];
     push_u16(&mut extensions, EXT_SIGNATURE_ALGORITHMS);
@@ -467,12 +614,31 @@ fn build_client_hello(
     extensions.push(2);
     push_u16(&mut extensions, TLS_VERSION_1_3);
 
+    let key_len = key_pair.public.len();
+    let entry_len = 4 + key_len;
     push_u16(&mut extensions, EXT_KEY_SHARE);
-    push_u16(&mut extensions, 38);
-    push_u16(&mut extensions, 36);
-    push_u16(&mut extensions, GROUP_X25519);
-    push_u16(&mut extensions, 32);
-    extensions.extend_from_slice(client_public.as_slice());
+    push_u16(&mut extensions, (2 + entry_len) as u16);
+    push_u16(&mut extensions, entry_len as u16);
+    push_u16(&mut extensions, key_pair.group.id());
+    push_u16(&mut extensions, key_len as u16);
+    extensions.extend_from_slice(key_pair.public.as_slice());
+
+    match cookie {
+        Some(cookie_bytes) => {
+            if cookie_bytes.is_empty() || cookie_bytes.len() > MAX_COOKIE_BYTES {
+                return Err(TlsError::Protocol);
+            }
+            push_u16(&mut extensions, EXT_COOKIE);
+            push_u16(&mut extensions, (2 + cookie_bytes.len()) as u16);
+            push_u16(&mut extensions, cookie_bytes.len() as u16);
+            extensions.extend_from_slice(cookie_bytes);
+        }
+        None => {}
+    }
+
+    if extensions.len() > 65535 {
+        return Err(TlsError::Protocol);
+    }
 
     let mut body: Vec<u8> = Vec::new();
     push_u16(&mut body, TLS_VERSION_1_2);
@@ -760,28 +926,43 @@ fn read_handshake_message(
     }
 }
 
+#[derive(Drop, PartialEq, Eq)]
+enum ServerHelloResult {
+    ServerHello {
+        suite: CipherSuite,
+        group: NamedGroup,
+        server_key: Vec<u8>,
+    },
+    HelloRetryRequest {
+        suite: CipherSuite,
+        selected_group: Option<NamedGroup>,
+        cookie: Option<Vec<u8>>,
+    },
+}
+
+fn has_extension_type(seen: &[u16], ext_type: u16) -> bool {
+    let mut index: usize = 0;
+    while index < seen.len() {
+        if seen[index] == ext_type {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
 fn parse_server_hello(
     body: &[u8],
     client_session_id: &[u8],
-) -> Result<(CipherSuite, Vec<u8>), TlsError> {
+    expected_group: NamedGroup,
+) -> Result<ServerHelloResult, TlsError> {
     let mut pos: usize = 0;
     let legacy_version = read_u16(body, &mut pos)?;
     if legacy_version != TLS_VERSION_1_2 {
         return Err(TlsError::Protocol);
     }
     let random = read_bytes(body, &mut pos, 32)?;
-    let mut hrr = true;
-    let mut index: usize = 0;
-    while index < 32 {
-        if random[index] != HRR_RANDOM[index] {
-            hrr = false;
-            break;
-        }
-        index += 1;
-    }
-    if hrr {
-        return Err(TlsError::Protocol);
-    }
+    let is_hrr = constant_time_eq(random, HRR_RANDOM.as_slice());
     let session_id_len = read_u8(body, &mut pos)? as usize;
     let session_id = read_bytes(body, &mut pos, session_id_len)?;
     if !constant_time_eq(session_id, client_session_id) {
@@ -802,14 +983,21 @@ fn parse_server_hello(
         return Err(TlsError::Protocol);
     }
     let mut ext_pos: usize = 0;
+    let mut seen_extensions: Vec<u16> = Vec::new();
     let mut saw_supported_version = false;
     let mut server_key: Option<Vec<u8>> = None;
+    let mut selected_group: Option<NamedGroup> = None;
+    let mut cookie: Option<Vec<u8>> = None;
     while ext_pos < extensions.len() {
         let ext_type = read_u16(extensions, &mut ext_pos)?;
         let ext_len = read_u16(extensions, &mut ext_pos)? as usize;
         let ext_data = read_bytes(extensions, &mut ext_pos, ext_len)?;
+        if has_extension_type(seen_extensions.as_slice(), ext_type) {
+            return Err(TlsError::Protocol);
+        }
+        seen_extensions.push(ext_type);
         if ext_type == EXT_SUPPORTED_VERSIONS {
-            if ext_len != 2 || saw_supported_version {
+            if ext_len != 2 {
                 return Err(TlsError::Protocol);
             }
             let mut ep: usize = 0;
@@ -819,35 +1007,96 @@ fn parse_server_hello(
             }
             saw_supported_version = true;
         } else if ext_type == EXT_KEY_SHARE {
-            if server_key.is_some() {
+            if is_hrr {
+                if ext_len != 2 {
+                    return Err(TlsError::Protocol);
+                }
+                let mut ep: usize = 0;
+                let group_id = read_u16(ext_data, &mut ep)?;
+                let group = match NamedGroup::from_id(group_id) {
+                    Some(value) => value,
+                    None => return Err(TlsError::Protocol),
+                };
+                // RFC 8446 Section 4.2.8: HRR MUST NOT request a group already sent in ClientHello1.
+                if group == expected_group {
+                    return Err(TlsError::Protocol);
+                }
+                selected_group = Some(group);
+            } else {
+                let mut ep: usize = 0;
+                let group_id = read_u16(ext_data, &mut ep)?;
+                if group_id != expected_group.id() {
+                    return Err(TlsError::Protocol);
+                }
+                let key_len = read_u16(ext_data, &mut ep)? as usize;
+                if key_len != expected_group.public_key_len() {
+                    return Err(TlsError::Protocol);
+                }
+                let key = read_bytes(ext_data, &mut ep, key_len)?;
+                if ep != ext_data.len() {
+                    return Err(TlsError::Protocol);
+                }
+                let mut copy: Vec<u8> = Vec::with_capacity(key_len);
+                copy.extend_from_slice(key);
+                server_key = Some(copy);
+            }
+        } else if ext_type == EXT_COOKIE {
+            if !is_hrr {
                 return Err(TlsError::Protocol);
             }
             let mut ep: usize = 0;
-            let group = read_u16(ext_data, &mut ep)?;
-            if group != GROUP_X25519 {
+            let cookie_len = read_u16(ext_data, &mut ep)? as usize;
+            if cookie_len == 0 || cookie_len > MAX_COOKIE_BYTES {
                 return Err(TlsError::Protocol);
             }
-            let key_len = read_u16(ext_data, &mut ep)? as usize;
-            if key_len != 32 {
-                return Err(TlsError::Protocol);
-            }
-            let key = read_bytes(ext_data, &mut ep, key_len)?;
+            let cookie_bytes = read_bytes(ext_data, &mut ep, cookie_len)?;
             if ep != ext_data.len() {
                 return Err(TlsError::Protocol);
             }
-            let mut copy: Vec<u8> = Vec::new();
-            copy.extend_from_slice(key);
-            server_key = Some(copy);
+            let mut copy: Vec<u8> = Vec::with_capacity(cookie_len);
+            copy.extend_from_slice(cookie_bytes);
+            cookie = Some(copy);
+        } else {
+            return Err(TlsError::Protocol);
         }
     }
     if !saw_supported_version {
         return Err(TlsError::Protocol);
     }
+    if is_hrr {
+        // RFC 8446 Section 4.1.4: HRR MUST result in a change to the ClientHello.
+        if selected_group.is_none() && cookie.is_none() {
+            return Err(TlsError::Protocol);
+        }
+        return Ok(ServerHelloResult::HelloRetryRequest {
+            suite,
+            selected_group,
+            cookie,
+        });
+    }
     let key = match server_key {
         Some(value) => value,
         None => return Err(TlsError::Protocol),
     };
-    Ok((suite, key))
+    Ok(ServerHelloResult::ServerHello {
+        suite,
+        group: expected_group,
+        server_key: key,
+    })
+}
+
+fn build_message_hash_transcript(
+    suite: CipherSuite,
+    client_hello1: &[u8],
+    hrr_msg: &[u8],
+) -> Vec<u8> {
+    let ch1_hash = hash_bytes(suite, client_hello1);
+    let mut transcript: Vec<u8> = Vec::with_capacity(4 + ch1_hash.len() + hrr_msg.len());
+    transcript.push(HANDSHAKE_MESSAGE_HASH);
+    push_u24(&mut transcript, ch1_hash.len());
+    transcript.extend_from_slice(ch1_hash.as_slice());
+    transcript.extend_from_slice(hrr_msg);
+    transcript
 }
 
 fn validate_encrypted_extensions(body: &[u8]) -> Result<(), TlsError> {
@@ -1000,12 +1249,10 @@ fn connect_internal(
 
     let mut client_random = [0u8; 32];
     let mut session_id = [0u8; 32];
-    let mut client_secret = [0u8; 32];
     fill_random(&mut client_random)?;
     fill_random(&mut session_id)?;
-    fill_random(&mut client_secret)?;
-    let client_public = x25519_public_bytes(client_secret.as_slice());
-    let client_hello = build_client_hello(host, &client_random, &session_id, &client_public)?;
+    let mut key_pair = generate_key_pair(NamedGroup::X25519)?;
+    let client_hello = build_client_hello(host, &client_random, &session_id, &key_pair, None)?;
     let mut transcript: Vec<u8> = Vec::new();
     transcript.extend_from_slice(client_hello.as_slice());
     let client_hello_record = build_plain_record(CONTENT_HANDSHAKE, 0x0301, client_hello.as_slice())?;
@@ -1025,15 +1272,88 @@ fn connect_internal(
     if server_hello_msg[0] != HANDSHAKE_SERVER_HELLO {
         return Err(TlsError::Protocol);
     }
-    let (suite, server_public) = parse_server_hello(&server_hello_msg[4..], session_id.as_slice())?;
     if hs_pos != hs_buffer.len() {
         return Err(TlsError::Protocol);
     }
-    transcript.extend_from_slice(server_hello_msg.as_slice());
-    let shared_secret = match x25519_shared_bytes(client_secret.as_slice(), server_public.as_slice()) {
-        Some(value) => value,
-        None => return Err(TlsError::Crypto),
+    hs_buffer.clear();
+    hs_pos = 0;
+
+    let (suite, server_public) = match parse_server_hello(
+        &server_hello_msg[4..],
+        session_id.as_slice(),
+        key_pair.group,
+    )? {
+        ServerHelloResult::ServerHello { suite, group: _, server_key } => {
+            transcript.extend_from_slice(server_hello_msg.as_slice());
+            (suite, server_key)
+        }
+        ServerHelloResult::HelloRetryRequest {
+            suite: hrr_suite,
+            selected_group,
+            cookie,
+        } => {
+            transcript = build_message_hash_transcript(
+                hrr_suite,
+                client_hello.as_slice(),
+                server_hello_msg.as_slice(),
+            );
+            match selected_group {
+                Some(next_group) => {
+                    key_pair = generate_key_pair(next_group)?;
+                }
+                None => {}
+            }
+            let cookie_slice = match &cookie {
+                Some(value) => Some(value.as_slice()),
+                None => None,
+            };
+            let client_hello2 = build_client_hello(
+                host,
+                &client_random,
+                &session_id,
+                &key_pair,
+                cookie_slice,
+            )?;
+            transcript.extend_from_slice(client_hello2.as_slice());
+            let client_hello2_record =
+                build_plain_record(CONTENT_HANDSHAKE, TLS_VERSION_1_2, client_hello2.as_slice())?;
+            write_all_deadline(&mut stream, deadline, client_hello2_record.as_slice())?;
+
+            let second_hello_msg = read_handshake_message(
+                &mut stream,
+                deadline,
+                &mut hs_buffer,
+                &mut hs_pos,
+                &mut server_hs,
+            )?;
+            if second_hello_msg[0] != HANDSHAKE_SERVER_HELLO {
+                return Err(TlsError::Protocol);
+            }
+            if hs_pos != hs_buffer.len() {
+                return Err(TlsError::Protocol);
+            }
+            hs_buffer.clear();
+            hs_pos = 0;
+
+            match parse_server_hello(
+                &second_hello_msg[4..],
+                session_id.as_slice(),
+                key_pair.group,
+            )? {
+                ServerHelloResult::ServerHello { suite, group: _, server_key } => {
+                    if suite != hrr_suite {
+                        return Err(TlsError::Protocol);
+                    }
+                    transcript.extend_from_slice(second_hello_msg.as_slice());
+                    (suite, server_key)
+                }
+                ServerHelloResult::HelloRetryRequest { .. } => {
+                    return Err(TlsError::Protocol);
+                }
+            }
+        }
     };
+    let shared_secret = compute_shared_secret(&key_pair, server_public.as_slice())?;
 
     let hash_len = suite.hash_len();
     let zeros = {
@@ -1471,8 +1791,21 @@ impl TlsConnection {
 #[cfg(test)]
 mod tests {
     use super::{
-        connect, connect_at, read_exact_deadline, CipherSuite, RecordState, TlsConnection, TlsError,
-        CONTENT_APPLICATION_DATA,
+        build_message_hash_transcript, build_plain_record, connect, connect_at, connect_internal,
+        derive_secret, hash_bytes, hkdf_expand_label, hkdf_extract, hmac_bytes,
+        parse_server_hello, push_u16, push_u24, read_bytes, read_exact_deadline, read_u16,
+        read_u24, read_u8, CipherSuite, NamedGroup, RecordState, ServerHelloResult, TlsConnection,
+        TlsError, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE,
+        EXT_COOKIE, EXT_KEY_SHARE, EXT_SERVER_NAME, EXT_SUPPORTED_VERSIONS, GROUP_SECP256R1,
+        GROUP_SECP384R1, GROUP_X25519, HANDSHAKE_CERTIFICATE, HANDSHAKE_CERTIFICATE_VERIFY,
+        HANDSHAKE_CLIENT_HELLO, HANDSHAKE_ENCRYPTED_EXTENSIONS, HANDSHAKE_FINISHED,
+        HANDSHAKE_SERVER_HELLO, HRR_RANDOM, MAX_COOKIE_BYTES, TLS_VERSION_1_2, TLS_VERSION_1_3,
+    };
+    use crate::all::damage::Damage;
+    use crate::crypto_curve::{x25519_public_bytes, x25519_shared_bytes};
+    use crate::crypto_ecdsa::{
+        p256_public_key, p256_shared_secret, p256_sign_der_with_sha, p384_public_key,
+        p384_shared_secret,
     };
     use std::io::Write;
     use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -1635,5 +1968,765 @@ mod tests {
         }
         assert!(started.elapsed() < Duration::from_millis(1500));
         handle.join().unwrap();
+    }
+
+    fn build_hello_body(
+        random: &[u8; 32],
+        session_id: &[u8],
+        cipher_id: u16,
+        extensions: &[u8],
+    ) -> Vec<u8> {
+        let mut body: Vec<u8> = Vec::new();
+        push_u16(&mut body, TLS_VERSION_1_2);
+        body.extend_from_slice(random.as_slice());
+        body.push(session_id.len() as u8);
+        body.extend_from_slice(session_id);
+        push_u16(&mut body, cipher_id);
+        body.push(0);
+        push_u16(&mut body, extensions.len() as u16);
+        body.extend_from_slice(extensions);
+        body
+    }
+
+    fn push_ext(out: &mut Vec<u8>, ext_type: u16, data: &[u8]) {
+        push_u16(out, ext_type);
+        push_u16(out, data.len() as u16);
+        out.extend_from_slice(data);
+    }
+
+    fn push_supported_version_13(out: &mut Vec<u8>) {
+        let mut data: Vec<u8> = Vec::new();
+        push_u16(&mut data, TLS_VERSION_1_3);
+        push_ext(out, EXT_SUPPORTED_VERSIONS, data.as_slice());
+    }
+
+    fn push_hrr_key_share(out: &mut Vec<u8>, group_id: u16) {
+        let mut data: Vec<u8> = Vec::new();
+        push_u16(&mut data, group_id);
+        push_ext(out, EXT_KEY_SHARE, data.as_slice());
+    }
+
+    fn push_server_key_share(out: &mut Vec<u8>, group_id: u16, key: &[u8]) {
+        let mut data: Vec<u8> = Vec::new();
+        push_u16(&mut data, group_id);
+        push_u16(&mut data, key.len() as u16);
+        data.extend_from_slice(key);
+        push_ext(out, EXT_KEY_SHARE, data.as_slice());
+    }
+
+    fn push_cookie_ext(out: &mut Vec<u8>, cookie: &[u8]) {
+        let mut data: Vec<u8> = Vec::new();
+        push_u16(&mut data, cookie.len() as u16);
+        data.extend_from_slice(cookie);
+        push_ext(out, EXT_COOKIE, data.as_slice());
+    }
+
+    fn wrap_handshake(msg_type: u8, body: &[u8]) -> Vec<u8> {
+        let mut msg: Vec<u8> = Vec::new();
+        msg.push(msg_type);
+        push_u24(&mut msg, body.len());
+        msg.extend_from_slice(body);
+        msg
+    }
+
+    #[test]
+    fn parses_and_validates_hello_retry_requests() {
+        let session_id = [0x42u8; 32];
+        let server_random = [0x11u8; 32];
+
+        // Valid HRR requesting P-256.
+        let mut ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut ext);
+        push_hrr_key_share(&mut ext, GROUP_SECP256R1);
+        let body = build_hello_body(&HRR_RANDOM, &session_id, 0x1301, ext.as_slice());
+        assert_eq!(
+            parse_server_hello(body.as_slice(), &session_id, NamedGroup::X25519),
+            Ok(ServerHelloResult::HelloRetryRequest {
+                suite: CipherSuite::Aes128GcmSha256,
+                selected_group: Some(NamedGroup::Secp256r1),
+                cookie: None,
+            })
+        );
+
+        // Valid HRR requesting P-384 with a cookie.
+        let mut ext2: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut ext2);
+        push_hrr_key_share(&mut ext2, GROUP_SECP384R1);
+        push_cookie_ext(&mut ext2, b"retry-token");
+        let body2 = build_hello_body(&HRR_RANDOM, &session_id, 0x1302, ext2.as_slice());
+        let mut expected_cookie: Vec<u8> = Vec::new();
+        expected_cookie.extend_from_slice(b"retry-token");
+        assert_eq!(
+            parse_server_hello(body2.as_slice(), &session_id, NamedGroup::X25519),
+            Ok(ServerHelloResult::HelloRetryRequest {
+                suite: CipherSuite::Aes256GcmSha384,
+                selected_group: Some(NamedGroup::Secp384r1),
+                cookie: Some(expected_cookie.clone()),
+            })
+        );
+
+        // Valid cookie-only HRR (keeps X25519).
+        let mut ext3: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut ext3);
+        push_cookie_ext(&mut ext3, b"retry-token");
+        let body3 = build_hello_body(&HRR_RANDOM, &session_id, 0x1303, ext3.as_slice());
+        assert_eq!(
+            parse_server_hello(body3.as_slice(), &session_id, NamedGroup::X25519),
+            Ok(ServerHelloResult::HelloRetryRequest {
+                suite: CipherSuite::ChaCha20Poly1305Sha256,
+                selected_group: None,
+                cookie: Some(expected_cookie),
+            })
+        );
+
+        // Reject no-op HRR (neither key_share nor cookie).
+        let mut noop_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut noop_ext);
+        let noop = build_hello_body(&HRR_RANDOM, &session_id, 0x1301, noop_ext.as_slice());
+        assert_eq!(
+            parse_server_hello(noop.as_slice(), &session_id, NamedGroup::X25519),
+            Err(TlsError::Protocol)
+        );
+
+        // Reject HRR requesting a group already sent in ClientHello1.
+        let mut same_group_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut same_group_ext);
+        push_hrr_key_share(&mut same_group_ext, GROUP_X25519);
+        let same_group = build_hello_body(&HRR_RANDOM, &session_id, 0x1301, same_group_ext.as_slice());
+        assert_eq!(
+            parse_server_hello(same_group.as_slice(), &session_id, NamedGroup::X25519),
+            Err(TlsError::Protocol)
+        );
+
+        // Reject HRR requesting an unsupported group (secp521r1).
+        let mut unsup_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut unsup_ext);
+        push_hrr_key_share(&mut unsup_ext, 0x0019);
+        let unsup = build_hello_body(&HRR_RANDOM, &session_id, 0x1301, unsup_ext.as_slice());
+        assert_eq!(
+            parse_server_hello(unsup.as_slice(), &session_id, NamedGroup::X25519),
+            Err(TlsError::Protocol)
+        );
+
+        // Reject HRR with empty cookie or oversized cookie.
+        let mut empty_cookie_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut empty_cookie_ext);
+        push_cookie_ext(&mut empty_cookie_ext, b"");
+        let empty_cookie = build_hello_body(&HRR_RANDOM, &session_id, 0x1301, empty_cookie_ext.as_slice());
+        assert_eq!(
+            parse_server_hello(empty_cookie.as_slice(), &session_id, NamedGroup::X25519),
+            Err(TlsError::Protocol)
+        );
+
+        let mut big_cookie: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i <= MAX_COOKIE_BYTES {
+            big_cookie.push(0xaa);
+            i += 1;
+        }
+        let mut big_cookie_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut big_cookie_ext);
+        push_cookie_ext(&mut big_cookie_ext, big_cookie.as_slice());
+        let oversized = build_hello_body(&HRR_RANDOM, &session_id, 0x1301, big_cookie_ext.as_slice());
+        assert_eq!(
+            parse_server_hello(oversized.as_slice(), &session_id, NamedGroup::X25519),
+            Err(TlsError::Protocol)
+        );
+
+        // Reject HRR with duplicate or unexpected extensions.
+        let mut dup_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut dup_ext);
+        push_hrr_key_share(&mut dup_ext, GROUP_SECP256R1);
+        push_hrr_key_share(&mut dup_ext, GROUP_SECP384R1);
+        let dup = build_hello_body(&HRR_RANDOM, &session_id, 0x1301, dup_ext.as_slice());
+        assert_eq!(
+            parse_server_hello(dup.as_slice(), &session_id, NamedGroup::X25519),
+            Err(TlsError::Protocol)
+        );
+
+        let mut extra_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut extra_ext);
+        push_hrr_key_share(&mut extra_ext, GROUP_SECP256R1);
+        push_ext(&mut extra_ext, EXT_SERVER_NAME, b"");
+        let extra = build_hello_body(&HRR_RANDOM, &session_id, 0x1301, extra_ext.as_slice());
+        assert_eq!(
+            parse_server_hello(extra.as_slice(), &session_id, NamedGroup::X25519),
+            Err(TlsError::Protocol)
+        );
+
+        // Reject ServerHello containing cookie, wrong group, or wrong key length.
+        let mut sh_cookie_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut sh_cookie_ext);
+        push_server_key_share(&mut sh_cookie_ext, GROUP_X25519, &[9u8; 32]);
+        push_cookie_ext(&mut sh_cookie_ext, b"nope");
+        let sh_cookie = build_hello_body(&server_random, &session_id, 0x1301, sh_cookie_ext.as_slice());
+        assert_eq!(
+            parse_server_hello(sh_cookie.as_slice(), &session_id, NamedGroup::X25519),
+            Err(TlsError::Protocol)
+        );
+
+        let mut sh_wrong_len_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut sh_wrong_len_ext);
+        push_server_key_share(&mut sh_wrong_len_ext, GROUP_SECP256R1, &[9u8; 32]);
+        let sh_wrong_len = build_hello_body(&server_random, &session_id, 0x1301, sh_wrong_len_ext.as_slice());
+        assert_eq!(
+            parse_server_hello(sh_wrong_len.as_slice(), &session_id, NamedGroup::Secp256r1),
+            Err(TlsError::Protocol)
+        );
+
+        let mut sh_wrong_group_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut sh_wrong_group_ext);
+        push_server_key_share(&mut sh_wrong_group_ext, GROUP_X25519, &[9u8; 32]);
+        let sh_wrong_group = build_hello_body(&server_random, &session_id, 0x1301, sh_wrong_group_ext.as_slice());
+        assert_eq!(
+            parse_server_hello(sh_wrong_group.as_slice(), &session_id, NamedGroup::Secp256r1),
+            Err(TlsError::Protocol)
+        );
+    }
+
+    #[test]
+    fn damaged_server_hellos_never_stop_the_program() {
+        let session_id = [0x42u8; 32];
+        let server_random = [0x11u8; 32];
+
+        let mut hrr_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut hrr_ext);
+        push_hrr_key_share(&mut hrr_ext, GROUP_SECP256R1);
+        push_cookie_ext(&mut hrr_ext, b"cookie");
+        let hrr_body = build_hello_body(&HRR_RANDOM, &session_id, 0x1301, hrr_ext.as_slice());
+
+        let mut sh_ext: Vec<u8> = Vec::new();
+        push_supported_version_13(&mut sh_ext);
+        push_server_key_share(&mut sh_ext, GROUP_SECP256R1, &[4u8; 65]);
+        let sh_body = build_hello_body(&server_random, &session_id, 0x1301, sh_ext.as_slice());
+
+        let mut damage = Damage::new();
+        let mut round: usize = 0;
+        while round < 10_000 {
+            let mut_hrr = damage.of(hrr_body.as_slice());
+            let _ = parse_server_hello(mut_hrr.as_slice(), &session_id, NamedGroup::X25519);
+            let mut_sh = damage.of(sh_body.as_slice());
+            let _ = parse_server_hello(mut_sh.as_slice(), &session_id, NamedGroup::Secp256r1);
+            round += 1;
+        }
+    }
+
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.push(tag);
+        if body.len() < 128 {
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.push((body.len() >> 8) as u8);
+            out.push((body.len() & 0xff) as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn join_parts(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < parts.len() {
+            out.extend_from_slice(parts[i].as_slice());
+            i += 1;
+        }
+        out
+    }
+
+    fn test_cert_name(text: &str) -> Vec<u8> {
+        let pair = tlv(
+            0x30,
+            join_parts(&[tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0c, text.as_bytes())]).as_slice(),
+        );
+        tlv(0x30, tlv(0x31, pair.as_slice()).as_slice())
+    }
+
+    fn test_cert_bits(body: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.push(0);
+        out.extend_from_slice(body);
+        tlv(0x03, out.as_slice())
+    }
+
+    fn test_cert_ext(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        parts.push(tlv(0x06, oid));
+        if critical {
+            parts.push(tlv(0x01, &[0xff]));
+        }
+        parts.push(tlv(0x04, value));
+        tlv(0x30, join_parts(parts.as_slice()).as_slice())
+    }
+
+    fn test_p256_spki(secret: u8) -> Vec<u8> {
+        let public = p256_public_key(&[secret; 32]).unwrap();
+        let kind = tlv(
+            0x30,
+            &[
+                0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
+                0xce, 0x3d, 0x03, 0x01, 0x07,
+            ],
+        );
+        tlv(0x30, join_parts(&[kind, test_cert_bits(public.as_slice())]).as_slice())
+    }
+
+    fn issue_test_cert(
+        signer: u8,
+        issuer: &str,
+        subject: &str,
+        secret: u8,
+        extensions: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let alg = tlv(0x30, tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]).as_slice());
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        parts.push(tlv(0xa0, &[0x02, 0x01, 0x02]));
+        parts.push(tlv(0x02, &[0x01]));
+        parts.push(alg.clone());
+        parts.push(test_cert_name(issuer));
+        parts.push(tlv(
+            0x30,
+            join_parts(&[tlv(0x17, b"200101000000Z"), tlv(0x17, b"400101000000Z")]).as_slice(),
+        ));
+        parts.push(test_cert_name(subject));
+        parts.push(test_p256_spki(secret));
+        parts.push(tlv(0xa3, tlv(0x30, join_parts(extensions).as_slice()).as_slice()));
+        let body = tlv(0x30, join_parts(parts.as_slice()).as_slice());
+        let sig = p256_sign_der_with_sha(&[signer; 32], body.as_slice()).unwrap();
+        tlv(0x30, join_parts(&[body, alg, test_cert_bits(sig.as_slice())]).as_slice())
+    }
+
+    fn test_ca_and_leaf(host: &str) -> (Vec<u8>, Vec<u8>, [u8; 32]) {
+        let ca_basic = test_cert_ext(&[0x55, 0x1d, 0x13], true, &[0x30, 0x03, 0x01, 0x01, 0xff]);
+        let root = issue_test_cert(1, "Test CA", "Test CA", 1, &[ca_basic]);
+        let san = test_cert_ext(
+            &[0x55, 0x1d, 0x11],
+            false,
+            tlv(0x30, tlv(0x82, host.as_bytes()).as_slice()).as_slice(),
+        );
+        let eku = test_cert_ext(
+            &[0x55, 0x1d, 0x25],
+            false,
+            tlv(0x30, tlv(0x06, &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]).as_slice())
+                .as_slice(),
+        );
+        let leaf = issue_test_cert(1, "Test CA", host, 2, &[san, eku]);
+        (root, leaf, [2u8; 32])
+    }
+
+    #[derive(Drop)]
+    struct ParsedClientHello {
+        record_version: u16,
+        message: Vec<u8>,
+        random: Vec<u8>,
+        session_id: Vec<u8>,
+        key_group: u16,
+        key_bytes: Vec<u8>,
+        cookie: Option<Vec<u8>>,
+    }
+
+    fn read_client_hello(stream: &mut TcpStream) -> ParsedClientHello {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut header = [0u8; 5];
+        read_exact_deadline(stream, deadline, &mut header).unwrap();
+        assert_eq!(header[0], CONTENT_HANDSHAKE);
+        let record_version = ((header[1] as u16) << 8) | (header[2] as u16);
+        let rec_len = ((header[3] as usize) << 8) | (header[4] as usize);
+        let mut message: Vec<u8> = Vec::with_capacity(rec_len);
+        let mut i: usize = 0;
+        while i < rec_len {
+            message.push(0);
+            i += 1;
+        }
+        read_exact_deadline(stream, deadline, message.as_mut_slice()).unwrap();
+        assert_eq!(message[0], HANDSHAKE_CLIENT_HELLO);
+        let body = &message[4..];
+        let mut pos: usize = 0;
+        let _legacy = read_u16(body, &mut pos).unwrap();
+        let random_slice = read_bytes(body, &mut pos, 32).unwrap();
+        let mut random: Vec<u8> = Vec::new();
+        random.extend_from_slice(random_slice);
+        let sid_len = read_u8(body, &mut pos).unwrap() as usize;
+        let sid_slice = read_bytes(body, &mut pos, sid_len).unwrap();
+        let mut session_id: Vec<u8> = Vec::new();
+        session_id.extend_from_slice(sid_slice);
+        let cs_len = read_u16(body, &mut pos).unwrap() as usize;
+        let _ = read_bytes(body, &mut pos, cs_len).unwrap();
+        let comp_len = read_u8(body, &mut pos).unwrap() as usize;
+        let _ = read_bytes(body, &mut pos, comp_len).unwrap();
+        let exts_len = read_u16(body, &mut pos).unwrap() as usize;
+        let exts = read_bytes(body, &mut pos, exts_len).unwrap();
+        let mut epos: usize = 0;
+        let mut key_group: u16 = 0;
+        let mut key_bytes: Vec<u8> = Vec::new();
+        let mut cookie: Option<Vec<u8>> = None;
+        while epos < exts.len() {
+            let ext_type = read_u16(exts, &mut epos).unwrap();
+            let ext_len = read_u16(exts, &mut epos).unwrap() as usize;
+            let ext_data = read_bytes(exts, &mut epos, ext_len).unwrap();
+            if ext_type == EXT_KEY_SHARE {
+                let mut kp: usize = 0;
+                let _list_len = read_u16(ext_data, &mut kp).unwrap();
+                key_group = read_u16(ext_data, &mut kp).unwrap();
+                let klen = read_u16(ext_data, &mut kp).unwrap() as usize;
+                let k = read_bytes(ext_data, &mut kp, klen).unwrap();
+                key_bytes.extend_from_slice(k);
+            } else if ext_type == EXT_COOKIE {
+                let mut cp: usize = 0;
+                let clen = read_u16(ext_data, &mut cp).unwrap() as usize;
+                let c = read_bytes(ext_data, &mut cp, clen).unwrap();
+                let mut owned: Vec<u8> = Vec::new();
+                owned.extend_from_slice(c);
+                cookie = Some(owned);
+            }
+        }
+        ParsedClientHello {
+            record_version,
+            message,
+            random,
+            session_id,
+            key_group,
+            key_bytes,
+            cookie,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockServerMode {
+        Complete,
+        SecondHrr,
+        MismatchSuite,
+        MismatchGroup,
+        OffCurveServerKey,
+    }
+
+    fn run_hrr_test(
+        hrr_cipher_id: u16,
+        hrr_group: Option<NamedGroup>,
+        hrr_cookie: Option<&'static [u8]>,
+        mode: MockServerMode,
+    ) -> Result<Vec<u8>, TlsError> {
+        let host = "hrr.test";
+        let (root, leaf, leaf_secret) = test_ca_and_leaf(host);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_leaf = leaf.clone();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let ch1 = read_client_hello(&mut stream);
+            assert_eq!(ch1.key_group, GROUP_X25519);
+            assert!(ch1.cookie.is_none());
+
+            let hrr_suite = CipherSuite::from_id(hrr_cipher_id).unwrap();
+            let mut hrr_ext: Vec<u8> = Vec::new();
+            push_supported_version_13(&mut hrr_ext);
+            match hrr_group {
+                Some(group) => push_hrr_key_share(&mut hrr_ext, group.id()),
+                None => {}
+            }
+            match hrr_cookie {
+                Some(cookie_bytes) => push_cookie_ext(&mut hrr_ext, cookie_bytes),
+                None => {}
+            }
+            let hrr_body = build_hello_body(
+                &HRR_RANDOM,
+                ch1.session_id.as_slice(),
+                hrr_cipher_id,
+                hrr_ext.as_slice(),
+            );
+            let hrr_msg = wrap_handshake(HANDSHAKE_SERVER_HELLO, hrr_body.as_slice());
+            let hrr_rec = build_plain_record(CONTENT_HANDSHAKE, TLS_VERSION_1_2, hrr_msg.as_slice()).unwrap();
+            stream.write_all(hrr_rec.as_slice()).unwrap();
+            // RFC 8446 Appendix D.4: server may send a dummy CCS right after HRR.
+            let ccs_rec = build_plain_record(CONTENT_CHANGE_CIPHER_SPEC, TLS_VERSION_1_2, &[1]).unwrap();
+            stream.write_all(ccs_rec.as_slice()).unwrap();
+
+            let ch2 = read_client_hello(&mut stream);
+            assert_eq!(ch2.record_version, TLS_VERSION_1_2);
+            assert_eq!(ch2.random.as_slice(), ch1.random.as_slice());
+            assert_eq!(ch2.session_id.as_slice(), ch1.session_id.as_slice());
+            let active_group = match hrr_group {
+                Some(group) => group,
+                None => NamedGroup::X25519,
+            };
+            assert_eq!(ch2.key_group, active_group.id());
+            match hrr_cookie {
+                Some(expected) => assert_eq!(ch2.cookie.as_ref().unwrap().as_slice(), expected),
+                None => assert!(ch2.cookie.is_none()),
+            }
+
+            match mode {
+                MockServerMode::SecondHrr => {
+                    let _ = stream.write_all(hrr_rec.as_slice());
+                    return;
+                }
+                MockServerMode::MismatchSuite => {
+                    let bad_cipher = if hrr_cipher_id == 0x1301 { 0x1302 } else { 0x1301 };
+                    let mut sh_ext: Vec<u8> = Vec::new();
+                    push_supported_version_13(&mut sh_ext);
+                    let pubkey = p256_public_key(&[0x33u8; 32]).unwrap();
+                    push_server_key_share(&mut sh_ext, active_group.id(), pubkey.as_slice());
+                    let sh_body = build_hello_body(&[0x55u8; 32], ch2.session_id.as_slice(), bad_cipher, sh_ext.as_slice());
+                    let sh_msg = wrap_handshake(HANDSHAKE_SERVER_HELLO, sh_body.as_slice());
+                    let sh_rec = build_plain_record(CONTENT_HANDSHAKE, TLS_VERSION_1_2, sh_msg.as_slice()).unwrap();
+                    let _ = stream.write_all(sh_rec.as_slice());
+                    return;
+                }
+                MockServerMode::MismatchGroup => {
+                    let mut sh_ext: Vec<u8> = Vec::new();
+                    push_supported_version_13(&mut sh_ext);
+                    push_server_key_share(&mut sh_ext, GROUP_X25519, &[0x22u8; 32]);
+                    let sh_body = build_hello_body(&[0x55u8; 32], ch2.session_id.as_slice(), hrr_cipher_id, sh_ext.as_slice());
+                    let sh_msg = wrap_handshake(HANDSHAKE_SERVER_HELLO, sh_body.as_slice());
+                    let sh_rec = build_plain_record(CONTENT_HANDSHAKE, TLS_VERSION_1_2, sh_msg.as_slice()).unwrap();
+                    let _ = stream.write_all(sh_rec.as_slice());
+                    return;
+                }
+                MockServerMode::OffCurveServerKey => {
+                    let mut bad_pub = p256_public_key(&[0x33u8; 32]).unwrap();
+                    bad_pub[64] ^= 1;
+                    let mut sh_ext: Vec<u8> = Vec::new();
+                    push_supported_version_13(&mut sh_ext);
+                    push_server_key_share(&mut sh_ext, GROUP_SECP256R1, bad_pub.as_slice());
+                    let sh_body = build_hello_body(&[0x55u8; 32], ch2.session_id.as_slice(), hrr_cipher_id, sh_ext.as_slice());
+                    let sh_msg = wrap_handshake(HANDSHAKE_SERVER_HELLO, sh_body.as_slice());
+                    let sh_rec = build_plain_record(CONTENT_HANDSHAKE, TLS_VERSION_1_2, sh_msg.as_slice()).unwrap();
+                    let _ = stream.write_all(sh_rec.as_slice());
+                    return;
+                }
+                MockServerMode::Complete => {}
+            }
+
+            let (server_public, shared_secret): (Vec<u8>, Vec<u8>) = match active_group {
+                NamedGroup::X25519 => {
+                    let s_sec = [0x33u8; 32];
+                    let s_pub = x25519_public_bytes(&s_sec);
+                    let ss = x25519_shared_bytes(&s_sec, ch2.key_bytes.as_slice()).unwrap();
+                    let mut pv: Vec<u8> = Vec::new();
+                    pv.extend_from_slice(s_pub.as_slice());
+                    let mut sv: Vec<u8> = Vec::new();
+                    sv.extend_from_slice(ss.as_slice());
+                    (pv, sv)
+                }
+                NamedGroup::Secp256r1 => {
+                    let s_sec = [0x33u8; 32];
+                    let s_pub = p256_public_key(&s_sec).unwrap();
+                    let ss = p256_shared_secret(&s_sec, ch2.key_bytes.as_slice()).unwrap();
+                    (s_pub, ss)
+                }
+                NamedGroup::Secp384r1 => {
+                    let s_sec = [0x33u8; 48];
+                    let s_pub = p384_public_key(&s_sec).unwrap();
+                    let ss = p384_shared_secret(&s_sec, ch2.key_bytes.as_slice()).unwrap();
+                    (s_pub, ss)
+                }
+            };
+
+            let mut sh_ext: Vec<u8> = Vec::new();
+            push_supported_version_13(&mut sh_ext);
+            push_server_key_share(&mut sh_ext, active_group.id(), server_public.as_slice());
+            let sh_body = build_hello_body(
+                &[0x55u8; 32],
+                ch2.session_id.as_slice(),
+                hrr_cipher_id,
+                sh_ext.as_slice(),
+            );
+            let sh_msg = wrap_handshake(HANDSHAKE_SERVER_HELLO, sh_body.as_slice());
+            let sh_rec = build_plain_record(CONTENT_HANDSHAKE, TLS_VERSION_1_2, sh_msg.as_slice()).unwrap();
+            stream.write_all(sh_rec.as_slice()).unwrap();
+
+            let mut transcript =
+                build_message_hash_transcript(hrr_suite, ch1.message.as_slice(), hrr_msg.as_slice());
+            transcript.extend_from_slice(ch2.message.as_slice());
+            transcript.extend_from_slice(sh_msg.as_slice());
+
+            let hash_len = hrr_suite.hash_len();
+            let mut zeros: Vec<u8> = Vec::new();
+            let mut z: usize = 0;
+            while z < hash_len {
+                zeros.push(0);
+                z += 1;
+            }
+            let empty_hash = hash_bytes(hrr_suite, b"");
+            let early_secret = hkdf_extract(hrr_suite, zeros.as_slice(), zeros.as_slice());
+            let derived_early = derive_secret(hrr_suite, early_secret.as_slice(), "derived", empty_hash.as_slice());
+            let handshake_secret = hkdf_extract(hrr_suite, derived_early.as_slice(), shared_secret.as_slice());
+            let hello_hash = hash_bytes(hrr_suite, transcript.as_slice());
+            let server_hs_secret = derive_secret(hrr_suite, handshake_secret.as_slice(), "s hs traffic", hello_hash.as_slice());
+            let client_hs_secret = derive_secret(hrr_suite, handshake_secret.as_slice(), "c hs traffic", hello_hash.as_slice());
+            let mut server_hs = RecordState::from_secret(hrr_suite, server_hs_secret.as_slice()).unwrap();
+            let mut client_hs = RecordState::from_secret(hrr_suite, client_hs_secret.as_slice()).unwrap();
+
+            // EncryptedExtensions (empty)
+            let ee_msg = wrap_handshake(HANDSHAKE_ENCRYPTED_EXTENSIONS, &[0, 0]);
+            transcript.extend_from_slice(ee_msg.as_slice());
+            let ee_rec = server_hs.encrypt_record(CONTENT_HANDSHAKE, ee_msg.as_slice()).unwrap();
+            stream.write_all(ee_rec.as_slice()).unwrap();
+
+            // Certificate
+            let mut cert_entry: Vec<u8> = Vec::new();
+            push_u24(&mut cert_entry, server_leaf.len());
+            cert_entry.extend_from_slice(server_leaf.as_slice());
+            push_u16(&mut cert_entry, 0);
+            let mut cert_body: Vec<u8> = Vec::new();
+            cert_body.push(0);
+            push_u24(&mut cert_body, cert_entry.len());
+            cert_body.extend_from_slice(cert_entry.as_slice());
+            let cert_msg = wrap_handshake(HANDSHAKE_CERTIFICATE, cert_body.as_slice());
+            transcript.extend_from_slice(cert_msg.as_slice());
+            let cert_rec = server_hs.encrypt_record(CONTENT_HANDSHAKE, cert_msg.as_slice()).unwrap();
+            stream.write_all(cert_rec.as_slice()).unwrap();
+
+            // CertificateVerify (ecdsa_secp256r1_sha256 = 0x0403)
+            let mut signed: Vec<u8> = Vec::new();
+            let mut sp: usize = 0;
+            while sp < 64 {
+                signed.push(0x20);
+                sp += 1;
+            }
+            signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+            signed.push(0);
+            let cv_hash = hash_bytes(hrr_suite, transcript.as_slice());
+            signed.extend_from_slice(cv_hash.as_slice());
+            let sig = p256_sign_der_with_sha(&leaf_secret, signed.as_slice()).unwrap();
+            let mut cv_body: Vec<u8> = Vec::new();
+            push_u16(&mut cv_body, 0x0403);
+            push_u16(&mut cv_body, sig.len() as u16);
+            cv_body.extend_from_slice(sig.as_slice());
+            let cv_msg = wrap_handshake(HANDSHAKE_CERTIFICATE_VERIFY, cv_body.as_slice());
+            transcript.extend_from_slice(cv_msg.as_slice());
+            let cv_rec = server_hs.encrypt_record(CONTENT_HANDSHAKE, cv_msg.as_slice()).unwrap();
+            stream.write_all(cv_rec.as_slice()).unwrap();
+
+            // Server Finished
+            let sf_key = hkdf_expand_label(hrr_suite, server_hs_secret.as_slice(), "finished", b"", hash_len);
+            let sf_hash = hash_bytes(hrr_suite, transcript.as_slice());
+            let sf_verify = hmac_bytes(hrr_suite, sf_key.as_slice(), sf_hash.as_slice());
+            let sf_msg = wrap_handshake(HANDSHAKE_FINISHED, sf_verify.as_slice());
+            transcript.extend_from_slice(sf_msg.as_slice());
+            let sf_rec = server_hs.encrypt_record(CONTENT_HANDSHAKE, sf_msg.as_slice()).unwrap();
+            stream.write_all(sf_rec.as_slice()).unwrap();
+
+            let sf_transcript_hash = hash_bytes(hrr_suite, transcript.as_slice());
+            let derived_hs = derive_secret(hrr_suite, handshake_secret.as_slice(), "derived", empty_hash.as_slice());
+            let master_secret = hkdf_extract(hrr_suite, derived_hs.as_slice(), zeros.as_slice());
+            let client_app_secret = derive_secret(hrr_suite, master_secret.as_slice(), "c ap traffic", sf_transcript_hash.as_slice());
+            let server_app_secret = derive_secret(hrr_suite, master_secret.as_slice(), "s ap traffic", sf_transcript_hash.as_slice());
+            let mut client_app = RecordState::from_secret(hrr_suite, client_app_secret.as_slice()).unwrap();
+            let mut server_app = RecordState::from_secret(hrr_suite, server_app_secret.as_slice()).unwrap();
+
+            // Read client CCS + encrypted Client Finished.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut hdr = [0u8; 5];
+                read_exact_deadline(&mut stream, deadline, &mut hdr).unwrap();
+                let plen = ((hdr[3] as usize) << 8) | (hdr[4] as usize);
+                let mut payload: Vec<u8> = Vec::with_capacity(plen);
+                let mut k: usize = 0;
+                while k < plen {
+                    payload.push(0);
+                    k += 1;
+                }
+                read_exact_deadline(&mut stream, deadline, payload.as_mut_slice()).unwrap();
+                if hdr[0] == CONTENT_CHANGE_CIPHER_SPEC {
+                    continue;
+                }
+                let (inner, cf_msg) = client_hs.decrypt_record(&hdr, payload.as_slice()).unwrap();
+                assert_eq!(inner, CONTENT_HANDSHAKE);
+                assert_eq!(cf_msg[0], HANDSHAKE_FINISHED);
+                let cf_key = hkdf_expand_label(hrr_suite, client_hs_secret.as_slice(), "finished", b"", hash_len);
+                let expected_cf = hmac_bytes(hrr_suite, cf_key.as_slice(), sf_transcript_hash.as_slice());
+                assert_eq!(&cf_msg[4..], expected_cf.as_slice());
+                break;
+            }
+
+            // Read client app data ("ping") and reply ("pong").
+            let mut hdr = [0u8; 5];
+            read_exact_deadline(&mut stream, deadline, &mut hdr).unwrap();
+            let plen = ((hdr[3] as usize) << 8) | (hdr[4] as usize);
+            let mut payload: Vec<u8> = Vec::with_capacity(plen);
+            let mut k: usize = 0;
+            while k < plen {
+                payload.push(0);
+                k += 1;
+            }
+            read_exact_deadline(&mut stream, deadline, payload.as_mut_slice()).unwrap();
+            let (inner, plain) = client_app.decrypt_record(&hdr, payload.as_slice()).unwrap();
+            assert_eq!(inner, CONTENT_APPLICATION_DATA);
+            assert_eq!(plain.as_slice(), b"ping");
+
+            let reply = server_app.encrypt_record(CONTENT_APPLICATION_DATA, b"pong").unwrap();
+            stream.write_all(reply.as_slice()).unwrap();
+        });
+
+        let mut roots: Vec<Vec<u8>> = Vec::new();
+        roots.push(root);
+        let addrs = [addr];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = match connect_internal(host, addrs.iter().copied(), deadline, 5_000, Some(roots)) {
+            Ok(mut conn) => {
+                conn.write_all(b"ping")?;
+                let mut buf = [0u8; 32];
+                let count = conn.read(&mut buf)?;
+                let mut out: Vec<u8> = Vec::new();
+                out.extend_from_slice(&buf[0..count]);
+                Ok(out)
+            }
+            Err(error) => Err(error),
+        };
+        handle.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn completes_hello_retry_request_with_p256() {
+        let reply = run_hrr_test(0x1301, Some(NamedGroup::Secp256r1), None, MockServerMode::Complete).unwrap();
+        assert_eq!(reply.as_slice(), b"pong");
+    }
+
+    #[test]
+    fn completes_hello_retry_request_with_p384_and_cookie() {
+        let reply = run_hrr_test(
+            0x1302,
+            Some(NamedGroup::Secp384r1),
+            Some(b"stateless-retry-cookie"),
+            MockServerMode::Complete,
+        )
+        .unwrap();
+        assert_eq!(reply.as_slice(), b"pong");
+    }
+
+    #[test]
+    fn completes_cookie_only_hello_retry_request() {
+        let reply = run_hrr_test(
+            0x1303,
+            None,
+            Some(b"x25519-cookie"),
+            MockServerMode::Complete,
+        )
+        .unwrap();
+        assert_eq!(reply.as_slice(), b"pong");
+    }
+
+    #[test]
+    fn rejects_invalid_hello_retry_request_followups() {
+        assert_eq!(
+            run_hrr_test(0x1301, Some(NamedGroup::Secp256r1), None, MockServerMode::SecondHrr),
+            Err(TlsError::Protocol)
+        );
+        assert_eq!(
+            run_hrr_test(0x1301, Some(NamedGroup::Secp256r1), None, MockServerMode::MismatchSuite),
+            Err(TlsError::Protocol)
+        );
+        assert_eq!(
+            run_hrr_test(0x1301, Some(NamedGroup::Secp256r1), None, MockServerMode::MismatchGroup),
+            Err(TlsError::Protocol)
+        );
+        assert_eq!(
+            run_hrr_test(0x1301, Some(NamedGroup::Secp256r1), None, MockServerMode::OffCurveServerKey),
+            Err(TlsError::Crypto)
+        );
     }
 }
