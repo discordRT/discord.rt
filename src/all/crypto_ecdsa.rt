@@ -595,6 +595,27 @@ pub fn p256_shared_secret(secret: &[u8], peer_public_uncompressed: &[u8]) -> Opt
     curve.shared_secret(secret, &x, &y)
 }
 
+pub fn p384_secret_is_valid(secret: &[u8]) -> bool {
+    match curve_params(EcCurve::P384) {
+        Some(curve) => curve.secret_scalar(secret).is_some(),
+        None => false,
+    }
+}
+
+pub fn p384_public_key(secret: &[u8]) -> Option<Vec<u8>> {
+    let curve = curve_params(EcCurve::P384)?;
+    curve.public_key(secret)
+}
+
+pub fn p384_shared_secret(secret: &[u8], peer_public_uncompressed: &[u8]) -> Option<Vec<u8>> {
+    if peer_public_uncompressed.len() != 97 {
+        return None;
+    }
+    let curve = curve_params(EcCurve::P384)?;
+    let (x, y) = parse_ec_public_key(peer_public_uncompressed)?;
+    curve.shared_secret(secret, &x, &y)
+}
+
 fn rfc6979_input(v: &[u8], marker: u8, secret: &[u8], hash: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     append_bytes(&mut out, v);
@@ -672,7 +693,7 @@ mod tests {
     use super::{
         curve_params, ecdsa_verify, ecdsa_verify_der, ecdsa_verify_der_with_sha, encode_der_signature,
         p256_public_key, p256_secret_is_valid, p256_shared_secret, p256_sign, p256_sign_der_with_sha,
-        parse_der_signature, EcCurve,
+        p384_public_key, p384_secret_is_valid, p384_shared_secret, parse_der_signature, EcCurve,
     };
     use crate::crypto_bigint::big_from_hex;
     use crate::crypto_hash::sha256_bytes;
@@ -893,9 +914,50 @@ mod tests {
     }
 
     #[test]
+    fn p384_shared_secret_matches_rfc5903() {
+        let i = hex_to_bytes("099f3c7034d4a2c699884d73a375a67f7624ef7c6b3c0f160647b67414dce655e35b538041e649ee3faef896783ab194");
+        let r = hex_to_bytes("41cb0779b4bdb85d47846725fbec3c9430fab46cc8dc5060855cc9bda0aa2942e0308312916b8ed2960e4bd55a7448fc");
+        let gi = p384_public_key(i.as_slice()).unwrap();
+        let gr = p384_public_key(r.as_slice()).unwrap();
+        let expected_gi = hex_to_bytes("04667842d7d180ac2cde6f74f37551f55755c7645c20ef73e31634fe72b4c55ee6de3ac808acb4bdb4c88732aee95f41aa9482ed1fc0eeb9cafc4984625ccfc23f65032149e0e144ada024181535a0f38eeb9fcff3c2c947dae69b4c634573a81c");
+        let expected_gr = hex_to_bytes("04e558dbef53eecde3d3fccfc1aea08a89a987475d12fd950d83cfa41732bc509d0d1ac43a0336def96fda41d0774a3571dcfbec7aacf3196472169e838430367f66eebe3c6e70c416dd5f0c68759dd1fff83fa40142209dff5eaad96db9e6386c");
+        assert!(same(gi.as_slice(), expected_gi.as_slice()));
+        assert!(same(gr.as_slice(), expected_gr.as_slice()));
+        let expected = hex_to_bytes("11187331c279962d93d604243fd592cb9d0a926f422e47187521287e7156c5c4d603135569b9e9d09cf5d4a270f59746");
+        let from_i = p384_shared_secret(i.as_slice(), gr.as_slice()).unwrap();
+        let from_r = p384_shared_secret(r.as_slice(), gi.as_slice()).unwrap();
+        assert!(same(from_i.as_slice(), expected.as_slice()));
+        assert!(same(from_r.as_slice(), expected.as_slice()));
+    }
+
+    #[test]
+    fn p384_rejects_keys_outside_the_curve() {
+        let zero = [0u8; 48];
+        let order = hex_to_bytes("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973");
+        let short = [7u8; 32];
+        let valid = [7u8; 48];
+        assert!(!p384_secret_is_valid(&zero));
+        assert!(!p384_secret_is_valid(order.as_slice()));
+        assert!(!p384_secret_is_valid(&short));
+        assert!(p384_secret_is_valid(&valid));
+        assert!(p384_public_key(&zero).is_none());
+        assert!(p384_public_key(order.as_slice()).is_none());
+        let mut off_curve = p384_public_key(&valid).unwrap();
+        off_curve[96] ^= 1;
+        assert!(p384_shared_secret(&valid, off_curve.as_slice()).is_none());
+        let mut compressed = p384_public_key(&valid).unwrap();
+        compressed[0] = 0x02;
+        assert!(p384_shared_secret(&valid, &compressed[0..49]).is_none());
+        let p256_pub = p256_public_key(&short).unwrap();
+        assert!(p384_shared_secret(&valid, p256_pub.as_slice()).is_none());
+    }
+
+    #[test]
     fn damaged_keys_and_signatures_never_stop_the_program() {
         let secret = [7u8; 32];
         let public = p256_public_key(&secret).unwrap();
+        let secret384 = [9u8; 48];
+        let public384 = p384_public_key(&secret384).unwrap();
         let signature = p256_sign_der_with_sha(&secret, b"message").unwrap();
         let hash = sha256_bytes(b"message");
         let mut damage = Damage::new();
@@ -904,10 +966,12 @@ mod tests {
             let _ = parse_der_signature(damage.of(signature.as_slice()).as_slice());
             if round % 100 == 0 {
                 let key = damage.of(public.as_slice());
+                let key384 = damage.of(public384.as_slice());
                 let other = damage.of(signature.as_slice());
                 let _ = ecdsa_verify_der(EcCurve::P256, key.as_slice(), hash.as_slice(), signature.as_slice());
                 let _ = ecdsa_verify_der(EcCurve::P256, public.as_slice(), hash.as_slice(), other.as_slice());
                 let _ = p256_shared_secret(&secret, key.as_slice());
+                let _ = p384_shared_secret(&secret384, key384.as_slice());
             }
             round += 1;
         }
