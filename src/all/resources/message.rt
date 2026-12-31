@@ -661,6 +661,18 @@ impl Rest {
         self.delete(format!("/channels/{channel_id}/messages/pins/{message_id}"), ())
     }
 
+    pub fn get_pins_legacy(&self, channel_id: Snowflake) -> Result<Vec<Message>, Error> {
+        self.get(format!("/channels/{channel_id}/pins"), ())
+    }
+
+    pub fn pin_message_legacy(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), Error> {
+        self.put(format!("/channels/{channel_id}/pins/{message_id}"), ())
+    }
+
+    pub fn unpin_message_legacy(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/channels/{channel_id}/pins/{message_id}"), ())
+    }
+
     pub fn create_reaction(&self, channel_id: Snowflake, message_id: Snowflake, emoji: impl Into<PartialEmoji>) -> Result<(), Error> {
         self.put(format!("{}/@me", reactions(channel_id, message_id, emoji.into())), ())
     }
@@ -732,6 +744,9 @@ mod tests {
             "GET /channels/1/messages/pins?limit=5" => rest.get_channel_pins(id(1), GetChannelPins::new().limit(5)),
             "PUT /channels/1/messages/pins/2" => rest.pin_message(id(1), id(2)),
             "DELETE /channels/1/messages/pins/2" => rest.unpin_message(id(1), id(2)),
+            "GET /channels/1/pins" => rest.get_pins_legacy(id(1)),
+            "PUT /channels/1/pins/2" => rest.pin_message_legacy(id(1), id(2)),
+            "DELETE /channels/1/pins/2" => rest.unpin_message_legacy(id(1), id(2)),
             "PUT /channels/1/messages/2/reactions/%F0%9F%94%A5/@me" => rest.create_reaction(id(1), id(2), "\u{1F525}"),
             "DELETE /channels/1/messages/2/reactions/wave%3A7/@me" => rest.delete_own_reaction(id(1), id(2), "<:wave:7>"),
             "DELETE /channels/1/messages/2/reactions/wave%3A7/3" => rest.delete_user_reaction(id(1), id(2), "wave:7", id(3)),

@@ -4,6 +4,10 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+### Added
+
+- The legacy pin routes `GET/PUT/DELETE /channels/{channel_id}/pins`, alongside the current `/messages/pins` routes.
+
 ## [0.5.0] - 2026-12-31
 
 A new API. A bot is a `Bot` and a loop over its events. Each route of Discord has one function, with the name of its documentation, and each object has all its fields.

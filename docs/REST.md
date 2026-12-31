@@ -112,6 +112,9 @@ Every function of `Rest`, which `Bot` has too, with the route it calls. The name
 | [`get_channel_pins`](https://docs.discord.com/developers/resources/message#get-channel-pins) | `GET /channels/{channel_id}/messages/pins` |
 | [`pin_message`](https://docs.discord.com/developers/resources/message#pin-message) | `PUT /channels/{channel_id}/messages/pins/{message_id}` |
 | [`unpin_message`](https://docs.discord.com/developers/resources/message#unpin-message) | `DELETE /channels/{channel_id}/messages/pins/{message_id}` |
+| [`get_pins_legacy`](https://docs.discord.com/developers/resources/message#list-pins) | `GET /channels/{channel_id}/pins` (legacy) |
+| [`pin_message_legacy`](https://docs.discord.com/developers/resources/message#create-pin) | `PUT /channels/{channel_id}/pins/{message_id}` (legacy) |
+| [`unpin_message_legacy`](https://docs.discord.com/developers/resources/message#delete-pin) | `DELETE /channels/{channel_id}/pins/{message_id}` (legacy) |
 | [`get_channel_message`](https://docs.discord.com/developers/resources/message#get-channel-message) | `GET /channels/{channel_id}/messages/{message_id}` |
 | [`edit_message`](https://docs.discord.com/developers/resources/message#edit-message) | `PATCH /channels/{channel_id}/messages/{message_id}` |
 | [`delete_message`](https://docs.discord.com/developers/resources/message#delete-message) | `DELETE /channels/{channel_id}/messages/{message_id}` |

@@ -14,7 +14,7 @@ To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [guide](docs/GUID
 
 | Area | Status | What it does |
 |---|---|---|
-| REST | Complete | 259 functions for every route in Discord's documentation, except the deprecated ones. [REST functions](docs/REST.md) lists them. |
+| REST | Complete | 262 functions for Discord's documented routes, including the legacy pin endpoints. [REST functions](docs/REST.md) lists them. |
 | Objects | Complete | Messages, servers, members and the rest, with every field Discord documents. |
 | Files | Complete | Every route that takes a file: messages, answers to interactions, webhooks, forum posts, stickers and the others. |
 | Rate limits | Complete | Follows Discord's limits by itself: the bucket of each channel, guild and webhook, the global limit and a ceiling of 50 requests per second. A limit longer than a minute comes back as an error with the time left. |
@@ -33,7 +33,7 @@ To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [guide](docs/GUID
 
 ## Limits
 
-- **The live check covers the paths a bot uses.** On Discord, this version stays connected, resumes after a cut, reads a large server and its audit log, creates and configures a server, sends messages, files and webhooks, completes interactions with a person and holds encrypted voice calls. A second pass exercised 39 more route groups with temporary `mchk*` objects, all removed afterwards. Across the live programs, 164 of the 259 REST functions have run against Discord. The rest are user/OAuth routes, monetization and lobby routes, destructive moderation, soundboard audio or application administration that a bot should not exercise on a shared server.
+- **The live check covers the paths a bot uses.** On Discord, this version stays connected, resumes after a cut, reads a large server and its audit log, creates and configures a server, sends messages, files and webhooks, completes interactions with a person and holds encrypted voice calls. A second pass exercised 39 more route groups with temporary `mchk*` objects, all removed afterwards. Across the live programs, 164 of the 262 REST functions have run against Discord. The rest are user/OAuth routes, monetization and lobby routes, destructive moderation, soundboard audio or application administration that a bot should not exercise on a shared server.
 - **Voice takes Opus packets.** The [opus](https://github.com/discordRT/opus) library reads them from Ogg Opus files. Encoding and decoding audio are its next steps.
 - **Calls carry audio.** Video and screen sharing are out, and so are the DAVE fingerprints that two people compare with each other. The privacy code of the whole call is in.
 - **The cryptography has yet to meet an outside review.** It is new code, checked as the next section tells.
