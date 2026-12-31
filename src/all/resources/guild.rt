@@ -739,6 +739,33 @@ impl Rest {
     }
 }
 
+
+impl Guild {
+    pub fn edit(&self, client: &Rest, request: impl Into<ModifyGuild>) -> Result<Guild, Error> {
+        client.modify_guild(self.id, request)
+    }
+
+    pub fn create_channel(&self, client: &Rest, request: impl Into<CreateGuildChannel>) -> Result<Channel, Error> {
+        client.create_guild_channel(self.id, request)
+    }
+
+    pub fn create_role(&self, client: &Rest, request: impl Into<CreateGuildRole>) -> Result<Role, Error> {
+        client.create_guild_role(self.id, request)
+    }
+
+    pub fn kick_user(&self, client: &Rest, user_id: Snowflake) -> Result<(), Error> {
+        client.remove_guild_member(self.id, user_id)
+    }
+
+    pub fn ban_user(&self, client: &Rest, user_id: Snowflake) -> Result<(), Error> {
+        client.create_guild_ban(self.id, user_id, CreateGuildBan::new())
+    }
+
+    pub fn unban_user(&self, client: &Rest, user_id: Snowflake) -> Result<(), Error> {
+        client.remove_guild_ban(self.id, user_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

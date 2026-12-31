@@ -52,6 +52,46 @@ impl Cache {
         self.guilds.get(&guild_id)
     }
 
+    pub fn channels(&self, guild_id: Snowflake) -> Vec<&Channel> {
+        match self.guilds.get(&guild_id) {
+            Some(home) => home.channels.values().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn channel(&self, guild_id: Snowflake, channel_id: Snowflake) -> Option<&Channel> {
+        self.guilds.get(&guild_id)?.channels.get(&channel_id)
+    }
+
+    pub fn threads(&self, guild_id: Snowflake) -> Vec<&Channel> {
+        match self.guilds.get(&guild_id) {
+            Some(home) => home.threads.values().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn members(&self, guild_id: Snowflake) -> Vec<&GuildMember> {
+        match self.guilds.get(&guild_id) {
+            Some(home) => home.members.values().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn member(&self, guild_id: Snowflake, user_id: Snowflake) -> Option<&GuildMember> {
+        self.guilds.get(&guild_id)?.members.get(&user_id)
+    }
+
+    pub fn roles(&self, guild_id: Snowflake) -> Vec<&Role> {
+        match self.guilds.get(&guild_id) {
+            Some(home) => home.guild.roles.iter().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn role(&self, guild_id: Snowflake, role_id: Snowflake) -> Option<&Role> {
+        self.guilds.get(&guild_id)?.guild.roles.iter().find(|role| role.id == role_id)
+    }
+
     pub fn messages(&self, channel_id: Snowflake) -> Vec<&Message> {
         match self.messages.get(&channel_id) {
             Some(kept) => kept.values().collect(),
@@ -627,6 +667,10 @@ mod tests {
         cache.update(&Event::GuildMemberUpdate(change));
         let home = cache.guild(GUILD).unwrap();
         assert_eq!((home.guild.roles.len(), home.members.len(), home.member_count), (2, 3, 3));
+        assert_eq!(cache.members(GUILD).len(), 3);
+        assert!(cache.member(GUILD, USER).is_some());
+        assert!(cache.role(GUILD, helper).is_some());
+        assert!(cache.roles(GUILD).iter().any(|role| role.id == helper));
         assert!(home.guild.permissions_of(USER, &home.members[&USER]).contains(Permissions::MANAGE_MESSAGES));
         assert!(home.members[&USER].mute && home.members[&USER].deaf);
         cache.update(&Event::GuildRoleDelete(GuildRoleDelete { guild_id: GUILD, role_id: helper }));

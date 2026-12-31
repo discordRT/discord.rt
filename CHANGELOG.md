@@ -6,6 +6,9 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ### Added
 
+- Cache lookups for channels, threads, members and roles: `Cache::channel/channels/thread/threads/member/members/role/roles`.
+- Moderation actions on `Guild`, `GuildMember` and `Role`, including edit, kick, ban, role add/remove, timeout and role delete.
+
 - Object action helpers: `Message::reply/edit/delete/react/pin/unpin/crosspost` and `Channel::send/edit/delete`.
 - Automatic pagination with `all_channel_messages`, `all_channel_messages_page` and `all_guild_members`.
 - Typed event collectors: `watch_messages`, `watch_reactions`, `watch_components` and `watch_modals`.

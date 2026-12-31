@@ -246,6 +246,37 @@ impl Rest {
     }
 }
 
+
+impl GuildMember {
+    pub fn user_id(&self) -> Snowflake {
+        self.user.as_ref().map(|user| user.id).unwrap_or_default()
+    }
+
+    pub fn edit(&self, client: &Rest, guild_id: Snowflake, request: impl Into<ModifyGuildMember>) -> Result<GuildMember, Error> {
+        client.modify_guild_member(guild_id, self.user_id(), request)
+    }
+
+    pub fn kick(&self, client: &Rest, guild_id: Snowflake) -> Result<(), Error> {
+        client.remove_guild_member(guild_id, self.user_id())
+    }
+
+    pub fn ban(&self, client: &Rest, guild_id: Snowflake) -> Result<(), Error> {
+        client.create_guild_ban(guild_id, self.user_id(), CreateGuildBan::new())
+    }
+
+    pub fn add_role(&self, client: &Rest, guild_id: Snowflake, role_id: Snowflake) -> Result<(), Error> {
+        client.add_guild_member_role(guild_id, self.user_id(), role_id)
+    }
+
+    pub fn remove_role(&self, client: &Rest, guild_id: Snowflake, role_id: Snowflake) -> Result<(), Error> {
+        client.remove_guild_member_role(guild_id, self.user_id(), role_id)
+    }
+
+    pub fn timeout(&self, client: &Rest, guild_id: Snowflake, until: Timestamp) -> Result<GuildMember, Error> {
+        self.edit(client, guild_id, ModifyGuildMember::new().communication_disabled_until(until))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
