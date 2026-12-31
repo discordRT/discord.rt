@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::string::String;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -947,9 +948,13 @@ pub fn load_pem_certificates(pem: &str) -> Vec<Vec<u8>> {
 }
 
 const ROOTS_SECONDS: u64 = 3600;
+const MAX_CERT_DIR_FILES: usize = 2048;
+const MAX_CERT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SYSTEM_ROOTS: usize = 4096;
 
 struct LoadedRoots {
-    path: String,
+    file: String,
+    dir: String,
     loaded: Instant,
     roots: Arc<Vec<X509Certificate>>,
 }
@@ -963,16 +968,98 @@ fn chosen_bundle() -> String {
     }
 }
 
+fn chosen_cert_dir() -> String {
+    match std::env::var("SSL_CERT_DIR") {
+        Ok(path) => path,
+        Err(_) => String::new(),
+    }
+}
+
+fn push_unique_roots(out: &mut Vec<Vec<u8>>, seen: &mut HashSet<Vec<u8>>, certs: Vec<Vec<u8>>) {
+    for cert in certs {
+        if out.len() >= MAX_SYSTEM_ROOTS {
+            break;
+        }
+        if seen.insert(cert.clone()) {
+            out.push(cert);
+        }
+    }
+}
+
 fn read_bundle(path: &str) -> Vec<Vec<u8>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() > MAX_CERT_FILE_BYTES {
+                return Vec::new();
+            }
+        }
+        Err(_) => return Vec::new(),
+    }
     match std::fs::read_to_string(path) {
         Ok(pem) => load_pem_certificates(pem.as_str()),
         Err(_) => Vec::new(),
     }
 }
 
-fn load_roots_from(chosen: &str) -> Vec<Vec<u8>> {
-    if !chosen.is_empty() {
-        return read_bundle(chosen);
+fn read_cert_dir(dir: &str, out: &mut Vec<Vec<u8>>, seen: &mut HashSet<Vec<u8>>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(_) => return,
+    };
+    let mut files_checked: usize = 0;
+    for entry_result in entries {
+        if files_checked >= MAX_CERT_DIR_FILES || out.len() >= MAX_SYSTEM_ROOTS {
+            break;
+        }
+        let entry = match entry_result {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let file_name = entry.file_name();
+        match file_name.as_os_str().to_str() {
+            Some(name) if name.starts_with('.') => continue,
+            _ => {}
+        }
+        let path = entry.path();
+        match std::fs::metadata(&path) {
+            Ok(meta) => {
+                if !meta.is_file() || meta.len() > MAX_CERT_FILE_BYTES {
+                    continue;
+                }
+            }
+            Err(_) => continue,
+        }
+        files_checked += 1;
+        match std::fs::read_to_string(&path) {
+            Ok(pem) => push_unique_roots(out, seen, load_pem_certificates(pem.as_str())),
+            Err(_) => {}
+        }
+    }
+}
+
+fn load_roots_from_dirs(dirs: &str, out: &mut Vec<Vec<u8>>, seen: &mut HashSet<Vec<u8>>) {
+    for dir in dirs.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        read_cert_dir(dir, out, seen);
+        if out.len() >= MAX_SYSTEM_ROOTS {
+            break;
+        }
+    }
+}
+
+fn load_roots_from_sources(chosen_file: &str, chosen_dir: &str) -> Vec<Vec<u8>> {
+    if !chosen_file.is_empty() || !chosen_dir.is_empty() {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        if !chosen_file.is_empty() {
+            push_unique_roots(&mut out, &mut seen, read_bundle(chosen_file));
+        }
+        if !chosen_dir.is_empty() {
+            load_roots_from_dirs(chosen_dir, &mut out, &mut seen);
+        }
+        return out;
     }
     let paths: [&str; 5] = [
         "/etc/ssl/certs/ca-certificates.crt",
@@ -989,11 +1076,30 @@ fn load_roots_from(chosen: &str) -> Vec<Vec<u8>> {
         }
         i += 1;
     }
-    Vec::new()
+    let default_dirs: [&str; 3] = [
+        "/etc/ssl/certs",
+        "/etc/pki/tls/certs",
+        "/system/etc/security/cacerts",
+    ];
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut d: usize = 0;
+    while d < default_dirs.len() {
+        read_cert_dir(default_dirs[d], &mut out, &mut seen);
+        if !out.is_empty() {
+            return out;
+        }
+        d += 1;
+    }
+    out
+}
+
+fn load_roots_from(chosen: &str) -> Vec<Vec<u8>> {
+    load_roots_from_sources(chosen, "")
 }
 
 pub fn load_system_roots() -> Vec<Vec<u8>> {
-    load_roots_from(chosen_bundle().as_str())
+    load_roots_from_sources(chosen_bundle().as_str(), chosen_cert_dir().as_str())
 }
 
 pub fn parse_roots(root_ders: &[Vec<u8>]) -> Vec<X509Certificate> {
@@ -1010,23 +1116,34 @@ pub fn parse_roots(root_ders: &[Vec<u8>]) -> Vec<X509Certificate> {
 }
 
 pub fn system_roots() -> Arc<Vec<X509Certificate>> {
-    let path = chosen_bundle();
+    let file = chosen_bundle();
+    let dir = chosen_cert_dir();
     let mut loaded = match LOADED.lock() {
         Ok(value) => value,
-        Err(_) => return Arc::new(parse_roots(load_roots_from(path.as_str()).as_slice())),
+        Err(_) => {
+            return Arc::new(parse_roots(
+                load_roots_from_sources(file.as_str(), dir.as_str()).as_slice(),
+            ));
+        }
     };
     match &*loaded {
         Some(known) => {
-            if known.path == path && known.loaded.elapsed() < Duration::from_secs(ROOTS_SECONDS) {
+            if known.file == file
+                && known.dir == dir
+                && known.loaded.elapsed() < Duration::from_secs(ROOTS_SECONDS)
+            {
                 return known.roots.clone();
             }
         }
         None => {}
     }
-    let roots = Arc::new(parse_roots(load_roots_from(path.as_str()).as_slice()));
+    let roots = Arc::new(parse_roots(
+        load_roots_from_sources(file.as_str(), dir.as_str()).as_slice(),
+    ));
     if !roots.is_empty() {
         *loaded = Some(LoadedRoots {
-            path,
+            file,
+            dir,
             loaded: Instant::now(),
             roots: roots.clone(),
         });
@@ -1130,13 +1247,14 @@ pub fn verify_server_chain_with(
 #[cfg(test)]
 mod tests {
     use super::{
-        load_pem_certificates, load_roots_from, parse_certificate, parse_spki, system_roots,
-        verify_server_chain, PublicKey, SignatureAlgorithm, X509Error,
+        load_pem_certificates, load_roots_from, load_roots_from_sources, parse_certificate,
+        parse_spki, system_roots, verify_server_chain, PublicKey, SignatureAlgorithm, X509Error,
     };
     use crate::base64::encode_base64;
     use crate::crypto_ecdsa::{encode_der_signature, p256_public_key, p256_sign, p256_sign_der_with_sha};
     use crate::crypto_rsa::HashAlg;
-    use std::string::String;
+    use std::collections::HashSet;
+use std::string::String;
     use std::sync::Arc;
     use std::vec::Vec;
 
@@ -1544,5 +1662,49 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert!(load_roots_from("/nowhere/bundle.pem").is_empty());
         assert!(load_roots_from("").len() >= first.len());
+    }
+
+    fn pem_block(der: &[u8]) -> String {
+        let encoded = encode_base64(der);
+        format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", encoded)
+    }
+
+    #[test]
+    fn roots_are_loaded_from_cert_directories() {
+        let root_der = from_hex(ROOT_DER);
+        let int_der = from_hex(INT_DER);
+        let root_pem = pem_block(root_der.as_slice());
+        let int_pem = pem_block(int_der.as_slice());
+
+        let base = format!("/tmp/discord_rt_ssl_cert_dir_{}", std::process::id());
+        let dir1 = format!("{}/dir1", base);
+        let dir2 = format!("{}/dir2", base);
+        let nested = format!("{}/subdir", dir1);
+        let bundle = format!("{}/bundle.pem", base);
+        let _ = std::fs::remove_dir_all(base.as_str());
+        assert!(std::fs::create_dir_all(nested.as_str()).is_ok());
+        assert!(std::fs::create_dir_all(dir2.as_str()).is_ok());
+        assert!(std::fs::write(format!("{}/root.pem", dir1), root_pem.as_bytes()).is_ok());
+        assert!(std::fs::write(format!("{}/9ab62355.0", dir1), root_pem.as_bytes()).is_ok());
+        assert!(std::fs::write(format!("{}/.hidden.pem", dir1), int_pem.as_bytes()).is_ok());
+        assert!(std::fs::write(format!("{}/notes.txt", dir1), b"not a certificate").is_ok());
+        assert!(std::fs::write(format!("{}/nested.pem", nested), int_pem.as_bytes()).is_ok());
+        assert!(std::fs::write(format!("{}/extra.pem", dir2), int_pem.as_bytes()).is_ok());
+        assert!(std::fs::write(bundle.as_str(), root_pem.as_bytes()).is_ok());
+
+        let from_dir1 = load_roots_from_sources("", dir1.as_str());
+        assert_eq!(from_dir1.len(), 1);
+        assert_eq!(from_dir1[0], root_der);
+
+        let both_dirs = format!("{}:{}", dir1, dir2);
+        let from_both_dirs = load_roots_from_sources("", both_dirs.as_str());
+        assert_eq!(from_both_dirs.len(), 2);
+
+        let from_file_and_dir = load_roots_from_sources(bundle.as_str(), dir2.as_str());
+        assert_eq!(from_file_and_dir.len(), 2);
+
+        assert!(load_roots_from_sources("", "/nowhere/cert_dir").is_empty());
+
+        let _ = std::fs::remove_dir_all(base.as_str());
     }
 }
