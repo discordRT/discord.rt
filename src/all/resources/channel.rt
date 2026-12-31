@@ -1,0 +1,552 @@
+use crate::declare::{build, codes, flags, names, request, Object};
+use crate::*;
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum ChannelType {
+        GuildText = 0,
+        Dm = 1,
+        GuildVoice = 2,
+        GroupDm = 3,
+        GuildCategory = 4,
+        GuildAnnouncement = 5,
+        AnnouncementThread = 10,
+        PublicThread = 11,
+        PrivateThread = 12,
+        GuildStageVoice = 13,
+        GuildDirectory = 14,
+        GuildForum = 15,
+        GuildMedia = 16,
+    }
+
+    pub enum VideoQualityMode {
+        Auto = 1,
+        Full = 2,
+    }
+
+    pub enum ForumSortOrder {
+        LatestActivity = 0,
+        CreationDate = 1,
+    }
+
+    pub enum ForumLayout {
+        NotSet = 0,
+        ListView = 1,
+        GalleryView = 2,
+    }
+
+    pub enum OverwriteType {
+        Role = 0,
+        Member = 1,
+    }
+}
+
+names! {
+    pub enum ThreadTagSetting {
+        MatchAll = "match_all",
+        MatchSome = "match_some",
+    }
+
+    pub enum ThreadSortMode {
+        LastMessageTime = "last_message_time",
+        ArchiveTime = "archive_time",
+        Relevance = "relevance",
+        CreationTime = "creation_time",
+    }
+
+    pub enum SortOrder {
+        Asc = "asc",
+        Desc = "desc",
+    }
+}
+
+flags! {
+    pub struct ChannelFlags {
+        PINNED = 1 << 1,
+        REQUIRE_TAG = 1 << 4,
+        HIDE_MEDIA_DOWNLOAD_OPTIONS = 1 << 15,
+        CHANNEL_OBFUSCATED = 1 << 17,
+        IS_SPOILER_CHANNEL = 1 << 21,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Channel {
+    pub id: Snowflake,
+    #[json("type", required)]
+    pub kind: ChannelType,
+    pub guild_id: Option<Snowflake>,
+    pub position: Option<i64>,
+    pub permission_overwrites: Vec<Overwrite>,
+    pub name: Option<String>,
+    pub topic: Option<String>,
+    pub nsfw: bool,
+    pub last_message_id: Option<Snowflake>,
+    pub bitrate: Option<i64>,
+    pub user_limit: Option<i64>,
+    pub rate_limit_per_user: Option<i64>,
+    pub recipients: Vec<User>,
+    pub icon: Option<String>,
+    pub owner_id: Option<Snowflake>,
+    pub application_id: Option<Snowflake>,
+    pub managed: bool,
+    pub parent_id: Option<Snowflake>,
+    pub last_pin_timestamp: Option<Timestamp>,
+    pub rtc_region: Option<String>,
+    pub video_quality_mode: Option<VideoQualityMode>,
+    pub message_count: Option<i64>,
+    pub member_count: Option<i64>,
+    pub thread_metadata: Option<ThreadMetadata>,
+    pub member: Option<Box<ThreadMember>>,
+    pub default_auto_archive_duration: Option<i64>,
+    pub permissions: Option<Permissions>,
+    pub app_permissions: Option<Permissions>,
+    pub flags: ChannelFlags,
+    pub total_message_sent: Option<i64>,
+    pub available_tags: Vec<ForumTag>,
+    pub applied_tags: Vec<Snowflake>,
+    pub default_reaction_emoji: Option<DefaultReaction>,
+    pub default_thread_rate_limit_per_user: Option<i64>,
+    pub default_sort_order: Option<ForumSortOrder>,
+    pub default_forum_layout: Option<ForumLayout>,
+    pub default_tag_setting: Option<ThreadTagSetting>,
+    pub newly_created: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Overwrite {
+    pub id: Snowflake,
+    #[json("type")]
+    pub kind: OverwriteType,
+    pub allow: Permissions,
+    pub deny: Permissions,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ThreadMetadata {
+    pub archived: bool,
+    pub auto_archive_duration: i64,
+    pub archive_timestamp: Option<Timestamp>,
+    pub locked: bool,
+    pub invitable: Option<bool>,
+    pub create_timestamp: Option<Timestamp>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ThreadMember {
+    pub id: Option<Snowflake>,
+    pub user_id: Option<Snowflake>,
+    pub join_timestamp: Timestamp,
+    pub flags: i64,
+    pub member: Option<Box<GuildMember>>,
+    pub presence: Option<Box<PresenceUpdate>>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct DefaultReaction {
+    pub emoji_id: Option<Snowflake>,
+    pub emoji_name: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ForumTag {
+    #[json(default)]
+    pub id: Snowflake,
+    pub name: String,
+    pub moderated: bool,
+    pub emoji_id: Option<Snowflake>,
+    pub emoji_name: Option<String>,
+}
+
+build! {
+    Overwrite(id: Snowflake, kind as "type": OverwriteType) {
+        allow: Permissions,
+        deny: Permissions,
+    }
+
+    DefaultReaction {
+        emoji_id: Snowflake,
+        emoji_name: String,
+    }
+
+    ForumTag(name: String) {
+        id: Snowflake,
+        moderated: bool,
+        emoji_id: Snowflake,
+        emoji_name: String,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct FollowedChannel {
+    pub channel_id: Snowflake,
+    pub webhook_id: Snowflake,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Threads {
+    pub threads: Vec<Channel>,
+    pub members: Vec<ThreadMember>,
+    pub has_more: bool,
+    pub first_messages: Vec<Message>,
+    pub total_results: Option<i64>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PermissionsResponse {
+    pub permissions: Permissions,
+}
+
+request! {
+    pub struct ModifyChannel {
+        name: String,
+        icon: DataUri,
+        kind as "type": ChannelType,
+        position: i64,
+        topic: String or clear_topic,
+        nsfw: bool,
+        rate_limit_per_user: i64,
+        bitrate: i64,
+        user_limit: i64,
+        permission_overwrites: [Overwrite] with permission_overwrite,
+        parent_id: Snowflake or clear_parent_id,
+        rtc_region: String or clear_rtc_region,
+        video_quality_mode: VideoQualityMode,
+        default_auto_archive_duration: i64,
+        flags: ChannelFlags,
+        available_tags: [ForumTag] with available_tag,
+        default_reaction_emoji: DefaultReaction or clear_default_reaction_emoji,
+        default_thread_rate_limit_per_user: i64,
+        default_sort_order: ForumSortOrder or clear_default_sort_order,
+        default_forum_layout: ForumLayout,
+        default_tag_setting: ThreadTagSetting,
+        archived: bool,
+        auto_archive_duration: i64,
+        locked: bool,
+        invitable: bool,
+        applied_tags: [Snowflake] with applied_tag,
+    }
+}
+
+request! {
+    pub struct EditChannelPermissions(kind as "type": OverwriteType) {
+        allow: Permissions,
+        deny: Permissions,
+    }
+}
+
+request! {
+    pub struct GetChannelMemberPermissions ? {
+        implicit: bool,
+    }
+}
+
+request! {
+    pub struct GetChannelRolePermissions ? {
+        implicit: bool,
+    }
+}
+
+request! {
+    pub struct CreateChannelInvite {
+        max_age: i64,
+        max_uses: i64,
+        temporary: bool,
+        unique: bool,
+        target_type: InviteTargetType,
+        target_user_id: Snowflake,
+        target_application_id: Snowflake,
+        target_users_file: Upload,
+        target_user_ids: [Snowflake] with invite_only,
+        role_ids: [Snowflake] with role_id,
+    }
+}
+
+request! {
+    pub struct FollowAnnouncementChannel(webhook_channel_id: Snowflake) {}
+}
+
+request! {
+    pub struct SetVoiceChannelStatus(status: String) {}
+}
+
+request! {
+    pub struct GroupDmAddRecipient(access_token: String, nick: String) {}
+}
+
+request! {
+    pub struct StartThreadFromMessage(name: String) {
+        auto_archive_duration: i64,
+        rate_limit_per_user: i64,
+    }
+}
+
+request! {
+    pub struct StartThread(name: String) {
+        auto_archive_duration: i64,
+        kind as "type": ChannelType,
+        invitable: bool,
+        rate_limit_per_user: i64,
+        applied_tags: [Snowflake] with applied_tag,
+    }
+}
+
+impl StartThread {
+    pub fn message(mut self, message: impl Into<CreateMessage>) -> StartThread {
+        let message: CreateMessage = message.into();
+        self.parts.nest("message", message.into());
+        self
+    }
+}
+
+request! {
+    pub struct ListThreadMembers ? {
+        with_member: bool,
+        after: Snowflake,
+        limit: i64,
+    }
+}
+
+request! {
+    pub struct GetThreadMember ? {
+        with_member: bool,
+    }
+}
+
+request! {
+    pub struct ListArchivedThreads ? {
+        before: Timestamp,
+        limit: i64,
+    }
+}
+
+request! {
+    pub struct ListJoinedPrivateArchivedThreads ? {
+        before: Snowflake,
+        limit: i64,
+    }
+}
+
+request! {
+    pub struct ThreadSearch ? {
+        name: String,
+        slop: i64,
+        min_id: Snowflake,
+        max_id: Snowflake,
+        tags as "tag": [Snowflake by comma] with tag,
+        tag_setting: ThreadTagSetting,
+        archived: bool,
+        sort_by: ThreadSortMode,
+        sort_order: SortOrder,
+        limit: i64,
+        offset: i64,
+    }
+}
+
+impl Rest {
+    pub fn get_channel(&self, channel_id: Snowflake) -> Result<Channel, Error> {
+        self.get(format!("/channels/{channel_id}"), ())
+    }
+
+    pub fn modify_channel(&self, channel_id: Snowflake, request: impl Into<ModifyChannel>) -> Result<Channel, Error> {
+        self.patch(format!("/channels/{channel_id}"), request.into())
+    }
+
+    pub fn delete_channel(&self, channel_id: Snowflake) -> Result<Channel, Error> {
+        self.delete(format!("/channels/{channel_id}"), ())
+    }
+
+    pub fn set_voice_channel_status(&self, channel_id: Snowflake, request: impl Into<SetVoiceChannelStatus>) -> Result<(), Error> {
+        self.put(format!("/channels/{channel_id}/voice-status"), request.into())
+    }
+
+    pub fn edit_channel_permissions(
+        &self,
+        channel_id: Snowflake,
+        overwrite_id: Snowflake,
+        request: impl Into<EditChannelPermissions>,
+    ) -> Result<(), Error> {
+        self.put(format!("/channels/{channel_id}/permissions/{overwrite_id}"), request.into())
+    }
+
+    pub fn delete_channel_permission(&self, channel_id: Snowflake, overwrite_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/channels/{channel_id}/permissions/{overwrite_id}"), ())
+    }
+
+    pub fn get_channel_member_permissions(
+        &self,
+        channel_id: Snowflake,
+        user_id: Snowflake,
+        request: impl Into<GetChannelMemberPermissions>,
+    ) -> Result<PermissionsResponse, Error> {
+        self.get(format!("/channels/{channel_id}/permissions/member/{user_id}"), request.into())
+    }
+
+    pub fn get_channel_role_permissions(
+        &self,
+        channel_id: Snowflake,
+        role_id: Snowflake,
+        request: impl Into<GetChannelRolePermissions>,
+    ) -> Result<PermissionsResponse, Error> {
+        self.get(format!("/channels/{channel_id}/permissions/role/{role_id}"), request.into())
+    }
+
+    pub fn get_channel_invites(&self, channel_id: Snowflake) -> Result<Vec<Invite>, Error> {
+        self.get(format!("/channels/{channel_id}/invites"), ())
+    }
+
+    pub fn create_channel_invite(&self, channel_id: Snowflake, request: impl Into<CreateChannelInvite>) -> Result<Invite, Error> {
+        self.post(format!("/channels/{channel_id}/invites"), request.into())
+    }
+
+    pub fn follow_announcement_channel(
+        &self,
+        channel_id: Snowflake,
+        request: impl Into<FollowAnnouncementChannel>,
+    ) -> Result<FollowedChannel, Error> {
+        self.post(format!("/channels/{channel_id}/followers"), request.into())
+    }
+
+    pub fn trigger_typing_indicator(&self, channel_id: Snowflake) -> Result<(), Error> {
+        self.post(format!("/channels/{channel_id}/typing"), ())
+    }
+
+    pub fn group_dm_add_recipient(
+        &self,
+        channel_id: Snowflake,
+        user_id: Snowflake,
+        request: impl Into<GroupDmAddRecipient>,
+    ) -> Result<Option<Channel>, Error> {
+        self.put(format!("/channels/{channel_id}/recipients/{user_id}"), request.into())
+    }
+
+    pub fn group_dm_remove_recipient(&self, channel_id: Snowflake, user_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/channels/{channel_id}/recipients/{user_id}"), ())
+    }
+
+    pub fn start_thread_from_message(
+        &self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        request: impl Into<StartThreadFromMessage>,
+    ) -> Result<Channel, Error> {
+        self.post(format!("/channels/{channel_id}/messages/{message_id}/threads"), request.into())
+    }
+
+    pub fn start_thread(&self, channel_id: Snowflake, request: impl Into<StartThread>) -> Result<Channel, Error> {
+        self.post(format!("/channels/{channel_id}/threads"), request.into())
+    }
+
+    pub fn join_thread(&self, channel_id: Snowflake) -> Result<(), Error> {
+        self.put(format!("/channels/{channel_id}/thread-members/@me"), ())
+    }
+
+    pub fn add_thread_member(&self, channel_id: Snowflake, user_id: Snowflake) -> Result<(), Error> {
+        self.put(format!("/channels/{channel_id}/thread-members/{user_id}"), ())
+    }
+
+    pub fn leave_thread(&self, channel_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/channels/{channel_id}/thread-members/@me"), ())
+    }
+
+    pub fn remove_thread_member(&self, channel_id: Snowflake, user_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/channels/{channel_id}/thread-members/{user_id}"), ())
+    }
+
+    pub fn get_thread_member(
+        &self,
+        channel_id: Snowflake,
+        user_id: Snowflake,
+        request: impl Into<GetThreadMember>,
+    ) -> Result<ThreadMember, Error> {
+        self.get(format!("/channels/{channel_id}/thread-members/{user_id}"), request.into())
+    }
+
+    pub fn list_thread_members(&self, channel_id: Snowflake, request: impl Into<ListThreadMembers>) -> Result<Vec<ThreadMember>, Error> {
+        self.get(format!("/channels/{channel_id}/thread-members"), request.into())
+    }
+
+    pub fn list_public_archived_threads(&self, channel_id: Snowflake, request: impl Into<ListArchivedThreads>) -> Result<Threads, Error> {
+        self.get(format!("/channels/{channel_id}/threads/archived/public"), request.into())
+    }
+
+    pub fn list_private_archived_threads(&self, channel_id: Snowflake, request: impl Into<ListArchivedThreads>) -> Result<Threads, Error> {
+        self.get(format!("/channels/{channel_id}/threads/archived/private"), request.into())
+    }
+
+    pub fn list_joined_private_archived_threads(
+        &self,
+        channel_id: Snowflake,
+        request: impl Into<ListJoinedPrivateArchivedThreads>,
+    ) -> Result<Threads, Error> {
+        self.get(format!("/channels/{channel_id}/users/@me/threads/archived/private"), request.into())
+    }
+
+    pub fn thread_search(&self, channel_id: Snowflake, request: impl Into<ThreadSearch>) -> Result<Threads, Error> {
+        self.get(format!("/channels/{channel_id}/threads/search"), request.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        let noon = Timestamp::parse("2026-12-29T12:00:00Z").unwrap();
+        routes! { rest
+            "GET /channels/1" => rest.get_channel(id(1)),
+            "PATCH /channels/1" => rest.modify_channel(id(1), ModifyChannel::new().name("general").clear_topic()),
+            "DELETE /channels/1" => rest.delete_channel(id(1)),
+            "PUT /channels/1/voice-status" => rest.set_voice_channel_status(id(1), "Music"),
+            "PUT /channels/1/permissions/2" => rest.edit_channel_permissions(id(1), id(2), EditChannelPermissions::new(OverwriteType::Role).deny(Permissions::SEND_MESSAGES)),
+            "DELETE /channels/1/permissions/2" => rest.delete_channel_permission(id(1), id(2)),
+            "GET /channels/1/permissions/member/2?implicit=true" => rest.get_channel_member_permissions(id(1), id(2), GetChannelMemberPermissions::new().implicit(true)),
+            "GET /channels/1/permissions/role/2" => rest.get_channel_role_permissions(id(1), id(2), ()),
+            "GET /channels/1/invites" => rest.get_channel_invites(id(1)),
+            "POST /channels/1/invites" => rest.create_channel_invite(id(1), CreateChannelInvite::new().max_age(0).invite_only(id(5))),
+            "POST /channels/1/followers" => rest.follow_announcement_channel(id(1), id(2)),
+            "POST /channels/1/typing" => rest.trigger_typing_indicator(id(1)),
+            "PUT /channels/1/recipients/2" => rest.group_dm_add_recipient(id(1), id(2), GroupDmAddRecipient::new("token", "Ana")),
+            "DELETE /channels/1/recipients/2" => rest.group_dm_remove_recipient(id(1), id(2)),
+            "POST /channels/1/messages/2/threads" => rest.start_thread_from_message(id(1), id(2), "Talk"),
+            "POST /channels/1/threads" => rest.start_thread(id(1), StartThread::new("Talk").kind(ChannelType::PublicThread)),
+            "PUT /channels/1/thread-members/@me" => rest.join_thread(id(1)),
+            "PUT /channels/1/thread-members/2" => rest.add_thread_member(id(1), id(2)),
+            "DELETE /channels/1/thread-members/@me" => rest.leave_thread(id(1)),
+            "DELETE /channels/1/thread-members/2" => rest.remove_thread_member(id(1), id(2)),
+            "GET /channels/1/thread-members/2?with_member=true" => rest.get_thread_member(id(1), id(2), GetThreadMember::new().with_member(true)),
+            "GET /channels/1/thread-members?after=2&limit=5" => rest.list_thread_members(id(1), ListThreadMembers::new().after(id(2)).limit(5)),
+            "GET /channels/1/threads/archived/public?before=2026-12-29T12%3A00%3A00.000000%2B00%3A00" => rest.list_public_archived_threads(id(1), ListArchivedThreads::new().before(noon)),
+            "GET /channels/1/threads/archived/private" => rest.list_private_archived_threads(id(1), ()),
+            "GET /channels/1/users/@me/threads/archived/private?before=2" => rest.list_joined_private_archived_threads(id(1), ListJoinedPrivateArchivedThreads::new().before(id(2))),
+            "GET /channels/1/threads/search?name=help&tag=3%2C4&sort_by=relevance" => rest.thread_search(id(1), ThreadSearch::new().name("help").tag(id(3)).tag(id(4)).sort_by(ThreadSortMode::Relevance)),
+        }
+    }
+
+    #[test]
+    fn a_forum_post_carries_its_message_and_files() {
+        let post = StartThread::new("Bug").applied_tag(id(3)).message(CreateMessage::from("It fails").file("log.txt", "line"));
+        assert_eq!(format!("{}", post.to_json()), "{\"name\":\"Bug\",\"applied_tags\":[\"3\"],\"message\":{\"content\":\"It fails\"}}");
+        assert!(crate::request::Parts::from(post).encode().0.unwrap().starts_with("multipart/form-data"));
+    }
+
+    #[test]
+    fn a_new_tag_has_no_id_and_a_known_one_keeps_it() {
+        assert_eq!(format!("{}", ForumTag::new("Solved").moderated(true).to_json()), "{\"name\":\"Solved\",\"moderated\":true}");
+        let known = ForumTag::from_json(&JsonValue::parse("{\"id\":\"5\",\"name\":\"Solved\",\"moderated\":false,\"emoji_id\":null,\"emoji_name\":null}").unwrap()).unwrap();
+        assert_eq!(format!("{}", known.to_json()), "{\"name\":\"Solved\",\"id\":\"5\"}");
+    }
+}

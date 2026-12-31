@@ -1,0 +1,185 @@
+use crate::declare::{build, codes, request, Object};
+use crate::*;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum AutoModerationTriggerType {
+        Keyword = 1,
+        Spam = 3,
+        KeywordPreset = 4,
+        MentionSpam = 5,
+        MemberProfile = 6,
+    }
+
+    pub enum KeywordPreset {
+        Profanity = 1,
+        SexualContent = 2,
+        Slurs = 3,
+    }
+
+    pub enum AutoModerationEventType {
+        MessageSend = 1,
+        MemberUpdate = 2,
+    }
+
+    pub enum AutoModerationActionType {
+        BlockMessage = 1,
+        SendAlertMessage = 2,
+        Timeout = 3,
+        BlockMemberInteraction = 4,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct AutoModerationRule {
+    pub id: Snowflake,
+    pub guild_id: Snowflake,
+    pub name: String,
+    pub creator_id: Snowflake,
+    pub event_type: AutoModerationEventType,
+    pub trigger_type: AutoModerationTriggerType,
+    pub trigger_metadata: AutoModerationTriggerMetadata,
+    pub actions: Vec<AutoModerationAction>,
+    pub enabled: bool,
+    pub exempt_roles: Vec<Snowflake>,
+    pub exempt_channels: Vec<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct AutoModerationTriggerMetadata {
+    pub keyword_filter: Vec<String>,
+    pub regex_patterns: Vec<String>,
+    pub presets: Vec<KeywordPreset>,
+    pub allow_list: Vec<String>,
+    pub mention_total_limit: Option<i64>,
+    pub mention_raid_protection_enabled: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct AutoModerationAction {
+    #[json("type", required)]
+    pub kind: AutoModerationActionType,
+    pub metadata: Option<AutoModerationActionMetadata>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct AutoModerationActionMetadata {
+    pub channel_id: Option<Snowflake>,
+    pub duration_seconds: Option<i64>,
+    pub custom_message: Option<String>,
+}
+
+build! {
+    AutoModerationTriggerMetadata {
+        keyword_filter: [String],
+        regex_patterns: [String] with regex_pattern,
+        presets: [KeywordPreset] with preset,
+        allow_list: [String],
+        mention_total_limit: i64,
+        mention_raid_protection_enabled: bool,
+    }
+
+    AutoModerationAction(kind as "type": AutoModerationActionType) {
+        metadata: AutoModerationActionMetadata,
+    }
+
+    AutoModerationActionMetadata {
+        channel_id: Snowflake,
+        duration_seconds: i64,
+        custom_message: String,
+    }
+}
+
+request! {
+    pub struct CreateAutoModerationRule(
+        name: String,
+        event_type: AutoModerationEventType,
+        trigger_type: AutoModerationTriggerType,
+        actions: [AutoModerationAction]
+    ) {
+        trigger_metadata: AutoModerationTriggerMetadata,
+        enabled: bool,
+        exempt_roles: [Snowflake] with exempt_role,
+        exempt_channels: [Snowflake] with exempt_channel,
+    }
+}
+
+request! {
+    pub struct ModifyAutoModerationRule {
+        name: String,
+        event_type: AutoModerationEventType,
+        trigger_metadata: AutoModerationTriggerMetadata,
+        actions: [AutoModerationAction] with action,
+        enabled: bool,
+        exempt_roles: [Snowflake] with exempt_role,
+        exempt_channels: [Snowflake] with exempt_channel,
+    }
+}
+
+impl Rest {
+    pub fn list_auto_moderation_rules(&self, guild_id: Snowflake) -> Result<Vec<AutoModerationRule>, Error> {
+        self.get(format!("/guilds/{guild_id}/auto-moderation/rules"), ())
+    }
+
+    pub fn get_auto_moderation_rule(&self, guild_id: Snowflake, rule_id: Snowflake) -> Result<AutoModerationRule, Error> {
+        self.get(format!("/guilds/{guild_id}/auto-moderation/rules/{rule_id}"), ())
+    }
+
+    pub fn create_auto_moderation_rule(&self, guild_id: Snowflake, request: impl Into<CreateAutoModerationRule>) -> Result<AutoModerationRule, Error> {
+        self.post(format!("/guilds/{guild_id}/auto-moderation/rules"), request.into())
+    }
+
+    pub fn modify_auto_moderation_rule(
+        &self,
+        guild_id: Snowflake,
+        rule_id: Snowflake,
+        request: impl Into<ModifyAutoModerationRule>,
+    ) -> Result<AutoModerationRule, Error> {
+        self.patch(format!("/guilds/{guild_id}/auto-moderation/rules/{rule_id}"), request.into())
+    }
+
+    pub fn delete_auto_moderation_rule(&self, guild_id: Snowflake, rule_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/guilds/{guild_id}/auto-moderation/rules/{rule_id}"), ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        let rule = CreateAutoModerationRule::new(
+            "No spam",
+            AutoModerationEventType::MessageSend,
+            AutoModerationTriggerType::Spam,
+            [AutoModerationActionType::BlockMessage],
+        );
+        routes! { rest
+            "GET /guilds/1/auto-moderation/rules" => rest.list_auto_moderation_rules(id(1)),
+            "GET /guilds/1/auto-moderation/rules/2" => rest.get_auto_moderation_rule(id(1), id(2)),
+            "POST /guilds/1/auto-moderation/rules" => rest.create_auto_moderation_rule(id(1), rule),
+            "PATCH /guilds/1/auto-moderation/rules/2" => rest.modify_auto_moderation_rule(id(1), id(2), ModifyAutoModerationRule::new().enabled(true)),
+            "DELETE /guilds/1/auto-moderation/rules/2" => rest.delete_auto_moderation_rule(id(1), id(2)),
+        }
+    }
+
+    #[test]
+    fn a_rule_says_what_it_looks_for_and_what_it_does() {
+        let alert = AutoModerationAction::new(AutoModerationActionType::SendAlertMessage).metadata(AutoModerationActionMetadata::new().channel_id(id(7)));
+        let rule = CreateAutoModerationRule::new("Words", AutoModerationEventType::MessageSend, AutoModerationTriggerType::Keyword, [alert])
+            .trigger_metadata(AutoModerationTriggerMetadata::new().keyword_filter(["bad*"]))
+            .enabled(true)
+            .exempt_role(id(9));
+        assert_eq!(
+            format!("{}", rule.to_json()),
+            "{\"name\":\"Words\",\"event_type\":1,\"trigger_type\":1,\"actions\":[{\"type\":2,\"metadata\":{\"channel_id\":\"7\"}}],\"trigger_metadata\":{\"keyword_filter\":[\"bad*\"]},\"enabled\":true,\"exempt_roles\":[\"9\"]}"
+        );
+    }
+}

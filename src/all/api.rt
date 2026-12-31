@@ -1,0 +1,470 @@
+use crate::call::VoiceError;
+use crate::events::GatewayError;
+use crate::http::{HttpError, HttpResponse};
+use crate::request::Parts;
+use crate::rest::{is_token, Outgoing, RestOptions, Transport};
+use crate::value::{DecodeError, FromJson};
+use crate::JsonValue;
+use std::fmt;
+use std::string::String;
+use std::time::Duration;
+use std::vec::Vec;
+
+#[derive(Drop, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Error {
+    Discord(DiscordError),
+    Http(HttpError),
+    Decode(DecodeError),
+    Gateway(GatewayError),
+    Voice(VoiceError),
+}
+
+impl Error {
+    pub fn code(&self) -> Option<i64> {
+        match self {
+            Error::Discord(error) if error.code != 0 => Some(error.code),
+            _ => None,
+        }
+    }
+
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Error::Discord(error) => Some(error.status),
+            Error::Http(HttpError::Status(status)) => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Discord(error) => write!(f, "{}", error),
+            Error::Http(error) => write!(f, "{}", error),
+            Error::Decode(error) => write!(f, "the answer could not be read: {}", error),
+            Error::Gateway(error) => write!(f, "{}", error),
+            Error::Voice(error) => write!(f, "{}", error),
+        }
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<DiscordError> for Error {
+    fn from(error: DiscordError) -> Error {
+        Error::Discord(error)
+    }
+}
+
+impl From<HttpError> for Error {
+    fn from(error: HttpError) -> Error {
+        Error::Http(error)
+    }
+}
+
+impl From<DecodeError> for Error {
+    fn from(error: DecodeError) -> Error {
+        Error::Decode(error)
+    }
+}
+
+impl From<GatewayError> for Error {
+    fn from(error: GatewayError) -> Error {
+        Error::Gateway(error)
+    }
+}
+
+impl From<VoiceError> for Error {
+    fn from(error: VoiceError) -> Error {
+        Error::Voice(error)
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct DiscordError {
+    pub status: u16,
+    pub code: i64,
+    pub message: String,
+    pub errors: Vec<FieldError>,
+    pub retry_after: Option<Duration>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FieldError {
+    pub path: String,
+    pub code: String,
+    pub message: String,
+}
+
+impl DiscordError {
+    pub(crate) fn read(answer: &HttpResponse) -> DiscordError {
+        let body = match answer.text() {
+            Ok(text) => JsonValue::parse(text).unwrap_or_default(),
+            Err(_) => JsonValue::Null,
+        };
+        let mut errors: Vec<FieldError> = Vec::new();
+        if let Some(found) = body.get("errors") {
+            collect(found, "", &mut errors);
+        }
+        let message = match (text_in(&body, "message"), text_in(&body, "error"), text_in(&body, "error_description")) {
+            (Some(message), _, _) => message,
+            (None, Some(error), Some(description)) => format!("{}: {}", error, description),
+            (None, Some(message), None) | (None, None, Some(message)) => message,
+            (None, None, None) => String::from(name_of(answer.status)),
+        };
+        let status = format!("{}: ", answer.status);
+        let seconds = match body.get("retry_after") {
+            Some(value) => f64::from_json(value).ok(),
+            None => answer.header("retry-after").and_then(|text| text.parse::<f64>().ok()),
+        };
+        DiscordError {
+            status: answer.status,
+            code: body.get("code").and_then(|code| i64::from_json(code).ok()).unwrap_or(0),
+            message: String::from(message.strip_prefix(status.as_str()).unwrap_or(message.as_str())),
+            errors,
+            retry_after: match seconds {
+                Some(seconds) if seconds >= 0.0 && seconds < 1.0e9 => Some(Duration::from_millis((seconds * 1_000.0) as u64)),
+                _ => None,
+            },
+        }
+    }
+}
+
+impl fmt::Display for DiscordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Discord answered {}: {}", self.status, self.message)?;
+        if self.code != 0 {
+            write!(f, " (code {})", self.code)?;
+        }
+        for error in &self.errors {
+            if error.path.is_empty() {
+                write!(f, "; {}", error.message)?;
+            } else {
+                write!(f, "; {}: {}", error.path, error.message)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DiscordError {}
+
+fn text_in(value: &JsonValue, name: &str) -> Option<String> {
+    match value.get(name) {
+        Some(JsonValue::String(text)) if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn collect(value: &JsonValue, path: &str, out: &mut Vec<FieldError>) {
+    let members = match value.as_object() {
+        Some(members) => members,
+        None => return,
+    };
+    for (name, inner) in members {
+        if name.as_str() == "_errors" {
+            for error in inner.as_array().unwrap_or_default() {
+                out.push(FieldError {
+                    path: String::from(path),
+                    code: text_in(error, "code").unwrap_or_default(),
+                    message: text_in(error, "message").unwrap_or_default(),
+                });
+            }
+        } else if path.is_empty() {
+            collect(inner, name.as_str(), out);
+        } else {
+            collect(inner, format!("{}.{}", path, name).as_str(), out);
+        }
+    }
+}
+
+fn name_of(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Unknown answer",
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct Rest {
+    transport: Transport,
+}
+
+impl Rest {
+    pub fn new(token: &str) -> Result<Rest, Error> {
+        Rest::signed("Bot", token)
+    }
+
+    pub fn bearer(token: &str) -> Result<Rest, Error> {
+        Rest::signed("Bearer", token)
+    }
+
+    pub fn without_token() -> Rest {
+        Rest { transport: Transport::new(String::new()) }
+    }
+
+    fn signed(kind: &str, token: &str) -> Result<Rest, Error> {
+        if !is_token(token) {
+            return Err(Error::Http(HttpError::InvalidToken));
+        }
+        Ok(Rest { transport: Transport::new(format!("{} {}", kind, token)) })
+    }
+
+    pub fn with_options(&self, options: RestOptions) -> Rest {
+        Rest { transport: self.transport.with_options(options) }
+    }
+
+    pub fn with_reason(&self, reason: &str) -> Rest {
+        Rest { transport: self.transport.with_reason(reason) }
+    }
+
+    pub(crate) fn is_local(&self) -> bool {
+        self.transport.is_local()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_port(port: u16) -> Rest {
+        Rest { transport: Transport::on_port(port) }
+    }
+
+    pub fn request(&self, method: &str, route: &str, body: Option<JsonValue>) -> Result<JsonValue, Error> {
+        let mut parts = Parts::new();
+        if let Some(body) = body {
+            parts.raw(body);
+        }
+        self.send(method, route, parts)
+    }
+
+    pub fn download(&self, url: impl Into<String>) -> Result<Vec<u8>, Error> {
+        let url: String = url.into();
+        let answer = self.transport.download(url.as_str())?;
+        if answer.is_success() {
+            Ok(answer.body)
+        } else {
+            Err(Error::Http(HttpError::Status(answer.status)))
+        }
+    }
+
+    pub(crate) fn get<T: FromJson>(&self, route: impl Into<String>, request: impl Into<Parts>) -> Result<T, Error> {
+        self.send("GET", route, request)
+    }
+
+    pub(crate) fn post<T: FromJson>(&self, route: impl Into<String>, request: impl Into<Parts>) -> Result<T, Error> {
+        self.send("POST", route, request)
+    }
+
+    pub(crate) fn put<T: FromJson>(&self, route: impl Into<String>, request: impl Into<Parts>) -> Result<T, Error> {
+        self.send("PUT", route, request)
+    }
+
+    pub(crate) fn patch<T: FromJson>(&self, route: impl Into<String>, request: impl Into<Parts>) -> Result<T, Error> {
+        self.send("PATCH", route, request)
+    }
+
+    pub(crate) fn delete<T: FromJson>(&self, route: impl Into<String>, request: impl Into<Parts>) -> Result<T, Error> {
+        self.send("DELETE", route, request)
+    }
+
+    pub(crate) fn get_bytes(&self, route: impl Into<String>, request: impl Into<Parts>) -> Result<Vec<u8>, Error> {
+        Ok(self.exchange("GET", route.into(), request.into())?.body)
+    }
+
+    pub(crate) fn get_text(&self, route: impl Into<String>, request: impl Into<Parts>) -> Result<String, Error> {
+        let answer = self.exchange("GET", route.into(), request.into())?;
+        Ok(String::from(answer.text()?))
+    }
+
+    fn send<T: FromJson>(&self, method: &str, route: impl Into<String>, request: impl Into<Parts>) -> Result<T, Error> {
+        let answer = self.exchange(method, route.into(), request.into())?;
+        Ok(T::from_json(&read(&answer)?)?)
+    }
+
+    fn exchange(&self, method: &str, route: String, parts: Parts) -> Result<HttpResponse, Error> {
+        let route = format!("{}{}", route, parts.query());
+        let (content_type, body) = parts.encode();
+        let answer = self.transport.send(&Outgoing {
+            method,
+            route: route.as_str(),
+            content_type: content_type.as_deref(),
+            body: body.as_slice(),
+        })?;
+        if answer.is_success() && answer.status != 202 {
+            Ok(answer)
+        } else {
+            Err(Error::Discord(DiscordError::read(&answer)))
+        }
+    }
+}
+
+impl fmt::Debug for Rest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Rest")
+    }
+}
+
+pub(crate) fn read(answer: &HttpResponse) -> Result<JsonValue, Error> {
+    if answer.body.is_empty() {
+        return Ok(JsonValue::Null);
+    }
+    let text = answer.text()?;
+    let json = answer.header("content-type").is_some_and(|kind| kind.contains("application/json"));
+    if json {
+        Ok(JsonValue::parse(text).map_err(|error| DecodeError::new(error.reason()))?)
+    } else {
+        Ok(JsonValue::String(String::from(text)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{answer, answer_with, Server};
+    use crate::{SearchGuildMessages, Snowflake};
+
+    #[test]
+    fn a_message_is_sent_and_read_back() {
+        let body = "{\"id\":\"9\",\"channel_id\":\"1\",\"type\":0,\"content\":\"hi\",\"timestamp\":\"2026-12-29T10:00:00.000000+00:00\",\"edited_timestamp\":null,\"tts\":false,\"mention_everyone\":false,\"mentions\":[],\"mention_roles\":[],\"attachments\":[],\"embeds\":[],\"pinned\":false,\"author\":{\"id\":\"5\",\"username\":\"rattle\",\"discriminator\":\"0\",\"avatar\":null}}";
+        let server = Server::start(vec![answer("200 OK", body), answer("200 OK", body)]);
+        let rest = Rest::on_port(server.port());
+        let sent = rest.create_message(Snowflake::new(1), "hi").unwrap();
+        assert_eq!(sent.id, Snowflake::new(9));
+        assert_eq!(sent.content, "hi");
+        assert_eq!(sent.author.username, "rattle");
+        rest.reply(&sent, "hello").unwrap();
+        let requests = server.requests();
+        assert!(requests[0].starts_with("POST /channels/1/messages HTTP/1.1\r\n"));
+        assert!(requests[0].ends_with("\r\n\r\n{\"content\":\"hi\"}"));
+        assert!(requests[1].ends_with("\r\n\r\n{\"content\":\"hello\",\"message_reference\":{\"message_id\":\"9\"}}"));
+    }
+
+    #[test]
+    fn a_refusal_says_what_is_wrong() {
+        let body = "{\"message\":\"Invalid Form Body\",\"code\":50035,\"errors\":{\"embeds\":{\"0\":{\"title\":{\"_errors\":[{\"code\":\"BASE_TYPE_MAX_LENGTH\",\"message\":\"Must be 256 or fewer in length.\"}]}}},\"_errors\":[{\"code\":\"X\",\"message\":\"Y\"}]}}";
+        let server = Server::start(vec![answer("400 Bad Request", body)]);
+        let error = Rest::on_port(server.port()).create_message(Snowflake::new(1), "hi").unwrap_err();
+        assert_eq!(error.code(), Some(50035));
+        assert_eq!(error.status(), Some(400));
+        assert_eq!(
+            format!("{}", error),
+            "Discord answered 400: Invalid Form Body (code 50035); embeds.0.title: Must be 256 or fewer in length.; Y"
+        );
+    }
+
+    #[test]
+    fn a_refusal_without_json_still_reads() {
+        let server = Server::start(vec![answer("403 Forbidden", "<html></html>"), answer_with("400 Bad Request", "Retry-After: 2\r\n", "{\"error\":\"invalid_grant\"}")]);
+        let rest = Rest::on_port(server.port());
+        assert_eq!(format!("{}", rest.get_gateway().unwrap_err()), "Discord answered 403: Forbidden");
+        match rest.get_gateway().unwrap_err() {
+            Error::Discord(error) => {
+                assert_eq!(error.message, "invalid_grant");
+                assert_eq!(error.retry_after, Some(Duration::from_secs(2)));
+            }
+            _ => panic!("expected an answer of Discord"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_says_its_status_once() {
+        let server = Server::start(vec![answer("401 Unauthorized", "{\"message\":\"401: Unauthorized\",\"code\":0}")]);
+        let error = Rest::on_port(server.port()).get_current_user().unwrap_err();
+        assert_eq!(error.to_string(), "Discord answered 401: Unauthorized");
+        assert_eq!((error.status(), error.code()), (Some(401), None));
+    }
+
+    #[test]
+    fn an_index_that_is_not_ready_is_an_error() {
+        let server = Server::start(vec![answer("202 Accepted", "{\"message\":\"Index not yet available. Try again later\",\"code\":110000,\"documents_indexed\":0,\"retry_after\":2}")]);
+        let error = Rest::on_port(server.port()).search_guild_messages(Snowflake::new(1), SearchGuildMessages::new().content("a")).unwrap_err();
+        assert_eq!(error.code(), Some(110000));
+    }
+
+    #[test]
+    fn an_empty_answer_is_nothing() {
+        let server = Server::start(vec![answer("204 No Content", ""), answer("204 No Content", ""), answer("204 No Content", "")]);
+        let rest = Rest::on_port(server.port());
+        rest.delete_message(Snowflake::new(1), Snowflake::new(2)).unwrap();
+        assert_eq!(rest.execute_webhook(Snowflake::new(1), "a/b", "hi").unwrap(), None);
+        assert!(rest.create_message(Snowflake::new(1), "hi").is_err());
+        let requests = server.requests();
+        assert!(requests[0].starts_with("DELETE /channels/1/messages/2 HTTP/1.1\r\n"));
+        assert!(requests[1].starts_with("POST /webhooks/1/a%2Fb HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn a_route_the_library_does_not_know_can_be_asked() {
+        let server = Server::start(vec![answer("200 OK", "{\"a\":[1]}")]);
+        let got = Rest::on_port(server.port()).request("POST", "/new/route", Some(JsonValue::from([("name", JsonValue::from("x"))]))).unwrap();
+        assert_eq!(format!("{}", got), "{\"a\":[1]}");
+        assert!(server.requests()[0].ends_with("\r\n\r\n{\"name\":\"x\"}"));
+    }
+
+    #[test]
+    fn a_file_is_downloaded_without_showing_the_token() {
+        let server = Server::start(vec![answer("503 Service Unavailable", ""), answer("200 OK", "\u{89}PNG"), answer("404 Not Found", "This content is no longer available.")]);
+        let rest = Rest::on_port(server.port()).with_options(RestOptions::new().retries(1).retry_delay(Duration::from_millis(1)));
+        let url = format!("http://127.0.0.1:{}/attachments/1/2/map.png?ex=1&is=2", server.port());
+        assert_eq!(rest.download(url.as_str()).unwrap(), "\u{89}PNG".as_bytes());
+        let error = rest.download(url).unwrap_err();
+        assert_eq!((error.to_string().as_str(), error.status()), ("the server answered with status 404", Some(404)));
+        for request in server.requests() {
+            assert!(request.starts_with("GET /attachments/1/2/map.png?ex=1&is=2 HTTP/1.1\r\n"));
+            assert!(!request.contains("Authorization"));
+        }
+        let rest = Rest::without_token();
+        for url in ["", "map.png", "http://example.com/map.png", "https://user@example.com/map.png"] {
+            assert_eq!(rest.download(url), Err(Error::Http(HttpError::InvalidAddress)));
+        }
+        for url in ["https://localhost/map.png", "https://127.0.0.1/", "https://[::1]/", "https://169.254.169.254/latest/meta-data/"] {
+            assert_eq!(rest.download(url), Err(Error::Http(HttpError::PrivateAddress)));
+        }
+    }
+
+    #[test]
+    fn a_webhook_needs_no_bot() {
+        let server = Server::start(vec![answer("204 No Content", "")]);
+        let rest = Rest { transport: Transport::on_port(server.port()).signed(String::new()) };
+        assert_eq!(rest.execute_webhook(Snowflake::new(1), "abc", "Version 2 is out"), Ok(None));
+        let request = server.requests().remove(0);
+        assert!(request.starts_with("POST /webhooks/1/abc HTTP/1.1\r\n"));
+        assert!(!request.contains("Authorization"));
+    }
+
+    #[test]
+    fn a_wrong_token_is_noticed_at_once() {
+        assert_eq!(Rest::new("").err(), Some(Error::Http(HttpError::InvalidToken)));
+        assert_eq!(Rest::new("line\nbreak").err(), Some(Error::Http(HttpError::InvalidToken)));
+        assert!(Rest::bearer("valid.token").is_ok());
+    }
+
+    #[test]
+    fn plain_text_is_a_value_for_routes_without_a_body() {
+        let answer = HttpResponse {
+            status: 200,
+            headers: vec![(String::from("content-type"), String::from("text/plain; charset=utf-8"))],
+            body: b"ok".to_vec(),
+        };
+        let value = read(&answer).unwrap();
+        assert_eq!(String::from_json(&value).unwrap(), "ok");
+        assert_eq!(<()>::from_json(&value), Ok(()));
+    }
+}

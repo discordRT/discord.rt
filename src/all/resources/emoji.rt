@@ -1,0 +1,245 @@
+use crate::declare::{request, Object};
+use crate::request::encode_path_segment;
+use crate::value::Fields;
+use crate::*;
+use std::boxed::Box;
+use std::fmt;
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Emoji {
+    pub id: Snowflake,
+    pub name: String,
+    pub roles: Vec<Snowflake>,
+    pub user: Option<Box<User>>,
+    pub require_colons: bool,
+    pub managed: bool,
+    pub animated: bool,
+    #[json(default = true)]
+    pub available: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PartialEmoji {
+    pub id: Option<Snowflake>,
+    pub name: Option<String>,
+    pub animated: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationEmojis {
+    pub items: Vec<Emoji>,
+}
+
+impl PartialEmoji {
+    pub fn new(name: impl Into<String>) -> PartialEmoji {
+        PartialEmoji { name: Some(name.into()), ..Default::default() }
+    }
+
+    pub fn id(mut self, id: impl Into<Snowflake>) -> PartialEmoji {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub fn animated(mut self, animated: bool) -> PartialEmoji {
+        self.animated = animated;
+        self
+    }
+
+    pub(crate) fn in_route(&self) -> String {
+        let name = self.name.as_deref().unwrap_or("_");
+        match self.id {
+            Some(id) => encode_path_segment(format!("{}:{}", name, id).as_str()),
+            None => encode_path_segment(name),
+        }
+    }
+}
+
+impl ToJson for PartialEmoji {
+    fn to_json(&self) -> JsonValue {
+        let mut out = Fields::new();
+        out.put_changed("id", &self.id, &None);
+        out.put_changed("name", &self.name, &None);
+        out.put_changed("animated", &self.animated, &false);
+        out.end()
+    }
+}
+
+impl From<&str> for PartialEmoji {
+    fn from(text: &str) -> PartialEmoji {
+        let (inside, animated) = match text.strip_prefix("<").and_then(|text| text.strip_suffix(">")) {
+            Some(inside) => match inside.strip_prefix("a:") {
+                Some(name) => (name, true),
+                None => (inside.strip_prefix(":").unwrap_or(inside), false),
+            },
+            None => (text, false),
+        };
+        let parts = inside.rsplit_once(':').and_then(|(name, id)| Some((name, Snowflake::parse(id)?)));
+        match parts {
+            Some((name, id)) => PartialEmoji::new(name).id(id).animated(animated),
+            None => PartialEmoji::new(text),
+        }
+    }
+}
+
+impl From<&String> for PartialEmoji {
+    fn from(text: &String) -> PartialEmoji {
+        PartialEmoji::from(text.as_str())
+    }
+}
+
+impl From<String> for PartialEmoji {
+    fn from(text: String) -> PartialEmoji {
+        PartialEmoji::from(text.as_str())
+    }
+}
+
+impl From<&PartialEmoji> for PartialEmoji {
+    fn from(emoji: &PartialEmoji) -> PartialEmoji {
+        emoji.clone()
+    }
+}
+
+impl From<&Emoji> for PartialEmoji {
+    fn from(emoji: &Emoji) -> PartialEmoji {
+        PartialEmoji::new(emoji.name.as_str()).id(emoji.id).animated(emoji.animated)
+    }
+}
+
+impl From<Emoji> for PartialEmoji {
+    fn from(emoji: Emoji) -> PartialEmoji {
+        PartialEmoji::from(&emoji)
+    }
+}
+
+impl fmt::Display for PartialEmoji {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = self.name.as_deref().unwrap_or("_");
+        match self.id {
+            Some(id) => write!(f, "<{}:{}:{}>", if self.animated { "a" } else { "" }, name, id),
+            None => f.write_str(name),
+        }
+    }
+}
+
+impl fmt::Display for Emoji {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{}:{}:{}>", if self.animated { "a" } else { "" }, self.name, self.id)
+    }
+}
+
+request! {
+    pub struct CreateGuildEmoji(name: String, image: DataUri) {
+        roles: [Snowflake] with role,
+    }
+}
+
+request! {
+    pub struct ModifyGuildEmoji {
+        name: String,
+        roles: [Snowflake] with role,
+    }
+}
+
+request! {
+    pub struct CreateApplicationEmoji(name: String, image: DataUri) {}
+}
+
+request! {
+    pub struct ModifyApplicationEmoji(name: String) {}
+}
+
+impl Rest {
+    pub fn list_guild_emojis(&self, guild_id: Snowflake) -> Result<Vec<Emoji>, Error> {
+        self.get(format!("/guilds/{guild_id}/emojis"), ())
+    }
+
+    pub fn get_guild_emoji(&self, guild_id: Snowflake, emoji_id: Snowflake) -> Result<Emoji, Error> {
+        self.get(format!("/guilds/{guild_id}/emojis/{emoji_id}"), ())
+    }
+
+    pub fn create_guild_emoji(&self, guild_id: Snowflake, request: impl Into<CreateGuildEmoji>) -> Result<Emoji, Error> {
+        self.post(format!("/guilds/{guild_id}/emojis"), request.into())
+    }
+
+    pub fn modify_guild_emoji(&self, guild_id: Snowflake, emoji_id: Snowflake, request: impl Into<ModifyGuildEmoji>) -> Result<Emoji, Error> {
+        self.patch(format!("/guilds/{guild_id}/emojis/{emoji_id}"), request.into())
+    }
+
+    pub fn delete_guild_emoji(&self, guild_id: Snowflake, emoji_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/guilds/{guild_id}/emojis/{emoji_id}"), ())
+    }
+
+    pub fn list_application_emojis(&self, application_id: Snowflake) -> Result<ApplicationEmojis, Error> {
+        self.get(format!("/applications/{application_id}/emojis"), ())
+    }
+
+    pub fn get_application_emoji(&self, application_id: Snowflake, emoji_id: Snowflake) -> Result<Emoji, Error> {
+        self.get(format!("/applications/{application_id}/emojis/{emoji_id}"), ())
+    }
+
+    pub fn create_application_emoji(&self, application_id: Snowflake, request: impl Into<CreateApplicationEmoji>) -> Result<Emoji, Error> {
+        self.post(format!("/applications/{application_id}/emojis"), request.into())
+    }
+
+    pub fn modify_application_emoji(&self, application_id: Snowflake, emoji_id: Snowflake, request: impl Into<ModifyApplicationEmoji>) -> Result<Emoji, Error> {
+        self.patch(format!("/applications/{application_id}/emojis/{emoji_id}"), request.into())
+    }
+
+    pub fn delete_application_emoji(&self, application_id: Snowflake, emoji_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/applications/{application_id}/emojis/{emoji_id}"), ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /guilds/1/emojis" => rest.list_guild_emojis(id(1)),
+            "GET /guilds/1/emojis/2" => rest.get_guild_emoji(id(1), id(2)),
+            "POST /guilds/1/emojis" => rest.create_guild_emoji(id(1), CreateGuildEmoji::new("wave", b"GIF8").role(id(3))),
+            "PATCH /guilds/1/emojis/2" => rest.modify_guild_emoji(id(1), id(2), ModifyGuildEmoji::new().name("bye")),
+            "DELETE /guilds/1/emojis/2" => rest.delete_guild_emoji(id(1), id(2)),
+            "GET /applications/1/emojis" => rest.list_application_emojis(id(1)),
+            "GET /applications/1/emojis/2" => rest.get_application_emoji(id(1), id(2)),
+            "POST /applications/1/emojis" => rest.create_application_emoji(id(1), CreateApplicationEmoji::new("wave", b"GIF8")),
+            "PATCH /applications/1/emojis/2" => rest.modify_application_emoji(id(1), id(2), "bye"),
+            "DELETE /applications/1/emojis/2" => rest.delete_application_emoji(id(1), id(2)),
+        }
+    }
+
+    #[test]
+    fn an_emoji_reads_the_same_in_every_form() {
+        let wave = PartialEmoji::new("wave").id(id(7));
+        for text in ["<:wave:7>", "wave:7"] {
+            assert_eq!(PartialEmoji::from(text), wave);
+        }
+        assert_eq!(PartialEmoji::from("<a:wave:7>"), wave.clone().animated(true));
+        assert_eq!(PartialEmoji::from("<:a:7>"), PartialEmoji::new("a").id(id(7)));
+        assert_eq!(PartialEmoji::from("a:7"), PartialEmoji::new("a").id(id(7)));
+        for text in ["\u{1F525}", "#\u{FE0F}\u{20E3}", "<3", "<:wave>", "wave:", ""] {
+            assert_eq!(PartialEmoji::from(text), PartialEmoji::new(text));
+        }
+    }
+
+    #[test]
+    fn an_emoji_is_written_for_a_message_and_for_a_route() {
+        let wave = Emoji { id: id(7), name: String::from("wave"), animated: true, ..Default::default() };
+        assert_eq!(wave.to_string(), "<a:wave:7>");
+        assert_eq!(PartialEmoji::from(&wave).to_string(), "<a:wave:7>");
+        assert_eq!(PartialEmoji::from(&wave).in_route(), "wave%3A7");
+        assert_eq!(PartialEmoji::new("wave").id(id(7)).to_string(), "<:wave:7>");
+        assert_eq!(PartialEmoji::from("\u{1F525}").to_string(), "\u{1F525}");
+        assert_eq!(PartialEmoji::from("\u{1F525}").in_route(), "%F0%9F%94%A5");
+        assert_eq!(PartialEmoji { id: Some(id(7)), ..Default::default() }.in_route(), "_%3A7");
+        assert_eq!(format!("{}", PartialEmoji::from(&wave).to_json()), "{\"id\":\"7\",\"name\":\"wave\",\"animated\":true}");
+    }
+}

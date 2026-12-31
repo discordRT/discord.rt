@@ -1,0 +1,671 @@
+use crate::{Color, JsonValue, Snowflake, Timestamp};
+use std::boxed::Box;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Drop, Clone, Debug, PartialEq, Eq)]
+pub struct DecodeError {
+    path: String,
+    reason: &'static str,
+}
+
+impl DecodeError {
+    pub fn new(reason: &'static str) -> DecodeError {
+        DecodeError { path: String::new(), reason }
+    }
+
+    pub fn inside(self, name: &str) -> DecodeError {
+        let path = if self.path.is_empty() {
+            String::from(name)
+        } else {
+            format!("{}.{}", name, self.path)
+        };
+        DecodeError { path, reason: self.reason }
+    }
+
+    pub fn path(&self) -> &str {
+        self.path.as_str()
+    }
+
+    pub fn reason(&self) -> &str {
+        self.reason
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.path.is_empty() {
+            write!(f, "{}", self.reason)
+        } else {
+            write!(f, "{}: {}", self.path, self.reason)
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+pub trait FromJson: Sized {
+    fn from_json(value: &JsonValue) -> Result<Self, DecodeError>;
+
+    fn absent() -> Option<Self> {
+        None
+    }
+}
+
+pub trait ToJson {
+    fn to_json(&self) -> JsonValue;
+}
+
+impl FromJson for JsonValue {
+    fn from_json(value: &JsonValue) -> Result<JsonValue, DecodeError> {
+        Ok(value.clone())
+    }
+
+    fn absent() -> Option<JsonValue> {
+        Some(JsonValue::Null)
+    }
+}
+
+impl ToJson for JsonValue {
+    fn to_json(&self) -> JsonValue {
+        self.clone()
+    }
+}
+
+impl FromJson for () {
+    fn from_json(_value: &JsonValue) -> Result<(), DecodeError> {
+        Ok(())
+    }
+}
+
+impl FromJson for bool {
+    fn from_json(value: &JsonValue) -> Result<bool, DecodeError> {
+        match value {
+            JsonValue::Bool(found) => Ok(*found),
+            _ => Err(DecodeError::new("expected true or false")),
+        }
+    }
+
+    fn absent() -> Option<bool> {
+        Some(false)
+    }
+}
+
+impl ToJson for bool {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::Bool(*self)
+    }
+}
+
+impl FromJson for i64 {
+    fn from_json(value: &JsonValue) -> Result<i64, DecodeError> {
+        let text = match value {
+            JsonValue::Number(text) | JsonValue::String(text) => text.as_str(),
+            _ => return Err(DecodeError::new("expected a whole number")),
+        };
+        if let Ok(number) = text.parse::<i64>() {
+            return Ok(number);
+        }
+        match text.parse::<f64>() {
+            Ok(number) if number == number.trunc() && number.abs() < 9_007_199_254_740_992.0 => Ok(number as i64),
+            _ => Err(DecodeError::new("expected a whole number")),
+        }
+    }
+
+    fn absent() -> Option<i64> {
+        Some(0)
+    }
+}
+
+impl ToJson for i64 {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::Number(format!("{}", self))
+    }
+}
+
+impl FromJson for u64 {
+    fn from_json(value: &JsonValue) -> Result<u64, DecodeError> {
+        let text = match value {
+            JsonValue::Number(text) | JsonValue::String(text) => text.as_str(),
+            _ => return Err(DecodeError::new("expected a whole number")),
+        };
+        text.parse::<u64>().map_err(|_| DecodeError::new("expected a whole number"))
+    }
+
+    fn absent() -> Option<u64> {
+        Some(0)
+    }
+}
+
+impl ToJson for u64 {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::Number(format!("{}", self))
+    }
+}
+
+impl FromJson for f64 {
+    fn from_json(value: &JsonValue) -> Result<f64, DecodeError> {
+        match value {
+            JsonValue::Number(text) => text.as_str().parse::<f64>().map_err(|_| DecodeError::new("expected a number")),
+            _ => Err(DecodeError::new("expected a number")),
+        }
+    }
+
+    fn absent() -> Option<f64> {
+        Some(0.0)
+    }
+}
+
+impl ToJson for f64 {
+    fn to_json(&self) -> JsonValue {
+        if self.is_finite() {
+            JsonValue::Number(format!("{}", self))
+        } else {
+            JsonValue::Null
+        }
+    }
+}
+
+impl FromJson for String {
+    fn from_json(value: &JsonValue) -> Result<String, DecodeError> {
+        match value {
+            JsonValue::String(text) | JsonValue::Number(text) => Ok(text.clone()),
+            _ => Err(DecodeError::new("expected text")),
+        }
+    }
+
+    fn absent() -> Option<String> {
+        Some(String::new())
+    }
+}
+
+impl ToJson for String {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::String(self.clone())
+    }
+}
+
+impl FromJson for Snowflake {
+    fn from_json(value: &JsonValue) -> Result<Snowflake, DecodeError> {
+        let found = match value {
+            JsonValue::String(text) | JsonValue::Number(text) => Snowflake::parse(text.as_str()),
+            _ => None,
+        };
+        found.ok_or(DecodeError::new("expected an id"))
+    }
+}
+
+impl ToJson for Snowflake {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::String(format!("{}", self))
+    }
+}
+
+impl FromJson for Color {
+    fn from_json(value: &JsonValue) -> Result<Color, DecodeError> {
+        match i64::from_json(value) {
+            Ok(number) if number >= 0 && number <= u32::MAX as i64 => Ok(Color::new(number as u32)),
+            _ => Err(DecodeError::new("expected a color")),
+        }
+    }
+
+    fn absent() -> Option<Color> {
+        Some(Color::default())
+    }
+}
+
+impl ToJson for Color {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::Number(format!("{}", self.get()))
+    }
+}
+
+impl FromJson for Timestamp {
+    fn from_json(value: &JsonValue) -> Result<Timestamp, DecodeError> {
+        let found = match value {
+            JsonValue::String(text) => Timestamp::parse(text.as_str()),
+            _ => None,
+        };
+        found.ok_or(DecodeError::new("expected a date"))
+    }
+
+    fn absent() -> Option<Timestamp> {
+        Some(Timestamp::default())
+    }
+}
+
+impl ToJson for Timestamp {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::String(format!("{}", self))
+    }
+}
+
+impl<T: FromJson> FromJson for Option<T> {
+    fn from_json(value: &JsonValue) -> Result<Option<T>, DecodeError> {
+        match value {
+            JsonValue::Null => Ok(None),
+            found => Ok(Some(T::from_json(found)?)),
+        }
+    }
+
+    fn absent() -> Option<Option<T>> {
+        Some(None)
+    }
+}
+
+impl<T: ToJson> ToJson for Option<T> {
+    fn to_json(&self) -> JsonValue {
+        match self {
+            Some(value) => value.to_json(),
+            None => JsonValue::Null,
+        }
+    }
+}
+
+impl<T: FromJson> FromJson for Box<T> {
+    fn from_json(value: &JsonValue) -> Result<Box<T>, DecodeError> {
+        Ok(Box::new(T::from_json(value)?))
+    }
+
+    fn absent() -> Option<Box<T>> {
+        T::absent().map(Box::new)
+    }
+}
+
+impl<T: ToJson> ToJson for Box<T> {
+    fn to_json(&self) -> JsonValue {
+        let inner: &T = self;
+        inner.to_json()
+    }
+}
+
+impl<T: FromJson> FromJson for Vec<T> {
+    fn from_json(value: &JsonValue) -> Result<Vec<T>, DecodeError> {
+        let items = match value {
+            JsonValue::Array(items) => items,
+            _ => return Err(DecodeError::new("expected a list")),
+        };
+        let mut out: Vec<T> = Vec::with_capacity(items.len());
+        let mut index = 0;
+        while index < items.len() {
+            if !items[index].is_null() {
+                match T::from_json(&items[index]) {
+                    Ok(item) => out.push(item),
+                    Err(error) => return Err(error.inside(format!("{}", index).as_str())),
+                }
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+
+    fn absent() -> Option<Vec<T>> {
+        Some(Vec::new())
+    }
+}
+
+impl<T: ToJson> ToJson for Vec<T> {
+    fn to_json(&self) -> JsonValue {
+        let mut out: Vec<JsonValue> = Vec::with_capacity(self.len());
+        for item in self.as_slice() {
+            out.push(item.to_json());
+        }
+        JsonValue::Array(out)
+    }
+}
+
+impl<T: FromJson> FromJson for BTreeMap<String, T> {
+    fn from_json(value: &JsonValue) -> Result<BTreeMap<String, T>, DecodeError> {
+        let members = match value {
+            JsonValue::Object(members) => members,
+            _ => return Err(DecodeError::new("expected an object")),
+        };
+        let mut out: BTreeMap<String, T> = BTreeMap::new();
+        for (name, item) in members.as_slice() {
+            if !item.is_null() {
+                match T::from_json(item) {
+                    Ok(item) => {
+                        out.insert(name.clone(), item);
+                    }
+                    Err(error) => return Err(error.inside(name.as_str())),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn absent() -> Option<BTreeMap<String, T>> {
+        Some(BTreeMap::new())
+    }
+}
+
+impl<T: FromJson> FromJson for BTreeMap<Snowflake, T> {
+    fn from_json(value: &JsonValue) -> Result<BTreeMap<Snowflake, T>, DecodeError> {
+        let members = match value {
+            JsonValue::Object(members) => members,
+            _ => return Err(DecodeError::new("expected an object")),
+        };
+        let mut out: BTreeMap<Snowflake, T> = BTreeMap::new();
+        for (name, item) in members.as_slice() {
+            if !item.is_null() {
+                let id = match Snowflake::parse(name.as_str()) {
+                    Some(id) => id,
+                    None => return Err(DecodeError::new("expected an id").inside(name.as_str())),
+                };
+                match T::from_json(item) {
+                    Ok(item) => {
+                        out.insert(id, item);
+                    }
+                    Err(error) => return Err(error.inside(name.as_str())),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn absent() -> Option<BTreeMap<Snowflake, T>> {
+        Some(BTreeMap::new())
+    }
+}
+
+impl<T: ToJson> ToJson for BTreeMap<String, T> {
+    fn to_json(&self) -> JsonValue {
+        let mut out: Vec<(String, JsonValue)> = Vec::with_capacity(self.len());
+        for (name, item) in self.iter() {
+            out.push((name.clone(), item.to_json()));
+        }
+        JsonValue::Object(out)
+    }
+}
+
+impl<T: ToJson> ToJson for BTreeMap<Snowflake, T> {
+    fn to_json(&self) -> JsonValue {
+        let mut out: Vec<(String, JsonValue)> = Vec::with_capacity(self.len());
+        for (id, item) in self.iter() {
+            out.push((format!("{}", id), item.to_json()));
+        }
+        JsonValue::Object(out)
+    }
+}
+
+pub(crate) fn gather<T, I: Into<T>>(items: impl IntoIterator<Item = I>) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    for item in items {
+        out.push(item.into());
+    }
+    out
+}
+
+pub(crate) fn gather_map<K: Ord, V, A: Into<K>, B: Into<V>>(items: impl IntoIterator<Item = (A, B)>) -> BTreeMap<K, V> {
+    let mut out: BTreeMap<K, V> = BTreeMap::new();
+    for (key, value) in items {
+        out.insert(key.into(), value.into());
+    }
+    out
+}
+
+pub(crate) trait Hold<T> {
+    fn hold(value: T) -> Self;
+}
+
+impl<T> Hold<T> for T {
+    fn hold(value: T) -> T {
+        value
+    }
+}
+
+impl<T> Hold<T> for Option<T> {
+    fn hold(value: T) -> Option<T> {
+        Some(value)
+    }
+}
+
+impl<T> Hold<T> for Box<T> {
+    fn hold(value: T) -> Box<T> {
+        Box::new(value)
+    }
+}
+
+impl<T> Hold<T> for Option<Box<T>> {
+    fn hold(value: T) -> Option<Box<T>> {
+        Some(Box::new(value))
+    }
+}
+
+pub(crate) fn check_object(value: &JsonValue) -> Result<(), DecodeError> {
+    match value {
+        JsonValue::Object(_) => Ok(()),
+        _ => Err(DecodeError::new("expected an object")),
+    }
+}
+
+pub(crate) fn field<T: FromJson>(object: &JsonValue, name: &str) -> Result<T, DecodeError> {
+    let read = match object.get(name) {
+        None | Some(JsonValue::Null) => T::absent().ok_or(DecodeError::new("missing")),
+        Some(found) => T::from_json(found),
+    };
+    read.map_err(|error| error.inside(name))
+}
+
+pub(crate) fn required<T: FromJson>(object: &JsonValue, name: &str) -> Result<T, DecodeError> {
+    let read = match object.get(name) {
+        None => Err(DecodeError::new("missing")),
+        Some(found) => T::from_json(found),
+    };
+    read.map_err(|error| error.inside(name))
+}
+
+pub(crate) fn newest<T: FromJson>(object: &JsonValue, newer: &str, name: &str) -> Result<T, DecodeError> {
+    match field(object, newer)? {
+        Some(found) => Ok(found),
+        None => field(object, name),
+    }
+}
+
+pub(crate) fn find<T: FromJson>(object: &JsonValue, name: &str) -> Option<T> {
+    T::from_json(object.get(name)?).ok()
+}
+
+#[derive(Drop)]
+pub(crate) struct Fields {
+    members: Vec<(String, JsonValue)>,
+}
+
+impl Fields {
+    pub(crate) fn new() -> Fields {
+        Fields { members: Vec::new() }
+    }
+
+    pub(crate) fn put<T: ToJson>(&mut self, name: &str, value: &T) {
+        self.members.push((String::from(name), value.to_json()));
+    }
+
+    pub(crate) fn put_changed<T: ToJson + PartialEq>(&mut self, name: &str, value: &T, start: &T) {
+        if value != start {
+            self.put(name, value);
+        }
+    }
+
+    pub(crate) fn end(self) -> JsonValue {
+        JsonValue::Object(self.members)
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub enum OptionValue {
+    Text(String),
+    Integer(i64),
+    Number(f64),
+    Boolean(bool),
+}
+
+impl OptionValue {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            OptionValue::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            OptionValue::Integer(number) => Some(*number),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            OptionValue::Integer(number) => Some(*number as f64),
+            OptionValue::Number(number) => Some(*number),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            OptionValue::Boolean(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_id(&self) -> Option<Snowflake> {
+        match self {
+            OptionValue::Text(text) => Snowflake::parse(text.as_str()),
+            _ => None,
+        }
+    }
+}
+
+impl Default for OptionValue {
+    fn default() -> OptionValue {
+        OptionValue::Text(String::new())
+    }
+}
+
+impl FromJson for OptionValue {
+    fn from_json(value: &JsonValue) -> Result<OptionValue, DecodeError> {
+        match value {
+            JsonValue::String(text) => Ok(OptionValue::Text(text.clone())),
+            JsonValue::Bool(found) => Ok(OptionValue::Boolean(*found)),
+            JsonValue::Number(text) => match text.as_str().parse::<i64>() {
+                Ok(number) => Ok(OptionValue::Integer(number)),
+                Err(_) => Ok(OptionValue::Number(f64::from_json(value)?)),
+            },
+            _ => Err(DecodeError::new("expected text, a number or true or false")),
+        }
+    }
+
+    fn absent() -> Option<OptionValue> {
+        Some(OptionValue::default())
+    }
+}
+
+impl ToJson for OptionValue {
+    fn to_json(&self) -> JsonValue {
+        match self {
+            OptionValue::Text(text) => text.to_json(),
+            OptionValue::Integer(number) => number.to_json(),
+            OptionValue::Number(number) => number.to_json(),
+            OptionValue::Boolean(value) => value.to_json(),
+        }
+    }
+}
+
+impl From<&str> for OptionValue {
+    fn from(text: &str) -> OptionValue {
+        OptionValue::Text(String::from(text))
+    }
+}
+
+impl From<String> for OptionValue {
+    fn from(text: String) -> OptionValue {
+        OptionValue::Text(text)
+    }
+}
+
+impl From<i64> for OptionValue {
+    fn from(number: i64) -> OptionValue {
+        OptionValue::Integer(number)
+    }
+}
+
+impl From<f64> for OptionValue {
+    fn from(number: f64) -> OptionValue {
+        OptionValue::Number(number)
+    }
+}
+
+impl From<bool> for OptionValue {
+    fn from(value: bool) -> OptionValue {
+        OptionValue::Boolean(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse;
+
+    fn text(value: &JsonValue) -> String {
+        format!("{}", value)
+    }
+
+    #[test]
+    fn reads_and_writes_plain_values() {
+        assert_eq!(i64::from_json(&parse("42").unwrap()), Ok(42));
+        assert_eq!(i64::from_json(&parse("\"42\"").unwrap()), Ok(42));
+        assert_eq!(i64::from_json(&parse("2e3").unwrap()), Ok(2000));
+        assert!(i64::from_json(&parse("1.5").unwrap()).is_err());
+        assert_eq!(f64::from_json(&parse("0.25").unwrap()), Ok(0.25));
+        assert_eq!(String::from_json(&parse("7").unwrap()), Ok(String::from("7")));
+        assert_eq!(Snowflake::from_json(&parse("\"80351110224678912\"").unwrap()), Ok(Snowflake::new(80351110224678912)));
+        assert!(Snowflake::from_json(&parse("\"us-west\"").unwrap()).is_err());
+        assert_eq!(text(&Color::BLURPLE.to_json()), "5793266");
+        assert_eq!(text(&1.0f64.to_json()), "1");
+        assert_eq!(text(&f64::NAN.to_json()), "null");
+    }
+
+    #[test]
+    fn says_where_a_value_is_wrong() {
+        let value = parse("{\"list\":[1,\"x\"]}").unwrap();
+        let error = required::<Vec<i64>>(&value, "list").unwrap_err();
+        assert_eq!(error.path(), "list.1");
+        assert_eq!(format!("{}", error), "list.1: expected a whole number");
+        let error = required::<i64>(&value, "count").unwrap_err();
+        assert_eq!(format!("{}", error), "count: missing");
+        assert_eq!(field::<Option<i64>>(&value, "count"), Ok(None));
+        assert_eq!(field::<Vec<i64>>(&value, "other"), Ok(Vec::new()));
+        assert_eq!(field::<Snowflake>(&value, "id").unwrap_err().to_string(), "id: missing");
+        assert_eq!(newest::<Vec<i64>>(&value, "newer", "other"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn skips_empty_items_and_reads_maps() {
+        let value = parse("[1,null,2]").unwrap();
+        assert_eq!(Vec::<i64>::from_json(&value), Ok(vec![1, 2]));
+        let value = parse("{\"3\":1,\"2\":null,\"1\":5}").unwrap();
+        let map = BTreeMap::<Snowflake, i64>::from_json(&value).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&Snowflake::new(1)), Some(&5));
+        assert_eq!(text(&map.to_json()), "{\"1\":5,\"3\":1}");
+    }
+
+    #[test]
+    fn keeps_the_kind_of_an_option_value() {
+        for (json, value) in [
+            ("\"5\"", OptionValue::from("5")),
+            ("5", OptionValue::from(5)),
+            ("5.5", OptionValue::from(5.5)),
+            ("true", OptionValue::from(true)),
+        ] {
+            let read = OptionValue::from_json(&parse(json).unwrap()).unwrap();
+            assert_eq!(read, value);
+            assert_eq!(text(&read.to_json()), json);
+        }
+        assert_eq!(OptionValue::from("80351110224678912").as_id(), Some(Snowflake::new(80351110224678912)));
+        assert_eq!(OptionValue::from(3).as_f64(), Some(3.0));
+    }
+}

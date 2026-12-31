@@ -1,0 +1,108 @@
+use crate::declare::{request, Object};
+use crate::*;
+use std::string::String;
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GatewayUrl {
+    pub url: String,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GatewayBot {
+    pub url: String,
+    pub shards: i64,
+    pub session_start_limit: SessionStartLimit,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct SessionStartLimit {
+    pub total: i64,
+    pub remaining: i64,
+    pub reset_after: i64,
+    pub max_concurrency: i64,
+}
+
+request! {
+    pub struct RequestGuildMembers(guild_id: Snowflake) {
+        query: String,
+        limit: i64,
+        presences: bool,
+        user_ids: [Snowflake] with user_id,
+        nonce: String,
+    }
+}
+
+request! {
+    pub struct UpdateVoiceState(guild_id: Snowflake) {
+        "channel_id" = JsonValue::Null,
+        "self_mute" = false,
+        "self_deaf" = false,
+        channel_id: Snowflake,
+        self_mute: bool,
+        self_deaf: bool,
+    }
+}
+
+request! {
+    pub struct UpdatePresence {
+        "since" = JsonValue::Null,
+        "activities" = JsonValue::Array(std::vec::Vec::new()),
+        "status" = Status::Online,
+        "afk" = false,
+        since: i64,
+        activities: [Activity] with activity,
+        status: Status,
+        afk: bool,
+    }
+}
+
+impl From<Activity> for UpdatePresence {
+    fn from(activity: Activity) -> UpdatePresence {
+        UpdatePresence::new().activity(activity)
+    }
+}
+
+impl From<Status> for UpdatePresence {
+    fn from(status: Status) -> UpdatePresence {
+        UpdatePresence::new().status(status)
+    }
+}
+
+impl Rest {
+    pub fn get_gateway(&self) -> Result<GatewayUrl, Error> {
+        self.get("/gateway", ())
+    }
+
+    pub fn get_gateway_bot(&self) -> Result<GatewayBot, Error> {
+        self.get("/gateway/bot", ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /gateway" => rest.get_gateway(),
+            "GET /gateway/bot" => rest.get_gateway_bot(),
+        }
+    }
+
+    #[test]
+    fn a_command_says_all_that_discord_needs() {
+        let mute = UpdateVoiceState::new(id(5)).self_mute(true);
+        assert_eq!(format!("{}", mute.to_json()), "{\"guild_id\":\"5\",\"channel_id\":null,\"self_mute\":true,\"self_deaf\":false}");
+        let away = UpdatePresence::from(Status::Idle).since(91879201);
+        assert_eq!(format!("{}", away.to_json()), "{\"since\":91879201,\"activities\":[],\"status\":\"idle\",\"afk\":false}");
+        let playing = UpdatePresence::from(Activity::new("chess", ActivityType::Playing));
+        assert_eq!(format!("{}", playing.to_json()), "{\"since\":null,\"activities\":[{\"name\":\"chess\",\"type\":0}],\"status\":\"online\",\"afk\":false}");
+        let members = RequestGuildMembers::new(id(5)).user_id(id(9)).presences(true);
+        assert_eq!(format!("{}", members.to_json()), "{\"guild_id\":\"5\",\"user_ids\":[\"9\"],\"presences\":true}");
+    }
+}

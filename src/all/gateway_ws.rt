@@ -1,302 +1,92 @@
-
-use std::string::String;
-use crate::inflate::{ends_with_zlib_suffix, zlib_decompress, ZlibStream};
-use std::vec::Vec;
-use std::sync::Mutex;
-
+use crate::inflate::{ends_with_zlib_suffix, ZlibStream};
 use crate::websocket::{WebSocketConnection, WebSocketError, WebSocketMessage};
+use std::mem::take;
+use std::os::fd::RawFd;
+use std::string::String;
+use std::vec::Vec;
 
-pub const MAX_GATEWAY_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
-
-const CLOSE_KEEPING_SESSION: u16 = 4000;
+const MAX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
+const CLOSE_KEEPING_THE_SESSION: u16 = 4000;
 const CLOSE_TIMEOUT_MS: u32 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GatewaySocketError {
-    InvalidUrl,
-    OutOfMemory,
-    ConnectionFailed,
+pub(crate) enum SocketError {
     Timeout,
-    SendFailed,
-    RecvFailed,
-    MessageTooLarge,
-    Closed,
+    Failed,
 }
 
-pub struct GatewaySocket {
-    connection: Mutex<WebSocketConnection>,
+pub(crate) struct GatewaySocket {
+    connection: WebSocketConnection,
     zlib: Option<ZlibStream>,
-    zlib_buffer: Vec<u8>,
+    pending: Vec<u8>,
 }
 
 impl GatewaySocket {
-    pub fn open(
-        url: &str,
-        timeout_ms: u32,
-        allow_loopback: bool,
-    ) -> Result<GatewaySocket, GatewaySocketError> {
-        let bytes = url.as_bytes();
-        let secure = starts_with_bytes(bytes, "wss://") && bytes.len() > "wss://".len();
-        let loopback = (starts_with_bytes(bytes, "ws://127.0.0.1:")
-            || starts_with_bytes(bytes, "ws://localhost:")
-            || starts_with_bytes(bytes, "ws://[::1]:"))
-            && bytes.len() > "ws://[::1]:".len();
-        if !secure && !(allow_loopback && loopback) {
-            return Err(GatewaySocketError::InvalidUrl);
-        }
-        if timeout_ms == 0 {
-            return Err(GatewaySocketError::InvalidUrl);
-        }
-        let connection = match WebSocketConnection::connect(url, timeout_ms, allow_loopback) {
-            Ok(value) => value,
-            Err(error) => return Err(map_connect_error(error)),
-        };
-        Ok(GatewaySocket {
-            connection: Mutex::new(connection),
-            zlib: None,
-            zlib_buffer: Vec::new(),
-        })
+    pub(crate) fn open(url: &str, timeout_ms: u32, local: bool, compressed: bool) -> Option<GatewaySocket> {
+        let connection = WebSocketConnection::connect(url, timeout_ms, local).ok()?;
+        let zlib = if compressed { Some(ZlibStream::new(MAX_MESSAGE_BYTES)) } else { None };
+        Some(GatewaySocket { connection, zlib, pending: Vec::new() })
     }
 
-    pub fn open_compressed(
-        url: &str,
-        timeout_ms: u32,
-        allow_loopback: bool,
-    ) -> Result<GatewaySocket, GatewaySocketError> {
-        let mut socket = match GatewaySocket::open(url, timeout_ms, allow_loopback) {
-            Ok(value) => value,
-            Err(error) => return Err(error),
-        };
-        socket.zlib = Some(ZlibStream::new(MAX_GATEWAY_MESSAGE_BYTES));
-        Ok(socket)
+    pub(crate) fn send_text(&mut self, text: &str, timeout_ms: u32) -> bool {
+        self.connection.send_text(text, timeout_ms).is_ok()
     }
 
-    pub fn send_text(&self, payload: &str, timeout_ms: u32) -> Result<(), GatewaySocketError> {
-        let mut connection = match self.connection.lock() {
-            Ok(value) => value,
-            Err(_) => return Err(GatewaySocketError::SendFailed),
-        };
-        match connection.send_text(payload, timeout_ms) {
-            Ok(_) => Ok(()),
-            Err(error) => Err(map_send_error(error)),
+    pub(crate) fn send_binary(&mut self, data: &[u8], timeout_ms: u32) -> bool {
+        self.connection.send_binary(data, timeout_ms).is_ok()
+    }
+
+    pub(crate) fn receive(&mut self, timeout_ms: u32) -> Result<WebSocketMessage, SocketError> {
+        match self.connection.recv_message(timeout_ms, MAX_MESSAGE_BYTES) {
+            Ok(message) => Ok(message),
+            Err(WebSocketError::Timeout) => Err(SocketError::Timeout),
+            Err(_) => Err(SocketError::Failed),
         }
     }
 
-    pub fn close_code(&self) -> Option<u16> {
-        match self.connection.lock() {
-            Ok(connection) => connection.close_code(),
-            Err(_) => None,
-        }
-    }
-
-    pub fn send_binary(&self, payload: &[u8], timeout_ms: u32) -> Result<(), GatewaySocketError> {
-        let mut connection = match self.connection.lock() {
-            Ok(value) => value,
-            Err(_) => return Err(GatewaySocketError::SendFailed),
-        };
-        match connection.send_binary(payload, timeout_ms) {
-            Ok(_) => Ok(()),
-            Err(error) => Err(map_send_error(error)),
-        }
-    }
-
-    pub fn recv_raw(&mut self, timeout_ms: u32) -> Result<WebSocketMessage, GatewaySocketError> {
-        let mut connection = match self.connection.lock() {
-            Ok(value) => value,
-            Err(_) => return Err(GatewaySocketError::RecvFailed),
-        };
-        match connection.recv_message(timeout_ms, MAX_GATEWAY_MESSAGE_BYTES) {
-            Ok(value) => Ok(value),
-            Err(error) => Err(map_recv_error(error)),
-        }
-    }
-
-    pub fn recv_message(&mut self, timeout_ms: u32) -> Result<String, GatewaySocketError> {
-        let mut connection = match self.connection.lock() {
-            Ok(value) => value,
-            Err(_) => return Err(GatewaySocketError::RecvFailed),
-        };
+    pub(crate) fn receive_text(&mut self, timeout_ms: u32) -> Result<String, SocketError> {
         loop {
-            let message = match connection.recv_message(timeout_ms, MAX_GATEWAY_MESSAGE_BYTES) {
-                Ok(value) => value,
-                Err(error) => return Err(map_recv_error(error)),
-            };
-            if message.is_binary() {
-                if self.zlib.is_some() {
-                    self.zlib_buffer.extend_from_slice(message.data());
-                    if !ends_with_zlib_suffix(self.zlib_buffer.as_slice()) {
-                        continue;
-                    }
-                    let mut pending: Vec<u8> = Vec::new();
-                    pending.extend_from_slice(self.zlib_buffer.as_slice());
-                    self.zlib_buffer = Vec::new();
-                    let inflated = match &mut self.zlib {
-                        Some(stream) => match stream.feed(pending.as_slice()) {
-                            Ok(value) => value,
-                            Err(_) => return Err(GatewaySocketError::RecvFailed),
-                        },
-                        None => Vec::new(),
-                    };
-                    let text = match core::str::from_utf8(inflated.as_slice()) {
-                        Ok(value) => value,
-                        Err(_) => return Err(GatewaySocketError::RecvFailed),
-                    };
-                    let mut completed = String::from("");
-                    completed.push_str(text);
-                    return Ok(completed);
-                }
-                let inflated = match zlib_decompress(message.data(), MAX_GATEWAY_MESSAGE_BYTES) {
-                    Ok(value) => value,
-                    Err(_) => return Err(GatewaySocketError::RecvFailed),
-                };
-                let text = match core::str::from_utf8(inflated.as_slice()) {
-                    Ok(value) => value,
-                    Err(_) => return Err(GatewaySocketError::RecvFailed),
-                };
-                let mut completed = String::from("");
-                completed.push_str(text);
-                return Ok(completed);
+            let message = self.receive(timeout_ms)?;
+            if message.is_text() {
+                return text_of(message.into_data());
             }
-            if !message.is_text() {
+            if !message.is_binary() {
                 continue;
             }
-            let text = match core::str::from_utf8(message.data()) {
-                Ok(value) => value,
-                Err(_) => return Err(GatewaySocketError::RecvFailed),
+            let zlib = match &mut self.zlib {
+                Some(zlib) => zlib,
+                None => return Err(SocketError::Failed),
             };
-            let mut completed = String::from("");
-            completed.push_str(text);
-            return Ok(completed);
-        }
-    }
-
-    pub fn close(&self) {
-        match self.connection.lock() {
-            Ok(mut connection) => connection.close(CLOSE_TIMEOUT_MS),
-            Err(_) => {}
-        }
-    }
-
-    pub fn in_message(&self) -> bool {
-        match self.connection.lock() {
-            Ok(connection) => connection.in_message(),
-            Err(_) => false,
-        }
-    }
-
-    pub(crate) fn raw_fd(&self) -> Option<i32> {
-        match self.connection.lock() {
-            Ok(connection) => {
-                if connection.is_closed() {
-                    None
-                } else {
-                    Some(connection.raw_fd())
-                }
+            self.pending.extend_from_slice(message.data());
+            if ends_with_zlib_suffix(self.pending.as_slice()) {
+                let whole = take(&mut self.pending);
+                return match zlib.feed(whole.as_slice()) {
+                    Ok(data) => text_of(data),
+                    Err(_) => Err(SocketError::Failed),
+                };
             }
-            Err(_) => None,
         }
     }
 
-    pub(crate) fn has_buffered_data(&self) -> bool {
-        match self.connection.lock() {
-            Ok(connection) => connection.has_buffered_data(),
-            Err(_) => false,
-        }
+    pub(crate) fn descriptor(&self) -> RawFd {
+        self.connection.descriptor()
+    }
+
+    pub(crate) fn close_code(&self) -> Option<u16> {
+        self.connection.close_code()
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.connection.close(CLOSE_TIMEOUT_MS);
     }
 }
 
 impl Drop for GatewaySocket {
     fn drop(&mut self) {
-        match self.connection.lock() {
-            Ok(mut connection) => {
-                connection.close_with(CLOSE_KEEPING_SESSION, CLOSE_TIMEOUT_MS);
-            }
-            Err(_) => {}
-        }
+        self.connection.close_with(CLOSE_KEEPING_THE_SESSION, CLOSE_TIMEOUT_MS);
     }
 }
 
-fn map_connect_error(error: WebSocketError) -> GatewaySocketError {
-    match error {
-        WebSocketError::InvalidUrl => GatewaySocketError::InvalidUrl,
-        WebSocketError::InvalidArgument => GatewaySocketError::InvalidUrl,
-        WebSocketError::Timeout => GatewaySocketError::Timeout,
-        WebSocketError::ConnectionFailed => GatewaySocketError::ConnectionFailed,
-        WebSocketError::Tls => GatewaySocketError::ConnectionFailed,
-        WebSocketError::Protocol => GatewaySocketError::ConnectionFailed,
-        WebSocketError::MessageTooLarge => GatewaySocketError::ConnectionFailed,
-        WebSocketError::Closed => GatewaySocketError::ConnectionFailed,
-        WebSocketError::Io => GatewaySocketError::ConnectionFailed,
-    }
-}
-
-fn map_send_error(error: WebSocketError) -> GatewaySocketError {
-    match error {
-        WebSocketError::InvalidUrl => GatewaySocketError::InvalidUrl,
-        WebSocketError::InvalidArgument => GatewaySocketError::InvalidUrl,
-        WebSocketError::Timeout => GatewaySocketError::Timeout,
-        WebSocketError::ConnectionFailed => GatewaySocketError::ConnectionFailed,
-        WebSocketError::Closed => GatewaySocketError::Closed,
-        _ => GatewaySocketError::SendFailed,
-    }
-}
-
-fn map_recv_error(error: WebSocketError) -> GatewaySocketError {
-    match error {
-        WebSocketError::InvalidUrl => GatewaySocketError::InvalidUrl,
-        WebSocketError::InvalidArgument => GatewaySocketError::InvalidUrl,
-        WebSocketError::Timeout => GatewaySocketError::Timeout,
-        WebSocketError::ConnectionFailed => GatewaySocketError::ConnectionFailed,
-        WebSocketError::MessageTooLarge => GatewaySocketError::MessageTooLarge,
-        WebSocketError::Closed => GatewaySocketError::Closed,
-        _ => GatewaySocketError::RecvFailed,
-    }
-}
-
-fn starts_with_bytes(bytes: &[u8], prefix: &str) -> bool {
-    let expected = prefix.as_bytes();
-    if bytes.len() < expected.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < expected.len() {
-        if bytes[index] != expected[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{starts_with_bytes, GatewaySocket, GatewaySocketError};
-
-    #[test]
-    fn rejects_insecure_and_malformed_urls() {
-        assert_eq!(
-            GatewaySocket::open("ws://example.com", 1000, false).err(),
-            Some(GatewaySocketError::InvalidUrl)
-        );
-        assert_eq!(
-            GatewaySocket::open("wss://", 1000, false).err(),
-            Some(GatewaySocketError::InvalidUrl)
-        );
-        assert_eq!(
-            GatewaySocket::open("wss://gateway.discord.gg/?v=10", 0, false).err(),
-            Some(GatewaySocketError::InvalidUrl)
-        );
-        assert_eq!(
-            GatewaySocket::open("ws://127.0.0.1:9", 1000, false).err(),
-            Some(GatewaySocketError::InvalidUrl)
-        );
-    }
-
-    #[test]
-    fn recognizes_secure_prefix() {
-        assert!(starts_with_bytes(
-            b"wss://gateway.discord.gg/?v=10&encoding=json",
-            "wss://"
-        ));
-    }
+fn text_of(data: Vec<u8>) -> Result<String, SocketError> {
+    String::from_utf8(data).map_err(|_| SocketError::Failed)
 }

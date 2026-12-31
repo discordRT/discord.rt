@@ -1,0 +1,620 @@
+use crate::base64::encode_base64;
+use crate::random::fill_random;
+use crate::value::ToJson;
+use crate::JsonValue;
+use std::fmt;
+use std::string::String;
+use std::vec::Vec;
+
+const ACTION_ROW: &str = "1";
+const OVERFLOW_MENU: &str = "25";
+const IS_COMPONENTS_V2: u64 = 1 << 15;
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct Upload {
+    name: String,
+    content_type: String,
+    bytes: Vec<u8>,
+}
+
+impl Upload {
+    pub fn new(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Upload {
+        let name: String = name.into();
+        let content_type = String::from(content_type_of(name.as_str()));
+        Upload { name, content_type, bytes: bytes.into() }
+    }
+
+    pub fn content_type(mut self, content_type: impl Into<String>) -> Upload {
+        self.content_type = content_type.into();
+        self
+    }
+}
+
+impl fmt::Debug for Upload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Upload")
+            .field("name", &self.name)
+            .field("content_type", &self.content_type)
+            .field("size", &self.bytes.len())
+            .finish()
+    }
+}
+
+fn content_type_of(name: &str) -> &'static str {
+    let extension = match name.rfind('.') {
+        Some(dot) => name[dot + 1..].to_ascii_lowercase(),
+        None => String::new(),
+    };
+    match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "txt" | "log" => "text/plain",
+        "csv" => "text/csv",
+        "md" => "text/markdown",
+        "html" => "text/html",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Eq)]
+pub struct DataUri(String);
+
+impl DataUri {
+    pub fn new(content_type: &str, bytes: &[u8]) -> DataUri {
+        DataUri(format!("data:{};base64,{}", content_type, encode_base64(bytes)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<&[u8]> for DataUri {
+    fn from(bytes: &[u8]) -> DataUri {
+        DataUri::new(content_type_in(bytes), bytes)
+    }
+}
+
+impl From<&Vec<u8>> for DataUri {
+    fn from(bytes: &Vec<u8>) -> DataUri {
+        DataUri::from(bytes.as_slice())
+    }
+}
+
+impl From<Vec<u8>> for DataUri {
+    fn from(bytes: Vec<u8>) -> DataUri {
+        DataUri::from(bytes.as_slice())
+    }
+}
+
+impl<const N: usize> From<&[u8; N]> for DataUri {
+    fn from(bytes: &[u8; N]) -> DataUri {
+        DataUri::from(bytes.as_slice())
+    }
+}
+
+impl From<&str> for DataUri {
+    fn from(text: &str) -> DataUri {
+        DataUri(String::from(text))
+    }
+}
+
+impl From<String> for DataUri {
+    fn from(text: String) -> DataUri {
+        DataUri(text)
+    }
+}
+
+impl ToJson for DataUri {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::String(self.0.clone())
+    }
+}
+
+fn content_type_in(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis") {
+        "image/avif"
+    } else if bytes.starts_with(b"OggS") {
+        "audio/ogg"
+    } else if bytes.starts_with(b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0) {
+        "audio/mpeg"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+#[derive(Drop, Clone, Debug, Default, PartialEq)]
+pub(crate) struct Parts {
+    query: Vec<(String, String)>,
+    body: Option<JsonValue>,
+    files: Vec<(String, Upload)>,
+    form: bool,
+}
+
+impl Parts {
+    pub(crate) fn new() -> Parts {
+        Parts::default()
+    }
+
+    pub(crate) fn with_body() -> Parts {
+        Parts { body: Some(JsonValue::Object(Vec::new())), ..Parts::default() }
+    }
+
+    pub(crate) fn of<T: ToJson>(value: &T) -> Parts {
+        Parts { body: Some(value.to_json()), ..Parts::default() }
+    }
+
+    pub(crate) fn raw(&mut self, body: JsonValue) {
+        self.body = Some(body);
+    }
+
+    pub(crate) fn form(&mut self) {
+        self.form = true;
+    }
+
+    pub(crate) fn set<T: ToJson>(&mut self, name: &str, value: T) {
+        if let Some(body) = &mut self.body {
+            put(body, name, value.to_json());
+        }
+    }
+
+    pub(crate) fn null(&mut self, name: &str) {
+        self.set::<JsonValue>(name, JsonValue::Null);
+    }
+
+    pub(crate) fn empty(&mut self, name: &str) {
+        self.set::<JsonValue>(name, JsonValue::Array(Vec::new()));
+    }
+
+    pub(crate) fn push<T: ToJson>(&mut self, name: &str, item: T) {
+        let body = match &mut self.body {
+            Some(body) => body,
+            None => return,
+        };
+        if let Some(JsonValue::Array(items)) = member(body, name) {
+            items.push(item.to_json());
+            return;
+        }
+        put(body, name, JsonValue::Array(vec![item.to_json()]));
+    }
+
+    pub(crate) fn insert<T: ToJson>(&mut self, name: &str, key: String, value: T) {
+        if let Some(body) = &mut self.body {
+            if member(body, name).is_none() {
+                put(body, name, JsonValue::Object(Vec::new()));
+            }
+            if let Some(map) = member(body, name) {
+                put(map, key.as_str(), value.to_json());
+            }
+        }
+    }
+
+    pub(crate) fn nest(&mut self, name: &str, inner: Parts) {
+        self.set::<JsonValue>(name, inner.to_json());
+        for file in inner.files.clone() {
+            self.files.push(file);
+        }
+    }
+
+    pub(crate) fn attach(&mut self, name: &str, file: Upload) {
+        self.files.push((String::from(name), file));
+    }
+
+    pub(crate) fn file(&mut self, file: Upload) {
+        let name = format!("files[{}]", self.files.len());
+        self.files.push((name, file));
+    }
+
+    pub(crate) fn ask<T: ToJson>(&mut self, name: &str, value: T) {
+        self.query.retain(|pair| pair.0.as_str() != name);
+        self.ask_more::<T>(name, value);
+    }
+
+    pub(crate) fn ask_all<T: ToJson>(&mut self, name: &str, values: Vec<T>) {
+        self.query.retain(|pair| pair.0.as_str() != name);
+        for value in values {
+            self.ask_more::<T>(name, value);
+        }
+    }
+
+    pub(crate) fn ask_more<T: ToJson>(&mut self, name: &str, value: T) {
+        self.query.push((String::from(name), plain_text(&value.to_json())));
+    }
+
+    pub(crate) fn ask_joined<T: ToJson>(&mut self, name: &str, values: Vec<T>) {
+        self.query.retain(|pair| pair.0.as_str() != name);
+        for value in values {
+            self.ask_joined_more::<T>(name, value);
+        }
+    }
+
+    pub(crate) fn ask_joined_more<T: ToJson>(&mut self, name: &str, value: T) {
+        let text = plain_text(&value.to_json());
+        for pair in &mut self.query {
+            if pair.0.as_str() == name {
+                pair.1.push(',');
+                pair.1.push_str(text.as_str());
+                return;
+            }
+        }
+        self.query.push((String::from(name), text));
+    }
+
+    pub(crate) fn add_flag(&mut self, inside: Option<&str>, flag: u64) {
+        let body = match &mut self.body {
+            Some(body) => body,
+            None => return,
+        };
+        match inside {
+            Some(name) => {
+                if member(body, name).is_none() {
+                    put(body, name, JsonValue::Object(Vec::new()));
+                }
+                if let Some(target) = member(body, name) {
+                    turn_on(target, flag);
+                }
+            }
+            None => turn_on(body, flag),
+        }
+    }
+
+    pub(crate) fn as_message(mut self) -> Parts {
+        let uses_new_components = match &self.body {
+            Some(body) => match body.get("components") {
+                Some(JsonValue::Array(components)) => components.iter().any(needs_components_v2),
+                _ => false,
+            },
+            None => false,
+        };
+        if uses_new_components {
+            self.add_flag(None, IS_COMPONENTS_V2);
+        }
+        self
+    }
+
+    pub(crate) fn to_json(&self) -> JsonValue {
+        match &self.body {
+            Some(body) => body.clone(),
+            None => JsonValue::Null,
+        }
+    }
+
+    pub(crate) fn query(&self) -> String {
+        let mut out = String::new();
+        for (name, value) in &self.query {
+            out.push(if out.is_empty() { '?' } else { '&' });
+            out.push_str(name.as_str());
+            out.push('=');
+            out.push_str(percent_encode(value.as_str()).as_str());
+        }
+        out
+    }
+
+    pub(crate) fn encode(&self) -> (Option<String>, Vec<u8>) {
+        if self.files.is_empty() && !self.form {
+            return match &self.body {
+                Some(body) => (Some(String::from("application/json")), bytes_of(body)),
+                None => (None, Vec::new()),
+            };
+        }
+        let mut form = Form::new();
+        match &self.body {
+            Some(JsonValue::Object(members)) if self.form => {
+                for (name, value) in members {
+                    form.field(name.as_str(), plain_text(value).as_bytes());
+                }
+            }
+            Some(body) => form.field("payload_json", bytes_of(body).as_slice()),
+            None => {}
+        }
+        for (name, file) in &self.files {
+            form.file(name.as_str(), file);
+        }
+        form.end()
+    }
+}
+
+impl From<()> for Parts {
+    fn from(_nothing: ()) -> Parts {
+        Parts::new()
+    }
+}
+
+fn needs_components_v2(component: &JsonValue) -> bool {
+    if !is_component(component, ACTION_ROW) {
+        return true;
+    }
+    match component.get("components") {
+        Some(JsonValue::Array(inside)) => inside.iter().any(|component| is_component(component, OVERFLOW_MENU)),
+        _ => false,
+    }
+}
+
+fn is_component(component: &JsonValue, kind: &str) -> bool {
+    component.get("type").and_then(|found| found.as_number()) == Some(kind)
+}
+
+fn bytes_of(value: &JsonValue) -> Vec<u8> {
+    let mut text = String::new();
+    value.write(&mut text);
+    text.into_bytes()
+}
+
+fn plain_text(value: &JsonValue) -> String {
+    match value {
+        JsonValue::String(text) | JsonValue::Number(text) => text.clone(),
+        other => format!("{}", other),
+    }
+}
+
+fn member<'a>(body: &'a mut JsonValue, name: &str) -> Option<&'a mut JsonValue> {
+    if let JsonValue::Object(members) = body {
+        for (key, value) in members {
+            if key.as_str() == name {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn put(body: &mut JsonValue, name: &str, value: JsonValue) {
+    if let Some(found) = member(body, name) {
+        *found = value;
+        return;
+    }
+    if let JsonValue::Object(members) = body {
+        members.push((String::from(name), value));
+    }
+}
+
+fn turn_on(body: &mut JsonValue, flag: u64) {
+    let flags = match body.get("flags") {
+        Some(JsonValue::Number(text)) => text.as_str().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    };
+    put(body, "flags", (flags | flag).to_json());
+}
+
+#[derive(Drop)]
+struct Form {
+    boundary: String,
+    body: Vec<u8>,
+}
+
+impl Form {
+    fn new() -> Form {
+        let mut random = [0u8; 16];
+        fill_random(&mut random);
+        let mut boundary = String::from("discord-rt-");
+        for byte in random {
+            boundary.push_str(format!("{:02x}", byte).as_str());
+        }
+        Form { boundary, body: Vec::new() }
+    }
+
+    fn write(&mut self, text: &str) {
+        self.body.extend_from_slice(text.as_bytes());
+    }
+
+    fn start(&mut self, name: &str) {
+        let line = format!("--{}\r\nContent-Disposition: form-data; name=\"{}\"", self.boundary, quoted(name));
+        self.write(line.as_str());
+    }
+
+    fn field(&mut self, name: &str, value: &[u8]) {
+        self.start(name);
+        self.write("\r\n\r\n");
+        self.body.extend_from_slice(value);
+        self.write("\r\n");
+    }
+
+    fn file(&mut self, name: &str, file: &Upload) {
+        self.start(name);
+        let line = format!("; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n", quoted(file.name.as_str()), one_line(file.content_type.as_str()));
+        self.write(line.as_str());
+        self.body.extend_from_slice(file.bytes.as_slice());
+        self.write("\r\n");
+    }
+
+    fn end(mut self) -> (Option<String>, Vec<u8>) {
+        let line = format!("--{}--\r\n", self.boundary);
+        self.write(line.as_str());
+        let content_type = format!("multipart/form-data; boundary={}", self.boundary);
+        (Some(content_type), self.body.clone())
+    }
+}
+
+fn quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("%22"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn one_line(text: &str) -> String {
+    text.chars().filter(|character| !character.is_control()).collect()
+}
+
+pub(crate) fn percent_encode(text: &str) -> String {
+    escape(text, false)
+}
+
+pub(crate) fn encode_path_segment(text: &str) -> String {
+    escape(text, true)
+}
+
+fn escape(text: &str, keep_escapes: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    for (index, byte) in bytes.iter().enumerate() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'(' | b')' | b'\'' => out.push(*byte as char),
+            b'%' if keep_escapes && is_hex(bytes, index + 1) && is_hex(bytes, index + 2) => out.push('%'),
+            other => {
+                out.push('%');
+                out.push(HEX[(other >> 4) as usize] as char);
+                out.push(HEX[(other & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn is_hex(bytes: &[u8], index: usize) -> bool {
+    index < bytes.len() && bytes[index].is_ascii_hexdigit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::str::from_utf8;
+
+    fn text(parts: &Parts) -> String {
+        format!("{}", parts.to_json())
+    }
+
+    #[test]
+    fn text_in_a_route_is_percent_encoded_once() {
+        assert_eq!(encode_path_segment("\u{1F525}"), "%F0%9F%94%A5");
+        assert_eq!(encode_path_segment("%F0%9F%94%A5"), "%F0%9F%94%A5");
+        assert_eq!(encode_path_segment("#\u{FE0F}\u{20E3}"), "%23%EF%B8%8F%E2%83%A3");
+        assert_eq!(encode_path_segment("rattle:41771983429993937"), "rattle%3A41771983429993937");
+        assert_eq!(encode_path_segment("100%"), "100%25");
+        assert_eq!(percent_encode("expulsi\u{F3}n: 100%25"), "expulsi%C3%B3n%3A%20100%2525");
+    }
+
+    #[test]
+    fn a_member_is_written_once() {
+        let mut parts = Parts::with_body();
+        parts.set::<String>("name", String::from("a"));
+        parts.set::<i64>("count", 1);
+        parts.set::<String>("name", String::from("b"));
+        parts.null("topic");
+        parts.push::<i64>("list", 1);
+        parts.push::<i64>("list", 2);
+        assert_eq!(text(&parts), "{\"name\":\"b\",\"count\":1,\"topic\":null,\"list\":[1,2]}");
+    }
+
+    #[test]
+    fn a_question_is_written_in_the_route() {
+        let mut parts = Parts::new();
+        assert_eq!(parts.query(), "");
+        parts.ask::<i64>("limit", 5);
+        parts.ask::<i64>("limit", 9);
+        parts.ask_all::<String>("has", vec![String::from("a b"), String::from("c")]);
+        parts.ask_more::<String>("has", String::from("d"));
+        parts.ask_joined::<i64>("roles", vec![1, 2]);
+        parts.ask_joined_more::<i64>("roles", 3);
+        parts.ask::<bool>("wait", true);
+        assert_eq!(parts.query(), "?limit=9&has=a%20b&has=c&has=d&roles=1%2C2%2C3&wait=true");
+        assert_eq!(parts.encode(), (None, Vec::new()));
+    }
+
+    #[test]
+    fn files_travel_in_a_form() {
+        let mut parts = Parts::with_body();
+        parts.set::<String>("content", String::from("hi"));
+        assert_eq!(parts.encode(), (Some(String::from("application/json")), Vec::from(b"{\"content\":\"hi\"}")));
+        parts.file(Upload::new("a \"b\".PNG", b"PNGDATA"));
+        parts.file(Upload::new("notes", "text").content_type("text/plain\r\nX: 1"));
+        let (content_type, body) = parts.encode();
+        let content_type = content_type.unwrap();
+        let boundary = content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
+        let expected = format!(
+            "--{0}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n\r\n{{\"content\":\"hi\"}}\r\n--{0}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"a %22b%22.PNG\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--{0}\r\nContent-Disposition: form-data; name=\"files[1]\"; filename=\"notes\"\r\nContent-Type: text/plainX: 1\r\n\r\ntext\r\n--{0}--\r\n",
+            boundary
+        );
+        assert_eq!(from_utf8(body.as_slice()).unwrap(), expected.as_str());
+    }
+
+    #[test]
+    fn a_form_writes_each_member_apart() {
+        let mut parts = Parts::with_body();
+        parts.form();
+        parts.set::<String>("name", String::from("wave"));
+        parts.set::<i64>("count", 2);
+        parts.attach("file", Upload::new("wave.json", "{}"));
+        let (_, body) = parts.encode();
+        let body = String::from(from_utf8(body.as_slice()).unwrap());
+        assert!(body.contains("name=\"name\"\r\n\r\nwave\r\n"));
+        assert!(body.contains("name=\"count\"\r\n\r\n2\r\n"));
+        assert!(body.contains("name=\"file\"; filename=\"wave.json\"\r\nContent-Type: application/json\r\n\r\n{}\r\n"));
+        assert!(!body.contains("payload_json"));
+    }
+
+    #[test]
+    fn files_inside_another_request_go_with_it() {
+        let mut message = Parts::with_body();
+        message.set::<String>("content", String::from("hi"));
+        message.file(Upload::new("a.txt", "a"));
+        let mut thread = Parts::with_body();
+        thread.set::<String>("name", String::from("t"));
+        thread.nest("message", message);
+        assert_eq!(text(&thread), "{\"name\":\"t\",\"message\":{\"content\":\"hi\"}}");
+        assert_eq!(thread.files.len(), 1);
+        assert_eq!(thread.files[0].0, "files[0]");
+    }
+
+    #[test]
+    fn new_components_turn_their_flag_on() {
+        let mut parts = Parts::with_body();
+        parts.push::<JsonValue>("components", JsonValue::parse("{\"type\":1}").unwrap());
+        assert_eq!(text(&parts.clone().as_message()), "{\"components\":[{\"type\":1}]}");
+        parts.set::<i64>("flags", 64);
+        parts.push::<JsonValue>("components", JsonValue::parse("{\"type\":17}").unwrap());
+        assert_eq!(text(&parts.as_message()), "{\"components\":[{\"type\":1},{\"type\":17}],\"flags\":32832}");
+        let mut answer = Parts::with_body();
+        answer.add_flag(Some("data"), 64);
+        assert_eq!(text(&answer), "{\"data\":{\"flags\":64}}");
+    }
+
+    #[test]
+    fn an_image_says_what_it_is() {
+        for (bytes, kind) in [
+            (Vec::from(b"\x89PNG\r\n\x1a\n"), "image/png"),
+            (vec![0xff, 0xd8, 0xff, 0xe0], "image/jpeg"),
+            (Vec::from(b"GIF89a"), "image/gif"),
+            (Vec::from(b"RIFF\x00\x00\x00\x00WEBPVP8 "), "image/webp"),
+            (Vec::from(b"\x00\x00\x00\x20ftypavif"), "image/avif"),
+            (Vec::from(b"OggS"), "audio/ogg"),
+            (Vec::from(b"ID3\x04"), "audio/mpeg"),
+            (vec![0xff, 0xfb, 0x90], "audio/mpeg"),
+            (Vec::from(b"hello"), "application/octet-stream"),
+        ] {
+            assert_eq!(content_type_in(bytes.as_slice()), kind);
+        }
+        assert_eq!(DataUri::from(b"GIF8").as_str(), "data:image/gif;base64,R0lGOA==");
+        assert_eq!(DataUri::from("data:image/png;base64,AA==").as_str(), "data:image/png;base64,AA==");
+    }
+}

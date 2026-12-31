@@ -1,0 +1,232 @@
+use crate::base64::encode_base64;
+use crate::crypto_hash::sha1_bytes;
+use crate::value::FromJson;
+use crate::{GatewayBot, JsonValue, Snowflake};
+use core::str::from_utf8;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::string::String;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use std::vec::Vec;
+
+macro_rules! routes {
+    ($rest:ident $($route:literal => $asked:expr,)*) => {
+        let expected: Vec<&str> = vec![$($route),*];
+        let server = $crate::test_server::Server::answering(expected.len());
+        let $rest = Rest::on_port(server.port());
+        $(let _ = $asked;)*
+        assert_eq!(server.routes(), expected);
+    };
+}
+
+pub(crate) use routes;
+
+pub(crate) fn id(number: u64) -> Snowflake {
+    Snowflake::new(number)
+}
+pub(crate) fn answer(status: &str, body: &str) -> String {
+    answer_with(status, "", body)
+}
+
+pub(crate) fn answer_with(status: &str, headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        headers,
+        body.len(),
+        body
+    )
+}
+
+pub(crate) struct Server {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    pub(crate) fn start(answers: Vec<String>) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        thread::spawn(move || {
+            for text in answers {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let request = read_request(&mut stream);
+                    seen.lock().unwrap().push(request);
+                    let _ = stream.write_all(text.as_bytes());
+                }
+            }
+        });
+        Server { port, requests }
+    }
+
+    pub(crate) fn answering(count: usize) -> Server {
+        Server::start(vec![answer("200 OK", "{}"); count])
+    }
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub(crate) fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub(crate) fn routes(&self) -> Vec<String> {
+        self.requests().iter().map(|request| String::from(request.lines().next().unwrap_or_default().trim_end_matches(" HTTP/1.1"))).collect()
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> String {
+    let mut request: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let count = match stream.read(&mut chunk) {
+            Ok(count) if count > 0 => count,
+            _ => break,
+        };
+        request.extend_from_slice(&chunk[..count]);
+        if let Some(size) = size_of(request.as_slice()) {
+            if request.len() >= size {
+                break;
+            }
+        }
+    }
+    match from_utf8(request.as_slice()) {
+        Ok(text) => String::from(text),
+        Err(_) => String::new(),
+    }
+}
+
+fn size_of(request: &[u8]) -> Option<usize> {
+    let end = request.windows(4).position(|window| window == b"\r\n\r\n")? + 4;
+    let head = from_utf8(&request[..end]).ok()?;
+    let length = match head.find("Content-Length: ") {
+        Some(start) => {
+            let rest = &head[start + 16..];
+            rest[..rest.find('\r')?].parse::<usize>().ok()?
+        }
+        None => 0,
+    };
+    Some(end + length)
+}
+
+pub(crate) fn plan_text(port: u16) -> String {
+    format!(
+        "{{\"url\":\"ws://127.0.0.1:{}\",\"shards\":1,\"session_start_limit\":{{\"total\":1000,\"remaining\":1000,\"reset_after\":60000,\"max_concurrency\":1}}}}",
+        port
+    )
+}
+
+pub(crate) fn gateway_plan(port: u16) -> GatewayBot {
+    GatewayBot::from_json(&JsonValue::parse(plan_text(port).as_str()).unwrap()).unwrap()
+}
+
+pub(crate) struct Peer {
+    stream: TcpStream,
+}
+
+pub(crate) fn accept_socket(listener: &TcpListener) -> Peer {
+    accept_with(listener, Vec::new())
+}
+
+pub(crate) fn accept_socket_saying(listener: &TcpListener, first: &str) -> Peer {
+    let mut frame: Vec<u8> = Vec::new();
+    add_frame(&mut frame, 0x81, first.as_bytes());
+    accept_with(listener, frame)
+}
+
+fn accept_with(listener: &TcpListener, first: Vec<u8>) -> Peer {
+    let (mut stream, _) = listener.accept().unwrap();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let request = read_request(&mut stream);
+    let start = request.find("Sec-WebSocket-Key: ").unwrap() + 19;
+    let end = start + request[start..].find('\r').unwrap();
+    let proof = format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", &request[start..end]);
+    let answer = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        encode_base64(sha1_bytes(proof.as_bytes()).as_slice())
+    );
+    stream.write_all([answer.as_bytes(), first.as_slice()].concat().as_slice()).unwrap();
+    Peer { stream }
+}
+
+impl Peer {
+    pub(crate) fn send(&mut self, text: &str) {
+        self.send_together(&vec![String::from(text)]);
+    }
+
+    pub(crate) fn send_together(&mut self, texts: &Vec<String>) {
+        let mut frames: Vec<u8> = Vec::new();
+        for text in texts {
+            add_frame(&mut frames, 0x81, text.as_bytes());
+        }
+        let _ = self.stream.write_all(frames.as_slice());
+    }
+
+    pub(crate) fn send_binary(&mut self, data: &[u8]) {
+        let mut frame: Vec<u8> = Vec::new();
+        add_frame(&mut frame, 0x82, data);
+        let _ = self.stream.write_all(frame.as_slice());
+    }
+
+    pub(crate) fn receive_bytes(&mut self) -> Vec<u8> {
+        let mut head = [0u8; 2];
+        if self.stream.read_exact(&mut head).is_err() {
+            return Vec::new();
+        }
+        let extended = match head[1] & 0x7f {
+            126 => 2,
+            127 => 8,
+            _ => 0,
+        };
+        let mut length = (head[1] & 0x7f) as usize;
+        if extended > 0 {
+            let mut bytes = vec![0u8; extended];
+            self.stream.read_exact(bytes.as_mut_slice()).unwrap();
+            length = bytes.iter().fold(0, |sum, byte| (sum << 8) | *byte as usize);
+        }
+        let mut mask = [0u8; 4];
+        self.stream.read_exact(&mut mask).unwrap();
+        let mut data = vec![0u8; length];
+        self.stream.read_exact(data.as_mut_slice()).unwrap();
+        for index in 0..length {
+            data[index] ^= mask[index % 4];
+        }
+        data
+    }
+
+    pub(crate) fn receive(&mut self) -> String {
+        String::from_utf8(self.receive_bytes()).unwrap_or_default()
+    }
+
+    pub(crate) fn close(&mut self, code: u16) {
+        let mut frame: Vec<u8> = Vec::new();
+        add_frame(&mut frame, 0x88, &code.to_be_bytes());
+        let _ = self.stream.write_all(frame.as_slice());
+        self.wait_until_closed();
+    }
+
+    pub(crate) fn wait_until_closed(&mut self) {
+        let mut rest = [0u8; 256];
+        while matches!(self.stream.read(&mut rest), Ok(count) if count > 0) {}
+    }
+}
+
+fn add_frame(out: &mut Vec<u8>, kind: u8, data: &[u8]) {
+    out.push(kind);
+    if data.len() < 126 {
+        out.push(data.len() as u8);
+    } else if data.len() < 65_536 {
+        out.push(126);
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(data.len() as u64).to_be_bytes());
+    }
+    out.extend_from_slice(data);
+}

@@ -1,0 +1,170 @@
+use crate::declare::{build, flags, Object};
+use crate::*;
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+flags! {
+    pub struct EmbedFlags {
+        CONTAINS_EXPLICIT_CONTENT = 1 << 4,
+        IS_CONTENT_INVENTORY_ENTRY = 1 << 5,
+        CONTAINS_GORE_CONTENT = 1 << 6,
+        CONTAINS_SELF_HARM_CONTENT = 1 << 7,
+    }
+
+    pub struct EmbedMediaFlags {
+        IS_ANIMATED = 1 << 5,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Embed {
+    pub title: Option<String>,
+    #[json("type")]
+    pub kind: Option<String>,
+    pub description: Option<String>,
+    pub url: Option<String>,
+    pub timestamp: Option<Timestamp>,
+    pub color: Option<Color>,
+    pub footer: Option<EmbedFooter>,
+    pub image: Option<Box<EmbedImage>>,
+    pub thumbnail: Option<Box<EmbedImage>>,
+    pub video: Option<Box<EmbedVideo>>,
+    pub audio: Option<EmbedAudio>,
+    pub provider: Option<EmbedProvider>,
+    pub author: Option<EmbedAuthor>,
+    pub fields: Vec<EmbedField>,
+    pub flags: EmbedFlags,
+    pub components: Vec<Container>,
+}
+
+build! {
+    Embed {
+        title: String,
+        description: String,
+        url: String,
+        timestamp: Timestamp,
+        color: Color,
+        footer: EmbedFooter,
+        image: EmbedImage,
+        thumbnail: EmbedImage,
+        author: EmbedAuthor,
+        fields: [EmbedField] with field,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct EmbedField {
+    pub name: String,
+    pub value: String,
+    pub inline: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct EmbedAuthor {
+    pub name: String,
+    pub url: Option<String>,
+    pub icon_url: Option<String>,
+    pub proxy_icon_url: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct EmbedFooter {
+    pub text: String,
+    pub icon_url: Option<String>,
+    pub proxy_icon_url: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct EmbedImage {
+    pub url: String,
+    pub proxy_url: Option<String>,
+    pub height: Option<i64>,
+    pub width: Option<i64>,
+    pub content_type: Option<String>,
+    pub placeholder: Option<String>,
+    pub placeholder_version: Option<i64>,
+    pub description: Option<String>,
+    pub flags: EmbedMediaFlags,
+    pub is_animated: bool,
+}
+
+build! {
+    EmbedField(name: String, value: String) {
+        inline: bool,
+    }
+
+    EmbedAuthor(name: String) {
+        url: String,
+        icon_url: String,
+    }
+
+    EmbedFooter(text: String) {
+        icon_url: String,
+    }
+
+    EmbedImage(url: String) {
+        description: String,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct EmbedVideo {
+    pub url: Option<String>,
+    pub proxy_url: Option<String>,
+    pub height: Option<i64>,
+    pub width: Option<i64>,
+    pub content_type: Option<String>,
+    pub placeholder: Option<String>,
+    pub placeholder_version: Option<i64>,
+    pub description: Option<String>,
+    pub flags: EmbedMediaFlags,
+    pub is_animated: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct EmbedAudio {
+    pub url: Option<String>,
+    pub proxy_url: Option<String>,
+    pub content_type: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct EmbedProvider {
+    pub name: Option<String>,
+    pub url: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_embed_is_sent_without_what_discord_fills_in() {
+        let embed = Embed::new()
+            .title("Release")
+            .color(Color::BLURPLE)
+            .timestamp(Timestamp::parse("2026-12-29T10:00:00Z").unwrap())
+            .author("Rattle")
+            .image("https://example.com/a.png")
+            .field(EmbedField::new("Version", "0.5.0").inline(true));
+        assert_eq!(
+            format!("{}", embed.to_json()),
+            "{\"title\":\"Release\",\"timestamp\":\"2026-12-29T10:00:00.000000+00:00\",\"color\":5793266,\"image\":{\"url\":\"https://example.com/a.png\"},\"author\":{\"name\":\"Rattle\"},\"fields\":[{\"name\":\"Version\",\"value\":\"0.5.0\",\"inline\":true}]}"
+        );
+        let received = JsonValue::parse("{\"type\":\"rich\",\"title\":\"Release\",\"image\":{\"url\":\"https://example.com/a.png\",\"proxy_url\":\"https://images.example.com/a.png\",\"width\":10,\"height\":20},\"provider\":{\"name\":\"Example\"}}").unwrap();
+        let received = Embed::from_json(&received).unwrap();
+        assert_eq!(received.kind.as_deref(), Some("rich"));
+        assert_eq!(received.image.as_ref().unwrap().width, Some(10));
+        assert_eq!(format!("{}", received.to_json()), "{\"title\":\"Release\",\"image\":{\"url\":\"https://example.com/a.png\"}}");
+    }
+}

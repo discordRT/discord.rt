@@ -1,0 +1,42 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use discord::*;
+
+fn form() -> Modal {
+    let rating = StringSelect::new("rating").option(SelectOption::new("I liked it", "good")).option(SelectOption::new("It can be better", "better"));
+    let comment = TextInput::new("comment", TextInputStyle::Paragraph).max_length(400);
+    Modal::new("feedback", "Your opinion").component(Label::new("How was it?", rating)).component(Label::new("Tell us more", comment))
+}
+
+fn summary(interaction: &Interaction) -> CreateMessage {
+    let rating = interaction.values("rating").join(", ");
+    let comment = interaction.string("comment").unwrap_or("");
+    let embed = Embed::new().title("Feedback").color(Color::BLURPLE).description(comment).field(EmbedField::new("Rating", rating));
+    let read = Button::new(ButtonStyle::Success).label("Mark as read").custom_id("read");
+    CreateMessage::from(embed).component(ActionRow::new().component(read))
+}
+
+fn answer(interaction: &Interaction) -> InteractionResponse {
+    match interaction.kind {
+        InteractionType::ApplicationCommand => form().into(),
+        InteractionType::ModalSubmit => summary(interaction).into(),
+        _ => InteractionResponse::message("Read, thank you").ephemeral(),
+    }
+}
+
+fn main() -> Result<(), Error> {
+    let token = std::env::var("DISCORD_TOKEN").unwrap_or_default();
+    let bot = Bot::new(token.as_str(), Intents::NONE)?;
+    let application = bot.get_current_application()?;
+    let feedback = CreateApplicationCommand::new("feedback").description("Tell us what you think");
+    bot.bulk_overwrite_global_application_commands(application.id, [feedback])?;
+    for event in bot.events() {
+        if let Event::InteractionCreate(interaction) = event? {
+            if let Err(error) = bot.respond(&interaction, answer(&interaction)) {
+                println!("could not answer: {}", error);
+            }
+        }
+    }
+    Ok(())
+}

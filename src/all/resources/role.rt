@@ -1,0 +1,158 @@
+use crate::declare::{build, flags, request, Object};
+use crate::request::Parts;
+use crate::value::gather;
+use crate::*;
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+flags! {
+    pub struct RoleFlags {
+        IN_PROMPT = 1 << 0,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Role {
+    pub id: Snowflake,
+    pub name: String,
+    pub color: Color,
+    pub colors: RoleColors,
+    pub hoist: bool,
+    pub icon: Option<String>,
+    pub unicode_emoji: Option<String>,
+    pub position: i64,
+    pub permissions: Permissions,
+    pub managed: bool,
+    pub mentionable: bool,
+    pub tags: Option<RoleTags>,
+    pub flags: RoleFlags,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct RoleTags {
+    pub bot_id: Option<Snowflake>,
+    pub integration_id: Option<Snowflake>,
+    #[json(present)]
+    pub premium_subscriber: bool,
+    pub subscription_listing_id: Option<Snowflake>,
+    #[json(present)]
+    pub available_for_purchase: bool,
+    #[json(present)]
+    pub guild_connections: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct RoleColors {
+    pub primary_color: Color,
+    pub secondary_color: Option<Color>,
+    pub tertiary_color: Option<Color>,
+}
+
+build! {
+    RoleColors(primary_color: Color) {
+        secondary_color: Color,
+        tertiary_color: Color,
+    }
+}
+
+request! {
+    pub struct CreateGuildRole {
+        name: String,
+        permissions: Permissions,
+        color: Color,
+        colors: RoleColors,
+        hoist: bool,
+        icon: DataUri,
+        unicode_emoji: String,
+        mentionable: bool,
+    }
+}
+
+request! {
+    pub struct ModifyGuildRole {
+        name: String,
+        permissions: Permissions,
+        color: Color,
+        colors: RoleColors,
+        hoist: bool,
+        icon: DataUri or clear_icon,
+        unicode_emoji: String or clear_unicode_emoji,
+        mentionable: bool,
+    }
+}
+
+request! {
+    pub struct RolePosition(id: Snowflake, position: i64) {}
+}
+
+impl Rest {
+    pub fn get_guild_roles(&self, guild_id: Snowflake) -> Result<Vec<Role>, Error> {
+        self.get(format!("/guilds/{guild_id}/roles"), ())
+    }
+
+    pub fn get_guild_role(&self, guild_id: Snowflake, role_id: Snowflake) -> Result<Role, Error> {
+        self.get(format!("/guilds/{guild_id}/roles/{role_id}"), ())
+    }
+
+    pub fn get_guild_role_member_counts(&self, guild_id: Snowflake) -> Result<BTreeMap<Snowflake, i64>, Error> {
+        self.get(format!("/guilds/{guild_id}/roles/member-counts"), ())
+    }
+
+    pub fn create_guild_role(&self, guild_id: Snowflake, request: impl Into<CreateGuildRole>) -> Result<Role, Error> {
+        self.post(format!("/guilds/{guild_id}/roles"), request.into())
+    }
+
+    pub fn modify_guild_role_positions(
+        &self,
+        guild_id: Snowflake,
+        positions: impl IntoIterator<Item = impl Into<RolePosition>>,
+    ) -> Result<Vec<Role>, Error> {
+        let positions: Vec<RolePosition> = gather(positions);
+        self.patch(format!("/guilds/{guild_id}/roles"), Parts::of(&positions))
+    }
+
+    pub fn modify_guild_role(&self, guild_id: Snowflake, role_id: Snowflake, request: impl Into<ModifyGuildRole>) -> Result<Role, Error> {
+        self.patch(format!("/guilds/{guild_id}/roles/{role_id}"), request.into())
+    }
+
+    pub fn delete_guild_role(&self, guild_id: Snowflake, role_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/guilds/{guild_id}/roles/{role_id}"), ())
+    }
+
+    pub fn get_guild_role_permissions(&self, guild_id: Snowflake, role_id: Snowflake) -> Result<PermissionsResponse, Error> {
+        self.get(format!("/guilds/{guild_id}/permissions/role/{role_id}"), ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /guilds/1/roles" => rest.get_guild_roles(id(1)),
+            "GET /guilds/1/roles/2" => rest.get_guild_role(id(1), id(2)),
+            "GET /guilds/1/roles/member-counts" => rest.get_guild_role_member_counts(id(1)),
+            "POST /guilds/1/roles" => rest.create_guild_role(id(1), CreateGuildRole::new().name("Staff").colors(Color::BLURPLE)),
+            "PATCH /guilds/1/roles" => rest.modify_guild_role_positions(id(1), [RolePosition::new(id(2), 3)]),
+            "PATCH /guilds/1/roles/2" => rest.modify_guild_role(id(1), id(2), ModifyGuildRole::new().clear_icon()),
+            "DELETE /guilds/1/roles/2" => rest.delete_guild_role(id(1), id(2)),
+            "GET /guilds/1/permissions/role/2" => rest.get_guild_role_permissions(id(1), id(2)),
+        }
+    }
+
+    #[test]
+    fn a_tag_without_a_value_says_yes_by_being_there() {
+        let role = Role::from_json(&JsonValue::parse("{\"id\":\"1\",\"tags\":{\"premium_subscriber\":null}}").unwrap()).unwrap();
+        let tags = role.tags.unwrap();
+        assert!(tags.premium_subscriber);
+        assert!(!tags.available_for_purchase);
+        assert_eq!(tags.bot_id, None);
+    }
+}

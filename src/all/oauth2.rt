@@ -1,0 +1,493 @@
+use crate::api::{read, DiscordError, Error};
+use crate::base64::encode_base64;
+use crate::crypto_hash::sha256_bytes;
+use crate::declare::{names, Object};
+use crate::random::random_bytes;
+use crate::request::percent_encode;
+use crate::http::HttpError;
+use crate::rest::{is_token, Outgoing, RestOptions, Transport};
+use crate::value::{field, required, DecodeError, FromJson};
+use crate::{Application, ApplicationIntegrationType, Guild, JsonValue, Permissions, Rest, Snowflake, Timestamp, User, Webhook};
+use std::boxed::Box;
+use std::fmt;
+use std::string::String;
+use std::time::Duration;
+use std::vec::Vec;
+
+const AUTHORIZE_URL: &str = "https://discord.com/oauth2/authorize";
+const FORM: &str = "application/x-www-form-urlencoded";
+
+names! {
+    pub enum OAuth2Scope {
+        ActivitiesInvitesWrite = "activities.invites.write",
+        ActivitiesRead = "activities.read",
+        ActivitiesWrite = "activities.write",
+        ApplicationIdentitiesWrite = "application_identities.write",
+        ApplicationsBuildsRead = "applications.builds.read",
+        ApplicationsBuildsUpload = "applications.builds.upload",
+        ApplicationsCommands = "applications.commands",
+        ApplicationsCommandsUpdate = "applications.commands.update",
+        ApplicationsCommandsPermissionsUpdate = "applications.commands.permissions.update",
+        ApplicationsEntitlements = "applications.entitlements",
+        ApplicationsStoreUpdate = "applications.store.update",
+        Bot = "bot",
+        Connections = "connections",
+        DmChannelsRead = "dm_channels.read",
+        Email = "email",
+        GdmJoin = "gdm.join",
+        Guilds = "guilds",
+        GuildsJoin = "guilds.join",
+        GuildsMembersRead = "guilds.members.read",
+        Identify = "identify",
+        IdentifyPremium = "identify.premium",
+        MessagesRead = "messages.read",
+        Openid = "openid",
+        RelationshipsRead = "relationships.read",
+        RoleConnectionsWrite = "role_connections.write",
+        Rpc = "rpc",
+        RpcActivitiesWrite = "rpc.activities.write",
+        RpcNotificationsRead = "rpc.notifications.read",
+        RpcScreenshareRead = "rpc.screenshare.read",
+        RpcScreenshareWrite = "rpc.screenshare.write",
+        RpcVideoRead = "rpc.video.read",
+        RpcVideoWrite = "rpc.video.write",
+        RpcVoiceRead = "rpc.voice.read",
+        RpcVoiceWrite = "rpc.voice.write",
+        Voice = "voice",
+        WebhookIncoming = "webhook.incoming",
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct AuthorizationInformation {
+    #[json(required)]
+    pub application: Application,
+    pub scopes: Vec<OAuth2Scope>,
+    pub expires: Timestamp,
+    pub user: Option<Box<User>>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PublicKeys {
+    pub keys: Vec<PublicKey>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PublicKey {
+    pub kty: String,
+    #[json("use")]
+    pub usage: String,
+    pub kid: String,
+    pub n: String,
+    pub e: String,
+    pub alg: String,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct OpenIdUserInfo {
+    pub sub: String,
+    pub email: Option<String>,
+    pub email_verified: bool,
+    pub preferred_username: Option<String>,
+    pub nickname: Option<String>,
+    pub picture: Option<String>,
+    pub locale: Option<String>,
+}
+
+impl Rest {
+    pub fn get_current_bot_application_information(&self) -> Result<Application, Error> {
+        self.get("/oauth2/applications/@me", ())
+    }
+
+    pub fn get_current_authorization_information(&self) -> Result<AuthorizationInformation, Error> {
+        self.get("/oauth2/@me", ())
+    }
+
+    pub fn get_public_keys(&self) -> Result<PublicKeys, Error> {
+        self.get("/oauth2/keys", ())
+    }
+
+    pub fn get_openid_connect_userinfo(&self) -> Result<OpenIdUserInfo, Error> {
+        self.get("/oauth2/userinfo", ())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prompt {
+    Consent,
+    None,
+}
+
+#[derive(Drop, Clone, PartialEq, Eq)]
+pub struct AuthorizationUrl {
+    client_id: Snowflake,
+    scopes: Vec<OAuth2Scope>,
+    parameters: Vec<(&'static str, String)>,
+}
+
+impl AuthorizationUrl {
+    pub fn new(client_id: Snowflake) -> AuthorizationUrl {
+        AuthorizationUrl { client_id, scopes: Vec::new(), parameters: Vec::new() }
+    }
+
+    pub fn scopes(mut self, scopes: impl IntoIterator<Item = OAuth2Scope>) -> AuthorizationUrl {
+        self.scopes.extend(scopes);
+        self
+    }
+
+    pub fn state(self, state: &str) -> AuthorizationUrl {
+        self.with("state", String::from(state))
+    }
+
+    pub fn redirect_uri(self, redirect_uri: &str) -> AuthorizationUrl {
+        self.with("redirect_uri", String::from(redirect_uri))
+    }
+
+    pub fn prompt(self, prompt: Prompt) -> AuthorizationUrl {
+        let prompt = match prompt {
+            Prompt::Consent => "consent",
+            Prompt::None => "none",
+        };
+        self.with("prompt", String::from(prompt))
+    }
+
+    pub fn integration_type(self, integration_type: ApplicationIntegrationType) -> AuthorizationUrl {
+        self.with("integration_type", format!("{}", integration_type.value()))
+    }
+
+    pub fn permissions(self, permissions: Permissions) -> AuthorizationUrl {
+        self.with("permissions", format!("{}", permissions.bits()))
+    }
+
+    pub fn guild_id(self, guild_id: Snowflake) -> AuthorizationUrl {
+        self.with("guild_id", format!("{}", guild_id))
+    }
+
+    pub fn disable_guild_select(self, disable_guild_select: bool) -> AuthorizationUrl {
+        self.with("disable_guild_select", format!("{}", disable_guild_select))
+    }
+
+    pub fn code_verifier(self, code_verifier: &str) -> AuthorizationUrl {
+        let challenge = in_url_letters(&sha256_bytes(code_verifier.as_bytes()));
+        self.with("code_challenge", challenge).with("code_challenge_method", String::from("S256"))
+    }
+
+    fn with(mut self, name: &'static str, value: String) -> AuthorizationUrl {
+        self.parameters.retain(|parameter| parameter.0 != name);
+        self.parameters.push((name, value));
+        self
+    }
+
+    fn asks_for_a_code(&self) -> bool {
+        self.parameters.iter().any(|parameter| parameter.0 == "redirect_uri")
+            || self.scopes.iter().any(|scope| !matches!(scope, OAuth2Scope::Bot | OAuth2Scope::ApplicationsCommands))
+    }
+}
+
+impl fmt::Display for AuthorizationUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}?", AUTHORIZE_URL)?;
+        if self.asks_for_a_code() {
+            f.write_str("response_type=code&")?;
+        }
+        write!(f, "client_id={}", self.client_id)?;
+        if !self.scopes.is_empty() {
+            write!(f, "&scope={}", percent_encode(in_one_line(self.scopes.as_slice()).as_str()))?;
+        }
+        for (name, value) in &self.parameters {
+            write!(f, "&{}={}", name, percent_encode(value.as_str()))?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for AuthorizationUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self)
+    }
+}
+
+#[derive(Drop, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct AccessToken {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: Duration,
+    pub refresh_token: Option<String>,
+    pub id_token: Option<String>,
+    pub scopes: Vec<OAuth2Scope>,
+    pub guild: Option<Guild>,
+    pub webhook: Option<Webhook>,
+}
+
+impl FromJson for AccessToken {
+    fn from_json(value: &JsonValue) -> Result<AccessToken, DecodeError> {
+        let scope: String = field(value, "scope")?;
+        Ok(AccessToken {
+            access_token: required(value, "access_token")?,
+            token_type: required(value, "token_type")?,
+            expires_in: Duration::from_secs(required::<u64>(value, "expires_in")?),
+            refresh_token: field(value, "refresh_token")?,
+            id_token: field(value, "id_token")?,
+            scopes: scope.split_whitespace().map(OAuth2Scope::from_value).collect(),
+            guild: value.get("guild").and_then(|guild| Guild::from_json(guild).ok()),
+            webhook: value.get("webhook").and_then(|webhook| Webhook::from_json(webhook).ok()),
+        })
+    }
+}
+
+impl fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AccessToken({}, for {} s)", in_one_line(self.scopes.as_slice()), self.expires_in.as_secs())
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct OAuth2 {
+    transport: Transport,
+}
+
+impl OAuth2 {
+    pub fn new(client_id: Snowflake, client_secret: &str) -> Result<OAuth2, Error> {
+        if !is_token(client_secret) {
+            return Err(Error::Http(HttpError::InvalidToken));
+        }
+        Ok(OAuth2 { transport: Transport::new(basic(client_id, client_secret)) })
+    }
+
+    pub fn with_options(&self, options: RestOptions) -> OAuth2 {
+        OAuth2 { transport: self.transport.with_options(options) }
+    }
+
+    pub fn random_token() -> String {
+        in_url_letters(random_bytes(32).expect("the system gives no random numbers").as_slice())
+    }
+
+    pub fn exchange_code(&self, code: &str, redirect_uri: &str) -> Result<AccessToken, Error> {
+        self.ask(&[("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirect_uri)])
+    }
+
+    pub fn exchange_code_with_verifier(&self, code: &str, redirect_uri: &str, code_verifier: &str) -> Result<AccessToken, Error> {
+        self.ask(&[("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirect_uri), ("code_verifier", code_verifier)])
+    }
+
+    pub fn refresh_token(&self, refresh_token: &str) -> Result<AccessToken, Error> {
+        self.ask(&[("grant_type", "refresh_token"), ("refresh_token", refresh_token)])
+    }
+
+    pub fn client_credentials(&self, scopes: impl IntoIterator<Item = OAuth2Scope>) -> Result<AccessToken, Error> {
+        let scopes: Vec<OAuth2Scope> = scopes.into_iter().collect();
+        self.ask(&[("grant_type", "client_credentials"), ("scope", in_one_line(scopes.as_slice()).as_str())])
+    }
+
+    pub fn revoke_token(&self, token: &str) -> Result<(), Error> {
+        self.post("/oauth2/token/revoke", &[("token", token)])?;
+        Ok(())
+    }
+
+    fn ask(&self, fields: &[(&str, &str)]) -> Result<AccessToken, Error> {
+        Ok(AccessToken::from_json(&self.post("/oauth2/token", fields)?)?)
+    }
+
+    fn post(&self, route: &str, fields: &[(&str, &str)]) -> Result<JsonValue, Error> {
+        let mut form = String::new();
+        for (name, value) in fields {
+            if !form.is_empty() {
+                form.push('&');
+            }
+            form.push_str(name);
+            form.push('=');
+            form.push_str(percent_encode(value).as_str());
+        }
+        let answer = self.transport.send(&Outgoing { method: "POST", route, content_type: Some(FORM), body: form.as_bytes() })?;
+        if !answer.is_success() {
+            return Err(Error::Discord(DiscordError::read(&answer)));
+        }
+        read(&answer)
+    }
+}
+
+impl fmt::Debug for OAuth2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OAuth2")
+    }
+}
+
+fn basic(client_id: Snowflake, client_secret: &str) -> String {
+    format!("Basic {}", encode_base64(format!("{}:{}", client_id, client_secret).as_bytes()))
+}
+
+fn in_one_line(scopes: &[OAuth2Scope]) -> String {
+    let mut line = String::new();
+    for scope in scopes {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(scope.value());
+    }
+    line
+}
+
+fn in_url_letters(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for letter in encode_base64(bytes).chars() {
+        match letter {
+            '+' => text.push('-'),
+            '/' => text.push('_'),
+            '=' => {}
+            letter => text.push(letter),
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{basic, AuthorizationUrl, OAuth2, Prompt};
+    use crate::rest::Transport;
+    use crate::test_server::{answer, Server};
+    use crate::{ApplicationIntegrationType, OAuth2Scope, Permissions, Rest, Snowflake};
+    use std::time::Duration;
+    use std::vec::Vec;
+
+    const CLIENT: Snowflake = Snowflake::new(332269999912132097);
+    const SECRET: &str = "937it3ow87i4ery69876wqire";
+    const TOKEN: &str = r#"{"access_token":"6qrZcUqja7812RVdnEKjpzOL4CvHBFG","token_type":"Bearer","expires_in":604800,"refresh_token":"D43f5y0ahjqew82jZ4NViEr2YafMKhue","scope":"identify guilds.join"}"#;
+
+    fn oauth2(server: &Server) -> OAuth2 {
+        OAuth2 { transport: Transport::on_port(server.port()).signed(basic(CLIENT, SECRET)) }
+    }
+
+    fn body_of(request: &str) -> &str {
+        &request[request.find("\r\n\r\n").unwrap() + 4..]
+    }
+
+    #[test]
+    fn addresses_match_the_examples_of_discord() {
+        let client = Snowflake::new(157730590492196864);
+        let login = AuthorizationUrl::new(client)
+            .scopes([OAuth2Scope::Identify, OAuth2Scope::GuildsJoin])
+            .state("15773059ghq9183habn")
+            .redirect_uri("https://nicememe.website")
+            .prompt(Prompt::Consent)
+            .integration_type(ApplicationIntegrationType::GuildInstall);
+        assert_eq!(
+            format!("{}", login).as_str(),
+            "https://discord.com/oauth2/authorize?response_type=code&client_id=157730590492196864&scope=identify%20guilds.join&state=15773059ghq9183habn&redirect_uri=https%3A%2F%2Fnicememe.website&prompt=consent&integration_type=0"
+        );
+        let invite = AuthorizationUrl::new(client).scopes([OAuth2Scope::Bot]).permissions(Permissions::KICK_MEMBERS).permissions(Permissions::CREATE_INSTANT_INVITE);
+        assert_eq!(format!("{}", invite).as_str(), "https://discord.com/oauth2/authorize?client_id=157730590492196864&scope=bot&permissions=1");
+        let webhook = AuthorizationUrl::new(client).scopes([OAuth2Scope::WebhookIncoming]);
+        assert_eq!(
+            format!("{}", webhook).as_str(),
+            "https://discord.com/oauth2/authorize?response_type=code&client_id=157730590492196864&scope=webhook.incoming"
+        );
+        let fixed = AuthorizationUrl::new(client).guild_id(Snowflake::new(5)).disable_guild_select(true);
+        assert_eq!(format!("{}", fixed).as_str(), "https://discord.com/oauth2/authorize?client_id=157730590492196864&guild_id=5&disable_guild_select=true");
+    }
+
+    #[test]
+    fn a_verifier_travels_as_its_challenge() {
+        let url = AuthorizationUrl::new(CLIENT).code_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+        assert!(format!("{}", url).ends_with("&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"));
+        let token = OAuth2::random_token();
+        assert_eq!(token.len(), 43);
+        assert!(token.bytes().all(|letter| letter.is_ascii_alphanumeric() || letter == b'-' || letter == b'_'));
+        assert_ne!(token, OAuth2::random_token());
+    }
+
+    #[test]
+    fn tokens_are_asked_for_with_a_form() {
+        let server = Server::start(vec![
+            answer("200 OK", TOKEN),
+            answer("200 OK", TOKEN),
+            answer("200 OK", TOKEN),
+            answer("200 OK", r#"{"access_token":"abc","token_type":"Bearer","expires_in":604800,"scope":"identify connections"}"#),
+            answer("200 OK", "{}"),
+        ]);
+        let oauth2 = oauth2(&server);
+        let token = oauth2.exchange_code("Nhh/vT", "https://nicememe.website").unwrap();
+        assert_eq!(token.access_token.as_str(), "6qrZcUqja7812RVdnEKjpzOL4CvHBFG");
+        assert_eq!(token.refresh_token.as_deref(), Some("D43f5y0ahjqew82jZ4NViEr2YafMKhue"));
+        assert_eq!(token.scopes, vec![OAuth2Scope::Identify, OAuth2Scope::GuildsJoin]);
+        assert_eq!(token.expires_in, Duration::from_secs(604_800));
+        assert_eq!(format!("{:?}", token).as_str(), "AccessToken(identify guilds.join, for 604800 s)");
+        oauth2.exchange_code_with_verifier("abc", "https://nicememe.website", "secret").unwrap();
+        oauth2.refresh_token("D43f5y").unwrap();
+        assert!(oauth2.client_credentials([OAuth2Scope::Identify, OAuth2Scope::Connections]).unwrap().refresh_token.is_none());
+        oauth2.revoke_token("6qrZcU").unwrap();
+        let requests = server.requests();
+        assert!(requests[0].starts_with("POST /oauth2/token HTTP/1.1\r\n"));
+        assert!(requests[0].contains("Authorization: Basic MzMyMjY5OTk5OTEyMTMyMDk3OjkzN2l0M293ODdpNGVyeTY5ODc2d3FpcmU=\r\n"));
+        assert!(requests[0].contains("Content-Type: application/x-www-form-urlencoded\r\n"));
+        assert!(requests[4].starts_with("POST /oauth2/token/revoke HTTP/1.1\r\n"));
+        let bodies: Vec<&str> = requests.iter().map(|request| body_of(request.as_str())).collect();
+        assert_eq!(
+            bodies,
+            vec![
+                "grant_type=authorization_code&code=Nhh%2FvT&redirect_uri=https%3A%2F%2Fnicememe.website",
+                "grant_type=authorization_code&code=abc&redirect_uri=https%3A%2F%2Fnicememe.website&code_verifier=secret",
+                "grant_type=refresh_token&refresh_token=D43f5y",
+                "grant_type=client_credentials&scope=identify%20connections",
+                "token=6qrZcU",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_webhook_comes_with_its_token() {
+        let webhook = r#"{"token_type":"Bearer","access_token":"GNaV","scope":"webhook.incoming","expires_in":604800,"refresh_token":"PvPL","webhook":{"application_id":"310954232226357250","name":"testwebhook","url":"https://discord.com/api/webhooks/347114750880120863/kKDd","channel_id":"345626669224982402","token":"kKDd","type":1,"avatar":null,"guild_id":"290926792226357250","id":"347114750880120863"}}"#;
+        let guild = r#"{"token_type":"Bearer","access_token":"zMnd","scope":"","expires_in":604800,"refresh_token":"mgp8","guild":{"id":"2909267986347357250","name":"SomeTest"}}"#;
+        let server = Server::start(vec![answer("200 OK", webhook), answer("200 OK", guild)]);
+        let oauth2 = oauth2(&server);
+        let found = oauth2.exchange_code("abc", "https://nicememe.website").unwrap().webhook.unwrap();
+        assert_eq!((found.id, found.token.as_deref()), (Snowflake::new(347114750880120863), Some("kKDd")));
+        let token = oauth2.exchange_code("abc", "https://nicememe.website").unwrap();
+        assert_eq!((token.access_token.as_str(), token.scopes.len(), token.guild.is_some()), ("zMnd", 0, false));
+    }
+
+    #[test]
+    fn a_refusal_says_why() {
+        let refusal = r#"{"error":"invalid_grant","error_description":"Invalid \"code\" in request."}"#;
+        let server = Server::start(vec![answer("400 Bad Request", refusal), answer("401 Unauthorized", r#"{"error":"invalid_client"}"#)]);
+        let oauth2 = oauth2(&server);
+        let error = oauth2.exchange_code("abc", "https://nicememe.website").unwrap_err();
+        assert_eq!(error.status(), Some(400));
+        assert_eq!(format!("{}", error).as_str(), "Discord answered 400: invalid_grant: Invalid \"code\" in request.");
+        let error = oauth2.refresh_token("abc").unwrap_err();
+        assert_eq!(format!("{}", error).as_str(), "Discord answered 401: invalid_client");
+        assert!(OAuth2::new(CLIENT, "").is_err());
+        assert!(OAuth2::new(CLIENT, "two words").is_err());
+        assert_eq!(format!("{:?}", OAuth2::new(CLIENT, SECRET).unwrap()).as_str(), "OAuth2");
+    }
+
+    #[test]
+    fn a_token_says_who_is_behind_it() {
+        let server = Server::start(vec![
+            answer(
+                "200 OK",
+                r#"{"application":{"id":"159799960412356608","name":"AIRHORN SOLUTIONS","bot_public":true},"scopes":["guilds.join","identify"],"expires":"2021-01-23T02:33:17.017000+00:00","user":{"id":"268473310986240001","username":"discord","discriminator":"0"}}"#,
+            ),
+            answer("200 OK", r#"{"id":"159799960412356608","name":"AIRHORN SOLUTIONS"}"#),
+            answer("200 OK", r#"{"keys":[{"kty":"RSA","use":"sig","kid":"2011-04-29","n":"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86z","e":"AQAB","alg":"RS256"}]}"#),
+            answer("200 OK", r#"{"sub":"268473310986240001","email_verified":true,"preferred_username":"discord"}"#),
+        ]);
+        let rest = Rest::on_port(server.port());
+        let authorization = rest.get_current_authorization_information().unwrap();
+        assert_eq!(authorization.application.name.as_str(), "AIRHORN SOLUTIONS");
+        assert_eq!(authorization.scopes, vec![OAuth2Scope::GuildsJoin, OAuth2Scope::Identify]);
+        assert_eq!(authorization.expires.unix(), 1_611_369_197);
+        assert_eq!(authorization.user.unwrap().id, Snowflake::new(268473310986240001));
+        assert_eq!(rest.get_current_bot_application_information().unwrap().id, Snowflake::new(159799960412356608));
+        let keys = rest.get_public_keys().unwrap().keys;
+        assert_eq!((keys[0].usage.as_str(), keys[0].alg.as_str(), keys[0].e.as_str()), ("sig", "RS256", "AQAB"));
+        let person = rest.get_openid_connect_userinfo().unwrap();
+        assert!(person.email_verified && person.email.is_none());
+        assert_eq!(person.preferred_username.as_deref(), Some("discord"));
+        assert_eq!(server.routes(), vec!["GET /oauth2/@me", "GET /oauth2/applications/@me", "GET /oauth2/keys", "GET /oauth2/userinfo"]);
+    }
+}

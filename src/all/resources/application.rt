@@ -1,0 +1,506 @@
+use crate::declare::{build, codes, flags, names, request, Object};
+use crate::request::{encode_path_segment, Parts};
+use crate::value::gather;
+use crate::*;
+use std::boxed::Box;
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+flags! {
+    pub struct ApplicationFlags {
+        APPLICATION_AUTO_MODERATION_RULE_CREATE_BADGE = 1 << 6,
+        GATEWAY_PRESENCE = 1 << 12,
+        GATEWAY_PRESENCE_LIMITED = 1 << 13,
+        GATEWAY_GUILD_MEMBERS = 1 << 14,
+        GATEWAY_GUILD_MEMBERS_LIMITED = 1 << 15,
+        VERIFICATION_PENDING_GUILD_LIMIT = 1 << 16,
+        EMBEDDED = 1 << 17,
+        GATEWAY_MESSAGE_CONTENT = 1 << 18,
+        GATEWAY_MESSAGE_CONTENT_LIMITED = 1 << 19,
+        APPLICATION_COMMAND_BADGE = 1 << 23,
+    }
+}
+
+codes! {
+    pub enum ApplicationType {
+        GuildRoleSubscriptions = 4,
+    }
+
+    pub enum ApplicationIntegrationType {
+        GuildInstall = 0,
+        UserInstall = 1,
+    }
+
+    pub enum ApplicationEventWebhookStatus {
+        Disabled = 1,
+        Enabled = 2,
+        DisabledByDiscord = 3,
+    }
+
+    pub enum ApplicationExplicitContentFilter {
+        Inherit = 0,
+        Always = 1,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Application {
+    pub id: Snowflake,
+    pub name: String,
+    pub icon: Option<String>,
+    pub description: String,
+    #[json("type")]
+    pub kind: Option<ApplicationType>,
+    pub rpc_origins: Vec<String>,
+    pub bot_public: Option<bool>,
+    pub bot_require_code_grant: Option<bool>,
+    pub bot: Option<Box<User>>,
+    pub terms_of_service_url: Option<String>,
+    pub privacy_policy_url: Option<String>,
+    pub owner: Option<Box<User>>,
+    pub verify_key: Option<String>,
+    pub team: Option<Team>,
+    pub guild_id: Option<Snowflake>,
+    pub guild: Option<PartialGuild>,
+    pub primary_sku_id: Option<Snowflake>,
+    pub slug: Option<String>,
+    pub cover_image: Option<String>,
+    #[json(newer = "flags_new")]
+    pub flags: ApplicationFlags,
+    pub approximate_guild_count: Option<i64>,
+    pub approximate_user_install_count: Option<i64>,
+    pub approximate_user_authorization_count: Option<i64>,
+    pub redirect_uris: Vec<String>,
+    pub interactions_endpoint_url: Option<String>,
+    pub role_connections_verification_url: Option<String>,
+    pub event_webhooks_url: Option<String>,
+    pub event_webhooks_status: Option<ApplicationEventWebhookStatus>,
+    pub event_webhooks_types: Vec<WebhookEventType>,
+    pub tags: Vec<String>,
+    pub install_params: Option<InstallParams>,
+    pub integration_types_config: BTreeMap<String, ApplicationIntegrationTypeConfiguration>,
+    pub custom_install_url: Option<String>,
+    pub explicit_content_filter: Option<ApplicationExplicitContentFilter>,
+    pub max_participants: Option<i64>,
+    pub eligible_oauth2_scopes: Vec<OAuth2Scope>,
+    pub conjure_project_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PartialApplication {
+    pub id: Snowflake,
+    pub name: Option<String>,
+    pub icon: Option<String>,
+    pub description: Option<String>,
+    #[json(newer = "flags_new")]
+    pub flags: ApplicationFlags,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InstallParams {
+    pub scopes: Vec<OAuth2Scope>,
+    pub permissions: Permissions,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationIntegrationTypeConfiguration {
+    pub oauth2_install_params: Option<InstallParams>,
+}
+
+build! {
+    InstallParams(permissions: Permissions) {
+        scopes: [OAuth2Scope] with scope,
+    }
+
+    ApplicationIntegrationTypeConfiguration {
+        oauth2_install_params: InstallParams,
+    }
+}
+
+codes! {
+    pub enum MembershipState {
+        Invited = 1,
+        Accepted = 2,
+    }
+}
+
+names! {
+    pub enum TeamMemberRole {
+        Admin = "admin",
+        Developer = "developer",
+        ReadOnly = "read_only",
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Team {
+    pub icon: Option<String>,
+    pub id: Snowflake,
+    pub members: Vec<TeamMember>,
+    pub name: String,
+    pub owner_user_id: Snowflake,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct TeamMember {
+    pub membership_state: MembershipState,
+    pub team_id: Snowflake,
+    #[json(required)]
+    pub user: User,
+    pub role: TeamMemberRole,
+}
+
+names! {
+    pub enum ActivityLocationKind {
+        GuildChannel = "gc",
+        PrivateChannel = "pc",
+        Party = "party",
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ActivityInstance {
+    pub application_id: Snowflake,
+    pub instance_id: String,
+    pub launch_id: String,
+    #[json(required)]
+    pub location: ActivityLocation,
+    pub users: Vec<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ActivityLocation {
+    pub id: String,
+    pub kind: ActivityLocationKind,
+    pub channel_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationAttachment {
+    #[json(required)]
+    pub attachment: Attachment,
+}
+
+codes! {
+    pub enum ApplicationRoleConnectionMetadataType {
+        IntegerLessThanOrEqual = 1,
+        IntegerGreaterThanOrEqual = 2,
+        IntegerEqual = 3,
+        IntegerNotEqual = 4,
+        DatetimeLessThanOrEqual = 5,
+        DatetimeGreaterThanOrEqual = 6,
+        BooleanEqual = 7,
+        BooleanNotEqual = 8,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationRoleConnectionMetadata {
+    #[json("type", required)]
+    pub kind: ApplicationRoleConnectionMetadataType,
+    pub key: String,
+    pub name: String,
+    pub name_localizations: BTreeMap<String, String>,
+    pub description: String,
+    pub description_localizations: BTreeMap<String, String>,
+}
+
+build! {
+    ApplicationRoleConnectionMetadata(kind as "type": ApplicationRoleConnectionMetadataType, key: String, name: String, description: String) {
+        name_localizations: {String => String} with name_localization,
+        description_localizations: {String => String} with description_localization,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationIdentities {
+    pub identities: Vec<ApplicationIdentity>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationIdentity {
+    pub user_id: Snowflake,
+    pub provider_type: String,
+    pub provider_id: Option<String>,
+    pub provider_issued_user_id: String,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationIdentityProfile {
+    pub username: Option<String>,
+    pub metadata: Option<JsonValue>,
+    pub data: Option<ProfileData>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ProfileData {
+    pub primary: Option<PrimaryProfileData>,
+    pub dynamic: Vec<DynamicField>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PrimaryProfileData {
+    pub season: Option<String>,
+    pub rank_name: Option<String>,
+    pub rank_image: Option<ProfileMedia>,
+    pub highest_rank: Option<String>,
+    pub highest_rank_image: Option<ProfileMedia>,
+    pub featured_played_character: Option<String>,
+    pub featured_played_character_image: Option<ProfileMedia>,
+    pub playtime_hours: Option<f64>,
+    pub total_wins: Option<i64>,
+    pub current_period_wins: Option<i64>,
+    pub total_games: Option<i64>,
+    pub current_period_games: Option<i64>,
+    pub total_kills: Option<i64>,
+    pub current_period_kills: Option<i64>,
+    pub total_assists: Option<i64>,
+    pub current_period_assists: Option<i64>,
+    pub total_deaths: Option<i64>,
+    pub current_period_deaths: Option<i64>,
+}
+
+codes! {
+    pub enum DynamicFieldType {
+        String = 1,
+        Number = 2,
+        Media = 3,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct DynamicField {
+    #[json("type", required)]
+    pub kind: DynamicFieldType,
+    pub name: String,
+    pub value: JsonValue,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ProfileMedia {
+    pub url: String,
+}
+
+build! {
+    ProfileData {
+        primary: PrimaryProfileData,
+        dynamic: [DynamicField] with dynamic_field,
+    }
+
+    PrimaryProfileData {
+        season: String,
+        rank_name: String,
+        rank_image: ProfileMedia,
+        highest_rank: String,
+        highest_rank_image: ProfileMedia,
+        featured_played_character: String,
+        featured_played_character_image: ProfileMedia,
+        playtime_hours: f64,
+        total_wins: i64,
+        current_period_wins: i64,
+        total_games: i64,
+        current_period_games: i64,
+        total_kills: i64,
+        current_period_kills: i64,
+        total_assists: i64,
+        current_period_assists: i64,
+        total_deaths: i64,
+        current_period_deaths: i64,
+    }
+
+    DynamicField(kind as "type": DynamicFieldType, name: String, value: JsonValue) {}
+
+    ProfileMedia(url: String) {}
+}
+
+request! {
+    pub struct EditCurrentApplication {
+        custom_install_url: String,
+        description: String,
+        role_connections_verification_url: String,
+        install_params: InstallParams,
+        integration_types_config: {String => ApplicationIntegrationTypeConfiguration},
+        flags: ApplicationFlags,
+        icon: DataUri or clear_icon,
+        cover_image: DataUri or clear_cover_image,
+        interactions_endpoint_url: String,
+        tags: [String] with tag,
+        event_webhooks_url: String,
+        event_webhooks_status: ApplicationEventWebhookStatus,
+        event_webhooks_types: [WebhookEventType] with event_webhooks_type,
+        explicit_content_filter: ApplicationExplicitContentFilter,
+        max_participants: i64,
+        kind as "type": ApplicationType,
+        team_id: Snowflake,
+    }
+}
+
+request! {
+    pub struct UploadApplicationAttachment(file: Upload) {}
+}
+
+request! {
+    pub struct UpdateApplicationIdentityProfile {
+        username: String,
+        data: ProfileData,
+    }
+}
+
+request! {
+    pub struct GetApplicationIdentitiesByExternalId ? {
+        provider_id: String,
+    }
+}
+
+request! {
+    pub struct DeleteApplicationIdentity {
+        provider_id: String,
+    }
+}
+
+impl Rest {
+    pub fn get_current_application(&self) -> Result<Application, Error> {
+        self.get("/applications/@me", ())
+    }
+
+    pub fn edit_current_application(&self, request: impl Into<EditCurrentApplication>) -> Result<Application, Error> {
+        self.patch("/applications/@me", request.into())
+    }
+
+    pub fn get_application(&self, application_id: Snowflake) -> Result<Application, Error> {
+        self.get(format!("/applications/{application_id}"), ())
+    }
+
+    pub fn update_application(&self, application_id: Snowflake, request: impl Into<EditCurrentApplication>) -> Result<Application, Error> {
+        self.patch(format!("/applications/{application_id}"), request.into())
+    }
+
+    pub fn upload_application_attachment(
+        &self,
+        application_id: Snowflake,
+        request: impl Into<UploadApplicationAttachment>,
+    ) -> Result<ApplicationAttachment, Error> {
+        self.post(format!("/applications/{application_id}/attachment"), request.into())
+    }
+
+    pub fn get_application_activity_instance(&self, application_id: Snowflake, instance_id: &str) -> Result<ActivityInstance, Error> {
+        let instance_id = encode_path_segment(instance_id);
+        self.get(format!("/applications/{application_id}/activity-instances/{instance_id}"), ())
+    }
+
+    pub fn get_application_role_connection_metadata_records(&self, application_id: Snowflake) -> Result<Vec<ApplicationRoleConnectionMetadata>, Error> {
+        self.get(format!("/applications/{application_id}/role-connections/metadata"), ())
+    }
+
+    pub fn update_application_role_connection_metadata_records(
+        &self,
+        application_id: Snowflake,
+        records: impl IntoIterator<Item = impl Into<ApplicationRoleConnectionMetadata>>,
+    ) -> Result<Vec<ApplicationRoleConnectionMetadata>, Error> {
+        let records: Vec<ApplicationRoleConnectionMetadata> = gather(records);
+        self.put(format!("/applications/{application_id}/role-connections/metadata"), Parts::of(&records))
+    }
+
+    pub fn get_application_identity_profile(
+        &self,
+        application_id: Snowflake,
+        user_id: Snowflake,
+        provider_issued_user_id: &str,
+    ) -> Result<ApplicationIdentityProfile, Error> {
+        let identity = encode_path_segment(provider_issued_user_id);
+        self.get(format!("/applications/{application_id}/users/{user_id}/identities/{identity}/profile"), ())
+    }
+
+    pub fn update_application_identity_profile(
+        &self,
+        application_id: Snowflake,
+        user_id: Snowflake,
+        provider_issued_user_id: &str,
+        request: impl Into<UpdateApplicationIdentityProfile>,
+    ) -> Result<Option<ApplicationIdentityProfile>, Error> {
+        let identity = encode_path_segment(provider_issued_user_id);
+        self.patch(format!("/applications/{application_id}/users/{user_id}/identities/{identity}/profile"), request.into())
+    }
+
+    pub fn get_application_identities_by_user_id(&self, user_id: Snowflake, application_id: Snowflake) -> Result<ApplicationIdentities, Error> {
+        self.get(format!("/users/{user_id}/application-identities/{application_id}"), ())
+    }
+
+    pub fn get_application_identities_by_external_id(
+        &self,
+        application_id: Snowflake,
+        provider_type: &str,
+        provider_issued_user_id: &str,
+        request: impl Into<GetApplicationIdentitiesByExternalId>,
+    ) -> Result<ApplicationIdentities, Error> {
+        let provider = encode_path_segment(provider_type);
+        let identity = encode_path_segment(provider_issued_user_id);
+        self.get(format!("/applications/{application_id}/application-identities/{provider}/{identity}"), request.into())
+    }
+
+    pub fn delete_application_identity(
+        &self,
+        user_id: Snowflake,
+        application_id: Snowflake,
+        provider_type: &str,
+        provider_issued_user_id: &str,
+        request: impl Into<DeleteApplicationIdentity>,
+    ) -> Result<(), Error> {
+        let provider = encode_path_segment(provider_type);
+        let identity = encode_path_segment(provider_issued_user_id);
+        self.post(format!("/users/{user_id}/application-identities/{application_id}/{provider}/{identity}/delete"), request.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        let record = ApplicationRoleConnectionMetadata::new(ApplicationRoleConnectionMetadataType::IntegerEqual, "level", "Level", "Your level");
+        routes! { rest
+            "GET /applications/@me" => rest.get_current_application(),
+            "PATCH /applications/@me" => rest.edit_current_application(EditCurrentApplication::new().description("A bot").tag("fun").clear_icon()),
+            "GET /applications/1" => rest.get_application(id(1)),
+            "PATCH /applications/1" => rest.update_application(id(1), EditCurrentApplication::new().flags(ApplicationFlags::GATEWAY_PRESENCE_LIMITED)),
+            "POST /applications/1/attachment" => rest.upload_application_attachment(id(1), Upload::new("a.png", "png")),
+            "GET /applications/1/activity-instances/i-1-gc%2F2" => rest.get_application_activity_instance(id(1), "i-1-gc/2"),
+            "GET /applications/1/role-connections/metadata" => rest.get_application_role_connection_metadata_records(id(1)),
+            "PUT /applications/1/role-connections/metadata" => rest.update_application_role_connection_metadata_records(id(1), [record]),
+            "GET /applications/1/users/2/identities/a%20b/profile" => rest.get_application_identity_profile(id(1), id(2), "a b"),
+            "PATCH /applications/1/users/2/identities/a%20b/profile" => rest.update_application_identity_profile(id(1), id(2), "a b", UpdateApplicationIdentityProfile::new().username("ana")),
+            "GET /users/2/application-identities/1" => rest.get_application_identities_by_user_id(id(2), id(1)),
+            "GET /applications/1/application-identities/steam/9?provider_id=x" => rest.get_application_identities_by_external_id(id(1), "steam", "9", GetApplicationIdentitiesByExternalId::new().provider_id("x")),
+            "POST /users/2/application-identities/1/steam/9/delete" => rest.delete_application_identity(id(2), id(1), "steam", "9", ()),
+        }
+    }
+
+    #[test]
+    fn the_newer_flags_of_an_application_win() {
+        let read = |text: &str| Application::from_json(&JsonValue::parse(text).unwrap()).unwrap().flags.bits();
+        assert_eq!(read("{\"id\":\"1\",\"flags\":4096,\"flags_new\":\"8796093026304\"}"), 8796093026304);
+        assert_eq!(read("{\"id\":\"1\",\"flags\":4096}"), 4096);
+        assert_eq!(read("{\"id\":\"1\"}"), 0);
+    }
+}

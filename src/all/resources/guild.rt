@@ -1,0 +1,793 @@
+use crate::declare::{build, codes, flags, names, request, Object};
+use crate::request::Parts;
+use crate::value::gather;
+use crate::*;
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum VerificationLevel {
+        None = 0,
+        Low = 1,
+        Medium = 2,
+        High = 3,
+        VeryHigh = 4,
+    }
+
+    pub enum DefaultMessageNotificationLevel {
+        AllMessages = 0,
+        OnlyMentions = 1,
+    }
+
+    pub enum ExplicitContentFilter {
+        Disabled = 0,
+        MembersWithoutRoles = 1,
+        AllMembers = 2,
+    }
+
+    pub enum MfaLevel {
+        None = 0,
+        Elevated = 1,
+    }
+
+    pub enum GuildNsfwLevel {
+        Default = 0,
+        Explicit = 1,
+        Safe = 2,
+        AgeRestricted = 3,
+    }
+
+    pub enum PremiumTier {
+        None = 0,
+        Tier1 = 1,
+        Tier2 = 2,
+        Tier3 = 3,
+    }
+}
+
+flags! {
+    pub struct SystemChannelFlags {
+        SUPPRESS_JOIN_NOTIFICATIONS = 1 << 0,
+        SUPPRESS_PREMIUM_SUBSCRIPTIONS = 1 << 1,
+        SUPPRESS_GUILD_REMINDER_NOTIFICATIONS = 1 << 2,
+        SUPPRESS_JOIN_NOTIFICATION_REPLIES = 1 << 3,
+        SUPPRESS_ROLE_SUBSCRIPTION_PURCHASE_NOTIFICATIONS = 1 << 4,
+        SUPPRESS_ROLE_SUBSCRIPTION_PURCHASE_NOTIFICATION_REPLIES = 1 << 5,
+    }
+}
+
+names! {
+    pub enum GuildFeature {
+        AnimatedBanner = "ANIMATED_BANNER",
+        AnimatedIcon = "ANIMATED_ICON",
+        ApplicationCommandPermissionsV2 = "APPLICATION_COMMAND_PERMISSIONS_V2",
+        AutoModeration = "AUTO_MODERATION",
+        Banner = "BANNER",
+        Community = "COMMUNITY",
+        CreatorMonetizableProvisional = "CREATOR_MONETIZABLE_PROVISIONAL",
+        CreatorStorePage = "CREATOR_STORE_PAGE",
+        DeveloperSupportServer = "DEVELOPER_SUPPORT_SERVER",
+        Discoverable = "DISCOVERABLE",
+        EnhancedRoleColors = "ENHANCED_ROLE_COLORS",
+        Featurable = "FEATURABLE",
+        GuestsEnabled = "GUESTS_ENABLED",
+        GuildTags = "GUILD_TAGS",
+        InviteSplash = "INVITE_SPLASH",
+        InvitesDisabled = "INVITES_DISABLED",
+        MemberVerificationGateEnabled = "MEMBER_VERIFICATION_GATE_ENABLED",
+        MoreSoundboard = "MORE_SOUNDBOARD",
+        MoreStickers = "MORE_STICKERS",
+        News = "NEWS",
+        OfficialGameGuild = "OFFICIAL_GAME_GUILD",
+        Partnered = "PARTNERED",
+        PreviewEnabled = "PREVIEW_ENABLED",
+        PruneRequiresAdmin = "PRUNE_REQUIRES_ADMIN",
+        RaidAlertsDisabled = "RAID_ALERTS_DISABLED",
+        RoleIcons = "ROLE_ICONS",
+        RoleSubscriptionsAvailableForPurchase = "ROLE_SUBSCRIPTIONS_AVAILABLE_FOR_PURCHASE",
+        RoleSubscriptionsEnabled = "ROLE_SUBSCRIPTIONS_ENABLED",
+        Soundboard = "SOUNDBOARD",
+        TicketedEventsEnabled = "TICKETED_EVENTS_ENABLED",
+        VanityUrl = "VANITY_URL",
+        Verified = "VERIFIED",
+        VipRegions = "VIP_REGIONS",
+        WelcomeScreenEnabled = "WELCOME_SCREEN_ENABLED",
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Guild {
+    pub id: Snowflake,
+    pub name: String,
+    pub icon: Option<String>,
+    pub splash: Option<String>,
+    pub discovery_splash: Option<String>,
+    pub home_header: Option<String>,
+    pub owner_id: Snowflake,
+    pub region: Option<String>,
+    pub afk_channel_id: Option<Snowflake>,
+    pub afk_timeout: i64,
+    pub widget_enabled: Option<bool>,
+    pub widget_channel_id: Option<Snowflake>,
+    pub verification_level: VerificationLevel,
+    pub default_message_notifications: DefaultMessageNotificationLevel,
+    pub explicit_content_filter: ExplicitContentFilter,
+    pub roles: Vec<Role>,
+    pub emojis: Vec<Emoji>,
+    pub features: Vec<GuildFeature>,
+    pub mfa_level: MfaLevel,
+    pub application_id: Option<Snowflake>,
+    pub system_channel_id: Option<Snowflake>,
+    pub system_channel_flags: SystemChannelFlags,
+    pub rules_channel_id: Option<Snowflake>,
+    pub max_presences: Option<i64>,
+    pub max_members: Option<i64>,
+    pub vanity_url_code: Option<String>,
+    pub description: Option<String>,
+    pub banner: Option<String>,
+    pub premium_tier: PremiumTier,
+    pub premium_subscription_count: Option<i64>,
+    pub preferred_locale: String,
+    pub public_updates_channel_id: Option<Snowflake>,
+    pub max_video_channel_users: Option<i64>,
+    pub max_stage_video_channel_users: Option<i64>,
+    pub approximate_member_count: Option<i64>,
+    pub approximate_presence_count: Option<i64>,
+    pub nsfw: bool,
+    pub nsfw_level: GuildNsfwLevel,
+    pub stickers: Vec<Sticker>,
+    pub premium_progress_bar_enabled: bool,
+    pub premium_progress_bar_enabled_user_updated_at: Option<Timestamp>,
+    pub safety_alerts_channel_id: Option<Snowflake>,
+    pub incidents_data: Option<IncidentsData>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct UnavailableGuild {
+    pub id: Snowflake,
+    pub unavailable: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PartialGuild {
+    pub id: Snowflake,
+    pub name: Option<String>,
+    pub icon: Option<String>,
+    pub locale: Option<String>,
+    pub features: Vec<GuildFeature>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct UserGuild {
+    pub id: Snowflake,
+    pub name: String,
+    pub icon: Option<String>,
+    pub banner: Option<String>,
+    pub owner: bool,
+    pub permissions: Permissions,
+    pub features: Vec<GuildFeature>,
+    pub approximate_member_count: Option<i64>,
+    pub approximate_presence_count: Option<i64>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildPreview {
+    pub id: Snowflake,
+    pub name: String,
+    pub icon: Option<String>,
+    pub splash: Option<String>,
+    pub discovery_splash: Option<String>,
+    pub home_header: Option<String>,
+    pub emojis: Vec<Emoji>,
+    pub features: Vec<GuildFeature>,
+    pub approximate_member_count: i64,
+    pub approximate_presence_count: i64,
+    pub description: Option<String>,
+    pub stickers: Vec<Sticker>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildWidgetSettings {
+    pub enabled: bool,
+    pub channel_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildWidget {
+    pub id: Snowflake,
+    pub name: String,
+    pub instant_invite: Option<String>,
+    pub channels: Vec<GuildWidgetChannel>,
+    pub members: Vec<GuildWidgetMember>,
+    pub presence_count: i64,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildWidgetChannel {
+    pub id: Snowflake,
+    pub name: String,
+    pub position: i64,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildWidgetMember {
+    pub id: String,
+    pub username: String,
+    pub discriminator: String,
+    pub status: Status,
+    pub avatar_url: String,
+    pub activity: Option<GuildWidgetActivity>,
+    pub channel_id: Option<Snowflake>,
+    pub deaf: bool,
+    pub mute: bool,
+    pub self_deaf: bool,
+    pub self_mute: bool,
+    pub suppress: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildWidgetActivity {
+    pub name: String,
+}
+
+names! {
+    pub enum GuildWidgetStyle {
+        Shield = "shield",
+        Banner1 = "banner1",
+        Banner2 = "banner2",
+        Banner3 = "banner3",
+        Banner4 = "banner4",
+    }
+
+    pub enum IntegrationType {
+        Twitch = "twitch",
+        Youtube = "youtube",
+        Discord = "discord",
+        GuildSubscription = "guild_subscription",
+    }
+}
+
+codes! {
+    pub enum IntegrationExpireBehavior {
+        RemoveRole = 0,
+        Kick = 1,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Integration {
+    pub id: String,
+    pub name: Option<String>,
+    #[json("type", required)]
+    pub kind: IntegrationType,
+    pub enabled: bool,
+    pub syncing: bool,
+    pub role_id: Option<Snowflake>,
+    pub enable_emoticons: bool,
+    pub expire_behavior: Option<IntegrationExpireBehavior>,
+    pub expire_grace_period: Option<i64>,
+    pub user: Option<Box<User>>,
+    pub account: IntegrationAccount,
+    pub synced_at: Option<Timestamp>,
+    pub subscriber_count: Option<i64>,
+    pub revoked: bool,
+    pub application: Option<Box<Application>>,
+    pub application_id: Option<Snowflake>,
+    pub scopes: Vec<OAuth2Scope>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct IntegrationAccount {
+    pub id: String,
+    pub name: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct WelcomeScreen {
+    pub description: Option<String>,
+    pub welcome_channels: Vec<WelcomeScreenChannel>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct WelcomeScreenChannel {
+    pub channel_id: Snowflake,
+    pub description: String,
+    pub emoji_id: Option<Snowflake>,
+    pub emoji_name: Option<String>,
+}
+
+build! {
+    WelcomeScreenChannel(channel_id: Snowflake, description: String) {
+        emoji_id: Snowflake,
+        emoji_name: String,
+    }
+}
+
+codes! {
+    pub enum OnboardingMode {
+        Default = 0,
+        Advanced = 1,
+    }
+
+    pub enum OnboardingPromptType {
+        MultipleChoice = 0,
+        Dropdown = 1,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildOnboarding {
+    pub guild_id: Snowflake,
+    pub prompts: Vec<OnboardingPrompt>,
+    pub default_channel_ids: Vec<Snowflake>,
+    pub enabled: bool,
+    pub mode: OnboardingMode,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct OnboardingPrompt {
+    pub id: Snowflake,
+    #[json("type")]
+    pub kind: OnboardingPromptType,
+    pub options: Vec<OnboardingPromptOption>,
+    pub title: String,
+    pub single_select: bool,
+    pub required: bool,
+    pub in_onboarding: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct OnboardingPromptOption {
+    #[json(default)]
+    pub id: Snowflake,
+    pub channel_ids: Vec<Snowflake>,
+    pub role_ids: Vec<Snowflake>,
+    pub emoji: Option<PartialEmoji>,
+    pub emoji_id: Option<Snowflake>,
+    pub emoji_name: Option<String>,
+    pub emoji_animated: bool,
+    pub title: String,
+    pub description: Option<String>,
+}
+
+build! {
+    OnboardingPrompt(id: Snowflake, kind as "type": OnboardingPromptType, title: String) {
+        options: [OnboardingPromptOption] with option,
+        single_select: bool,
+        required: bool,
+        in_onboarding: bool,
+    }
+
+    OnboardingPromptOption(title: String) {
+        id: Snowflake,
+        channel_ids: [Snowflake] with channel_id,
+        role_ids: [Snowflake] with role_id,
+        emoji_id: Snowflake,
+        emoji_name: String,
+        emoji_animated: bool,
+        description: String,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct IncidentsData {
+    pub invites_disabled_until: Option<Timestamp>,
+    pub dms_disabled_until: Option<Timestamp>,
+    pub dm_spam_detected_at: Option<Timestamp>,
+    pub raid_detected_at: Option<Timestamp>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct VanityUrl {
+    pub code: Option<String>,
+    pub uses: i64,
+    pub error: Option<VanityUrlError>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct VanityUrlError {
+    pub message: String,
+    pub code: i64,
+}
+
+codes! {
+    pub enum NewMemberActionType {
+        View = 0,
+        Talk = 1,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildHomeSettings {
+    pub guild_id: Snowflake,
+    pub enabled: bool,
+    pub welcome_message: Option<WelcomeMessage>,
+    pub new_member_actions: Vec<NewMemberAction>,
+    pub resource_channels: Vec<ResourceChannel>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct WelcomeMessage {
+    pub author_ids: Vec<Snowflake>,
+    pub message: String,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct NewMemberAction {
+    pub channel_id: Snowflake,
+    pub action_type: NewMemberActionType,
+    pub title: String,
+    pub description: String,
+    pub emoji: Option<PartialEmoji>,
+    pub icon: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ResourceChannel {
+    pub channel_id: Snowflake,
+    pub title: String,
+    pub description: String,
+    pub emoji: Option<PartialEmoji>,
+    pub icon: Option<String>,
+}
+
+names! {
+    pub enum GuildJoinRequestStatus {
+        Started = "STARTED",
+        Submitted = "SUBMITTED",
+        Rejected = "REJECTED",
+        Approved = "APPROVED",
+    }
+
+    pub enum GuildJoinRequestFieldType {
+        Terms = "TERMS",
+        TextInput = "TEXT_INPUT",
+        Paragraph = "PARAGRAPH",
+        MultipleChoice = "MULTIPLE_CHOICE",
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildJoinRequests {
+    pub guild_join_requests: Vec<GuildJoinRequest>,
+    pub total: Option<i64>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildJoinRequest {
+    pub id: Snowflake,
+    pub guild_id: Snowflake,
+    pub user_id: Snowflake,
+    pub user: Option<Box<User>>,
+    pub application_status: Option<GuildJoinRequestStatus>,
+    pub form_responses: Vec<GuildJoinRequestField>,
+    pub rejection_reason: Option<String>,
+    pub created_at: Timestamp,
+    pub reviewed_at: Option<Timestamp>,
+    pub actioned_by_user: Option<Box<User>>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildJoinRequestField {
+    pub field_type: GuildJoinRequestFieldType,
+    pub label: Option<String>,
+    pub description: Option<String>,
+    pub required: bool,
+    pub choices: Vec<String>,
+    pub values: Vec<String>,
+    pub placeholder: Option<String>,
+    pub response: Option<JsonValue>,
+}
+
+request! {
+    pub struct GetGuild ? {
+        with_counts: bool,
+    }
+}
+
+request! {
+    pub struct ModifyGuild {
+        name: String,
+        region: String,
+        verification_level: VerificationLevel,
+        default_message_notifications: DefaultMessageNotificationLevel,
+        explicit_content_filter: ExplicitContentFilter,
+        afk_channel_id: Snowflake or clear_afk_channel_id,
+        afk_timeout: i64,
+        icon: DataUri or clear_icon,
+        splash: DataUri or clear_splash,
+        discovery_splash: DataUri or clear_discovery_splash,
+        banner: DataUri or clear_banner,
+        home_header: DataUri or clear_home_header,
+        system_channel_id: Snowflake or clear_system_channel_id,
+        system_channel_flags: SystemChannelFlags,
+        rules_channel_id: Snowflake or clear_rules_channel_id,
+        public_updates_channel_id: Snowflake or clear_public_updates_channel_id,
+        preferred_locale: String,
+        features: [GuildFeature] with feature,
+        description: String or clear_description,
+        premium_progress_bar_enabled: bool,
+        safety_alerts_channel_id: Snowflake or clear_safety_alerts_channel_id,
+    }
+}
+
+request! {
+    pub struct CreateGuildChannel(name: String) {
+        kind as "type": ChannelType,
+        topic: String,
+        bitrate: i64,
+        user_limit: i64,
+        rate_limit_per_user: i64,
+        position: i64,
+        permission_overwrites: [Overwrite] with permission_overwrite,
+        parent_id: Snowflake,
+        nsfw: bool,
+        rtc_region: String,
+        video_quality_mode: VideoQualityMode,
+        default_auto_archive_duration: i64,
+        default_reaction_emoji: DefaultReaction,
+        available_tags: [ForumTag] with available_tag,
+        default_sort_order: ForumSortOrder,
+        default_forum_layout: ForumLayout,
+        default_thread_rate_limit_per_user: i64,
+        default_tag_setting: ThreadTagSetting,
+        flags: ChannelFlags,
+    }
+}
+
+request! {
+    pub struct ChannelPosition(id: Snowflake) {
+        position: i64,
+        lock_permissions: bool,
+        parent_id: Snowflake or clear_parent_id,
+    }
+}
+
+request! {
+    pub struct ModifyGuildWidget {
+        enabled: bool,
+        channel_id: Snowflake or clear_channel_id,
+    }
+}
+
+request! {
+    pub struct GetGuildWidgetImage ? {
+        style: GuildWidgetStyle,
+    }
+}
+
+request! {
+    pub struct ModifyGuildWelcomeScreen {
+        enabled: bool,
+        welcome_channels: [WelcomeScreenChannel] with welcome_channel,
+        description: String or clear_description,
+    }
+}
+
+request! {
+    pub struct ModifyGuildOnboarding {
+        prompts: [OnboardingPrompt] with prompt,
+        default_channel_ids: [Snowflake] with default_channel_id,
+        enabled: bool,
+        mode: OnboardingMode,
+    }
+}
+
+request! {
+    pub struct ModifyGuildIncidentActions {
+        invites_disabled_until: Timestamp or clear_invites_disabled_until,
+        dms_disabled_until: Timestamp or clear_dms_disabled_until,
+    }
+}
+
+request! {
+    pub struct GetGuildJoinRequests ? {
+        status: GuildJoinRequestStatus,
+        limit: i64,
+        before: Snowflake,
+        after: Snowflake,
+    }
+}
+
+request! {
+    pub struct ActionGuildJoinRequest(action: GuildJoinRequestStatus) {
+        rejection_reason: String,
+    }
+}
+
+impl Rest {
+    pub fn get_guild(&self, guild_id: Snowflake, request: impl Into<GetGuild>) -> Result<Guild, Error> {
+        self.get(format!("/guilds/{guild_id}"), request.into())
+    }
+
+    pub fn get_guild_preview(&self, guild_id: Snowflake) -> Result<GuildPreview, Error> {
+        self.get(format!("/guilds/{guild_id}/preview"), ())
+    }
+
+    pub fn modify_guild(&self, guild_id: Snowflake, request: impl Into<ModifyGuild>) -> Result<Guild, Error> {
+        self.patch(format!("/guilds/{guild_id}"), request.into())
+    }
+
+    pub fn get_guild_channels(&self, guild_id: Snowflake) -> Result<Vec<Channel>, Error> {
+        self.get(format!("/guilds/{guild_id}/channels"), ())
+    }
+
+    pub fn create_guild_channel(&self, guild_id: Snowflake, request: impl Into<CreateGuildChannel>) -> Result<Channel, Error> {
+        self.post(format!("/guilds/{guild_id}/channels"), request.into())
+    }
+
+    pub fn modify_guild_channel_positions(
+        &self,
+        guild_id: Snowflake,
+        positions: impl IntoIterator<Item = impl Into<ChannelPosition>>,
+    ) -> Result<(), Error> {
+        let positions: Vec<ChannelPosition> = gather(positions);
+        self.patch(format!("/guilds/{guild_id}/channels"), Parts::of(&positions))
+    }
+
+    pub fn list_active_guild_threads(&self, guild_id: Snowflake) -> Result<Threads, Error> {
+        self.get(format!("/guilds/{guild_id}/threads/active"), ())
+    }
+
+    pub fn get_guild_voice_regions(&self, guild_id: Snowflake) -> Result<Vec<VoiceRegion>, Error> {
+        self.get(format!("/guilds/{guild_id}/regions"), ())
+    }
+
+    pub fn get_guild_invites(&self, guild_id: Snowflake) -> Result<Vec<Invite>, Error> {
+        self.get(format!("/guilds/{guild_id}/invites"), ())
+    }
+
+    pub fn get_guild_integrations(&self, guild_id: Snowflake) -> Result<Vec<Integration>, Error> {
+        self.get(format!("/guilds/{guild_id}/integrations"), ())
+    }
+
+    pub fn delete_guild_integration(&self, guild_id: Snowflake, integration_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/guilds/{guild_id}/integrations/{integration_id}"), ())
+    }
+
+    pub fn get_guild_widget_settings(&self, guild_id: Snowflake) -> Result<GuildWidgetSettings, Error> {
+        self.get(format!("/guilds/{guild_id}/widget"), ())
+    }
+
+    pub fn modify_guild_widget(&self, guild_id: Snowflake, request: impl Into<ModifyGuildWidget>) -> Result<GuildWidgetSettings, Error> {
+        self.patch(format!("/guilds/{guild_id}/widget"), request.into())
+    }
+
+    pub fn get_guild_widget(&self, guild_id: Snowflake) -> Result<GuildWidget, Error> {
+        self.get(format!("/guilds/{guild_id}/widget.json"), ())
+    }
+
+    pub fn get_guild_widget_image(&self, guild_id: Snowflake, request: impl Into<GetGuildWidgetImage>) -> Result<Vec<u8>, Error> {
+        self.get_bytes(format!("/guilds/{guild_id}/widget.png"), request.into())
+    }
+
+    pub fn get_guild_vanity_url(&self, guild_id: Snowflake) -> Result<VanityUrl, Error> {
+        self.get(format!("/guilds/{guild_id}/vanity-url"), ())
+    }
+
+    pub fn get_guild_welcome_screen(&self, guild_id: Snowflake) -> Result<WelcomeScreen, Error> {
+        self.get(format!("/guilds/{guild_id}/welcome-screen"), ())
+    }
+
+    pub fn modify_guild_welcome_screen(
+        &self,
+        guild_id: Snowflake,
+        request: impl Into<ModifyGuildWelcomeScreen>,
+    ) -> Result<WelcomeScreen, Error> {
+        self.patch(format!("/guilds/{guild_id}/welcome-screen"), request.into())
+    }
+
+    pub fn get_guild_onboarding(&self, guild_id: Snowflake) -> Result<GuildOnboarding, Error> {
+        self.get(format!("/guilds/{guild_id}/onboarding"), ())
+    }
+
+    pub fn modify_guild_onboarding(&self, guild_id: Snowflake, request: impl Into<ModifyGuildOnboarding>) -> Result<GuildOnboarding, Error> {
+        self.put(format!("/guilds/{guild_id}/onboarding"), request.into())
+    }
+
+    pub fn modify_guild_incident_actions(
+        &self,
+        guild_id: Snowflake,
+        request: impl Into<ModifyGuildIncidentActions>,
+    ) -> Result<IncidentsData, Error> {
+        self.put(format!("/guilds/{guild_id}/incident-actions"), request.into())
+    }
+
+    pub fn get_guild_new_member_welcome(&self, guild_id: Snowflake) -> Result<Option<GuildHomeSettings>, Error> {
+        self.get(format!("/guilds/{guild_id}/new-member-welcome"), ())
+    }
+
+    pub fn get_guild_join_requests(&self, guild_id: Snowflake, request: impl Into<GetGuildJoinRequests>) -> Result<GuildJoinRequests, Error> {
+        self.get(format!("/guilds/{guild_id}/requests"), request.into())
+    }
+
+    pub fn action_guild_join_request(
+        &self,
+        guild_id: Snowflake,
+        request_id: Snowflake,
+        request: impl Into<ActionGuildJoinRequest>,
+    ) -> Result<GuildJoinRequest, Error> {
+        self.patch(format!("/guilds/{guild_id}/requests/{request_id}"), request.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /guilds/1?with_counts=true" => rest.get_guild(id(1), GetGuild::new().with_counts(true)),
+            "GET /guilds/1/preview" => rest.get_guild_preview(id(1)),
+            "PATCH /guilds/1" => rest.modify_guild(id(1), ModifyGuild::new().name("Rattle").clear_afk_channel_id()),
+            "GET /guilds/1/channels" => rest.get_guild_channels(id(1)),
+            "POST /guilds/1/channels" => rest.create_guild_channel(id(1), "general"),
+            "PATCH /guilds/1/channels" => rest.modify_guild_channel_positions(id(1), [ChannelPosition::new(id(2)).position(3)]),
+            "GET /guilds/1/threads/active" => rest.list_active_guild_threads(id(1)),
+            "GET /guilds/1/regions" => rest.get_guild_voice_regions(id(1)),
+            "GET /guilds/1/invites" => rest.get_guild_invites(id(1)),
+            "GET /guilds/1/integrations" => rest.get_guild_integrations(id(1)),
+            "DELETE /guilds/1/integrations/2" => rest.delete_guild_integration(id(1), id(2)),
+            "GET /guilds/1/widget" => rest.get_guild_widget_settings(id(1)),
+            "PATCH /guilds/1/widget" => rest.modify_guild_widget(id(1), ModifyGuildWidget::new().enabled(true)),
+            "GET /guilds/1/widget.json" => rest.get_guild_widget(id(1)),
+            "GET /guilds/1/widget.png?style=banner2" => rest.get_guild_widget_image(id(1), GetGuildWidgetImage::new().style(GuildWidgetStyle::Banner2)),
+            "GET /guilds/1/vanity-url" => rest.get_guild_vanity_url(id(1)),
+            "GET /guilds/1/welcome-screen" => rest.get_guild_welcome_screen(id(1)),
+            "PATCH /guilds/1/welcome-screen" => rest.modify_guild_welcome_screen(id(1), ModifyGuildWelcomeScreen::new().welcome_channel(WelcomeScreenChannel::new(id(2), "Rules"))),
+            "GET /guilds/1/onboarding" => rest.get_guild_onboarding(id(1)),
+            "PUT /guilds/1/onboarding" => rest.modify_guild_onboarding(id(1), ModifyGuildOnboarding::new().mode(OnboardingMode::Advanced)),
+            "PUT /guilds/1/incident-actions" => rest.modify_guild_incident_actions(id(1), ModifyGuildIncidentActions::new().clear_dms_disabled_until()),
+            "GET /guilds/1/new-member-welcome" => rest.get_guild_new_member_welcome(id(1)),
+            "GET /guilds/1/requests?status=SUBMITTED" => rest.get_guild_join_requests(id(1), GetGuildJoinRequests::new().status(GuildJoinRequestStatus::Submitted)),
+            "PATCH /guilds/1/requests/2" => rest.action_guild_join_request(id(1), id(2), GuildJoinRequestStatus::Approved),
+        }
+    }
+
+    #[test]
+    fn a_question_for_new_members_is_complete() {
+        let prompt = OnboardingPrompt::new(id(9), OnboardingPromptType::MultipleChoice, "What do you play?")
+            .option(OnboardingPromptOption::new("Chess").role_id(id(3)).emoji_name("\u{265F}"))
+            .in_onboarding(true);
+        assert_eq!(
+            format!("{}", ModifyGuildOnboarding::new().prompt(prompt).to_json()),
+            "{\"prompts\":[{\"id\":\"9\",\"type\":0,\"title\":\"What do you play?\",\"options\":[{\"title\":\"Chess\",\"role_ids\":[\"3\"],\"emoji_name\":\"\u{265F}\"}],\"in_onboarding\":true}]}"
+        );
+    }
+
+    #[test]
+    fn an_image_travels_inside_the_request() {
+        let changes = ModifyGuild::new().icon(b"GIF8").clear_banner().feature(GuildFeature::Community);
+        assert_eq!(format!("{}", changes.to_json()), "{\"icon\":\"data:image/gif;base64,R0lGOA==\",\"banner\":null,\"features\":[\"COMMUNITY\"]}");
+    }
+}

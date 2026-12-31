@@ -10,30 +10,22 @@ Thanks for helping. Bug reports, documentation, and code are all welcome.
 
 ## Setup
 
-You need x86_64 Linux, Bazel 9.3.1, and a local Rattle checkout available at `../rattle/rattle` (see `MODULE.bazel`). The transport is pure Rattle; no libcurl or C transport library is required.
+You need x86-64 Linux with AVX2, Bazel 9.3.1 and a Rattle checkout at `../rattle/rattle` (see `MODULE.bazel`). The [Kickstart](docs/KICKSTART.md) shows how to get Rattle with its compiler.
 
 ```sh
 bazel build //...
-bazel test //:discord_test //codegen:codegen_test
+bazel test //:discord_test
 ```
 
-To regenerate the OpenAPI layer and verify that it matches the committed files:
-
-```sh
-git clone https://github.com/discord/discord-api-spec.git ../discord-api-spec
-git -C ../discord-api-spec checkout 860a27080be053cf05dc1a7f810eec5e0631ef43
-bazel run //codegen:generate -- "$PWD/../discord-api-spec/specs/openapi.json"
-git diff --exit-code -- src/all/model_generated.rt src/all/rest_generated.rt src/all/typed_generated.rt src/all/enums_generated.rt
-```
-
-CI also checks that the generated files match the pinned spec. The [Kickstart](docs/KICKSTART.md) shows how to get the Rattle compiler.
+[Architecture](docs/ARCHITECTURE.md) says what each module does and where a new field, route or event goes.
 
 ## Pull requests
 
 1. Fork the repository and create a branch from `main`.
 2. Keep each pull request to one change.
-3. Add tests for new behavior.
-4. Run the build and tests, and say in the pull request what you ran.
-5. Update docs if the public API changes.
+3. Add a test that fails without your change.
+4. Use the names of [Discord's documentation](https://docs.discord.com/developers) for routes, objects and fields.
+5. Run the build and tests, and say in the pull request what you ran.
+6. Update the [guide](docs/GUIDE.md) and the changelog if the public API changes.
 
 Never commit bot tokens or other secrets. Contributions are licensed under the [Apache License 2.0](LICENSE).

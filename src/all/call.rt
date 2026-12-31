@@ -1,0 +1,1497 @@
+use crate::api::Error;
+use crate::bot::{Hub, Link, Order};
+use crate::gateway::{payload, Delays};
+use crate::media::samples_of;
+use crate::value::ToJson;
+use crate::voice::{Ears, Line, Report, Ticket, Wire};
+use crate::waker::Waker;
+use crate::{JsonValue, Snowflake, SpeakingFlags};
+use std::collections::VecDeque;
+use std::fmt;
+use std::mem::take;
+use std::os::fd::{AsRawFd, RawFd};
+use std::string::String;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+const VOICE_STATE_UPDATE: u64 = 4;
+
+const JOIN_TIMEOUT_MS: u64 = 30_000;
+const ANSWER_TIMEOUT_MS: u64 = 10_000;
+const NEW_SERVER_TIMEOUT_MS: u64 = 60_000;
+const GOODBYE_MS: u64 = 2_000;
+const LONGEST_WAIT_MS: u64 = 10_000;
+const STEADY_MS: u64 = 60_000;
+const TRIES_PER_SERVER: u32 = 3;
+const SERVERS_TO_TRY: u32 = 5;
+const SERVERS_TO_TRY_AT_FIRST: u32 = 2;
+
+const ROOM_FOR_FRAMES: usize = 10;
+const ROOM_FOR_EVENTS: usize = 500;
+const PACKETS_PER_TURN: u32 = 64;
+const LARGEST_PACKET: usize = 4_096;
+const SILENCE: &[u8] = &[0xf8, 0xff, 0xfe];
+const SILENCE_SAMPLES: u32 = 960;
+const SILENCE_FRAMES: u32 = 5;
+const LATE_LIMIT_US: u64 = 100_000;
+const KEY_PATIENCE_MS: u64 = 3_000;
+const KEY_CHECK_MS: u64 = 10;
+const KEEP_ALIVE_MS: u64 = 5_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VoiceError {
+    MissingIntent,
+    NoAnswer,
+    Unreachable,
+    Disconnected,
+    Closed(u16),
+    InvalidPacket,
+    Ended,
+}
+
+impl fmt::Display for VoiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VoiceError::MissingIntent => f.write_str("joining a voice channel needs Intents::GUILD_VOICE_STATES"),
+            VoiceError::NoAnswer => f.write_str("Discord did not let the bot in: check that the channel exists, has room and lets the bot connect"),
+            VoiceError::Unreachable => f.write_str("the voice server could not be reached: check that outgoing UDP is allowed"),
+            VoiceError::Disconnected => f.write_str("the bot is no longer in the voice channel"),
+            VoiceError::Closed(code) => write!(f, "the voice server ended the call with code {}", code),
+            VoiceError::InvalidPacket => f.write_str("the bytes are not an Opus packet"),
+            VoiceError::Ended => f.write_str("the call has ended"),
+        }
+    }
+}
+
+impl std::error::Error for VoiceError {}
+
+#[derive(Drop, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Audio {
+    pub user_id: Snowflake,
+    pub ssrc: u32,
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub opus: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Speaking {
+    pub user_id: Snowflake,
+    pub ssrc: u32,
+    pub flags: SpeakingFlags,
+}
+
+impl Speaking {
+    pub(crate) fn new(user_id: Snowflake, ssrc: u32, flags: SpeakingFlags) -> Speaking {
+        Speaking { user_id, ssrc, flags }
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum CallEvent {
+    Connected,
+    Reconnecting,
+    ChannelChange(Snowflake),
+    UsersConnect(Vec<Snowflake>),
+    UserDisconnect(Snowflake),
+    Speaking(Speaking),
+    Audio(Audio),
+}
+
+#[derive(Drop, Clone)]
+pub struct Call {
+    link: Arc<CallLink>,
+}
+
+impl Call {
+    pub(crate) fn new(link: Arc<CallLink>) -> Call {
+        Call { link }
+    }
+
+    pub(crate) fn wait_until_connected(&self, channel_id: Snowflake) -> Result<(), Error> {
+        self.link.desk.wait_until_connected(channel_id)
+    }
+
+    pub fn guild_id(&self) -> Snowflake {
+        self.link.desk.guild_id
+    }
+
+    pub fn channel_id(&self) -> Snowflake {
+        self.link.desk.state.lock().unwrap().channel_id
+    }
+
+    pub fn send(&self, opus: impl Into<Vec<u8>>) -> Result<(), Error> {
+        let opus: Vec<u8> = opus.into();
+        let samples = match samples_of(opus.as_slice()) {
+            Some(samples) => samples,
+            None => return Err(Error::Voice(VoiceError::InvalidPacket)),
+        };
+        self.link.desk.send(Frame { opus, samples })
+    }
+
+    pub fn flush(&self) -> Result<(), Error> {
+        self.link.desk.flush()
+    }
+
+    pub fn events(&self) -> CallEvents {
+        self.link.desk.listen();
+        CallEvents { link: self.link.clone() }
+    }
+
+    pub fn listen_to(&self, user_ids: impl IntoIterator<Item = impl Into<Snowflake>>) {
+        let mut only: Vec<Snowflake> = Vec::new();
+        for user_id in user_ids {
+            only.push(user_id.into());
+        }
+        self.link.desk.listen_to(Ears::Only(Arc::new(only)));
+    }
+
+    pub fn listen_to_everyone(&self) {
+        self.link.desk.listen_to(Ears::Open);
+    }
+
+    pub fn privacy_code(&self) -> Option<String> {
+        self.link.desk.state.lock().unwrap().privacy_code.clone()
+    }
+
+    pub fn leave(&self) {
+        self.link.desk.leave();
+    }
+}
+
+impl fmt::Debug for Call {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Call").field("guild_id", &self.guild_id()).field("channel_id", &self.channel_id()).finish()
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct CallEvents {
+    link: Arc<CallLink>,
+}
+
+impl Iterator for CallEvents {
+    type Item = Result<CallEvent, Error>;
+
+    fn next(&mut self) -> Option<Result<CallEvent, Error>> {
+        self.link.desk.next()
+    }
+}
+
+pub(crate) struct CallLink {
+    desk: Arc<Desk>,
+    _bot: Arc<Link>,
+}
+
+impl CallLink {
+    pub(crate) fn new(desk: Arc<Desk>, bot: Arc<Link>) -> CallLink {
+        CallLink { desk, _bot: bot }
+    }
+}
+
+impl Drop for CallLink {
+    fn drop(&mut self) {
+        self.desk.leave();
+    }
+}
+
+#[derive(Drop)]
+struct Frame {
+    opus: Vec<u8>,
+    samples: u32,
+}
+
+#[derive(Drop)]
+pub(crate) enum News {
+    Seat { user_id: Snowflake, channel_id: Option<Snowflake>, session_id: String, self_mute: bool, self_deaf: bool },
+    Server { token: String, endpoint: Option<String> },
+    NewSession,
+    Go(Snowflake),
+}
+
+#[derive(Drop)]
+struct State {
+    channel_id: Snowflake,
+    frames: VecDeque<Frame>,
+    events: VecDeque<CallEvent>,
+    news: Vec<News>,
+    wire: Option<Arc<Wire>>,
+    plugged_at: u64,
+    is_playing: bool,
+    privacy_code: Option<String>,
+    trouble: VoiceError,
+    failure: Option<Error>,
+    is_failure_told: bool,
+    is_listening: bool,
+    wanted: Ears,
+    is_leaving: bool,
+    is_cut: bool,
+    is_over: bool,
+}
+
+impl State {
+    fn ears(&self) -> Ears {
+        if self.is_listening { self.wanted.clone() } else { Ears::Closed }
+    }
+
+    fn is_ending(&self) -> bool {
+        self.is_leaving || self.is_cut || self.is_over
+    }
+
+    fn ending(&self) -> Option<Error> {
+        if !self.is_ending() {
+            return None;
+        }
+        Some(match &self.failure {
+            Some(failure) => failure.clone(),
+            None => Error::Voice(VoiceError::Ended),
+        })
+    }
+}
+
+pub(crate) struct Desk {
+    guild_id: Snowflake,
+    clock: Instant,
+    state: Mutex<State>,
+    changed: Condvar,
+    control: Waker,
+    sound: Waker,
+}
+
+impl Desk {
+    pub(crate) fn new(guild_id: Snowflake, channel_id: Snowflake) -> Desk {
+        Desk {
+            guild_id,
+            clock: Instant::now(),
+            state: Mutex::new(State {
+                channel_id,
+                frames: VecDeque::new(),
+                events: VecDeque::new(),
+                news: Vec::new(),
+                wire: None,
+                plugged_at: 0,
+                is_playing: false,
+                privacy_code: None,
+                trouble: VoiceError::NoAnswer,
+                failure: None,
+                is_failure_told: false,
+                is_listening: false,
+                wanted: Ears::Open,
+                is_leaving: false,
+                is_cut: false,
+                is_over: false,
+            }),
+            changed: Condvar::new(),
+            control: Waker::new(),
+            sound: Waker::new(),
+        }
+    }
+
+    pub(crate) fn guild_id(&self) -> Snowflake {
+        self.guild_id
+    }
+
+    pub(crate) fn is_ending(&self) -> bool {
+        self.state.lock().unwrap().is_ending()
+    }
+
+    pub(crate) fn hear(&self, news: News) {
+        self.state.lock().unwrap().news.push(news);
+        self.control.wake();
+    }
+
+    pub(crate) fn skip_known_sessions(&self) {
+        self.state.lock().unwrap().news.retain(|news| !matches!(news, News::NewSession));
+    }
+
+    pub(crate) fn cut(&self, failure: Option<Error>) {
+        let mut state = self.state.lock().unwrap();
+        if state.is_ending() {
+            return;
+        }
+        state.failure = failure;
+        state.is_cut = true;
+        drop(state);
+        self.changed.notify_all();
+        self.control.wake();
+    }
+
+    pub(crate) fn leave(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.is_leaving = true;
+        state.frames.clear();
+        state.events.clear();
+        drop(state);
+        self.changed.notify_all();
+        self.control.wake();
+        self.wait_until_over(GOODBYE_MS);
+    }
+
+    pub(crate) fn wait_until_over(&self, longest_ms: u64) {
+        let until = Instant::now() + Duration::from_millis(longest_ms);
+        let mut state = self.state.lock().unwrap();
+        while !state.is_over {
+            let now = Instant::now();
+            if now >= until {
+                return;
+            }
+            state = self.changed.wait_timeout(state, until - now).unwrap().0;
+        }
+    }
+
+    fn wait_until_connected(&self, channel_id: Snowflake) -> Result<(), Error> {
+        let since = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(ending) = state.ending() {
+                return Err(ending);
+            }
+            let is_there = state.channel_id == channel_id;
+            if is_there && state.wire.is_some() {
+                return Ok(());
+            }
+            let limit = Duration::from_millis(if is_there { JOIN_TIMEOUT_MS } else { ANSWER_TIMEOUT_MS });
+            let waited = since.elapsed();
+            if waited >= limit {
+                return Err(Error::Voice(if is_there { state.trouble } else { VoiceError::NoAnswer }));
+            }
+            state = self.changed.wait_timeout(state, limit - waited).unwrap().0;
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.elapsed().as_millis() as u64
+    }
+
+    fn micros(&self) -> u64 {
+        self.clock.elapsed().as_micros() as u64
+    }
+
+    fn send(&self, frame: Frame) -> Result<(), Error> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(ending) = state.ending() {
+                return Err(ending);
+            }
+            if state.frames.len() < ROOM_FOR_FRAMES {
+                break;
+            }
+            state = self.changed.wait(state).unwrap();
+        }
+        let was_empty = state.frames.is_empty();
+        state.frames.push_back(frame);
+        state.is_playing = true;
+        drop(state);
+        if was_empty {
+            self.sound.wake();
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), Error> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(ending) = state.ending() {
+                return Err(ending);
+            }
+            if !state.is_playing {
+                return Ok(());
+            }
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn next(&self) -> Option<Result<CallEvent, Error>> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.is_leaving {
+                return None;
+            }
+            if let Some(event) = state.events.pop_front() {
+                return Some(Ok(event));
+            }
+            if state.is_over {
+                if state.is_failure_told {
+                    return None;
+                }
+                state.is_failure_told = true;
+                return state.failure.clone().map(Err);
+            }
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn listen(&self) {
+        self.state.lock().unwrap().is_listening = true;
+        self.control.wake();
+    }
+
+    fn listen_to(&self, wanted: Ears) {
+        self.state.lock().unwrap().wanted = wanted;
+        self.control.wake();
+    }
+
+    fn tell(&self, event: CallEvent) {
+        let mut state = self.state.lock().unwrap();
+        if state.is_leaving {
+            return;
+        }
+        if state.events.len() >= ROOM_FOR_EVENTS {
+            let oldest = state.events.iter().position(|event| matches!(event, CallEvent::Audio(_))).unwrap_or(0);
+            state.events.remove(oldest);
+        }
+        state.events.push_back(event);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn doubt(&self, trouble: VoiceError) {
+        self.state.lock().unwrap().trouble = trouble;
+    }
+
+    fn move_to(&self, channel_id: Snowflake) {
+        let mut state = self.state.lock().unwrap();
+        if state.channel_id == channel_id {
+            return;
+        }
+        state.channel_id = channel_id;
+        state.wire = None;
+        state.privacy_code = None;
+        drop(state);
+        self.tell(CallEvent::ChannelChange(channel_id));
+    }
+
+    fn plug(&self, wire: Arc<Wire>) {
+        let mut state = self.state.lock().unwrap();
+        state.wire = Some(wire);
+        state.plugged_at = self.now();
+        drop(state);
+        self.sound.wake();
+        self.tell(CallEvent::Connected);
+    }
+
+    fn unplug(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.wire = None;
+        state.privacy_code = None;
+    }
+
+    fn take_frame(&self, is_quiet: bool) -> Option<Frame> {
+        let mut state = self.state.lock().unwrap();
+        let frame = state.frames.pop_front();
+        if frame.is_none() && is_quiet {
+            state.is_playing = false;
+        }
+        drop(state);
+        self.changed.notify_all();
+        frame
+    }
+
+    fn end(&self, failure: Option<Error>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(failure) = failure {
+            state.failure = Some(failure);
+        }
+        state.wire = None;
+        state.privacy_code = None;
+        state.is_over = true;
+        drop(state);
+        self.changed.notify_all();
+        self.sound.wake();
+    }
+}
+
+pub(crate) fn start_call(hub: Arc<Hub>, desk: Arc<Desk>, channel_id: Snowflake, local: bool) {
+    thread::spawn(move || {
+        let speaker = desk.clone();
+        let sound = thread::spawn(move || play(&speaker));
+        let mut caller = Caller {
+            hub,
+            desk,
+            local,
+            channel_id,
+            seat: None,
+            server: None,
+            self_mute: false,
+            self_deaf: false,
+            stage: Stage::Asking { until: 0 },
+            is_queued: false,
+            line: None,
+            tries: 0,
+            asks: 0,
+            delays: Delays::new(),
+            open_since: None,
+            was_connected: false,
+        };
+        let failure = caller.run();
+        caller.hub.forget_call(&caller.desk);
+        caller.desk.end(failure);
+        let _ = sound.join();
+    });
+}
+
+#[derive(Drop, Clone, PartialEq)]
+struct Seat {
+    user_id: Snowflake,
+    channel_id: Snowflake,
+    session_id: String,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Asking { until: u64 },
+    BeforeAsking { until: u64 },
+    BeforeConnecting { until: u64 },
+    Talking,
+    Dropped { until: u64 },
+}
+
+struct Caller {
+    hub: Arc<Hub>,
+    desk: Arc<Desk>,
+    local: bool,
+    channel_id: Snowflake,
+    seat: Option<Seat>,
+    server: Option<(String, String)>,
+    self_mute: bool,
+    self_deaf: bool,
+    stage: Stage,
+    is_queued: bool,
+    line: Option<Line>,
+    tries: u32,
+    asks: u32,
+    delays: Delays,
+    open_since: Option<u64>,
+    was_connected: bool,
+}
+
+impl Caller {
+    fn run(&mut self) -> Option<Error> {
+        self.ask();
+        loop {
+            let (news, ears) = {
+                let mut state = self.desk.state.lock().unwrap();
+                if state.is_leaving || state.is_cut {
+                    drop(state);
+                    self.hang_up();
+                    return None;
+                }
+                (take(&mut state.news), state.ears())
+            };
+            if let Err(error) = self.turn(news, ears) {
+                self.hang_up();
+                return Some(Error::Voice(error));
+            }
+            let mut at = match self.stage {
+                Stage::Asking { until } | Stage::BeforeAsking { until } | Stage::BeforeConnecting { until } | Stage::Dropped { until } => until,
+                Stage::Talking => u64::MAX,
+            };
+            let mut doors: Vec<RawFd> = Vec::new();
+            if let Some(line) = &self.line {
+                at = at.min(line.wakes_at());
+                doors = line.doors();
+            }
+            self.desk.control.wait(doors.as_slice(), at.saturating_sub(self.desk.now()).min(LONGEST_WAIT_MS));
+        }
+    }
+
+    fn turn(&mut self, news: Vec<News>, ears: Ears) -> Result<(), VoiceError> {
+        for news in news {
+            self.hear(news)?;
+        }
+        let now = self.desk.now();
+        match self.stage {
+            Stage::Asking { until } if now >= until => self.ask_again(VoiceError::NoAnswer)?,
+            Stage::BeforeAsking { until } if now >= until => {
+                self.order(None);
+                self.ask();
+            }
+            Stage::BeforeConnecting { until } if now >= until => self.connect()?,
+            Stage::Dropped { until } if now >= until => {
+                if self.hub.is_up(self.desk.guild_id) {
+                    return Err(VoiceError::Disconnected);
+                }
+                self.stage = Stage::Dropped { until: now + ANSWER_TIMEOUT_MS };
+            }
+            _ => {}
+        }
+        let mut reports: Vec<Report> = Vec::new();
+        if let Some(line) = &mut self.line {
+            line.listen(ears, &mut reports);
+            line.read(self.desk.now(), &mut reports);
+            self.desk.state.lock().unwrap().privacy_code = line.privacy_code();
+        }
+        for report in reports {
+            self.follow(report)?;
+        }
+        Ok(())
+    }
+
+    fn follow(&mut self, report: Report) -> Result<(), VoiceError> {
+        match report {
+            Report::Ready(wire) => {
+                self.was_connected = true;
+                self.tries = 0;
+                self.open_since = Some(self.desk.now());
+                self.desk.plug(wire);
+            }
+            Report::Resumed => {
+                self.tries = 0;
+                self.open_since = Some(self.desk.now());
+                self.desk.tell(CallEvent::Connected);
+            }
+            Report::Event(event) => self.desk.tell(event),
+            Report::Lost(code) => return self.on_lost(code),
+        }
+        Ok(())
+    }
+
+    fn on_lost(&mut self, code: Option<u16>) -> Result<(), VoiceError> {
+        match code {
+            Some(4014 | 4022) => {
+                self.drop_line();
+                self.server = None;
+                self.stage = Stage::Dropped { until: self.desk.now() + ANSWER_TIMEOUT_MS };
+                Ok(())
+            }
+            Some(code @ (4004 | 4006 | 4009 | 4011)) => {
+                self.drop_line();
+                self.ask_again(VoiceError::Closed(code))
+            }
+            Some(code) if code >= 4000 && code != 4015 => Err(VoiceError::Closed(code)),
+            _ => {
+                self.tell_loss();
+                self.retry()
+            }
+        }
+    }
+
+    fn hear(&mut self, news: News) -> Result<(), VoiceError> {
+        match news {
+            News::Seat { channel_id: None, session_id, .. } => {
+                return match &self.seat {
+                    Some(seat) if seat.session_id == session_id => Err(VoiceError::Disconnected),
+                    _ => Ok(()),
+                };
+            }
+            News::Seat { user_id, channel_id: Some(channel_id), session_id, self_mute, self_deaf } => {
+                self.self_mute = self_mute;
+                self.self_deaf = self_deaf;
+                self.channel_id = channel_id;
+                let seat = Seat { user_id, channel_id, session_id };
+                if self.seat.as_ref() == Some(&seat) {
+                    return Ok(());
+                }
+                self.desk.move_to(channel_id);
+                self.seat = Some(seat);
+                if self.line.as_ref().is_some_and(|line| line.can_resume()) {
+                    self.server = None;
+                }
+            }
+            News::Server { token, endpoint: Some(endpoint) } => self.server = Some((token, endpoint)),
+            News::Server { endpoint: None, .. } => {
+                self.drop_line();
+                self.server = None;
+                self.stage = Stage::Asking { until: self.desk.now() + NEW_SERVER_TIMEOUT_MS };
+                return Ok(());
+            }
+            News::NewSession => {
+                if take(&mut self.is_queued) {
+                    self.stage = Stage::Asking { until: self.desk.now() + ANSWER_TIMEOUT_MS };
+                } else {
+                    self.ask();
+                }
+                return Ok(());
+            }
+            News::Go(channel_id) => {
+                self.channel_id = channel_id;
+                if !matches!(self.stage, Stage::BeforeAsking { .. }) && self.seat.as_ref().is_none_or(|seat| seat.channel_id != channel_id) {
+                    self.order(Some(channel_id));
+                }
+                return Ok(());
+            }
+        }
+        match self.ticket() {
+            Some(ticket) => {
+                if self.line.as_ref().is_some_and(|line| *line.ticket() == ticket) {
+                    return Ok(());
+                }
+                self.drop_line();
+                self.tries = 0;
+                self.connect()
+            }
+            None => {
+                if self.line.is_some() {
+                    self.drop_line();
+                    self.stage = Stage::Asking { until: self.desk.now() + ANSWER_TIMEOUT_MS };
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn ticket(&self) -> Option<Ticket> {
+        let seat = self.seat.as_ref()?;
+        let (token, endpoint) = self.server.as_ref()?;
+        Some(Ticket {
+            guild_id: self.desk.guild_id,
+            channel_id: seat.channel_id,
+            user_id: seat.user_id,
+            session_id: seat.session_id.clone(),
+            token: token.clone(),
+            endpoint: endpoint.clone(),
+        })
+    }
+
+    fn connect(&mut self) -> Result<(), VoiceError> {
+        self.desk.doubt(VoiceError::Unreachable);
+        if !self.line.as_ref().is_some_and(|line| line.can_resume()) {
+            let ears = self.desk.state.lock().unwrap().ears();
+            self.line = match self.ticket() {
+                Some(ticket) => Line::new(ticket, self.local, ears),
+                None => None,
+            };
+        }
+        let now = self.desk.now();
+        let is_connected = match &mut self.line {
+            Some(line) => line.connect(now),
+            None => false,
+        };
+        if !is_connected {
+            return self.retry();
+        }
+        self.stage = Stage::Talking;
+        Ok(())
+    }
+
+    fn retry(&mut self) -> Result<(), VoiceError> {
+        self.tries += 1;
+        if self.tries > TRIES_PER_SERVER {
+            self.drop_line();
+            return self.ask_again(VoiceError::Unreachable);
+        }
+        self.stage = Stage::BeforeConnecting { until: self.desk.now() + self.delays.next() };
+        Ok(())
+    }
+
+    fn ask(&mut self) {
+        self.drop_line();
+        self.desk.doubt(VoiceError::NoAnswer);
+        self.seat = None;
+        self.server = None;
+        self.is_queued = !self.hub.is_up_by_now(&self.desk);
+        self.order(Some(self.channel_id));
+        let patience = if self.is_queued { JOIN_TIMEOUT_MS } else { ANSWER_TIMEOUT_MS };
+        self.stage = Stage::Asking { until: self.desk.now() + patience };
+    }
+
+    fn ask_again(&mut self, reason: VoiceError) -> Result<(), VoiceError> {
+        let limit = match reason {
+            _ if self.was_connected => SERVERS_TO_TRY,
+            VoiceError::NoAnswer => 0,
+            _ => SERVERS_TO_TRY_AT_FIRST,
+        };
+        if self.asks >= limit {
+            return Err(reason);
+        }
+        self.asks += 1;
+        let delay = if self.asks == 1 { 0 } else { self.delays.next() };
+        self.stage = Stage::BeforeAsking { until: self.desk.now() + delay };
+        Ok(())
+    }
+
+    fn order(&self, channel_id: Option<Snowflake>) {
+        let channel_id = match channel_id {
+            Some(channel_id) => channel_id.to_json(),
+            None => JsonValue::Null,
+        };
+        let data = JsonValue::from([
+            ("guild_id", self.desk.guild_id.to_json()),
+            ("channel_id", channel_id),
+            ("self_mute", JsonValue::from(self.self_mute)),
+            ("self_deaf", JsonValue::from(self.self_deaf)),
+        ]);
+        let _ = self.hub.order(Order::Send(self.desk.guild_id, payload(VOICE_STATE_UPDATE, data)));
+    }
+
+    fn tell_loss(&mut self) {
+        if let Some(since) = self.open_since.take() {
+            if self.desk.now() >= since + STEADY_MS {
+                self.asks = 0;
+                self.delays = Delays::new();
+            }
+            self.desk.tell(CallEvent::Reconnecting);
+        }
+    }
+
+    fn close_line(&mut self) {
+        if let Some(mut line) = self.line.take() {
+            line.close();
+        }
+        self.desk.unplug();
+    }
+
+    fn drop_line(&mut self) {
+        self.tell_loss();
+        self.close_line();
+    }
+
+    fn hang_up(&mut self) {
+        self.close_line();
+        self.order(None);
+    }
+}
+
+#[derive(Drop)]
+struct Player {
+    next_at: u64,
+    silence: u32,
+    spoke_at: u64,
+    is_playing: bool,
+}
+
+impl Player {
+    fn turn(&mut self, desk: &Desk, wire: &Wire, plugged_at: u64) -> u64 {
+        let now = desk.now();
+        let is_ready = now >= plugged_at + KEY_PATIENCE_MS || wire.keys.lock().unwrap().can_send();
+        let micros = desk.micros();
+        if is_ready && micros >= self.next_at {
+            let was_playing = self.is_playing;
+            if let Some(frame) = self.next_frame(desk) {
+                let late = if self.next_at == 0 { 0 } else { micros - self.next_at };
+                if !was_playing || late > LATE_LIMIT_US {
+                    wire.media.lock().unwrap().skip((late * 48 / 1_000) as u32);
+                    self.next_at = micros;
+                }
+                transmit(wire, &frame);
+                self.next_at += frame.samples as u64 * 1_000 / 48;
+                self.spoke_at = now;
+            }
+        }
+        if now >= self.spoke_at.max(plugged_at) + KEEP_ALIVE_MS {
+            self.spoke_at = now;
+            let _ = wire.socket.send(&now.to_le_bytes());
+        }
+        if !is_ready {
+            KEY_CHECK_MS
+        } else if self.is_playing {
+            self.next_at.saturating_sub(desk.micros()).div_ceil(1_000)
+        } else {
+            KEEP_ALIVE_MS
+        }
+    }
+
+    fn next_frame(&mut self, desk: &Desk) -> Option<Frame> {
+        let was_quiet = self.silence == 0;
+        if let Some(frame) = desk.take_frame(was_quiet) {
+            self.silence = SILENCE_FRAMES;
+            self.is_playing = true;
+            return Some(frame);
+        }
+        if was_quiet {
+            self.is_playing = false;
+            return None;
+        }
+        self.silence -= 1;
+        Some(Frame { opus: Vec::from(SILENCE), samples: SILENCE_SAMPLES })
+    }
+}
+
+fn play(desk: &Desk) {
+    let mut player = Player { next_at: 0, silence: 0, spoke_at: 0, is_playing: false };
+    let mut buffer = vec![0u8; LARGEST_PACKET];
+    loop {
+        let (wire, plugged_at, ears) = {
+            let state = desk.state.lock().unwrap();
+            if state.is_ending() {
+                return;
+            }
+            (state.wire.clone(), state.plugged_at, state.ears())
+        };
+        match wire {
+            Some(wire) => {
+                receive(desk, &wire, buffer.as_mut_slice(), &ears);
+                let wait = player.turn(desk, &wire, plugged_at);
+                desk.sound.wait(&[wire.socket.as_raw_fd()], wait);
+            }
+            None => {
+                desk.sound.wait(&[], LONGEST_WAIT_MS);
+            }
+        }
+    }
+}
+
+fn transmit(wire: &Wire, frame: &Frame) {
+    let sealed = wire.keys.lock().unwrap().encrypt(frame.opus.as_slice());
+    let mut media = wire.media.lock().unwrap();
+    match sealed {
+        Ok(Some(payload)) => {
+            let packet = media.seal(payload.as_slice(), frame.samples);
+            let _ = wire.socket.send(packet.as_slice());
+        }
+        _ => media.skip(frame.samples),
+    }
+}
+
+fn receive(desk: &Desk, wire: &Wire, buffer: &mut [u8], ears: &Ears) {
+    for _ in 0..PACKETS_PER_TURN {
+        let count = match wire.socket.recv(buffer) {
+            Ok(count) => count,
+            Err(_) => return,
+        };
+        if *ears == Ears::Closed {
+            continue;
+        }
+        let heard = match wire.media.lock().unwrap().open(&buffer[..count]) {
+            Some(heard) => heard,
+            None => continue,
+        };
+        let speaker = wire.speakers.lock().unwrap().iter().find(|speaker| speaker.0 == heard.ssrc).map(|speaker| speaker.1);
+        let user_id = match speaker {
+            Some(user_id) if ears.hear(user_id) => user_id,
+            _ => continue,
+        };
+        let opus = wire.keys.lock().unwrap().decrypt(Some(user_id.get()), heard.payload.as_slice(), desk.now());
+        if let Ok(opus) = opus {
+            desk.tell(CallEvent::Audio(Audio { user_id, ssrc: heard.ssrc, sequence: heard.sequence, timestamp: heard.timestamp, opus }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Audio, CallEvent, Speaking, VoiceError};
+    use crate::api::Error;
+    use crate::bot::Bot;
+    use crate::dave::{DaveMessage, DaveSession};
+    use crate::events::GatewayError;
+    use crate::media::{Heard, Media, Mode};
+    use crate::mls_codec::write_vec_varint;
+    use crate::mls_crypto::{generate_signature_key_pair, MlsCipherSuite};
+    use crate::mls_group::MlsExternalSender;
+    use crate::mls_wire::{
+        WireCredential, WireFramedContent, WireFramedContentBody, WireKeyPackage, WireMlsMessage, WireProposal, WirePublicMessage, WireSender,
+    };
+    use crate::test_server::{accept_socket, answer, plan_text, Peer, Server};
+    use crate::{Intents, Snowflake, SpeakingFlags};
+    use std::net::{SocketAddr, TcpListener, UdpSocket};
+    use std::string::String;
+    use std::sync::mpsc::channel;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use std::vec::Vec;
+
+    const GUILD: Snowflake = Snowflake::new(5);
+    const CHANNEL: Snowflake = Snowflake::new(6);
+    const OTHER_CHANNEL: Snowflake = Snowflake::new(8);
+    const ORDER_TO_LEAVE: &str = r#"{"op":4,"d":{"guild_id":"5","channel_id":null,"self_mute":false,"self_deaf":false}}"#;
+    const QUIET: &str = r#"{"op":15,"d":{"any":0}}"#;
+    const LISTENING: &str = r#"{"op":15,"d":{"any":100}}"#;
+    const GOODBYE: [u8; 2] = [0x03, 0xe8];
+
+    struct Discord {
+        main: Peer,
+        listener: TcpListener,
+        voice: TcpListener,
+        udp: UdpSocket,
+    }
+
+    struct Voice {
+        peer: Peer,
+        client: SocketAddr,
+        media: Media,
+    }
+
+    fn a_bot<F: FnOnce(Discord) + Send + 'static>(work: F) -> (Bot, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Server::start(vec![answer("200 OK", plan_text(port).as_str())]);
+        let handle = thread::spawn(move || {
+            let main = start_session(&listener, port);
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            work(Discord { main, listener, voice: TcpListener::bind("127.0.0.1:0").unwrap(), udp });
+        });
+        (Bot::on_port(server.port(), Intents::GUILD_VOICE_STATES), handle)
+    }
+
+    fn start_session(listener: &TcpListener, port: u16) -> Peer {
+        let mut main = accept_socket(listener);
+        main.send(r#"{"op":10,"d":{"heartbeat_interval":45000}}"#);
+        assert!(main.receive().contains("\"op\":2"));
+        main.send(
+            format!(
+                "{{\"t\":\"READY\",\"s\":1,\"op\":0,\"d\":{{\"v\":10,\"user\":{{\"id\":\"7\",\"username\":\"rattle\",\"discriminator\":\"0\",\"avatar\":null}},\"guilds\":[],\"session_id\":\"abc\",\"shard\":[0,1],\"resume_gateway_url\":\"ws://127.0.0.1:{}\",\"application\":{{\"id\":\"7\",\"flags\":0}}}}}}",
+                port
+            )
+            .as_str(),
+        );
+        main
+    }
+
+    impl Discord {
+        fn expect_order(&mut self, channel_id: Snowflake) {
+            let order = format!("{{\"op\":4,\"d\":{{\"guild_id\":\"5\",\"channel_id\":\"{}\",\"self_mute\":false,\"self_deaf\":false}}}}", channel_id);
+            assert_eq!(self.main.receive(), order);
+        }
+
+        fn seat(&mut self, user_id: u32, channel_id: Option<Snowflake>, session_id: &str) {
+            let channel_id = match channel_id {
+                Some(channel_id) => format!("\"{}\"", channel_id),
+                None => String::from("null"),
+            };
+            self.main.send(
+                format!(
+                    "{{\"t\":\"VOICE_STATE_UPDATE\",\"s\":2,\"op\":0,\"d\":{{\"guild_id\":\"5\",\"channel_id\":{},\"user_id\":\"{}\",\"session_id\":\"{}\",\"deaf\":false,\"mute\":false,\"self_deaf\":false,\"self_mute\":false,\"self_video\":false,\"suppress\":false,\"request_to_speak_timestamp\":null}}}}",
+                    channel_id, user_id, session_id
+                )
+                .as_str(),
+            );
+        }
+
+        fn server(&mut self, token: &str) {
+            let port = self.voice.local_addr().unwrap().port();
+            self.main.send(
+                format!("{{\"t\":\"VOICE_SERVER_UPDATE\",\"s\":3,\"op\":0,\"d\":{{\"guild_id\":\"5\",\"token\":\"{}\",\"endpoint\":\"127.0.0.1:{}\"}}}}", token, port).as_str(),
+            );
+        }
+
+        fn let_in(&mut self, channel_id: Snowflake, token: &str) {
+            self.expect_order(channel_id);
+            self.seat(7, Some(channel_id), "abc");
+            self.server(token);
+        }
+
+        fn greet(&self, interval: u32) -> (Peer, String) {
+            let mut peer = accept_socket(&self.voice);
+            peer.send(format!("{{\"op\":8,\"d\":{{\"heartbeat_interval\":{}}}}}", interval).as_str());
+            let first = peer.receive();
+            (peer, first)
+        }
+
+        fn meet(&self, token: &str) -> (Peer, SocketAddr) {
+            let (mut peer, identify) = self.greet(45_000);
+            let expected = format!("{{\"op\":0,\"d\":{{\"server_id\":\"5\",\"session_id\":\"abc\",\"token\":\"{}\",\"user_id\":\"7\",\"max_dave_protocol_version\":1}}}}", token);
+            assert_eq!(identify, expected);
+            let port = self.udp.local_addr().unwrap().port();
+            peer.send(
+                format!(
+                    "{{\"op\":2,\"seq\":1,\"d\":{{\"ssrc\":7,\"ip\":\"127.0.0.1\",\"port\":{},\"modes\":[\"something_new\",\"aead_xchacha20_poly1305_rtpsize\",\"aead_aes256_gcm_rtpsize\"]}}}}",
+                    port
+                )
+                .as_str(),
+            );
+            let mut packet = [0u8; 256];
+            let (count, client) = self.udp.recv_from(&mut packet).unwrap();
+            assert_eq!(count, 74);
+            assert_eq!(&packet[..8], [0u8, 1, 0, 70, 0, 0, 0, 7]);
+            packet[1] = 2;
+            packet[8..19].copy_from_slice(b"203.0.113.9");
+            packet[72..74].copy_from_slice(&50_000u16.to_be_bytes());
+            self.udp.send_to(&packet[..74], client).unwrap();
+            assert_eq!(peer.receive().as_str(), r#"{"op":1,"d":{"protocol":"udp","data":{"address":"203.0.113.9","port":50000,"mode":"aead_aes256_gcm_rtpsize"}}}"#);
+            (peer, client)
+        }
+
+        fn open(&self, token: &str, wants: &str) -> Voice {
+            let (mut peer, client) = self.meet(token);
+            peer.send(description(0).as_str());
+            assert_eq!(peer.receive().as_str(), r#"{"op":5,"d":{"speaking":1,"delay":0,"ssrc":7}}"#);
+            assert_eq!(peer.receive().as_str(), wants);
+            Voice { peer, client, media: another_media() }
+        }
+
+        fn hear(&self, voice: &Voice) -> Heard {
+            let mut packet = [0u8; 2_048];
+            let (count, client) = self.udp.recv_from(&mut packet).unwrap();
+            assert_eq!(client, voice.client);
+            if count == 8 {
+                return self.hear(voice);
+            }
+            voice.media.open(&packet[..count]).unwrap()
+        }
+
+        fn say(&self, voice: &mut Voice, payload: &[u8]) {
+            let packet = voice.media.seal(payload, 960);
+            self.udp.send_to(packet.as_slice(), voice.client).unwrap();
+        }
+    }
+
+    fn another_media() -> Media {
+        Media::new(Mode::Aes256Gcm, &[9; 32], 70).unwrap()
+    }
+
+    fn description(version: u32) -> String {
+        format!(
+            "{{\"op\":4,\"seq\":2,\"d\":{{\"mode\":\"aead_aes256_gcm_rtpsize\",\"dave_protocol_version\":{},\"secret_key\":[{}9]}}}}",
+            version,
+            "9,".repeat(31)
+        )
+    }
+
+    fn silence(sequence: u16) -> Heard {
+        Heard { ssrc: 7, sequence, timestamp: sequence as u32 * 960, payload: vec![0xf8, 0xff, 0xfe] }
+    }
+
+    #[test]
+    fn a_call_carries_opus_both_ways() {
+        let (go_on, is_known) = channel::<()>();
+        let (bot, handle) = a_bot(move |mut discord| {
+            discord.expect_order(CHANNEL);
+            discord.seat(9, Some(CHANNEL), "someone else");
+            discord.seat(7, Some(CHANNEL), "abc");
+            discord.server("t1");
+            let mut voice = discord.open("t1", QUIET);
+            let since = Instant::now();
+            assert_eq!(discord.hear(&voice), Heard { ssrc: 7, sequence: 0, timestamp: 0, payload: vec![0xfc, 1] });
+            assert_eq!(discord.hear(&voice), Heard { ssrc: 7, sequence: 1, timestamp: 960, payload: vec![0xfc, 2] });
+            for sequence in 2..7 {
+                assert_eq!(discord.hear(&voice), silence(sequence));
+            }
+            let elapsed = since.elapsed();
+            assert!(elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(2_500));
+            assert_eq!(voice.peer.receive().as_str(), LISTENING);
+            discord.say(&mut voice, b"\xfcnobody knows who said this");
+            thread::sleep(Duration::from_millis(50));
+            voice.peer.send(r#"{"op":11,"seq":3,"d":{"user_ids":["9"]}}"#);
+            voice.peer.send(r#"{"op":5,"seq":4,"d":{"user_id":"9","ssrc":70,"speaking":1}}"#);
+            is_known.recv().unwrap();
+            discord.say(&mut voice, b"\xfchello");
+            is_known.recv().unwrap();
+            voice.peer.send(r#"{"op":13,"seq":5,"d":{"user_id":"9"}}"#);
+            assert_eq!(discord.main.receive().as_str(), ORDER_TO_LEAVE);
+            assert_eq!(voice.peer.receive_bytes().as_slice(), GOODBYE);
+        });
+        let call = bot.join(GUILD, CHANNEL).unwrap();
+        assert_eq!((call.guild_id(), call.channel_id(), call.privacy_code()), (GUILD, CHANNEL, None));
+        assert_eq!(call.send(b"".to_vec()), Err(Error::Voice(VoiceError::InvalidPacket)));
+        call.send(vec![0xfc, 1]).unwrap();
+        call.send(vec![0xfc, 2]).unwrap();
+        call.flush().unwrap();
+        let user_id = Snowflake::new(9);
+        let mut events = call.events();
+        assert_eq!(events.next(), Some(Ok(CallEvent::Connected)));
+        assert_eq!(events.next(), Some(Ok(CallEvent::UsersConnect(vec![user_id]))));
+        assert_eq!(events.next(), Some(Ok(CallEvent::Speaking(Speaking { user_id, ssrc: 70, flags: SpeakingFlags::MICROPHONE }))));
+        go_on.send(()).unwrap();
+        assert_eq!(events.next(), Some(Ok(CallEvent::Audio(Audio { user_id, ssrc: 70, sequence: 1, timestamp: 960, opus: Vec::from(b"\xfchello") }))));
+        go_on.send(()).unwrap();
+        assert_eq!(events.next(), Some(Ok(CallEvent::UserDisconnect(user_id))));
+        let same = bot.call(GUILD).unwrap();
+        assert!(bot.call(Snowflake::new(1)).is_none());
+        drop(call);
+        assert!(bot.call(GUILD).is_some());
+        same.leave();
+        handle.join().unwrap();
+        assert!(bot.call(GUILD).is_none());
+        assert_eq!(events.next(), None);
+        assert_eq!(same.send(vec![0xfc]), Err(Error::Voice(VoiceError::Ended)));
+        assert_eq!(same.flush(), Err(Error::Voice(VoiceError::Ended)));
+    }
+
+    #[test]
+    fn a_call_listens_to_the_people_it_wants() {
+        let (go_on, is_known) = channel::<()>();
+        let (bot, handle) = a_bot(move |mut discord| {
+            discord.let_in(CHANNEL, "t1");
+            let mut voice = discord.open("t1", QUIET);
+            let mut other = Media::new(Mode::Aes256Gcm, &[9; 32], 71).unwrap();
+            assert_eq!(voice.peer.receive().as_str(), QUIET);
+            is_known.recv().unwrap();
+            voice.peer.send(r#"{"op":5,"seq":3,"d":{"user_id":"8","ssrc":71,"speaking":1}}"#);
+            voice.peer.send(r#"{"op":5,"seq":4,"d":{"user_id":"9","ssrc":70,"speaking":1}}"#);
+            assert_eq!(voice.peer.receive().as_str(), r#"{"op":15,"d":{"any":0,"70":100}}"#);
+            voice.peer.send(r#"{"op":5,"seq":5,"d":{"user_id":"9","ssrc":70,"speaking":1}}"#);
+            is_known.recv().unwrap();
+            discord.udp.send_to(other.seal(b"\xfcnot for the bot", 960).as_slice(), voice.client).unwrap();
+            discord.say(&mut voice, b"\xfcfor the bot");
+            assert_eq!(voice.peer.receive().as_str(), r#"{"op":15,"d":{"any":0,"71":100,"70":100}}"#);
+            assert_eq!(voice.peer.receive().as_str(), LISTENING);
+            assert_eq!(voice.peer.receive().as_str(), QUIET);
+            assert_eq!(discord.main.receive().as_str(), ORDER_TO_LEAVE);
+        });
+        let (guest, stranger) = (Snowflake::new(9), Snowflake::new(8));
+        let call = bot.join(GUILD, CHANNEL).unwrap();
+        call.listen_to([guest]);
+        let mut events = call.events();
+        assert_eq!(events.next(), Some(Ok(CallEvent::Connected)));
+        go_on.send(()).unwrap();
+        for user_id in [stranger, guest, guest] {
+            assert!(matches!(events.next(), Some(Ok(CallEvent::Speaking(speaking))) if speaking.user_id == user_id));
+        }
+        go_on.send(()).unwrap();
+        assert!(matches!(events.next(), Some(Ok(CallEvent::Audio(audio))) if audio.user_id == guest && audio.opus.as_slice() == b"\xfcfor the bot"));
+        call.listen_to([guest, stranger]);
+        thread::sleep(Duration::from_millis(100));
+        call.listen_to_everyone();
+        thread::sleep(Duration::from_millis(100));
+        call.listen_to(Vec::<Snowflake>::new());
+        thread::sleep(Duration::from_millis(100));
+        call.leave();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_call_is_encrypted_from_end_to_end() {
+        let service = generate_signature_key_pair(MlsCipherSuite::P256).unwrap();
+        let mut guest = DaveSession::new(9, 6).unwrap();
+        let mut sender: Vec<u8> = Vec::new();
+        MlsExternalSender::new(Vec::from(service.public_key()), WireCredential::basic(b"gateway")).encode(&mut sender);
+        assert!(guest.handle_binary(25, sender.as_slice(), 0).unwrap().is_empty());
+        guest.user_connected(7);
+        let package = match &guest.start(1).unwrap()[0] {
+            DaveMessage::Binary(data) => WireKeyPackage::from_bytes(&data[1..]).unwrap(),
+            DaveMessage::Text(_) => panic!("expected a key package"),
+        };
+        let content = WireFramedContent::new(
+            vec![0u8, 0, 0, 0, 0, 0, 0, 6],
+            0,
+            WireSender::external(0),
+            Vec::new(),
+            WireFramedContentBody::Proposal(WireProposal::Add(package)),
+        );
+        let signature = content.sign(MlsCipherSuite::P256, service.secret_key(), 1, &[]).unwrap();
+        let proposal = WireMlsMessage::from_public(WirePublicMessage::assemble(content, signature, None, None, &[]).unwrap()).to_bytes();
+        let (tell_code, code) = channel::<String>();
+        let (bot, handle) = a_bot(move |mut discord| {
+            discord.let_in(CHANNEL, "t1");
+            let (mut peer, client) = discord.meet("t1");
+            peer.send(r#"{"op":11,"seq":2,"d":{"user_ids":["9"]}}"#);
+            let mut external: Vec<u8> = vec![0, 3, 25];
+            external.extend_from_slice(sender.as_slice());
+            peer.send_binary(external.as_slice());
+            peer.send(description(1).as_str());
+            assert!(peer.receive().contains("\"op\":5"));
+            assert!(peer.receive().contains("\"op\":15"));
+            let key_package = peer.receive_bytes();
+            assert_eq!(key_package[0], 26);
+            assert!(WireKeyPackage::from_bytes(&key_package[1..]).unwrap().verify());
+            let mut add: Vec<u8> = vec![0, 5, 27, 0];
+            write_vec_varint(&mut add, proposal.as_slice());
+            peer.send_binary(add.as_slice());
+            let commit = peer.receive_bytes();
+            assert_eq!(commit[0], 28);
+            let mut end: usize = 1;
+            WireMlsMessage::decode(commit.as_slice(), &mut end).unwrap();
+            let mut announce: Vec<u8> = vec![0, 6, 29, 0, 3];
+            announce.extend_from_slice(&commit[1..end]);
+            peer.send_binary(announce.as_slice());
+            let mut welcome: Vec<u8> = vec![0, 3];
+            welcome.extend_from_slice(&commit[end..]);
+            assert_eq!(guest.handle_binary(30, welcome.as_slice(), 0).unwrap().len(), 1);
+            assert_eq!(peer.receive().as_str(), r#"{"op":23,"d":{"transition_id":3}}"#);
+            peer.send(r#"{"op":22,"seq":8,"d":{"transition_id":3}}"#);
+            guest.handle_text(22, &crate::JsonValue::parse(r#"{"transition_id":3}"#).unwrap(), 0).unwrap();
+            let mut voice = Voice { peer, client, media: another_media() };
+            let heard = discord.hear(&voice);
+            assert_eq!((heard.sequence, heard.timestamp), (0, 0));
+            let keys = guest.keys();
+            assert_eq!(keys.lock().unwrap().decrypt(Some(7), heard.payload.as_slice(), 0).unwrap(), b"\xfcsecret");
+            tell_code.send(guest.privacy_code().unwrap()).unwrap();
+            voice.peer.send(r#"{"op":5,"seq":9,"d":{"user_id":"9","ssrc":70,"speaking":1}}"#);
+            assert_eq!(voice.peer.receive().as_str(), LISTENING);
+            let frame = keys.lock().unwrap().encrypt(b"\xfcanswer").unwrap().unwrap();
+            discord.say(&mut voice, frame.as_slice());
+            assert_eq!(voice.peer.receive_bytes().as_slice(), GOODBYE);
+        });
+        let call = bot.join(GUILD, CHANNEL).unwrap();
+        call.send(Vec::from(b"\xfcsecret")).unwrap();
+        let expected = code.recv().unwrap();
+        assert_eq!(call.privacy_code(), Some(expected));
+        let mut said: Option<Audio> = None;
+        thread::sleep(Duration::from_millis(100));
+        for event in call.events() {
+            if let CallEvent::Audio(audio) = event.unwrap() {
+                said = Some(audio);
+                break;
+            }
+        }
+        assert_eq!(said.map(|audio| audio.opus.clone()), Some(Vec::from(b"\xfcanswer")));
+        drop(call);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_lost_connection_is_picked_up_where_it_was() {
+        let (bot, handle) = a_bot(|mut discord| {
+            discord.let_in(CHANNEL, "t1");
+            let mut voice = discord.open("t1", QUIET);
+            assert_eq!(discord.hear(&voice).payload, vec![0xfc, 1]);
+            for sequence in 1..6 {
+                assert_eq!(discord.hear(&voice), silence(sequence));
+            }
+            voice.peer.close(4015);
+            let (peer, resume) = discord.greet(45_000);
+            assert_eq!(resume.as_str(), r#"{"op":7,"d":{"server_id":"5","session_id":"abc","token":"t1","seq_ack":2}}"#);
+            voice.peer = peer;
+            voice.peer.send(r#"{"op":9,"d":null}"#);
+            assert_eq!(voice.peer.receive().as_str(), LISTENING);
+            let heard = discord.hear(&voice);
+            assert_eq!((heard.sequence, heard.payload.clone()), (6, vec![0xfc, 2]));
+            assert!(heard.timestamp > 6 * 960);
+            voice.peer.wait_until_closed();
+        });
+        let call = bot.join(GUILD, CHANNEL).unwrap();
+        call.send(vec![0xfc, 1]).unwrap();
+        let mut events = call.events();
+        assert_eq!(events.next(), Some(Ok(CallEvent::Connected)));
+        assert_eq!(events.next(), Some(Ok(CallEvent::Reconnecting)));
+        assert_eq!(events.next(), Some(Ok(CallEvent::Connected)));
+        call.send(vec![0xfc, 2]).unwrap();
+        call.flush().unwrap();
+        bot.stop();
+        assert_eq!(events.next(), None);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_call_follows_the_bot_between_channels() {
+        let (go_on, is_noticed) = channel::<()>();
+        let (bot, handle) = a_bot(move |mut discord| {
+            discord.let_in(CHANNEL, "t1");
+            let mut voice = discord.open("t1", QUIET);
+            assert_eq!(voice.peer.receive().as_str(), LISTENING);
+            voice.peer.close(4014);
+            is_noticed.recv().unwrap();
+            discord.seat(7, Some(OTHER_CHANNEL), "abc");
+            discord.server("t2");
+            let mut voice = discord.open("t2", LISTENING);
+            discord.expect_order(CHANNEL);
+            discord.seat(7, Some(CHANNEL), "abc");
+            assert_eq!(voice.peer.receive_bytes().as_slice(), GOODBYE);
+            discord.server("t3");
+            let mut voice = discord.open("t3", LISTENING);
+            is_noticed.recv().unwrap();
+            discord.seat(7, None, "abc");
+            assert_eq!(voice.peer.receive_bytes().as_slice(), GOODBYE);
+        });
+        let call = bot.join(GUILD, CHANNEL).unwrap();
+        let mut events = call.events();
+        assert_eq!(events.next(), Some(Ok(CallEvent::Connected)));
+        assert_eq!(events.next(), Some(Ok(CallEvent::Reconnecting)));
+        go_on.send(()).unwrap();
+        assert_eq!(events.next(), Some(Ok(CallEvent::ChannelChange(OTHER_CHANNEL))));
+        assert_eq!(events.next(), Some(Ok(CallEvent::Connected)));
+        assert_eq!(call.channel_id(), OTHER_CHANNEL);
+        assert_eq!(bot.join(GUILD, CHANNEL).unwrap().channel_id(), CHANNEL);
+        go_on.send(()).unwrap();
+        assert_eq!(events.next(), Some(Ok(CallEvent::ChannelChange(CHANNEL))));
+        assert_eq!(events.next(), Some(Ok(CallEvent::Reconnecting)));
+        assert_eq!(events.next(), Some(Ok(CallEvent::Connected)));
+        assert_eq!(events.next(), Some(Err(Error::Voice(VoiceError::Disconnected))));
+        assert_eq!(events.next(), None);
+        assert_eq!(call.send(vec![0xfc]), Err(Error::Voice(VoiceError::Disconnected)));
+        assert!(bot.call(GUILD).is_none());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_rejected_session_is_asked_for_again() {
+        let (bot, handle) = a_bot(|mut discord| {
+            discord.let_in(CHANNEL, "t1");
+            let (mut peer, _) = discord.greet(45_000);
+            peer.close(4006);
+            assert_eq!(discord.main.receive().as_str(), ORDER_TO_LEAVE);
+            discord.seat(7, None, "abc");
+            discord.let_in(CHANNEL, "t2");
+            let mut voice = discord.open("t2", QUIET);
+            assert_eq!(voice.peer.receive().as_str(), LISTENING);
+            discord.main.close(4009);
+            let port = discord.listener.local_addr().unwrap().port();
+            discord.main = start_session(&discord.listener, port);
+            discord.expect_order(CHANNEL);
+            assert_eq!(voice.peer.receive_bytes().as_slice(), GOODBYE);
+            discord.seat(7, Some(CHANNEL), "abc");
+            discord.server("t3");
+            let mut voice = discord.open("t3", LISTENING);
+            voice.peer.close(4021);
+        });
+        let call = bot.join(GUILD, CHANNEL).unwrap();
+        let mut events = call.events();
+        assert_eq!(events.next(), Some(Ok(CallEvent::Connected)));
+        assert_eq!(events.next(), Some(Ok(CallEvent::Reconnecting)));
+        assert_eq!(events.next(), Some(Ok(CallEvent::Connected)));
+        assert_eq!(events.next(), Some(Err(Error::Voice(VoiceError::Closed(4021)))));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_silent_voice_server_is_left_behind() {
+        let (bot, handle) = a_bot(|mut discord| {
+            discord.let_in(CHANNEL, "t1");
+            let since = Instant::now();
+            let (mut peer, _) = discord.greet(300);
+            let heartbeat = peer.receive();
+            assert!(since.elapsed() >= Duration::from_millis(290));
+            assert!(heartbeat.starts_with("{\"op\":3,\"d\":{\"t\":") && heartbeat.ends_with(",\"seq_ack\":-1}}"));
+            peer.send(r#"{"op":6,"seq":4,"d":{"t":1}}"#);
+            assert!(peer.receive().ends_with(",\"seq_ack\":4}}"));
+            peer.wait_until_closed();
+            let elapsed = since.elapsed();
+            assert!(elapsed >= Duration::from_millis(890) && elapsed < Duration::from_millis(3_000));
+            let mut voice = discord.open("t1", QUIET);
+            voice.peer.wait_until_closed();
+        });
+        let call = bot.join(GUILD, CHANNEL).unwrap();
+        call.leave();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_call_ends_with_its_bot() {
+        let (bot, handle) = a_bot(|mut discord| {
+            discord.let_in(CHANNEL, "t1");
+            let mut voice = discord.open("t1", QUIET);
+            assert_eq!(voice.peer.receive().as_str(), LISTENING);
+            discord.main.close(4014);
+            voice.peer.wait_until_closed();
+        });
+        let call = bot.join(GUILD, CHANNEL).unwrap();
+        let mut events = call.events();
+        assert_eq!(events.next(), Some(Ok(CallEvent::Connected)));
+        assert_eq!(events.next(), Some(Err(Error::Gateway(GatewayError::DisallowedIntents))));
+        assert_eq!(events.next(), None);
+        handle.join().unwrap();
+        assert!(matches!(bot.join(GUILD, CHANNEL), Err(Error::Gateway(GatewayError::Stopped))));
+    }
+
+    #[test]
+    fn a_call_keeps_its_bot_on() {
+        let (go_on, is_gone) = channel::<()>();
+        let (bot, handle) = a_bot(move |mut discord| {
+            discord.let_in(CHANNEL, "t1");
+            let voice = discord.open("t1", QUIET);
+            is_gone.recv().unwrap();
+            assert_eq!(discord.hear(&voice).payload, vec![0xfc]);
+            assert!(discord.main.receive_bytes().len() > 1);
+        });
+        let call = bot.join(GUILD, CHANNEL).unwrap();
+        drop(bot);
+        go_on.send(()).unwrap();
+        call.send(vec![0xfc]).unwrap();
+        call.flush().unwrap();
+        drop(call);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn joining_needs_the_intent_and_an_answer() {
+        let bot = Bot::on_port(1, Intents::GUILDS);
+        assert!(matches!(bot.join(GUILD, CHANNEL), Err(Error::Voice(VoiceError::MissingIntent))));
+        let (bot, handle) = a_bot(|mut discord| {
+            discord.expect_order(CHANNEL);
+            thread::sleep(Duration::from_secs(9));
+            assert_eq!(discord.main.receive().as_str(), ORDER_TO_LEAVE);
+        });
+        let since = Instant::now();
+        assert!(matches!(bot.join(GUILD, CHANNEL), Err(Error::Voice(VoiceError::NoAnswer))));
+        assert!(since.elapsed() >= Duration::from_secs(9));
+        handle.join().unwrap();
+    }
+}

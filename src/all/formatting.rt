@@ -1,0 +1,296 @@
+use crate::{ApplicationCommand, Channel, Role, Snowflake, Timestamp, User};
+use std::fmt;
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Blank,
+    Number,
+    Text,
+}
+
+pub fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut line = Line::Blank;
+    for character in text.chars() {
+        let is_mark = match character {
+            '\\' | '`' | '*' | '_' | '~' | '|' | '<' | '[' | ']' => true,
+            '#' | '-' | '>' => line == Line::Blank,
+            '.' => line == Line::Number,
+            _ => false,
+        };
+        if is_mark {
+            out.push('\\');
+        }
+        out.push(character);
+        line = match character {
+            '\n' => Line::Blank,
+            ' ' if line == Line::Blank => Line::Blank,
+            '0'..='9' if line != Line::Text => Line::Number,
+            _ => Line::Text,
+        };
+    }
+    out
+}
+
+pub fn bold(text: &str) -> String {
+    format!("**{}**", text)
+}
+
+pub fn italic(text: &str) -> String {
+    format!("*{}*", text)
+}
+
+pub fn underline(text: &str) -> String {
+    format!("__{}__", text)
+}
+
+pub fn strikethrough(text: &str) -> String {
+    format!("~~{}~~", text)
+}
+
+pub fn spoiler(text: &str) -> String {
+    format!("||{}||", text)
+}
+
+pub fn inline_code(text: &str) -> String {
+    if text.contains("``") {
+        format!("`` {} ``", apart(text))
+    } else if text.contains("`") {
+        format!("`` {} ``", text)
+    } else {
+        format!("`{}`", text)
+    }
+}
+
+pub fn code_block(language: &str, text: &str) -> String {
+    if text.contains("```") {
+        format!("```{}\n{}\n```", language, apart(text))
+    } else {
+        format!("```{}\n{}\n```", language, text)
+    }
+}
+
+pub fn block_quote(text: &str) -> String {
+    let lines: Vec<String> = text.split('\n').map(|line| format!("> {}", line)).collect();
+    lines.join("\n")
+}
+
+fn apart(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = ' ';
+    for character in text.chars() {
+        if character == '`' && last == '`' {
+            out.push('\u{200B}');
+        }
+        out.push(character);
+        last = character;
+    }
+    out
+}
+
+pub fn truncate(text: &str, limit: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    let mut cut = 0;
+    for character in text.chars() {
+        used += character.len_utf16();
+        if used > limit {
+            out.truncate(cut);
+            if limit > 0 {
+                out.push('\u{2026}');
+            }
+            return out;
+        }
+        out.push(character);
+        if used < limit {
+            cut = out.len();
+        }
+    }
+    out
+}
+
+pub fn mention_user(id: Snowflake) -> String {
+    format!("<@{}>", id)
+}
+
+pub fn mention_role(id: Snowflake) -> String {
+    format!("<@&{}>", id)
+}
+
+pub fn mention_channel(id: Snowflake) -> String {
+    format!("<#{}>", id)
+}
+
+pub fn mention_game(id: Snowflake) -> String {
+    format!("<@${}>", id)
+}
+
+pub fn mention_command(name: &str, id: Snowflake) -> String {
+    format!("</{}:{}>", name, id)
+}
+
+impl User {
+    pub fn mention(&self) -> String {
+        mention_user(self.id)
+    }
+
+    pub fn display_name(&self) -> &str {
+        self.global_name.as_deref().unwrap_or(self.username.as_str())
+    }
+}
+
+impl Role {
+    pub fn mention(&self) -> String {
+        mention_role(self.id)
+    }
+}
+
+impl Channel {
+    pub fn mention(&self) -> String {
+        mention_channel(self.id)
+    }
+}
+
+impl ApplicationCommand {
+    pub fn mention(&self) -> String {
+        mention_command(self.name.as_str(), self.id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuildNavigation {
+    Customize,
+    Browse,
+    Guide,
+    LinkedRoles,
+    LinkedRole(Snowflake),
+}
+
+impl fmt::Display for GuildNavigation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GuildNavigation::Customize => f.write_str("<id:customize>"),
+            GuildNavigation::Browse => f.write_str("<id:browse>"),
+            GuildNavigation::Guide => f.write_str("<id:guide>"),
+            GuildNavigation::LinkedRoles => f.write_str("<id:linked-roles>"),
+            GuildNavigation::LinkedRole(role_id) => write!(f, "<id:linked-roles:{}>", role_id),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimestampStyle {
+    ShortTime,
+    MediumTime,
+    ShortDate,
+    LongDate,
+    LongDateShortTime,
+    FullDateShortTime,
+    ShortDateShortTime,
+    ShortDateMediumTime,
+    RelativeTime,
+}
+
+impl TimestampStyle {
+    fn letter(self) -> char {
+        match self {
+            TimestampStyle::ShortTime => 't',
+            TimestampStyle::MediumTime => 'T',
+            TimestampStyle::ShortDate => 'd',
+            TimestampStyle::LongDate => 'D',
+            TimestampStyle::LongDateShortTime => 'f',
+            TimestampStyle::FullDateShortTime => 'F',
+            TimestampStyle::ShortDateShortTime => 's',
+            TimestampStyle::ShortDateMediumTime => 'S',
+            TimestampStyle::RelativeTime => 'R',
+        }
+    }
+}
+
+impl Timestamp {
+    pub fn styled(self, style: TimestampStyle) -> String {
+        format!("<t:{}:{}>", self.unix(), style.letter())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: Snowflake = Snowflake::new(42);
+
+    #[test]
+    fn text_from_others_shows_as_it_was_written() {
+        assert_eq!(escape_markdown("a*b_c ~~d~~ ||e|| `f` [g](h)"), "a\\*b\\_c \\~\\~d\\~\\~ \\|\\|e\\|\\| \\`f\\` \\[g\\](h)");
+        assert_eq!(escape_markdown("# big\n  - item\n> quote\n1. one"), "\\# big\n  \\- item\n\\> quote\n1\\. one");
+        assert_eq!(escape_markdown("Jean-Luc #1, 2 > 1, v1.5"), "Jean-Luc #1, 2 > 1, v1.5");
+        assert_eq!(escape_markdown("<@42> \\ caf\u{E9}"), "\\<@42> \\\\ caf\u{E9}");
+        assert_eq!(escape_markdown(""), "");
+    }
+
+    #[test]
+    fn text_takes_the_marks_discord_reads() {
+        assert_eq!(bold("hi"), "**hi**");
+        assert_eq!(italic("hi"), "*hi*");
+        assert_eq!(underline("hi"), "__hi__");
+        assert_eq!(strikethrough("hi"), "~~hi~~");
+        assert_eq!(spoiler("hi"), "||hi||");
+        assert_eq!(block_quote("one\ntwo"), "> one\n> two");
+    }
+
+    #[test]
+    fn code_never_closes_its_own_block() {
+        assert_eq!(inline_code("x"), "`x`");
+        assert_eq!(inline_code("a`b"), "`` a`b ``");
+        assert_eq!(inline_code("a``b"), "`` a`\u{200B}`b ``");
+        assert_eq!(code_block("rs", "x``y"), "```rs\nx``y\n```");
+        assert_eq!(code_block("", "a```b"), "```\na`\u{200B}`\u{200B}`b\n```");
+    }
+
+    #[test]
+    fn long_text_is_cut_to_fit() {
+        assert_eq!(truncate("short", 5), "short");
+        assert_eq!(truncate("abcdef", 3), "ab\u{2026}");
+        assert_eq!(truncate("\u{E9}\u{E9}\u{E9}", 2), "\u{E9}\u{2026}");
+        assert_eq!(truncate("\u{1F600}ab", 3), "\u{1F600}\u{2026}");
+        assert_eq!(truncate("\u{1F600}\u{1F600}", 3), "\u{1F600}\u{2026}");
+        assert_eq!(truncate("a\u{1F600}b", 2), "a\u{2026}");
+        assert_eq!(truncate("\u{1F600}b", 1), "\u{2026}");
+        assert_eq!(truncate("ab", 1), "\u{2026}");
+        assert_eq!(truncate("ab", 0), "");
+        assert_eq!(truncate("", 0), "");
+    }
+
+    #[test]
+    fn everything_discord_links_can_be_mentioned() {
+        assert_eq!(mention_user(ID), "<@42>");
+        assert_eq!(mention_role(ID), "<@&42>");
+        assert_eq!(mention_channel(ID), "<#42>");
+        assert_eq!(mention_game(ID), "<@$42>");
+        assert_eq!(mention_command("foo group bar", ID), "</foo group bar:42>");
+        assert_eq!(User { id: ID, ..Default::default() }.mention(), "<@42>");
+        assert_eq!(Role { id: ID, ..Default::default() }.mention(), "<@&42>");
+        assert_eq!(Channel { id: ID, ..Default::default() }.mention(), "<#42>");
+        assert_eq!(ApplicationCommand { id: ID, name: String::from("ping"), ..Default::default() }.mention(), "</ping:42>");
+        assert_eq!(GuildNavigation::Customize.to_string(), "<id:customize>");
+        assert_eq!(GuildNavigation::LinkedRole(ID).to_string(), "<id:linked-roles:42>");
+    }
+
+    #[test]
+    fn a_user_shows_the_name_they_chose() {
+        let mut user = User { username: String::from("rattle"), ..Default::default() };
+        assert_eq!(user.display_name(), "rattle");
+        user.global_name = Some(String::from("Rattle"));
+        assert_eq!(user.display_name(), "Rattle");
+    }
+
+    #[test]
+    fn a_time_is_written_for_whoever_reads_it() {
+        let time = Timestamp::from_unix_millis(1_618_953_630_999);
+        assert_eq!(time.styled(TimestampStyle::ShortDate), "<t:1618953630:d>");
+        assert_eq!(time.styled(TimestampStyle::RelativeTime), "<t:1618953630:R>");
+        assert_eq!(Timestamp::from_unix(-5).styled(TimestampStyle::ShortDateMediumTime), "<t:-5:S>");
+    }
+}

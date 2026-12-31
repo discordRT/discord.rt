@@ -1,0 +1,282 @@
+use crate::declare::{codes, names, Object};
+use crate::value::{check_object, field, required};
+use crate::*;
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+macro_rules! webhook_events {
+    ($($name:literal => $event:ident($kind:ident),)*) => {
+        #[derive(Drop, Clone, Debug, PartialEq)]
+        #[non_exhaustive]
+        pub enum WebhookEvent {
+            $($event($kind),)*
+            Unknown(UnknownEvent),
+        }
+
+        impl WebhookEvent {
+            fn read(name: &str, data: JsonValue) -> WebhookEvent {
+                let read = match name {
+                    $($name => $kind::from_json(&data).map(WebhookEvent::$event),)*
+                    _ => return WebhookEvent::Unknown(UnknownEvent { name: String::from(name), data, error: None }),
+                };
+                match read {
+                    Ok(event) => event,
+                    Err(error) => WebhookEvent::Unknown(UnknownEvent { name: String::from(name), data, error: Some(error) }),
+                }
+            }
+        }
+    };
+}
+
+webhook_events! {
+    "APPLICATION_AUTHORIZED" => ApplicationAuthorized(ApplicationAuthorized),
+    "APPLICATION_DEAUTHORIZED" => ApplicationDeauthorized(ApplicationDeauthorized),
+    "ENTITLEMENT_CREATE" => EntitlementCreate(Entitlement),
+    "ENTITLEMENT_UPDATE" => EntitlementUpdate(Entitlement),
+    "ENTITLEMENT_DELETE" => EntitlementDelete(Entitlement),
+    "LOBBY_MESSAGE_CREATE" => LobbyMessageCreate(LobbyMessage),
+    "LOBBY_MESSAGE_UPDATE" => LobbyMessageUpdate(LobbyMessage),
+    "LOBBY_MESSAGE_DELETE" => LobbyMessageDelete(LobbyMessageDelete),
+    "GAME_DIRECT_MESSAGE_CREATE" => GameDirectMessageCreate(GameDirectMessage),
+    "GAME_DIRECT_MESSAGE_UPDATE" => GameDirectMessageUpdate(GameDirectMessage),
+    "GAME_DIRECT_MESSAGE_DELETE" => GameDirectMessageDelete(GameDirectMessage),
+}
+
+codes! {
+    pub enum WebhookPayloadType {
+        Ping = 0,
+        Event = 1,
+    }
+}
+
+names! {
+    pub enum WebhookEventType {
+        ApplicationAuthorized = "APPLICATION_AUTHORIZED",
+        ApplicationDeauthorized = "APPLICATION_DEAUTHORIZED",
+        EntitlementCreate = "ENTITLEMENT_CREATE",
+        EntitlementUpdate = "ENTITLEMENT_UPDATE",
+        EntitlementDelete = "ENTITLEMENT_DELETE",
+        QuestUserEnrollment = "QUEST_USER_ENROLLMENT",
+        LobbyMessageCreate = "LOBBY_MESSAGE_CREATE",
+        LobbyMessageUpdate = "LOBBY_MESSAGE_UPDATE",
+        LobbyMessageDelete = "LOBBY_MESSAGE_DELETE",
+        GameDirectMessageCreate = "GAME_DIRECT_MESSAGE_CREATE",
+        GameDirectMessageUpdate = "GAME_DIRECT_MESSAGE_UPDATE",
+        GameDirectMessageDelete = "GAME_DIRECT_MESSAGE_DELETE",
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct WebhookEventPayload {
+    pub version: i64,
+    pub application_id: Snowflake,
+    #[json("type", required)]
+    pub kind: WebhookPayloadType,
+    pub event: Option<WebhookEventBody>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct WebhookEventBody {
+    pub kind: WebhookEventType,
+    pub timestamp: Timestamp,
+    pub data: WebhookEvent,
+}
+
+impl FromJson for WebhookEventBody {
+    fn from_json(value: &JsonValue) -> Result<WebhookEventBody, DecodeError> {
+        check_object(value)?;
+        let kind: WebhookEventType = required(value, "type")?;
+        let data = value.get("data").cloned().unwrap_or(JsonValue::Null);
+        Ok(WebhookEventBody { timestamp: required(value, "timestamp")?, data: WebhookEvent::read(kind.value(), data), kind })
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationAuthorized {
+    pub integration_type: Option<ApplicationIntegrationType>,
+    #[json(required)]
+    pub user: User,
+    pub scopes: Vec<OAuth2Scope>,
+    pub guild: Option<Box<Guild>>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationDeauthorized {
+    #[json(required)]
+    pub user: User,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct LobbyMessageDelete {
+    #[json(required)]
+    pub id: Snowflake,
+    #[json(required)]
+    pub lobby_id: Snowflake,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct GameDirectMessage {
+    pub message: Message,
+    pub lobby_id: Option<Snowflake>,
+    pub channel: Option<Box<Channel>>,
+    pub recipient_id: Option<Snowflake>,
+}
+
+impl FromJson for GameDirectMessage {
+    fn from_json(value: &JsonValue) -> Result<GameDirectMessage, DecodeError> {
+        check_object(value)?;
+        let channel: Option<Box<Channel>> = field(value, "channel")?;
+        let message = match (value, &channel) {
+            (JsonValue::Object(members), Some(channel)) if value.get("channel_id").is_none() => {
+                let mut members = members.clone();
+                members.push((String::from("channel_id"), channel.id.to_json()));
+                Message::from_json(&JsonValue::Object(members))?
+            }
+            _ => Message::from_json(value)?,
+        };
+        Ok(GameDirectMessage { message, lobby_id: field(value, "lobby_id")?, channel, recipient_id: field(value, "recipient_id")? })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::damage::Damage;
+    use crate::*;
+    use std::string::String;
+
+    const AUTHORIZED: &str = r#"{"version": 1, "application_id": "7", "type": 1, "event": {"type": "APPLICATION_AUTHORIZED", "timestamp": "2024-10-18T14:42:53.064834", "data": {"integration_type": 0, "scopes": ["applications.commands", "bot"], "user": {"id": "2", "username": "ana"}, "guild": {"id": "10", "name": "Rattle", "owner_id": "2"}}}}"#;
+    const BOUGHT: &str = r#"{"version": 1, "application_id": "7", "type": 1, "event": {"type": "ENTITLEMENT_CREATE", "timestamp": "2024-10-18T18:41:21.109604", "data": {"application_id": "7", "consumed": false, "deleted": false, "gift_code_flags": 0, "id": "11", "promotion_id": null, "sku_id": "12", "type": 4, "user_id": "2"}}}"#;
+    const LOBBY: &str = r#"{"version": 1, "application_id": "7", "type": 1, "event": {"type": "LOBBY_MESSAGE_UPDATE", "timestamp": "2025-08-05T20:39:19.587872", "data": {"id": "13", "type": 0, "content": "noice", "lobby_id": "14", "channel_id": "15", "author": {"id": "2", "username": "ana"}, "edited_timestamp": "2025-08-05T20:39:19.557970+00:00", "flags": 0, "timestamp": "2025-08-05T20:38:43.660000+00:00"}}}"#;
+    const DIRECT: &str = r#"{"version": 1, "application_id": "7", "type": 1, "event": {"type": "GAME_DIRECT_MESSAGE_UPDATE", "timestamp": "2025-08-14T16:44:31.847073", "data": {"id": "16", "content": "almost ready to queue?", "channel_id": "17", "author": {"id": "2", "username": "ana"}, "recipient_id": "17"}}}"#;
+    const PROVISIONAL: &str = r#"{"id": "16", "type": 0, "content": "hi", "author": {"id": "2"}, "flags": 65536, "application_id": "7", "channel": {"id": "17", "type": 1, "recipients": [{"id": "3"}]}, "lobby_id": "14"}"#;
+
+    fn id(value: u64) -> Snowflake {
+        Snowflake::new(value)
+    }
+
+    fn payload(text: &str) -> WebhookEventPayload {
+        WebhookEventPayload::from_json(&JsonValue::parse(text).unwrap()).unwrap()
+    }
+
+    fn wrapped(name: &str, data: &str) -> String {
+        format!("{{\"version\": 1, \"application_id\": \"7\", \"type\": 1, \"event\": {{\"type\": \"{}\", \"timestamp\": \"2025-08-05T21:44:09.412957\", \"data\": {}}}}}", name, data)
+    }
+
+    fn event(name: &str, data: &str) -> WebhookEvent {
+        let body = payload(wrapped(name, data).as_str()).event.unwrap();
+        assert_eq!(body.kind.value(), name);
+        body.data
+    }
+
+    #[test]
+    fn a_ping_has_no_event() {
+        let ping = payload(r#"{"version": 1, "application_id": "7", "type": 0}"#);
+        assert_eq!((ping.version, ping.application_id, ping.kind, ping.event), (1, id(7), WebhookPayloadType::Ping, None));
+    }
+
+    #[test]
+    fn someone_adds_and_removes_the_application() {
+        let added = payload(AUTHORIZED).event.unwrap();
+        assert_eq!(added.timestamp, Timestamp::parse("2024-10-18T14:42:53.064834Z").unwrap());
+        match &added.data {
+            WebhookEvent::ApplicationAuthorized(added) => {
+                assert_eq!(added.integration_type, Some(ApplicationIntegrationType::GuildInstall));
+                assert_eq!(added.scopes, vec![OAuth2Scope::ApplicationsCommands, OAuth2Scope::Bot]);
+                assert_eq!((added.user.id, added.guild.as_ref().unwrap().id), (id(2), id(10)));
+            }
+            other => panic!("{:?}", other),
+        }
+        match event("APPLICATION_DEAUTHORIZED", r#"{"user": {"id": "2"}}"#) {
+            WebhookEvent::ApplicationDeauthorized(gone) => assert_eq!(gone.user.id, id(2)),
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[test]
+    fn purchases_arrive_as_entitlements() {
+        let bought = payload(BOUGHT).event.unwrap();
+        assert_eq!(bought.kind, WebhookEventType::EntitlementCreate);
+        match &bought.data {
+            WebhookEvent::EntitlementCreate(bought) => assert_eq!((bought.sku_id, bought.user_id, bought.kind), (id(12), Some(id(2)), EntitlementType::TestModePurchase)),
+            other => panic!("{:?}", other),
+        }
+        let ended = r#"{"id": "11", "sku_id": "12", "application_id": "7", "type": 4, "deleted": true}"#;
+        assert!(matches!(event("ENTITLEMENT_UPDATE", ended), WebhookEvent::EntitlementUpdate(changed) if changed.deleted));
+        assert!(matches!(event("ENTITLEMENT_DELETE", ended), WebhookEvent::EntitlementDelete(gone) if gone.deleted));
+    }
+
+    #[test]
+    fn messages_of_a_game_are_read() {
+        match payload(LOBBY).event.unwrap().data {
+            WebhookEvent::LobbyMessageUpdate(message) => {
+                assert_eq!((message.id, message.lobby_id, message.channel_id, message.content.as_str()), (id(13), id(14), id(15), "noice"));
+                assert!(message.edited_timestamp > message.timestamp);
+            }
+            other => panic!("{:?}", other),
+        }
+        match payload(DIRECT).event.unwrap().data {
+            WebhookEvent::GameDirectMessageUpdate(direct) => {
+                assert_eq!((direct.message.id, direct.message.author.id, direct.recipient_id), (id(16), id(2), Some(id(17))));
+                assert_eq!((direct.message.kind, direct.lobby_id, direct.channel), (MessageType::Default, None, None));
+            }
+            other => panic!("{:?}", other),
+        }
+        for name in ["GAME_DIRECT_MESSAGE_CREATE", "GAME_DIRECT_MESSAGE_DELETE"] {
+            match event(name, PROVISIONAL) {
+                WebhookEvent::GameDirectMessageCreate(direct) | WebhookEvent::GameDirectMessageDelete(direct) => {
+                    assert_eq!((direct.message.channel_id, direct.message.application_id, direct.lobby_id), (id(17), Some(id(7)), Some(id(14))));
+                    assert_eq!(direct.channel.as_ref().unwrap().recipients[0].id, id(3));
+                }
+                other => panic!("{:?}", other),
+            }
+        }
+        assert!(matches!(event("LOBBY_MESSAGE_CREATE", r#"{"id": "13", "type": 0, "lobby_id": "14", "channel_id": "15", "author": {"id": "2"}}"#), WebhookEvent::LobbyMessageCreate(_)));
+        match event("LOBBY_MESSAGE_DELETE", r#"{"id": "13", "lobby_id": "14"}"#) {
+            WebhookEvent::LobbyMessageDelete(gone) => assert_eq!((gone.id, gone.lobby_id), (id(13), id(14))),
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[test]
+    fn an_event_that_cannot_be_read_keeps_its_json() {
+        match event("QUEST_USER_ENROLLMENT", r#"{"quest": 1}"#) {
+            WebhookEvent::Unknown(unknown) => {
+                assert_eq!((unknown.name.as_str(), &unknown.error), ("QUEST_USER_ENROLLMENT", &None));
+                assert_eq!(unknown.data, JsonValue::parse(r#"{"quest": 1}"#).unwrap());
+            }
+            other => panic!("{:?}", other),
+        }
+        match event("LOBBY_MESSAGE_DELETE", r#"{"id": "13"}"#) {
+            WebhookEvent::Unknown(unknown) => assert_eq!(format!("{}", unknown.error.unwrap()), "lobby_id: missing"),
+            other => panic!("{:?}", other),
+        }
+        let bare = payload(r#"{"application_id": "7", "type": 1, "event": {"type": "ENTITLEMENT_CREATE", "timestamp": "2024-10-18T18:41:21"}}"#);
+        assert!(matches!(bare.event.unwrap().data, WebhookEvent::Unknown(unknown) if unknown.error.is_some()));
+        for wrong in ["[]", "{}", r#"{"application_id": "7", "type": 1, "event": 5}"#, r#"{"application_id": "7", "type": 1, "event": {"type": "ENTITLEMENT_CREATE"}}"#] {
+            assert!(WebhookEventPayload::from_json(&JsonValue::parse(wrong).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn damaged_events_never_stop_the_program() {
+        let provisional = wrapped("GAME_DIRECT_MESSAGE_CREATE", PROVISIONAL);
+        let samples = [AUTHORIZED, BOUGHT, LOBBY, DIRECT, provisional.as_str()];
+        let mut damage = Damage::new();
+        let mut read = 0;
+        for round in 0..2_000 {
+            let data = damage.json(&JsonValue::parse(samples[round % samples.len()]).unwrap());
+            if let Ok(payload) = WebhookEventPayload::from_json(&data) {
+                read += 1;
+                let _: String = format!("{:?}", payload);
+            }
+        }
+        assert!(read > 500);
+    }
+}

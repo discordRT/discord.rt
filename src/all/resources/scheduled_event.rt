@@ -1,0 +1,376 @@
+use crate::declare::{build, codes, request, Object};
+use crate::*;
+use std::boxed::Box;
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum GuildScheduledEventPrivacyLevel {
+        GuildOnly = 2,
+    }
+
+    pub enum GuildScheduledEventEntityType {
+        None = 0,
+        StageInstance = 1,
+        Voice = 2,
+        External = 3,
+    }
+
+    pub enum GuildScheduledEventStatus {
+        Scheduled = 1,
+        Active = 2,
+        Completed = 3,
+        Canceled = 4,
+    }
+
+    pub enum GuildScheduledEventUserResponse {
+        Uninterested = 0,
+        Interested = 1,
+    }
+
+    pub enum RecurrenceRuleFrequency {
+        Yearly = 0,
+        Monthly = 1,
+        Weekly = 2,
+        Daily = 3,
+    }
+
+    pub enum RecurrenceRuleWeekday {
+        Monday = 0,
+        Tuesday = 1,
+        Wednesday = 2,
+        Thursday = 3,
+        Friday = 4,
+        Saturday = 5,
+        Sunday = 6,
+    }
+
+    pub enum RecurrenceRuleMonth {
+        January = 1,
+        February = 2,
+        March = 3,
+        April = 4,
+        May = 5,
+        June = 6,
+        July = 7,
+        August = 8,
+        September = 9,
+        October = 10,
+        November = 11,
+        December = 12,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildScheduledEvent {
+    pub id: Snowflake,
+    pub guild_id: Snowflake,
+    pub channel_id: Option<Snowflake>,
+    pub creator_id: Option<Snowflake>,
+    pub name: String,
+    pub description: Option<String>,
+    pub scheduled_start_time: Timestamp,
+    pub scheduled_end_time: Option<Timestamp>,
+    pub privacy_level: GuildScheduledEventPrivacyLevel,
+    pub status: GuildScheduledEventStatus,
+    pub entity_type: GuildScheduledEventEntityType,
+    pub entity_id: Option<Snowflake>,
+    pub entity_metadata: Option<GuildScheduledEventEntityMetadata>,
+    pub creator: Option<Box<User>>,
+    pub user_count: Option<i64>,
+    pub image: Option<String>,
+    pub recurrence_rule: Option<Box<RecurrenceRule>>,
+    pub user_rsvp: Option<Box<GuildScheduledEventUser>>,
+    pub guild_scheduled_event_exceptions: Vec<GuildScheduledEventException>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildScheduledEventEntityMetadata {
+    pub location: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct RecurrenceRule {
+    pub start: Timestamp,
+    pub end: Option<Timestamp>,
+    pub frequency: RecurrenceRuleFrequency,
+    pub interval: i64,
+    pub by_weekday: Vec<RecurrenceRuleWeekday>,
+    pub by_n_weekday: Vec<NWeekday>,
+    pub by_month: Vec<RecurrenceRuleMonth>,
+    pub by_month_day: Vec<i64>,
+    pub by_year_day: Vec<i64>,
+    pub count: Option<i64>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct NWeekday {
+    pub n: i64,
+    pub day: RecurrenceRuleWeekday,
+}
+
+build! {
+    GuildScheduledEventEntityMetadata(location: String) {}
+
+    RecurrenceRule(start: Timestamp, frequency: RecurrenceRuleFrequency, interval: i64) {
+        by_weekday: [RecurrenceRuleWeekday],
+        by_n_weekday: [NWeekday],
+        by_month: [RecurrenceRuleMonth],
+        by_month_day: [i64],
+    }
+
+    NWeekday(n: i64, day: RecurrenceRuleWeekday) {}
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildScheduledEventException {
+    pub event_id: Snowflake,
+    pub event_exception_id: Snowflake,
+    pub scheduled_start_time: Option<Timestamp>,
+    pub scheduled_end_time: Option<Timestamp>,
+    pub is_canceled: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildScheduledEventUser {
+    pub guild_scheduled_event_id: Snowflake,
+    pub guild_scheduled_event_exception_id: Option<Snowflake>,
+    pub user_id: Option<Snowflake>,
+    pub user: Option<Box<User>>,
+    pub member: Option<Box<GuildMember>>,
+    pub response: GuildScheduledEventUserResponse,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildScheduledEventUserCount {
+    pub guild_scheduled_event_count: i64,
+    pub guild_scheduled_event_exception_counts: BTreeMap<String, i64>,
+}
+
+request! {
+    pub struct ListGuildScheduledEvents ? {
+        with_user_count: bool,
+    }
+}
+
+request! {
+    pub struct GetGuildScheduledEvent ? {
+        with_user_count: bool,
+    }
+}
+
+request! {
+    pub struct CreateGuildScheduledEvent(name: String, entity_type: GuildScheduledEventEntityType, scheduled_start_time: Timestamp) {
+        "privacy_level" = GuildScheduledEventPrivacyLevel::GuildOnly,
+        channel_id: Snowflake,
+        entity_metadata: GuildScheduledEventEntityMetadata,
+        scheduled_end_time: Timestamp,
+        description: String,
+        image: DataUri,
+        recurrence_rule: RecurrenceRule,
+    }
+}
+
+request! {
+    pub struct ModifyGuildScheduledEvent {
+        channel_id: Snowflake or clear_channel_id,
+        entity_metadata: GuildScheduledEventEntityMetadata or clear_entity_metadata,
+        name: String,
+        privacy_level: GuildScheduledEventPrivacyLevel,
+        scheduled_start_time: Timestamp,
+        scheduled_end_time: Timestamp or clear_scheduled_end_time,
+        description: String or clear_description,
+        entity_type: GuildScheduledEventEntityType,
+        status: GuildScheduledEventStatus,
+        image: DataUri or clear_image,
+        recurrence_rule: RecurrenceRule or clear_recurrence_rule,
+    }
+}
+
+request! {
+    pub struct CreateGuildScheduledEventException(original_scheduled_start_time: Timestamp) {
+        scheduled_start_time: Timestamp,
+        scheduled_end_time: Timestamp,
+        is_canceled: bool,
+    }
+}
+
+request! {
+    pub struct UpdateGuildScheduledEventException {
+        scheduled_start_time: Timestamp,
+        scheduled_end_time: Timestamp,
+        is_canceled: bool,
+    }
+}
+
+request! {
+    pub struct GetGuildScheduledEventUsers ? {
+        limit: i64,
+        with_member: bool,
+        before: Snowflake,
+        after: Snowflake,
+    }
+}
+
+request! {
+    pub struct CountGuildScheduledEventUsers ? {
+        guild_scheduled_event_exception_ids: [Snowflake] with guild_scheduled_event_exception_id,
+    }
+}
+
+request! {
+    pub struct ListGuildScheduledEventExceptionUsers ? {
+        limit: i64,
+        with_member: bool,
+        before: Snowflake,
+        after: Snowflake,
+    }
+}
+
+impl Rest {
+    pub fn list_guild_scheduled_events(
+        &self,
+        guild_id: Snowflake,
+        request: impl Into<ListGuildScheduledEvents>,
+    ) -> Result<Vec<GuildScheduledEvent>, Error> {
+        self.get(format!("/guilds/{guild_id}/scheduled-events"), request.into())
+    }
+
+    pub fn create_guild_scheduled_event(
+        &self,
+        guild_id: Snowflake,
+        request: impl Into<CreateGuildScheduledEvent>,
+    ) -> Result<GuildScheduledEvent, Error> {
+        self.post(format!("/guilds/{guild_id}/scheduled-events"), request.into())
+    }
+
+    pub fn get_guild_scheduled_event(
+        &self,
+        guild_id: Snowflake,
+        event_id: Snowflake,
+        request: impl Into<GetGuildScheduledEvent>,
+    ) -> Result<GuildScheduledEvent, Error> {
+        self.get(format!("/guilds/{guild_id}/scheduled-events/{event_id}"), request.into())
+    }
+
+    pub fn modify_guild_scheduled_event(
+        &self,
+        guild_id: Snowflake,
+        event_id: Snowflake,
+        request: impl Into<ModifyGuildScheduledEvent>,
+    ) -> Result<GuildScheduledEvent, Error> {
+        self.patch(format!("/guilds/{guild_id}/scheduled-events/{event_id}"), request.into())
+    }
+
+    pub fn delete_guild_scheduled_event(&self, guild_id: Snowflake, event_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/guilds/{guild_id}/scheduled-events/{event_id}"), ())
+    }
+
+    pub fn get_guild_scheduled_event_users(
+        &self,
+        guild_id: Snowflake,
+        event_id: Snowflake,
+        request: impl Into<GetGuildScheduledEventUsers>,
+    ) -> Result<Vec<GuildScheduledEventUser>, Error> {
+        self.get(format!("/guilds/{guild_id}/scheduled-events/{event_id}/users"), request.into())
+    }
+
+    pub fn count_guild_scheduled_event_users(
+        &self,
+        guild_id: Snowflake,
+        event_id: Snowflake,
+        request: impl Into<CountGuildScheduledEventUsers>,
+    ) -> Result<GuildScheduledEventUserCount, Error> {
+        self.get(format!("/guilds/{guild_id}/scheduled-events/{event_id}/users/counts"), request.into())
+    }
+
+    pub fn create_guild_scheduled_event_exception(
+        &self,
+        guild_id: Snowflake,
+        event_id: Snowflake,
+        request: impl Into<CreateGuildScheduledEventException>,
+    ) -> Result<GuildScheduledEventException, Error> {
+        self.post(format!("/guilds/{guild_id}/scheduled-events/{event_id}/exceptions"), request.into())
+    }
+
+    pub fn update_guild_scheduled_event_exception(
+        &self,
+        guild_id: Snowflake,
+        event_id: Snowflake,
+        exception_id: Snowflake,
+        request: impl Into<UpdateGuildScheduledEventException>,
+    ) -> Result<GuildScheduledEventException, Error> {
+        self.patch(format!("/guilds/{guild_id}/scheduled-events/{event_id}/exceptions/{exception_id}"), request.into())
+    }
+
+    pub fn delete_guild_scheduled_event_exception(&self, guild_id: Snowflake, event_id: Snowflake, exception_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/guilds/{guild_id}/scheduled-events/{event_id}/exceptions/{exception_id}"), ())
+    }
+
+    pub fn list_guild_scheduled_event_exception_users(
+        &self,
+        guild_id: Snowflake,
+        event_id: Snowflake,
+        exception_id: Snowflake,
+        request: impl Into<ListGuildScheduledEventExceptionUsers>,
+    ) -> Result<Vec<GuildScheduledEventUser>, Error> {
+        self.get(format!("/guilds/{guild_id}/scheduled-events/{event_id}/{exception_id}/users"), request.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    fn noon() -> Timestamp {
+        Timestamp::parse("2026-12-29T12:00:00Z").unwrap()
+    }
+
+    #[test]
+    fn every_function_asks_its_route() {
+        let party = CreateGuildScheduledEvent::new("Party", GuildScheduledEventEntityType::Voice, noon()).channel_id(id(5));
+        routes! { rest
+            "GET /guilds/1/scheduled-events?with_user_count=true" => rest.list_guild_scheduled_events(id(1), ListGuildScheduledEvents::new().with_user_count(true)),
+            "POST /guilds/1/scheduled-events" => rest.create_guild_scheduled_event(id(1), party),
+            "GET /guilds/1/scheduled-events/2" => rest.get_guild_scheduled_event(id(1), id(2), ()),
+            "PATCH /guilds/1/scheduled-events/2" => rest.modify_guild_scheduled_event(id(1), id(2), ModifyGuildScheduledEvent::new().status(GuildScheduledEventStatus::Active)),
+            "DELETE /guilds/1/scheduled-events/2" => rest.delete_guild_scheduled_event(id(1), id(2)),
+            "GET /guilds/1/scheduled-events/2/users?limit=5&with_member=true" => rest.get_guild_scheduled_event_users(id(1), id(2), GetGuildScheduledEventUsers::new().limit(5).with_member(true)),
+            "GET /guilds/1/scheduled-events/2/users/counts?guild_scheduled_event_exception_ids=3&guild_scheduled_event_exception_ids=4" => rest.count_guild_scheduled_event_users(id(1), id(2), CountGuildScheduledEventUsers::new().guild_scheduled_event_exception_ids([id(3), id(4)])),
+            "POST /guilds/1/scheduled-events/2/exceptions" => rest.create_guild_scheduled_event_exception(id(1), id(2), noon()),
+            "PATCH /guilds/1/scheduled-events/2/exceptions/3" => rest.update_guild_scheduled_event_exception(id(1), id(2), id(3), UpdateGuildScheduledEventException::new().is_canceled(true)),
+            "DELETE /guilds/1/scheduled-events/2/exceptions/3" => rest.delete_guild_scheduled_event_exception(id(1), id(2), id(3)),
+            "GET /guilds/1/scheduled-events/2/3/users?after=9" => rest.list_guild_scheduled_event_exception_users(id(1), id(2), id(3), ListGuildScheduledEventExceptionUsers::new().after(id(9))),
+        }
+    }
+
+    #[test]
+    fn an_event_can_repeat_somewhere_else() {
+        let last_friday = RecurrenceRule::new(noon(), RecurrenceRuleFrequency::Monthly, 1).by_n_weekday([NWeekday::new(4, RecurrenceRuleWeekday::Friday)]);
+        let event = CreateGuildScheduledEvent::new("Meetup", GuildScheduledEventEntityType::External, noon())
+            .entity_metadata("The park")
+            .scheduled_end_time(noon())
+            .recurrence_rule(last_friday);
+        assert_eq!(
+            format!("{}", event.to_json()),
+            "{\"name\":\"Meetup\",\"entity_type\":3,\"scheduled_start_time\":\"2026-12-29T12:00:00.000000+00:00\",\"privacy_level\":2,\"entity_metadata\":{\"location\":\"The park\"},\"scheduled_end_time\":\"2026-12-29T12:00:00.000000+00:00\",\"recurrence_rule\":{\"start\":\"2026-12-29T12:00:00.000000+00:00\",\"frequency\":1,\"interval\":1,\"by_n_weekday\":[{\"n\":4,\"day\":4}]}}"
+        );
+    }
+
+    #[test]
+    fn what_only_discord_decides_in_a_rule_is_read_and_not_sent() {
+        let text = "{\"start\":\"2026-12-29T12:00:00Z\",\"end\":null,\"frequency\":3,\"interval\":1,\"by_weekday\":[0,1],\"by_n_weekday\":null,\"by_month\":null,\"by_month_day\":null,\"by_year_day\":null,\"count\":7}";
+        let rule = RecurrenceRule::from_json(&JsonValue::parse(text).unwrap()).unwrap();
+        assert_eq!(rule.count, Some(7));
+        assert_eq!(format!("{}", rule.to_json()), "{\"start\":\"2026-12-29T12:00:00.000000+00:00\",\"frequency\":3,\"interval\":1,\"by_weekday\":[0,1]}");
+    }
+}

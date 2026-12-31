@@ -1,0 +1,95 @@
+use crate::declare::{flags, request, Object};
+use crate::*;
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+flags! {
+    pub struct SpeakingFlags {
+        MICROPHONE = 1 << 0,
+        SOUNDSHARE = 1 << 1,
+        PRIORITY = 1 << 2,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct VoiceState {
+    pub guild_id: Option<Snowflake>,
+    pub channel_id: Option<Snowflake>,
+    pub user_id: Snowflake,
+    pub member: Option<Box<GuildMember>>,
+    pub session_id: String,
+    pub deaf: bool,
+    pub mute: bool,
+    pub self_deaf: bool,
+    pub self_mute: bool,
+    pub self_stream: bool,
+    pub self_video: bool,
+    pub suppress: bool,
+    pub request_to_speak_timestamp: Option<Timestamp>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct VoiceRegion {
+    pub id: String,
+    pub name: String,
+    pub optimal: bool,
+    pub deprecated: bool,
+    pub custom: bool,
+}
+
+request! {
+    pub struct ModifyCurrentUserVoiceState {
+        channel_id: Snowflake,
+        suppress: bool,
+        request_to_speak_timestamp: Timestamp or clear_request_to_speak_timestamp,
+    }
+}
+
+request! {
+    pub struct ModifyUserVoiceState {
+        channel_id: Snowflake,
+        suppress: bool,
+    }
+}
+
+impl Rest {
+    pub fn list_voice_regions(&self) -> Result<Vec<VoiceRegion>, Error> {
+        self.get("/voice/regions", ())
+    }
+
+    pub fn get_current_user_voice_state(&self, guild_id: Snowflake) -> Result<VoiceState, Error> {
+        self.get(format!("/guilds/{guild_id}/voice-states/@me"), ())
+    }
+
+    pub fn get_user_voice_state(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<VoiceState, Error> {
+        self.get(format!("/guilds/{guild_id}/voice-states/{user_id}"), ())
+    }
+
+    pub fn modify_current_user_voice_state(&self, guild_id: Snowflake, request: impl Into<ModifyCurrentUserVoiceState>) -> Result<(), Error> {
+        self.patch(format!("/guilds/{guild_id}/voice-states/@me"), request.into())
+    }
+
+    pub fn modify_user_voice_state(&self, guild_id: Snowflake, user_id: Snowflake, request: impl Into<ModifyUserVoiceState>) -> Result<(), Error> {
+        self.patch(format!("/guilds/{guild_id}/voice-states/{user_id}"), request.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /voice/regions" => rest.list_voice_regions(),
+            "GET /guilds/1/voice-states/@me" => rest.get_current_user_voice_state(id(1)),
+            "GET /guilds/1/voice-states/2" => rest.get_user_voice_state(id(1), id(2)),
+            "PATCH /guilds/1/voice-states/@me" => rest.modify_current_user_voice_state(id(1), ModifyCurrentUserVoiceState::new().suppress(false).clear_request_to_speak_timestamp()),
+            "PATCH /guilds/1/voice-states/2" => rest.modify_user_voice_state(id(1), id(2), ModifyUserVoiceState::new().suppress(true)),
+        }
+    }
+}

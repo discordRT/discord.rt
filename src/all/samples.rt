@@ -1,0 +1,403 @@
+use crate::damage::Damage;
+use crate::*;
+use std::string::String;
+use std::vec::Vec;
+
+fn read(name: &str, data: &str) -> Event {
+    let event = Event::read(name, JsonValue::parse(data).unwrap());
+    if let Event::Unknown(unknown) = &event {
+        None::<()>.expect(format!("{:?}", unknown.error).as_str());
+    }
+    event
+}
+
+fn message(data: &str) -> Message {
+    match read("MESSAGE_CREATE", data) {
+        Event::MessageCreate(message) => message,
+        other => panic!("{:?}", other),
+    }
+}
+
+fn id(number: u64) -> Snowflake {
+    Snowflake::new(number)
+}
+
+const COMMAND: &str = r#"{
+    "id": "1320000000000000101", "application_id": "1320000000000000102", "type": 2, "token": "aW50ZXJhY3Rpb24", "version": 1,
+    "guild_id": "1320000000000000000", "guild": {"id": "1320000000000000000", "locale": "es-ES", "features": ["COMMUNITY"]},
+    "channel_id": "1320000000000000001", "channel": {"id": "1320000000000000001", "type": 0, "name": "general", "permissions": "2251799813685247"},
+    "member": {
+        "user": {"id": "1320000000000000002", "username": "marta", "discriminator": "0", "avatar": null}, "roles": [], "nick": "Marta",
+        "joined_at": "2024-02-29T08:00:00+00:00", "permissions": "2251799813685247", "mute": false, "deaf": false, "flags": 0
+    },
+    "data": {
+        "id": "1320000000000000103", "name": "send", "type": 1,
+        "options": [
+            {"name": "to", "type": 7, "value": "1320000000000000001"},
+            {"name": "as", "type": 8, "value": "1320000000000000011"},
+            {"name": "picture", "type": 11, "value": "1320000000000000021"}
+        ],
+        "resolved": {
+            "channels": {"1320000000000000001": {"id": "1320000000000000001", "type": 0, "name": "general", "permissions": "8", "parent_id": null}},
+            "roles": {"1320000000000000011": {"id": "1320000000000000011", "name": "Staff", "color": 0, "position": 2, "permissions": "8", "hoist": false, "managed": false, "mentionable": true}},
+            "attachments": {"1320000000000000021": {"id": "1320000000000000021", "filename": "map.png", "size": 1, "url": "https://example.com/a", "proxy_url": "https://example.com/b", "ephemeral": true}}
+        }
+    },
+    "locale": "es-419", "guild_locale": "es-ES", "app_permissions": "562949953421311", "context": 0, "attachment_size_limit": 10485760,
+    "authorizing_integration_owners": {"0": "1320000000000000000"},
+    "entitlements": [{"id": "1", "sku_id": "2", "application_id": "1320000000000000102", "user_id": "1320000000000000002", "type": 8, "deleted": false, "consumed": false}]
+}"#;
+
+const SERVER: &str = r#"{
+    "id": "10", "name": "Rattle", "owner_id": "2", "icon": null, "region": "deprecated", "afk_timeout": 300, "verification_level": 1,
+    "default_message_notifications": 1, "explicit_content_filter": 2, "mfa_level": 0, "premium_tier": 3, "premium_subscription_count": 14,
+    "preferred_locale": "en-US", "nsfw_level": 0, "system_channel_flags": 5, "features": ["COMMUNITY", "SOMETHING_NEW"],
+    "joined_at": "2024-02-29T08:00:00+00:00", "large": false, "unavailable": false, "member_count": 2,
+    "roles": [{"id": "10", "name": "@everyone", "permissions": "1024", "position": 0, "color": 0, "colors": {"primary_color": 0, "secondary_color": null, "tertiary_color": null}, "hoist": false, "managed": false, "mentionable": false, "tags": {"premium_subscriber": null, "bot_id": "3"}}],
+    "emojis": [{"id": "31", "name": "rattle", "roles": [], "require_colons": true, "managed": false, "animated": true, "available": true}],
+    "stickers": [],
+    "channels": [{"id": "1", "type": 2, "name": "Lounge", "position": 0, "bitrate": 64000, "user_limit": 0, "permission_overwrites": [{"id": "10", "type": 0, "allow": "0", "deny": "2048"}]}],
+    "threads": [{"id": "5", "type": 11, "name": "plans", "parent_id": "1", "owner_id": "2", "message_count": 3, "member_count": 2, "thread_metadata": {"archived": false, "auto_archive_duration": 1440, "archive_timestamp": "2026-12-28T18:30:12.417000+00:00", "locked": false}}],
+    "members": [{"user": {"id": "2", "username": "marta"}, "roles": [], "joined_at": "2024-02-29T08:00:00+00:00", "deaf": false, "mute": false, "flags": 0}],
+    "voice_states": [{"channel_id": "1", "user_id": "2", "session_id": "s", "deaf": false, "mute": false, "self_deaf": true, "self_mute": true, "self_video": false, "suppress": false, "request_to_speak_timestamp": null}],
+    "presences": [{"user": {"id": "2"}, "status": "dnd", "client_status": {"desktop": "dnd"}, "activities": [{"name": "Custom Status", "type": 4, "state": "Cooking", "created_at": 1767000000000, "emoji": {"name": "🍳"}}]}],
+    "stage_instances": [],
+    "guild_scheduled_events": [{"id": "6", "guild_id": "10", "channel_id": null, "creator_id": "2", "name": "Picnic", "scheduled_start_time": "2027-01-02T12:00:00+00:00", "scheduled_end_time": "2027-01-02T15:00:00+00:00", "privacy_level": 2, "status": 1, "entity_type": 3, "entity_id": null, "entity_metadata": {"location": "The park"}, "user_count": 7}],
+    "soundboard_sounds": []
+}"#;
+
+const REPLY: &str = r#"{
+    "type": 19,
+    "id": "1320000000000000009",
+    "channel_id": "1320000000000000001",
+    "guild_id": "1320000000000000000",
+    "content": "Which day works for everyone? <@1320000000000000005>",
+    "timestamp": "2026-12-28T18:30:12.417000+00:00",
+    "edited_timestamp": "2026-12-28T18:31:00.000000+00:00",
+    "tts": false,
+    "mention_everyone": false,
+    "pinned": false,
+    "flags": 0,
+    "nonce": "1320000000000000900",
+    "position": 4,
+    "author": {
+        "id": "1320000000000000002", "username": "marta", "global_name": "Marta", "discriminator": "0",
+        "avatar": "a_1269e74af4df7417b13759eae50c83dc", "public_flags": 64, "bot": false, "accent_color": 5793266,
+        "avatar_decoration_data": {"asset": "a_fed43ab12698df65902ba06727e20c0e", "sku_id": "1144058844004233369"},
+        "primary_guild": {"identity_guild_id": "1320000000000000000", "identity_enabled": true, "tag": "RTL", "badge": "7d1734ae5a615e82bc7a4033b98fade8"}
+    },
+    "member": {
+        "roles": ["1320000000000000011"], "nick": null, "joined_at": "2024-02-29T08:00:00+00:00", "premium_since": null,
+        "communication_disabled_until": null, "mute": false, "deaf": false, "flags": 2, "pending": false
+    },
+    "mentions": [{"id": "1320000000000000005", "username": "leo", "discriminator": "0", "avatar": null}],
+    "mention_roles": [],
+    "attachments": [{
+        "id": "1320000000000000021", "filename": "map.png", "size": 20480, "url": "https://cdn.discordapp.com/attachments/1/2/map.png",
+        "proxy_url": "https://media.discordapp.net/attachments/1/2/map.png", "width": 640, "height": 480, "content_type": "image/png",
+        "description": "Where we meet", "flags": 32
+    }],
+    "embeds": [{
+        "type": "rich", "title": "Picnic", "description": "Bring something to share", "color": 5763719, "url": "https://example.com/picnic",
+        "timestamp": "2027-01-02T12:00:00.000000+00:00",
+        "footer": {"text": "Season 2"}, "author": {"name": "Marta"},
+        "image": {"url": "https://example.com/park.png", "width": 1280, "height": 720},
+        "fields": [{"name": "Place", "value": "The park", "inline": true}, {"name": "Bring", "value": "Food"}]
+    }],
+    "components": [
+        {"type": 1, "id": 1, "components": [
+            {"type": 2, "id": 2, "style": 1, "label": "I am in", "custom_id": "join", "emoji": {"id": null, "name": "🧺"}},
+            {"type": 2, "id": 3, "style": 5, "label": "Map", "url": "https://example.com/map"}
+        ]},
+        {"type": 1, "id": 4, "components": [{
+            "type": 3, "id": 5, "custom_id": "day", "placeholder": "Choose a day", "min_values": 1, "max_values": 2,
+            "options": [{"label": "Saturday", "value": "sat", "default": true}, {"label": "Sunday", "value": "sun"}]
+        }]}
+    ],
+    "poll": {
+        "question": {"text": "Which day?"},
+        "answers": [
+            {"answer_id": 1, "poll_media": {"text": "Saturday", "emoji": {"id": null, "name": "☀️"}}},
+            {"answer_id": 2, "poll_media": {"text": "Sunday"}}
+        ],
+        "expiry": "2026-12-30T18:30:12.417000+00:00", "allow_multiselect": false, "layout_type": 1,
+        "results": {"is_finalized": false, "answer_counts": [{"id": 1, "count": 3, "me_voted": true}]}
+    },
+    "reactions": [{
+        "emoji": {"id": "1320000000000000031", "name": "rattle", "animated": true}, "count": 3, "count_details": {"burst": 1, "normal": 2},
+        "burst_colors": ["\u002357f287"], "me": true, "me_burst": false
+    }],
+    "message_reference": {"type": 0, "message_id": "1320000000000000008", "channel_id": "1320000000000000001", "guild_id": "1320000000000000000"},
+    "referenced_message": {
+        "type": 0, "id": "1320000000000000008", "channel_id": "1320000000000000001", "content": "Picnic this weekend?",
+        "timestamp": "2026-12-28T18:00:00.000000+00:00", "edited_timestamp": null, "tts": false, "mention_everyone": false, "pinned": true,
+        "author": {"id": "1320000000000000005", "username": "leo", "discriminator": "0", "avatar": null},
+        "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], "components": []
+    }
+}"#;
+
+#[test]
+fn a_reply_with_everything_in_it() {
+    let message = message(REPLY);
+    assert_eq!(message.kind, MessageType::Reply);
+    assert_eq!(message.guild_id, Some(id(1320000000000000000)));
+    assert_eq!(message.edited_timestamp.unwrap() - message.timestamp, std::time::Duration::from_micros(47_583_000));
+    assert_eq!(message.author.global_name.as_deref(), Some("Marta"));
+    assert_eq!(message.author.public_flags, UserFlags::HYPESQUAD_ONLINE_HOUSE_1);
+    assert_eq!(message.author.accent_color, Some(Color::BLURPLE));
+    assert_eq!(message.author.primary_guild.as_ref().unwrap().tag.as_deref(), Some("RTL"));
+    let member = message.member.as_deref().unwrap();
+    assert_eq!(member.roles, vec![id(1320000000000000011)]);
+    assert_eq!(member.nick, None);
+    assert_eq!(message.mentions[0].username, "leo");
+    let attachment = &message.attachments[0];
+    assert_eq!((attachment.filename.as_str(), attachment.size, attachment.width), ("map.png", 20480, Some(640)));
+    assert!(attachment.flags.contains(AttachmentFlags::IS_ANIMATED));
+    let embed = &message.embeds[0];
+    assert_eq!(embed.title.as_deref(), Some("Picnic"));
+    assert_eq!(embed.color, Some(Color::GREEN));
+    assert_eq!(embed.image.as_ref().unwrap().height, Some(720));
+    assert_eq!((embed.fields[0].inline, embed.fields[1].inline), (true, false));
+    let poll = message.poll.as_deref().unwrap();
+    assert_eq!(poll.question.text.as_deref(), Some("Which day?"));
+    assert_eq!(poll.answers[0].poll_media.emoji.as_ref().unwrap().name.as_deref(), Some("☀️"));
+    assert_eq!(poll.results.as_ref().unwrap().answer_counts[0].count, 3);
+    let reaction = &message.reactions[0];
+    assert_eq!((reaction.count, reaction.count_details.burst, reaction.me), (3, 1, true));
+    assert_eq!(reaction.emoji.id, Some(id(1320000000000000031)));
+    assert_eq!(message.message_reference.as_ref().unwrap().message_id, Some(id(1320000000000000008)));
+    let original = message.referenced_message.as_deref().unwrap();
+    assert!(original.pinned);
+    assert_eq!(original.author.id, message.mentions[0].id);
+}
+
+#[test]
+fn the_components_of_a_message() {
+    let message = message(REPLY);
+    let rows: Vec<&ActionRow> = message.components.iter().filter_map(|item| if let Component::ActionRow(row) = item { Some(row) } else { None }).collect();
+    assert_eq!(rows.len(), 2);
+    match &rows[0].components[0] {
+        Component::Button(button) => {
+            assert_eq!(button.style, ButtonStyle::Primary);
+            assert_eq!(button.custom_id.as_deref(), Some("join"));
+            assert_eq!(button.emoji.as_ref().unwrap().name.as_deref(), Some("🧺"));
+        }
+        other => panic!("{:?}", other),
+    }
+    match &rows[1].components[0] {
+        Component::StringSelect(select) => {
+            assert_eq!(select.max_values, Some(2));
+            assert_eq!((select.options[0].default, select.options[1].default), (true, false));
+        }
+        other => panic!("{:?}", other),
+    }
+}
+
+#[test]
+fn a_forwarded_message_keeps_its_copy() {
+    let message = message(
+        r#"{
+            "type": 0, "id": "9", "channel_id": "1", "content": "", "flags": 16384, "timestamp": "2026-12-28T18:30:12.417000+00:00", "edited_timestamp": null,
+            "author": {"id": "2", "username": "marta"}, "mentions": [], "mention_roles": [], "attachments": [], "embeds": [],
+            "message_reference": {"type": 1, "message_id": "8", "channel_id": "7", "guild_id": "6"},
+            "message_snapshots": [{"message": {
+                "type": 0, "content": "Look", "flags": 32768, "timestamp": "2026-12-27T18:30:12.417000+00:00", "edited_timestamp": null,
+                "mentions": [], "mention_roles": [], "attachments": [], "embeds": [],
+                "components": [{"type": 17, "id": 1, "accent_color": 5793266, "spoiler": false, "components": [
+                    {"type": 9, "id": 2, "components": [{"type": 10, "id": 3, "content": "A view"}], "accessory": {
+                        "type": 11, "id": 4, "media": {"url": "https://example.com/a.png", "proxy_url": "https://example.com/b.png", "width": 64, "height": 64, "content_type": "image/png"},
+                        "description": null, "spoiler": false
+                    }},
+                    {"type": 12, "id": 5, "items": [{"media": {"id": "44", "url": "https://example.com/c.png"}, "description": "Sea", "spoiler": true}]},
+                    {"type": 14, "id": 6, "divider": true, "spacing": 1},
+                    {"type": 99, "id": 7, "shape": "round"}
+                ]}]
+            }}]
+        }"#,
+    );
+    assert!(message.flags.contains(MessageFlags::HAS_SNAPSHOT));
+    assert_eq!(message.message_reference.unwrap().kind, Some(MessageReferenceType::Forward));
+    let copy = &message.message_snapshots[0].message;
+    assert_eq!(copy.content, "Look");
+    let container = match &copy.components[0] {
+        Component::Container(container) => container,
+        other => panic!("{:?}", other),
+    };
+    assert_eq!(container.accent_color, Some(Color::BLURPLE));
+    match &container.components[0] {
+        Component::Section(section) => {
+            assert_eq!(section.components[0].content, "A view");
+            match section.accessory.as_ref() {
+                Component::Thumbnail(thumbnail) => assert_eq!((thumbnail.media.width, thumbnail.media.id), (Some(64), None)),
+                other => panic!("{:?}", other),
+            }
+        }
+        other => panic!("{:?}", other),
+    }
+    match &container.components[1] {
+        Component::MediaGallery(gallery) => assert_eq!((gallery.items[0].media.id, gallery.items[0].spoiler), (Some(id(44)), true)),
+        other => panic!("{:?}", other),
+    }
+    assert_eq!(format!("{}", container.components[3].to_json()), r#"{"type":99,"id":7,"shape":"round"}"#);
+}
+
+#[test]
+fn only_ids_are_asked_for() {
+    let short = message(r#"{"id": "9", "channel_id": "1", "author": {"id": "2"}, "content": null, "poll": {}, "embeds": [{"fields": [{}]}]}"#);
+    assert_eq!((short.content.as_str(), short.author.username.as_str(), short.pinned, short.kind), ("", "", false, MessageType::Default));
+    assert_eq!(short.timestamp, Timestamp::default());
+    assert_eq!(short.poll.unwrap().question.text, None);
+    assert_eq!(short.embeds[0].fields[0].name, "");
+    for (data, path) in [
+        (r#"{"type": 0, "channel_id": "1", "author": {"id": "2"}}"#, "id"),
+        (r#"{"type": 0, "id": "9", "channel_id": "1"}"#, "author"),
+        (r#"{"type": 0, "id": "9", "channel_id": "1", "author": {}}"#, "author.id"),
+        (r#"{"type": 0, "id": "9", "channel_id": null, "author": {"id": "2"}}"#, "channel_id"),
+        (r#"{"type": 0, "id": "9", "channel_id": "1", "author": {"id": "2"}, "pinned": "yes"}"#, "pinned"),
+    ] {
+        assert_eq!(Message::from_json(&JsonValue::parse(data).unwrap()).unwrap_err().path(), path);
+    }
+}
+
+#[test]
+fn a_command_used_in_a_server() {
+    let event = read("INTERACTION_CREATE", COMMAND);
+    let interaction = match event {
+        Event::InteractionCreate(interaction) => interaction,
+        other => panic!("{:?}", other),
+    };
+    assert_eq!(interaction.kind, InteractionType::ApplicationCommand);
+    assert_eq!(interaction.author().unwrap().username, "marta");
+    assert_eq!(interaction.channel("to").unwrap().name.as_deref(), Some("general"));
+    assert_eq!(interaction.role("as").unwrap().permissions, Permissions::ADMINISTRATOR);
+    assert!(interaction.attachment("picture").unwrap().ephemeral);
+    assert_eq!(interaction.context, Some(InteractionContextType::Guild));
+    assert_eq!(interaction.authorizing_integration_owners.get("0"), Some(&id(1320000000000000000)));
+    assert_eq!(interaction.entitlements[0].kind, EntitlementType::ApplicationSubscription);
+    assert!(interaction.app_permissions.contains(Permissions::VIEW_CHANNEL));
+}
+
+#[test]
+fn a_server_says_who_is_where() {
+    let event = read("GUILD_CREATE", SERVER);
+    let server = match event {
+        Event::GuildCreate(server) => server,
+        other => panic!("{:?}", other),
+    };
+    assert_eq!(server.guild.features, vec![GuildFeature::Community, GuildFeature::Unknown(String::from("SOMETHING_NEW"))]);
+    assert_eq!(server.guild.premium_tier, PremiumTier::Tier3);
+    let tags = server.guild.roles[0].tags.as_ref().unwrap();
+    assert_eq!((tags.premium_subscriber, tags.guild_connections, tags.bot_id), (true, false, Some(id(3))));
+    assert_eq!(server.channels[0].permission_overwrites[0].deny, Permissions::SEND_MESSAGES);
+    assert_eq!(server.threads[0].thread_metadata.as_ref().unwrap().auto_archive_duration, 1440);
+    assert_eq!((server.voice_states[0].channel_id, server.voice_states[0].self_mute), (Some(id(1)), true));
+    let presence = &server.presences[0];
+    assert_eq!((presence.status.clone(), presence.client_status.desktop.clone()), (Status::DoNotDisturb, Some(Status::DoNotDisturb)));
+    assert_eq!((presence.activities[0].kind, presence.activities[0].state.as_deref()), (ActivityType::Custom, Some("Cooking")));
+    let picnic = &server.guild_scheduled_events[0];
+    assert_eq!(picnic.entity_type, GuildScheduledEventEntityType::External);
+    assert_eq!(picnic.entity_metadata.as_ref().unwrap().location.as_deref(), Some("The park"));
+}
+
+#[test]
+fn an_audit_log_entry_says_what_changed() {
+    let event = read(
+        "GUILD_AUDIT_LOG_ENTRY_CREATE",
+        r#"{
+            "guild_id": "10", "id": "77", "user_id": "2", "target_id": "5", "action_type": 25, "reason": "Helped out",
+            "changes": [{"key": "$add", "new_value": [{"id": "11", "name": "Staff"}]}, {"key": "nick", "old_value": "leo", "new_value": "Leo"}],
+            "options": {"integration_type": "discord"}
+        }"#,
+    );
+    let entry = match event {
+        Event::GuildAuditLogEntryCreate(found) => {
+            assert_eq!(found.guild_id, id(10));
+            found.entry
+        }
+        other => panic!("{:?}", other),
+    };
+    assert_eq!(entry.action_type, AuditLogEvent::MemberRoleUpdate);
+    assert_eq!(entry.reason.as_deref(), Some("Helped out"));
+    assert_eq!(entry.changes[0].key.as_str(), "$add");
+    assert_eq!(entry.changes[1].new_value, Some(JsonValue::from("Leo")));
+}
+
+#[test]
+fn reactions_say_who_and_on_what() {
+    match read(
+        "MESSAGE_REACTION_ADD",
+        r#"{"user_id": "2", "channel_id": "1", "message_id": "9", "guild_id": "10", "type": 0, "burst": false, "message_author_id": "5", "emoji": {"id": null, "name": "🔥"}, "member": {"user": {"id": "2", "username": "marta"}, "roles": ["11"], "deaf": false, "mute": false}}"#,
+    ) {
+        Event::MessageReactionAdd(reaction) => {
+            assert_eq!((reaction.user_id, reaction.message_author_id), (id(2), Some(id(5))));
+            assert_eq!(reaction.emoji.name.as_deref(), Some("🔥"));
+            assert_eq!(reaction.member.unwrap().user.unwrap().username, "marta");
+        }
+        other => panic!("{:?}", other),
+    }
+    match read("MESSAGE_REACTION_REMOVE_EMOJI", r#"{"channel_id": "1", "guild_id": "10", "message_id": "9", "emoji": {"id": "31", "name": "rattle"}}"#) {
+        Event::MessageReactionRemoveEmoji(reaction) => assert_eq!(reaction.emoji.id, Some(id(31))),
+        other => panic!("{:?}", other),
+    }
+}
+
+#[test]
+fn threads_arrive_with_their_members() {
+    match read(
+        "THREAD_LIST_SYNC",
+        r#"{"guild_id": "10", "channel_ids": ["1"], "threads": [{"id": "5", "type": 12, "name": "staff", "parent_id": "1", "thread_metadata": {"archived": false, "auto_archive_duration": 60, "archive_timestamp": "2026-12-28T18:30:12+00:00", "locked": true, "invitable": false}}], "members": [{"id": "5", "user_id": "2", "join_timestamp": "2026-12-28T18:30:12+00:00", "flags": 1}]}"#,
+    ) {
+        Event::ThreadListSync(sync) => {
+            assert_eq!(sync.channel_ids, vec![id(1)]);
+            assert_eq!(sync.threads[0].kind, ChannelType::PrivateThread);
+            assert_eq!(sync.threads[0].thread_metadata.as_ref().unwrap().invitable, Some(false));
+            assert_eq!(sync.members[0].user_id, Some(id(2)));
+        }
+        other => panic!("{:?}", other),
+    }
+}
+
+#[test]
+fn damaged_events_never_stop_the_program() {
+    let samples = [
+        ("READY", r#"{"v": 10, "user": {"id": "3", "username": "rattle", "bot": true}, "guilds": [{"id": "10", "unavailable": true}], "session_id": "s", "resume_gateway_url": "wss://example.com", "shard": [0, 1], "application": {"id": "3", "flags": 565248}}"#),
+        ("GUILD_CREATE", SERVER),
+        ("MESSAGE_CREATE", REPLY),
+        ("MESSAGE_CREATE", r#"{"id": "9", "channel_id": "1", "guild_id": "10", "author": {"id": "2"}, "reactions": [{"count": 1, "count_details": {"burst": 0, "normal": 1}, "me": false, "emoji": {"id": null, "name": "🔥"}}], "poll": {"question": {"text": "Tea?"}, "answers": [{"answer_id": 1, "poll_media": {"text": "Yes"}}], "results": {"is_finalized": false, "answer_counts": [{"id": 1, "count": 2, "me_voted": false}]}}}"#),
+        ("MESSAGE_REACTION_ADD", r#"{"user_id": "2", "channel_id": "1", "message_id": "9", "guild_id": "10", "emoji": {"id": null, "name": "🔥"}, "burst": false, "type": 0}"#),
+        ("MESSAGE_REACTION_REMOVE", r#"{"user_id": "2", "channel_id": "1", "message_id": "9", "guild_id": "10", "emoji": {"id": null, "name": "🔥"}, "burst": false, "type": 0}"#),
+        ("MESSAGE_POLL_VOTE_ADD", r#"{"user_id": "2", "channel_id": "1", "message_id": "9", "guild_id": "10", "answer_id": 1}"#),
+        ("MESSAGE_POLL_VOTE_REMOVE", r#"{"user_id": "2", "channel_id": "1", "message_id": "9", "guild_id": "10", "answer_id": 1}"#),
+        ("GUILD_MEMBER_ADD", r#"{"guild_id": "10", "user": {"id": "4", "username": "leo"}, "roles": ["10"], "joined_at": "2026-12-28T18:30:12.417000+00:00"}"#),
+        ("GUILD_MEMBER_REMOVE", r#"{"guild_id": "10", "user": {"id": "4", "username": "leo"}}"#),
+        ("VOICE_STATE_UPDATE", r#"{"guild_id": "10", "channel_id": "1", "user_id": "2", "session_id": "s", "deaf": false}"#),
+        ("INTERACTION_CREATE", COMMAND),
+    ];
+    let mut damage = Damage::new();
+    let mut cache = Cache::new().with_messages(5);
+    let mut read = 0;
+    for round in 0..4_800 {
+        let (name, text) = samples[round % samples.len()];
+        let mut data = JsonValue::parse(text).unwrap();
+        if round >= samples.len() {
+            for _ in 0..round % 3 + 1 {
+                data = damage.json(&data);
+            }
+        }
+        let event = Event::read(name, data);
+        if !matches!(event, Event::Unknown(_)) {
+            read += 1;
+        }
+        if let Event::InteractionCreate(interaction) = &event {
+            let _ = (interaction.channel("to").is_some(), interaction.role("as").is_some(), interaction.integer("to"));
+        }
+        cache.update(&event);
+        for home in cache.guilds().values() {
+            for (user_id, member) in &home.members {
+                let _ = home.guild.permissions_of(*user_id, member);
+            }
+        }
+        let _ = format!("{:?}", event);
+    }
+    assert!(read > 500);
+}

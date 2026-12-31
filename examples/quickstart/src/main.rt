@@ -1,38 +1,18 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use discord::*;
+use discord::{Error, Rest, Snowflake};
 
-fn die(message: &str) -> ! {
-    println!("error: {}", message);
-    std::process::exit(1)
-}
-
-fn main() {
-    let token = match std::env::var("DISCORD_TOKEN") {
-        Ok(value) => value,
-        Err(_) => die("set DISCORD_TOKEN"),
+fn main() -> Result<(), Error> {
+    let token = std::env::var("DISCORD_TOKEN").unwrap_or_default();
+    let channel = std::env::var("DISCORD_CHANNEL_ID").unwrap_or_default();
+    let Some(channel_id) = Snowflake::parse(channel.as_str()) else {
+        println!("set DISCORD_CHANNEL_ID to the id of a channel");
+        return Ok(());
     };
-    let rest = match DiscordRest::new(token.as_str()) {
-        Ok(value) => value,
-        Err(_) => die("invalid token"),
-    };
-    let me = match rest.get_current_user() {
-        Ok(value) => value,
-        Err(error) => die(error.to_string().as_str()),
-    };
-    println!("logged in as {}", me.username());
-
-    let channel = Snowflake::new(123456789012345678);
-    let message = match MessageCreate::builder()
-        .content("hello from discord.rt")
-        .build()
-    {
-        Ok(value) => value,
-        Err(_) => die("invalid message payload"),
-    };
-    match rest.create_message(channel, &message) {
-        Ok(sent) => println!("sent message {}", sent.id()),
-        Err(error) => println!("could not send the message: {}", error),
-    }
+    let rest = Rest::new(token.as_str())?;
+    let me = rest.get_current_user()?;
+    let message = rest.create_message(channel_id, format!("Hello, I am {}", me.username))?;
+    println!("sent message {}", message.id);
+    Ok(())
 }

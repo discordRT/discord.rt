@@ -1,0 +1,206 @@
+use crate::declare::{codes, flags, request, Object};
+use crate::request::encode_path_segment;
+use crate::*;
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum InviteType {
+        Guild = 0,
+        GroupDm = 1,
+        Friend = 2,
+    }
+
+    pub enum InviteTargetType {
+        Stream = 1,
+        EmbeddedApplication = 2,
+        RoleSubscriptionsPurchase = 3,
+    }
+
+    pub enum TargetUsersJobStatusType {
+        Unspecified = 0,
+        Processing = 1,
+        Completed = 2,
+        Failed = 3,
+    }
+}
+
+flags! {
+    pub struct GuildInviteFlags {
+        IS_GUEST_INVITE = 1 << 0,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Invite {
+    #[json("type", required)]
+    pub kind: InviteType,
+    pub code: String,
+    pub guild: Option<Box<InviteGuild>>,
+    pub guild_id: Option<Snowflake>,
+    pub channel: Option<InviteChannel>,
+    pub inviter: Option<Box<User>>,
+    pub target_type: Option<InviteTargetType>,
+    pub target_user: Option<Box<User>>,
+    pub target_application: Option<Box<Application>>,
+    pub target_channel_id: Option<Snowflake>,
+    pub target_message_id: Option<Snowflake>,
+    pub approximate_presence_count: Option<i64>,
+    pub approximate_member_count: Option<i64>,
+    pub expires_at: Option<Timestamp>,
+    pub guild_scheduled_event: Option<Box<GuildScheduledEvent>>,
+    pub flags: GuildInviteFlags,
+    pub roles: Vec<InviteRole>,
+    pub uses: Option<i64>,
+    pub max_uses: Option<i64>,
+    pub max_age: Option<i64>,
+    pub temporary: bool,
+    pub created_at: Option<Timestamp>,
+    pub is_contact: bool,
+    pub is_nickname_changeable: bool,
+    pub friends_count: Option<i64>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InviteGuild {
+    pub id: Snowflake,
+    pub name: String,
+    pub icon: Option<String>,
+    pub splash: Option<String>,
+    pub banner: Option<String>,
+    pub description: Option<String>,
+    pub features: Vec<GuildFeature>,
+    pub verification_level: Option<VerificationLevel>,
+    pub vanity_url_code: Option<String>,
+    pub nsfw_level: Option<GuildNsfwLevel>,
+    pub nsfw: bool,
+    pub premium_subscription_count: i64,
+    pub welcome_screen: Option<WelcomeScreen>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InviteChannel {
+    pub id: Snowflake,
+    #[json("type", required)]
+    pub kind: ChannelType,
+    pub name: Option<String>,
+    pub icon: Option<String>,
+    pub nsfw: bool,
+    pub recipients: Vec<InviteChannelRecipient>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InviteChannelRecipient {
+    pub id: Snowflake,
+    pub username: String,
+    pub avatar: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InviteRole {
+    pub id: Snowflake,
+    pub name: String,
+    pub position: i64,
+    pub color: Color,
+    pub colors: RoleColors,
+    pub icon: Option<String>,
+    pub unicode_emoji: Option<String>,
+    pub permissions: Option<Permissions>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct TargetUsersJobStatus {
+    pub status: TargetUsersJobStatusType,
+    pub total_users: i64,
+    pub processed_users: i64,
+    pub created_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
+    pub error_message: Option<String>,
+}
+
+request! {
+    pub struct GetInvite ? {
+        with_counts: bool,
+        guild_scheduled_event_id: Snowflake,
+        target_channel_id: Snowflake,
+        target_message_id: Snowflake,
+    }
+}
+
+request! {
+    pub struct UpdateTargetUsers(target_users_file: Upload) {}
+}
+
+request! {
+    pub struct TargetUsers(user_ids: [Snowflake]) {}
+}
+
+impl Rest {
+    pub fn get_invite(&self, code: &str, request: impl Into<GetInvite>) -> Result<Invite, Error> {
+        self.get(invite(code), request.into())
+    }
+
+    pub fn delete_invite(&self, code: &str) -> Result<Invite, Error> {
+        self.delete(invite(code), ())
+    }
+
+    pub fn get_target_users(&self, code: &str) -> Result<String, Error> {
+        self.get_text(format!("{}/target-users", invite(code)), ())
+    }
+
+    pub fn update_target_users(&self, code: &str, request: impl Into<UpdateTargetUsers>) -> Result<(), Error> {
+        self.put(format!("{}/target-users", invite(code)), request.into())
+    }
+
+    pub fn bulk_add_target_users(&self, code: &str, request: impl Into<TargetUsers>) -> Result<(), Error> {
+        self.post(format!("{}/target-users/bulk-add", invite(code)), request.into())
+    }
+
+    pub fn bulk_delete_target_users(&self, code: &str, request: impl Into<TargetUsers>) -> Result<(), Error> {
+        self.post(format!("{}/target-users/bulk-delete", invite(code)), request.into())
+    }
+
+    pub fn get_target_users_job_status(&self, code: &str) -> Result<TargetUsersJobStatus, Error> {
+        self.get(format!("{}/target-users/job-status", invite(code)), ())
+    }
+
+    pub fn add_target_user(&self, code: &str, user_id: Snowflake) -> Result<(), Error> {
+        self.put(format!("{}/target-users/{user_id}", invite(code)), ())
+    }
+
+    pub fn remove_target_user(&self, code: &str, user_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("{}/target-users/{user_id}", invite(code)), ())
+    }
+}
+
+fn invite(code: &str) -> String {
+    format!("/invites/{}", encode_path_segment(code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /invites/discord.rt?with_counts=true" => rest.get_invite("discord.rt", GetInvite::new().with_counts(true)),
+            "DELETE /invites/a%2Fb" => rest.delete_invite("a/b"),
+            "GET /invites/abc/target-users" => rest.get_target_users("abc"),
+            "PUT /invites/abc/target-users" => rest.update_target_users("abc", Upload::new("users.csv", "2\n3")),
+            "POST /invites/abc/target-users/bulk-add" => rest.bulk_add_target_users("abc", [id(2), id(3)]),
+            "POST /invites/abc/target-users/bulk-delete" => rest.bulk_delete_target_users("abc", [id(2)]),
+            "GET /invites/abc/target-users/job-status" => rest.get_target_users_job_status("abc"),
+            "PUT /invites/abc/target-users/2" => rest.add_target_user("abc", id(2)),
+            "DELETE /invites/abc/target-users/2" => rest.remove_target_user("abc", id(2)),
+        }
+    }
+}

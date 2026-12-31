@@ -1,0 +1,130 @@
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Instant;
+
+const PRIVATE_IPV4: [(Ipv4Addr, u32); 15] = [
+    (Ipv4Addr::new(0, 0, 0, 0), 8),
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+    (Ipv4Addr::new(127, 0, 0, 0), 8),
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 0, 0, 0), 24),
+    (Ipv4Addr::new(192, 0, 2, 0), 24),
+    (Ipv4Addr::new(192, 88, 99, 0), 24),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    (Ipv4Addr::new(198, 18, 0, 0), 15),
+    (Ipv4Addr::new(198, 51, 100, 0), 24),
+    (Ipv4Addr::new(203, 0, 113, 0), 24),
+    (Ipv4Addr::new(224, 0, 0, 0), 4),
+    (Ipv4Addr::new(240, 0, 0, 0), 4),
+];
+const PRIVATE_IPV6: [(u32, u32); 4] = [(0x2001_0000, 23), (0x2001_0db8, 32), (0x2002_0000, 16), (0x3fff_0000, 20)];
+const GLOBAL_UNICAST: u32 = 0b001;
+const IPV4_MAPPED: u128 = 0xffff;
+const IPV4_TRANSLATED: u128 = 0x0064_ff9b_0000_0000_0000_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialError {
+    Failed,
+    PrivateAddress,
+    Timeout,
+}
+
+pub(crate) fn dial(host: &str, port: u16, is_public_only: bool, deadline: Instant) -> Result<TcpStream, DialError> {
+    let addresses: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(|_| DialError::Failed)?.collect();
+    dial_addresses(addresses.as_slice(), is_public_only, deadline)
+}
+
+pub(crate) fn dial_addresses(addresses: &[SocketAddr], is_public_only: bool, deadline: Instant) -> Result<TcpStream, DialError> {
+    let mut failure = DialError::Failed;
+    for address in addresses.iter().copied() {
+        if is_public_only && !is_public(address.ip()) {
+            failure = DialError::PrivateAddress;
+            continue;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(DialError::Timeout);
+        }
+        match TcpStream::connect_timeout(&address, deadline - now) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => failure = DialError::Timeout,
+            Err(_) => {}
+        }
+    }
+    Err(failure)
+}
+
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !PRIVATE_IPV4.iter().any(|(network, size)| (ip.to_bits() ^ network.to_bits()) >> (32 - size) == 0),
+        IpAddr::V6(ip) => {
+            let bits = ip.to_bits();
+            if matches!(bits >> 32, IPV4_MAPPED | IPV4_TRANSLATED) {
+                return is_public(IpAddr::V4(Ipv4Addr::from_bits(bits as u32)));
+            }
+            let start = (bits >> 96) as u32;
+            start >> 29 == GLOBAL_UNICAST && !PRIVATE_IPV6.iter().any(|(network, size)| (start ^ network) >> (32 - size) == 0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[test]
+    fn private_addresses_are_told_apart() {
+        let private = [
+            "0.0.0.0", "0.255.255.255", "10.0.0.1", "10.255.255.255", "100.64.0.0", "100.100.100.200", "100.127.255.255", "127.0.0.1", "127.255.255.255",
+            "169.254.169.254", "172.16.0.0", "172.31.255.255", "192.0.0.1", "192.0.0.171", "192.0.2.1", "192.88.99.2", "192.168.0.0", "192.168.255.255",
+            "198.18.0.0", "198.19.255.255", "198.51.100.1", "203.0.113.255", "224.0.0.1", "239.255.255.255", "240.0.0.1", "255.255.255.255",
+            "::", "::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::1", "100::1", "2001::1", "2001:1::1",
+            "2001:2::1", "2001:10::1", "2001:db8::1", "2002:a00:1::1", "3fff::1", "3fff:fff::1", "5f00::1", "fc00::1", "fd00:ec2::254", "fe80::1", "fec0::1", "ff02::1",
+        ];
+        for text in private {
+            assert!(!is_public(text.parse().unwrap()), "{}", text);
+        }
+        let public = [
+            "1.1.1.1", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "126.255.255.255", "128.0.0.0", "162.159.135.232", "169.253.255.255",
+            "169.255.0.0", "172.15.255.255", "172.32.0.0", "191.255.255.255", "192.0.1.1", "192.0.3.0", "192.167.255.255", "192.169.0.0", "198.17.255.255",
+            "198.20.0.0", "198.51.99.255", "203.0.114.0", "223.255.255.255", "::ffff:1.1.1.1", "64:ff9b::101:101", "2000::1", "2001:200::1", "2001:4860:4860::8888",
+            "2001:db7::1", "2001:db9::1", "2003::1", "2606:4700::6810:84e5", "3ffe::1", "3fff:1000::1",
+        ];
+        for text in public {
+            assert!(is_public(text.parse().unwrap()), "{}", text);
+        }
+    }
+
+    #[test]
+    fn a_name_that_leads_inside_is_never_dialed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for host in ["localhost", "127.0.0.1", "::ffff:127.0.0.1"] {
+            assert_eq!(dial(host, port, true, deadline).err(), Some(DialError::PrivateAddress), "{}", host);
+        }
+        for host in ["127.1", "2130706433", "0x7f000001", "0177.0.0.1"] {
+            assert!(dial(host, port, true, deadline).is_err(), "{}", host);
+        }
+        assert!(listener.accept().is_err());
+        assert!(dial("localhost", port, false, deadline).is_ok());
+        assert!(listener.accept().is_ok());
+    }
+
+    #[test]
+    fn a_failure_says_what_happened() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(dial("127.0.0.1", port, false, deadline).err(), Some(DialError::Failed));
+        assert_eq!(dial("no-such-name.invalid", port, false, deadline).err(), Some(DialError::Failed));
+        assert_eq!(dial("127.0.0.1", port, false, Instant::now()).err(), Some(DialError::Timeout));
+    }
+}

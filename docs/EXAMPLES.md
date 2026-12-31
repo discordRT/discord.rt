@@ -1,10 +1,18 @@
 # Examples
 
-Each example is a complete program built with discord.rt and Rattle's standard library. The [Kickstart](KICKSTART.md) shows how to set up Rattle. You also need the token of a bot from the [Developer Portal][developer-portal]. When a program cannot go on, it prints the reason Discord gave.
+Each example is a complete program in one file. The [Kickstart](KICKSTART.md) shows how to set up Rattle, and the token comes from your bot in the [Developer Portal][portal]. A program that cannot go on prints the reason.
+
+## quickstart
+
+Sends one message and ends. It uses `Rest` alone, the part of the library that calls the routes of Discord.
+
+```sh
+DISCORD_TOKEN=your-token DISCORD_CHANNEL_ID=your-channel bazel run //examples/quickstart
+```
 
 ## ping
 
-Answers `pong` to every `!ping`. It shows `Client::auto_runtime`, automatic sharding and typed events. Enable the Message Content intent for your bot in the Developer Portal first.
+Answers `pong` to every `!ping`. Turn on the Message Content intent of your bot in the Developer Portal first.
 
 ```sh
 DISCORD_TOKEN=your-token bazel run //examples/ping
@@ -12,33 +20,36 @@ DISCORD_TOKEN=your-token bazel run //examples/ping
 
 ## slash
 
-Registers the global command `/ping` when the bot connects, and answers it with `pong`. It shows `sync_global_commands` and `api_create_interaction_response`. A new global command can take a while to appear.
+Registers the command `/say`, with a text option, and answers with that text.
 
 ```sh
 DISCORD_TOKEN=your-token bazel run //examples/slash
 ```
 
+## form
+
+`/feedback` opens a form with a menu and a text field. The answers come back in an embed with a button, and pressing it answers only the person who did.
+
+```sh
+DISCORD_TOKEN=your-token bazel run //examples/form
+```
+
+## moderation
+
+`!clean` deletes the last messages of the channel for whoever has the Manage Messages permission. It shows the cache, the permissions of a member in a channel and the reason in the audit log. It needs the Message Content intent too.
+
+```sh
+DISCORD_TOKEN=your-token bazel run //examples/moderation
+```
+
 ## voice
 
-Joins a voice channel and sends a frame of Opus silence every 20 ms. The call runs in its own thread:
-
-- `VoiceJoin` pairs the two events Discord answers a join with, and gives a new connection each time the voice server changes.
-- `can_send` says when the call is ready for audio, and `AudioClock` when the next frame is due.
-- `privacy_code` gives the code to compare with the one in Discord when the call is end-to-end encrypted.
+Joins a voice channel, repeats what one person says and prints the privacy code of the call, which Discord shows in the call too.
 
 ```sh
-DISCORD_TOKEN=your-token DISCORD_GUILD_ID=your-server DISCORD_CHANNEL_ID=your-voice-channel bazel run //examples/voice
+DISCORD_TOKEN=your-token DISCORD_GUILD_ID=your-server DISCORD_CHANNEL_ID=your-voice-channel DISCORD_USER_ID=your-id bazel run //examples/voice
 ```
 
-To play audio, send your own Opus frames with `send_opus_frame`. The [opus][opus] library reads them from a file.
+The [guide](GUIDE.md) goes on from here, one task at a time.
 
-## quickstart
-
-Fetches the bot's user and sends one message, with the REST client alone. Put the id of your channel in `examples/quickstart/src/main.rt` before you run it.
-
-```sh
-DISCORD_TOKEN=your-token bazel run //examples/quickstart
-```
-
-[developer-portal]: https://discord.com/developers/applications
-[opus]: https://github.com/discordRT/opus
+[portal]: https://discord.com/developers/applications

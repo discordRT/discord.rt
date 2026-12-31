@@ -25,18 +25,18 @@ discord.rt is a [Rattle][rattle] library for the [Discord API][discord-api]. A s
 
 ## Modules
 
-- `client` ([source][client-source]) - The entry point: connects, receives typed events and sends messages
+- `bot` ([source][bot-source]) - The entry point: connects, receives typed events and sends messages
 - `rest` ([source][rest-source]) - REST client with rate limiting, retries, file uploads and binary responses
-- `rest_generated` ([source][rest-generated-source]) - All 250 REST operations, generated from Discord's OpenAPI specification
-- `gateway_runtime` ([source][gateway-runtime-source]) - Gateway connection with heartbeats, resume and automatic sharding
-- `gateway_events` ([source][gateway-events-source]) - The 79 gateway events as typed values
+- `resources` ([source][resources-source]) - Every REST operation, with one module for each topic of Discord's documentation
+- `gateway` ([source][gateway-source]) - Gateway connection with heartbeats, resume and automatic sharding
+- `events` ([source][events-source]) - The 79 gateway events as typed values
 - `cache` ([source][cache-source]) - Optional cache for guilds, channels, roles, members and messages
-- `app_commands` ([source][app-commands-source]) - Slash command definitions and interaction option parsing
-- `components_v2` ([source][components-source]) - Builders for message components and modals
-- `voice_runtime` ([source][voice-runtime-source]) - Voice connection: gateway v8, UDP and packet encryption
+- `command` ([source][command-source]) - Slash command definitions
+- `interaction` ([source][interaction-source]) - Interaction options, form fields and answers
+- `component` ([source][component-source]) - Builders for message components and modals
+- `voice` ([source][voice-source]) - Voice connection: gateway v8, UDP and packet encryption
 - `dave` ([source][dave-source]) - DAVE protocol and MLS for end-to-end encrypted voice
 - `tls` ([source][tls-source]) - TLS 1.3, HTTP and WebSocket, written in Rattle
-- `codegen` ([source][codegen-source]) - The generator that produces the REST layer from the specification
 
 ## Links
 
@@ -51,6 +51,12 @@ discord.rt is a [Rattle][rattle] library for the [Discord API][discord-api]. A s
 - [Rattle][rattle]
 - [GitHub][github]
 - [Releases][github-releases]
+
+## Sponsor
+
+<a href="https://bliphost.com"><img src="https://bliphost.com/img/crew-scene.svg" width="384" alt="Spike, Blippy and Collie, the crew of Blip Host" /></a>
+
+[Blip Host][bliphost] sponsors discord.rt. It keeps Discord bots online: your own in Node.js, Bun, Python or Go, and open-source ones that start with one click.
 
 ## Contributing
 
@@ -74,18 +80,19 @@ If something in the library is unclear or is not working for you, join our [Disc
 [changelog]: CHANGELOG.md
 [bot-template]: https://github.com/discordRT/bot-template
 [opus]: https://github.com/discordRT/opus
+[bliphost]: https://bliphost.com
 [contributing]: CONTRIBUTING.md
 [code-of-conduct]: CODE_OF_CONDUCT.md
 [security]: SECURITY.md
-[client-source]: src/all/client.rt
+[bot-source]: src/all/bot.rt
 [rest-source]: src/all/rest.rt
-[rest-generated-source]: src/all/rest_generated.rt
-[gateway-runtime-source]: src/all/gateway_runtime.rt
-[gateway-events-source]: src/all/gateway_events.rt
+[resources-source]: src/all/resources
+[gateway-source]: src/all/gateway.rt
+[events-source]: src/all/events.rt
 [cache-source]: src/all/cache.rt
-[app-commands-source]: src/all/app_commands.rt
-[components-source]: src/all/components_v2.rt
-[voice-runtime-source]: src/all/voice_runtime.rt
+[command-source]: src/all/resources/command.rt
+[interaction-source]: src/all/resources/interaction.rt
+[component-source]: src/all/resources/component.rt
+[voice-source]: src/all/voice.rt
 [dave-source]: src/all/dave.rt
 [tls-source]: src/all/tls.rt
-[codegen-source]: codegen

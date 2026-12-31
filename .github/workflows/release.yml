@@ -71,7 +71,7 @@ jobs:
 
       - name: Bazel test
         working-directory: discord.rt
-        run: bazel test //:discord_test //codegen:codegen_test --test_output=errors
+        run: bazel test //:discord_test --test_output=errors
 
       - name: Create an outside project that installs the tag
         run: |

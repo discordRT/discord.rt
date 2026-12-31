@@ -1,0 +1,686 @@
+macro_rules! named {
+    ($name:ident ()) => { stringify!($name) };
+    ($name:ident ($json:literal)) => { $json };
+}
+
+macro_rules! given {
+    ([$ty:ident]) => { impl IntoIterator<Item = impl Into<$ty>> };
+    ([$ty:ident by comma]) => { impl IntoIterator<Item = impl Into<$ty>> };
+    ({$key:ident => $ty:ident}) => { impl IntoIterator<Item = (impl Into<$key>, impl Into<$ty>)> };
+    ($ty:ident) => { impl Into<$ty> };
+}
+
+macro_rules! taken {
+    ($name:ident [$ty:ident]) => {{
+        let taken: std::vec::Vec<$ty> = $crate::value::gather($name);
+        taken
+    }};
+    ($name:ident [$ty:ident by comma]) => {{
+        let taken: std::vec::Vec<$ty> = $crate::value::gather($name);
+        taken
+    }};
+    ($name:ident {$key:ident => $ty:ident}) => {{
+        let taken: std::collections::BTreeMap<$key, $ty> = $crate::value::gather_map($name);
+        taken
+    }};
+    ($name:ident $ty:ident) => {{
+        let taken: $ty = $name.into();
+        taken
+    }};
+}
+
+macro_rules! start_field {
+    ($field:ident (default = $value:literal)) => { $value };
+    ($field:ident $($how:tt)?) => { Default::default() };
+}
+
+macro_rules! read_field {
+    ($object:ident $field:ident) => { $crate::value::field($object, stringify!($field))? };
+    ($object:ident $field:ident ($name:literal)) => { $crate::value::field($object, $name)? };
+    ($object:ident $field:ident (required)) => { $crate::value::required($object, stringify!($field))? };
+    ($object:ident $field:ident ($name:literal, required)) => { $crate::value::required($object, $name)? };
+    ($object:ident $field:ident (default)) => { $crate::value::field::<Option<_>>($object, stringify!($field))?.unwrap_or_default() };
+    ($object:ident $field:ident (default = $value:literal)) => { $crate::value::field::<Option<_>>($object, stringify!($field))?.unwrap_or($value) };
+    ($object:ident $field:ident (newer = $newer:literal)) => { $crate::value::newest($object, $newer, stringify!($field))? };
+    ($object:ident $field:ident (present)) => { $object.get(stringify!($field)).is_some() };
+    ($object:ident $field:ident (flatten)) => { $crate::FromJson::from_json($object)? };
+}
+
+#[macro_derive(attributes(json))]
+macro_rules! Object {
+    derive() ($(#[$attribute:meta])* pub struct $name:ident {
+        $($(#[json $how:tt])? pub $field:ident: $ty:ty,)*
+    }) => {
+        impl Default for $name {
+            fn default() -> $name {
+                $name {
+                    $($field: $crate::declare::start_field!($field $($how)?),)*
+                }
+            }
+        }
+
+        impl $crate::FromJson for $name {
+            fn from_json(object: &$crate::JsonValue) -> Result<$name, $crate::DecodeError> {
+                $crate::value::check_object(object)?;
+                Ok($name {
+                    $($field: $crate::declare::read_field!(object $field $($how)?),)*
+                })
+            }
+
+            fn absent() -> Option<$name> {
+                Some(Default::default())
+            }
+        }
+    };
+}
+
+macro_rules! from_need {
+    ($name:ident ($need:ident String)) => {
+        impl From<&str> for $name {
+            fn from(value: &str) -> $name {
+                $name::new(value)
+            }
+        }
+
+        impl From<&std::string::String> for $name {
+            fn from(value: &std::string::String) -> $name {
+                $name::new(value.as_str())
+            }
+        }
+
+        impl From<std::string::String> for $name {
+            fn from(value: std::string::String) -> $name {
+                $name::new(value)
+            }
+        }
+    };
+    ($name:ident ($need:ident [$ty:ident])) => {
+        impl From<std::vec::Vec<$ty>> for $name {
+            fn from(value: std::vec::Vec<$ty>) -> $name {
+                $name::new(value)
+            }
+        }
+
+        impl<const N: usize> From<[$ty; N]> for $name {
+            fn from(value: [$ty; N]) -> $name {
+                $name::new(value)
+            }
+        }
+    };
+    ($name:ident ($need:ident $ty:ident)) => {
+        impl From<$ty> for $name {
+            fn from(value: $ty) -> $name {
+                $name::new(value)
+            }
+        }
+    };
+    ($name:ident ($($need:tt)*)) => {};
+}
+
+macro_rules! from_text {
+    ($($name:ident)*) => {$(
+        impl From<&str> for $name {
+            fn from(text: &str) -> $name {
+                $name::new(text)
+            }
+        }
+
+        impl From<&std::string::String> for $name {
+            fn from(text: &std::string::String) -> $name {
+                $name::new(text.as_str())
+            }
+        }
+
+        impl From<std::string::String> for $name {
+            fn from(text: std::string::String) -> $name {
+                $name::new(text)
+            }
+        }
+    )*};
+}
+
+macro_rules! grow {
+    ($field:ident [$ty:ident] with $one:ident) => {
+        pub fn $one(mut self, $one: impl Into<$ty>) -> Self {
+            self.$field.push($one.into());
+            self
+        }
+    };
+    ($field:ident {$key:ident => $ty:ident} with $one:ident) => {
+        pub fn $one(mut self, key: impl Into<$key>, $one: impl Into<$ty>) -> Self {
+            self.$field.insert(key.into(), $one.into());
+            self
+        }
+    };
+}
+
+macro_rules! build {
+    ($($name:ident $(($($need:ident $(as $need_json:literal)?: $what:tt),*))? {
+        $($fixed:literal = $value:expr,)*
+        $($field:ident $(as $json:literal)?: $kind:tt $($word:ident $other:ident)*,)*
+    })*) => {$(
+        impl $name {
+            pub fn new($($($need: $crate::declare::given!($what)),*)?) -> $name {
+                $name {
+                    $($($need: $crate::value::Hold::hold($crate::declare::taken!($need $what)),)*)?
+                    ..Default::default()
+                }
+            }
+
+            $(
+                pub fn $field(mut self, $field: $crate::declare::given!($kind)) -> $name {
+                    self.$field = $crate::value::Hold::hold($crate::declare::taken!($field $kind));
+                    self
+                }
+
+                $($crate::declare::grow! { $field $kind $word $other })*
+            )*
+        }
+
+        impl $crate::ToJson for $name {
+            fn to_json(&self) -> $crate::JsonValue {
+                let start: $name = Default::default();
+                let mut out = $crate::value::Fields::new();
+                $(out.put($fixed, &$value);)*
+                $($(out.put($crate::declare::named!($need ($($need_json)?)), &self.$need);)*)?
+                $(out.put_changed($crate::declare::named!($field ($($json)?)), &self.$field, &start.$field);)*
+                out.end()
+            }
+        }
+
+        $crate::declare::from_need! { $name ($($($need $what)*)?) }
+    )*};
+}
+
+macro_rules! need {
+    ($parts:ident $name:ident $json:tt Upload) => {
+        $parts.form();
+        $parts.attach($crate::declare::named!($name $json), $name.into());
+    };
+    ($parts:ident $name:ident $json:tt JsonValue) => {
+        $parts.raw($name.into());
+    };
+    ($parts:ident $name:ident $json:tt $what:tt) => {
+        $parts.set($crate::declare::named!($name $json), $crate::declare::taken!($name $what));
+    };
+}
+
+macro_rules! setter {
+    ($field:ident $json:tt Upload) => {
+        pub fn $field(mut self, $field: impl Into<$crate::Upload>) -> Self {
+            self.parts.attach($crate::declare::named!($field $json), $field.into());
+            self
+        }
+    };
+    ($field:ident $json:tt $kind:tt) => {
+        pub fn $field(mut self, $field: $crate::declare::given!($kind)) -> Self {
+            self.parts.set($crate::declare::named!($field $json), $crate::declare::taken!($field $kind));
+            self
+        }
+    };
+    ($field:ident $json:tt $kind:tt or $clear:ident) => {
+        pub fn $clear(mut self) -> Self {
+            self.parts.null($crate::declare::named!($field $json));
+            self
+        }
+    };
+    ($field:ident $json:tt $kind:tt or_empty $clear:ident) => {
+        pub fn $clear(mut self) -> Self {
+            self.parts.empty($crate::declare::named!($field $json));
+            self
+        }
+    };
+    ($field:ident $json:tt [$ty:ident] with $one:ident) => {
+        pub fn $one(mut self, $one: impl Into<$ty>) -> Self {
+            let one: $ty = $one.into();
+            self.parts.push($crate::declare::named!($field $json), one);
+            self
+        }
+    };
+    ($field:ident $json:tt {$key:ident => $ty:ident} with $one:ident) => {
+        pub fn $one(mut self, key: impl Into<$key>, $one: impl Into<$ty>) -> Self {
+            let key: $key = key.into();
+            let one: $ty = $one.into();
+            self.parts.insert($crate::declare::named!($field $json), format!("{}", key), one);
+            self
+        }
+    };
+}
+
+macro_rules! setters {
+    ($field:ident $json:tt $kind:tt $($word:ident $other:ident)*) => {
+        $crate::declare::setter! { $field $json $kind }
+
+        $($crate::declare::setter! { $field $json $kind $word $other })*
+    };
+}
+
+macro_rules! question {
+    ($field:ident $json:tt [$ty:ident]) => {
+        pub fn $field(mut self, $field: $crate::declare::given!([$ty])) -> Self {
+            self.parts.ask_all($crate::declare::named!($field $json), $crate::declare::taken!($field [$ty]));
+            self
+        }
+    };
+    ($field:ident $json:tt [$ty:ident by comma]) => {
+        pub fn $field(mut self, $field: $crate::declare::given!([$ty])) -> Self {
+            self.parts.ask_joined($crate::declare::named!($field $json), $crate::declare::taken!($field [$ty]));
+            self
+        }
+    };
+    ($field:ident $json:tt $ty:ident) => {
+        pub fn $field(mut self, $field: impl Into<$ty>) -> Self {
+            self.parts.ask($crate::declare::named!($field $json), $crate::declare::taken!($field $ty));
+            self
+        }
+    };
+    ($field:ident $json:tt [$ty:ident] with $one:ident) => {
+        pub fn $one(mut self, $one: impl Into<$ty>) -> Self {
+            let one: $ty = $one.into();
+            self.parts.ask_more($crate::declare::named!($field $json), one);
+            self
+        }
+    };
+    ($field:ident $json:tt [$ty:ident by comma] with $one:ident) => {
+        pub fn $one(mut self, $one: impl Into<$ty>) -> Self {
+            let one: $ty = $one.into();
+            self.parts.ask_joined_more($crate::declare::named!($field $json), one);
+            self
+        }
+    };
+}
+
+macro_rules! questions {
+    ($field:ident $json:tt $kind:tt $($word:ident $other:ident)*) => {
+        $crate::declare::question! { $field $json $kind }
+
+        $($crate::declare::question! { $field $json $kind $word $other })*
+    };
+}
+
+macro_rules! no_need {
+    ($name:ident ()) => {
+        impl Default for $name {
+            fn default() -> $name {
+                $name::new()
+            }
+        }
+
+        impl From<()> for $name {
+            fn from(_nothing: ()) -> $name {
+                $name::new()
+            }
+        }
+    };
+    ($name:ident ($($need:ident)+)) => {};
+}
+
+macro_rules! sent {
+    ($name:ident ($($need:ident $what:tt)*) $($last:ident)?) => {
+        impl From<$name> for $crate::request::Parts {
+            fn from(request: $name) -> $crate::request::Parts {
+                request.parts $(.$last())?
+            }
+        }
+
+        impl $crate::ToJson for $name {
+            fn to_json(&self) -> $crate::JsonValue {
+                $crate::request::Parts::from(self.clone()).to_json()
+            }
+        }
+
+        $crate::declare::no_need! { $name ($($need)*) }
+        $crate::declare::from_need! { $name ($($need $what)*) }
+    };
+}
+
+macro_rules! request {
+    (pub struct $name:ident ? $(($($need:ident: $what:tt),*))? {
+        $($field:ident $(as $json:literal)?: $kind:tt $($word:ident $other:ident)*,)*
+    }) => {
+        #[derive(Drop, Clone, Debug, PartialEq)]
+        pub struct $name {
+            parts: $crate::request::Parts,
+        }
+
+        impl $name {
+            #[allow(unused_mut)]
+            pub fn new($($($need: $crate::declare::given!($what)),*)?) -> $name {
+                let mut parts = $crate::request::Parts::new();
+                $($(parts.ask(stringify!($need), $crate::declare::taken!($need $what));)*)?
+                $name { parts }
+            }
+
+            $($crate::declare::questions! { $field ($($json)?) $kind $($word $other)* })*
+        }
+
+        $crate::declare::sent! { $name ($($($need $what)*)?) }
+    };
+    (pub struct $name:ident $(($($need:ident $(as $need_json:literal)?: $what:tt),*))? $(through $last:ident)? {
+        $($fixed:literal = $value:expr,)*
+        $($field:ident $(as $json:literal)?: $kind:tt $($word:ident $other:ident)*,)*
+    } $(? {
+        $($asked:ident $(as $asked_json:literal)?: $asked_kind:tt $($asked_word:ident $asked_other:ident)*,)*
+    })?) => {
+        #[derive(Drop, Clone, Debug, PartialEq)]
+        pub struct $name {
+            parts: $crate::request::Parts,
+        }
+
+        impl $name {
+            #[allow(unused_mut)]
+            pub fn new($($($need: $crate::declare::given!($what)),*)?) -> $name {
+                let mut parts = $crate::request::Parts::with_body();
+                $($($crate::declare::need! { parts $need ($($need_json)?) $what })*)?
+                $(parts.set($fixed, $value);)*
+                $name { parts }
+            }
+
+            pub fn set(mut self, name: &str, value: impl Into<$crate::JsonValue>) -> $name {
+                let value: $crate::JsonValue = value.into();
+                self.parts.set(name, value);
+                self
+            }
+
+            $($crate::declare::setters! { $field ($($json)?) $kind $($word $other)* })*
+
+            $($($crate::declare::questions! { $asked ($($asked_json)?) $asked_kind $($asked_word $asked_other)* })*)?
+        }
+
+        $crate::declare::sent! { $name ($($($need $what)*)?) $($last)? }
+    };
+}
+
+macro_rules! codes {
+    ($(pub enum $name:ident { $($variant:ident = $code:literal,)* })*) => {$(
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum $name {
+            $($variant,)*
+            Unknown(i64),
+        }
+
+        impl $name {
+            pub const fn from_value(value: i64) -> $name {
+                match value {
+                    $($code => $name::$variant,)*
+                    other => $name::Unknown(other),
+                }
+            }
+
+            pub const fn value(self) -> i64 {
+                match self {
+                    $($name::$variant => $code,)*
+                    $name::Unknown(other) => other,
+                }
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> $name {
+                $name::from_value(0)
+            }
+        }
+
+        impl $crate::FromJson for $name {
+            fn from_json(value: &$crate::JsonValue) -> Result<$name, $crate::DecodeError> {
+                Ok($name::from_value(<i64 as $crate::FromJson>::from_json(value)?))
+            }
+
+            fn absent() -> Option<$name> {
+                Some(Default::default())
+            }
+        }
+
+        impl $crate::ToJson for $name {
+            fn to_json(&self) -> $crate::JsonValue {
+                $crate::ToJson::to_json(&self.value())
+            }
+        }
+    )*};
+}
+
+macro_rules! names {
+    ($(pub enum $name:ident { $($variant:ident = $text:literal,)* })*) => {$(
+        #[derive(Drop, Clone, Debug, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum $name {
+            $($variant,)*
+            Unknown(std::string::String),
+        }
+
+        impl $name {
+            pub fn from_value(value: &str) -> $name {
+                match value {
+                    $($text => $name::$variant,)*
+                    other => $name::Unknown(std::string::String::from(other)),
+                }
+            }
+
+            pub fn value(&self) -> &str {
+                match self {
+                    $($name::$variant => $text,)*
+                    $name::Unknown(other) => other.as_str(),
+                }
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> $name {
+                $name::Unknown(std::string::String::new())
+            }
+        }
+
+        impl $crate::FromJson for $name {
+            fn from_json(value: &$crate::JsonValue) -> Result<$name, $crate::DecodeError> {
+                let text = <std::string::String as $crate::FromJson>::from_json(value)?;
+                Ok($name::from_value(text.as_str()))
+            }
+
+            fn absent() -> Option<$name> {
+                Some(Default::default())
+            }
+        }
+
+        impl $crate::ToJson for $name {
+            fn to_json(&self) -> $crate::JsonValue {
+                $crate::JsonValue::String(std::string::String::from(self.value()))
+            }
+        }
+    )*};
+}
+
+macro_rules! flag_set {
+    ($name:ident { $($flag:ident = $bit:expr,)* }) => {
+        #[derive(Clone, Copy, Default, PartialEq, Eq)]
+        pub struct $name(u64);
+
+        impl $name {
+            $(pub const $flag: $name = $name($bit);)*
+
+            const TABLE: &'static [(&'static str, u64)] = &[$((stringify!($flag), $bit)),*];
+
+            pub const fn from_bits_truncate(bits: u64) -> $name {
+                $name(bits)
+            }
+
+            pub const fn bits(self) -> u64 {
+                self.0
+            }
+
+            pub fn names(self) -> std::vec::Vec<&'static str> {
+                $crate::declare::names_in(self.0, $name::TABLE)
+            }
+
+            pub const fn contains(self, other: $name) -> bool {
+                self.0 & other.0 == other.0
+            }
+
+            pub const fn intersects(self, other: $name) -> bool {
+                self.0 & other.0 != 0
+            }
+
+            pub const fn union(self, other: $name) -> $name {
+                $name(self.0 | other.0)
+            }
+
+            pub const fn intersection(self, other: $name) -> $name {
+                $name(self.0 & other.0)
+            }
+
+            pub const fn difference(self, other: $name) -> $name {
+                $name(self.0 & !other.0)
+            }
+
+            pub const fn is_empty(self) -> bool {
+                self.0 == 0
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                $crate::declare::write_flags(f, stringify!($name), self.0, $name::TABLE)
+            }
+        }
+
+        impl std::ops::BitOr for $name {
+            type Output = $name;
+
+            fn bitor(self, other: $name) -> $name {
+                self.union(other)
+            }
+        }
+
+        impl std::ops::BitAnd for $name {
+            type Output = $name;
+
+            fn bitand(self, other: $name) -> $name {
+                self.intersection(other)
+            }
+        }
+
+        impl std::ops::BitOrAssign for $name {
+            fn bitor_assign(&mut self, other: $name) {
+                *self = self.union(other);
+            }
+        }
+
+        impl $crate::FromJson for $name {
+            fn from_json(value: &$crate::JsonValue) -> Result<$name, $crate::DecodeError> {
+                Ok($name(<u64 as $crate::FromJson>::from_json(value)?))
+            }
+
+            fn absent() -> Option<$name> {
+                Some(Default::default())
+            }
+        }
+    };
+}
+
+macro_rules! flags {
+    ($(pub struct $name:ident { $($flags:tt)* })*) => {$(
+        $crate::declare::flag_set! { $name { $($flags)* } }
+
+        impl $crate::ToJson for $name {
+            fn to_json(&self) -> $crate::JsonValue {
+                $crate::ToJson::to_json(&self.0)
+            }
+        }
+    )*};
+    (pub struct $name:ident as text { $($flags:tt)* }) => {
+        $crate::declare::flag_set! { $name { $($flags)* } }
+
+        impl $crate::ToJson for $name {
+            fn to_json(&self) -> $crate::JsonValue {
+                $crate::JsonValue::String(format!("{}", self.0))
+            }
+        }
+    };
+}
+
+pub(crate) use {
+    build, codes, flag_set, flags, from_need, from_text, given, grow, named, names, need, no_need, question, questions, read_field, request, sent, setter, setters,
+    start_field, taken, Object,
+};
+
+use std::fmt;
+use std::vec::Vec;
+
+pub(crate) fn names_in(bits: u64, table: &[(&'static str, u64)]) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for (name, bit) in table {
+        if bits & *bit != 0 {
+            names.push(*name);
+        }
+    }
+    names
+}
+
+pub(crate) fn write_flags(f: &mut fmt::Formatter<'_>, kind: &str, bits: u64, table: &[(&'static str, u64)]) -> fmt::Result {
+    write!(f, "{}(", kind)?;
+    let mut unnamed = bits;
+    let mut separator = "";
+    for (name, bit) in table {
+        if bits & *bit != 0 {
+            write!(f, "{}{}", separator, name)?;
+            separator = " | ";
+            unnamed &= !*bit;
+        }
+    }
+    if unnamed != 0 {
+        write!(f, "{}{:#x}", separator, unnamed)?;
+    }
+    f.write_str(")")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::*;
+
+    fn read<T: FromJson>(text: &str) -> Result<T, DecodeError> {
+        T::from_json(&JsonValue::parse(text).unwrap())
+    }
+
+    #[test]
+    fn an_object_needs_its_id_and_little_else() {
+        let user: User = read("{\"id\":\"5\"}").unwrap();
+        assert_eq!((user.id, user.username.as_str(), user.bot, user.banner.is_none()), (Snowflake::new(5), "", false, true));
+        assert_eq!(read::<User>("{\"username\":\"rattle\"}").unwrap_err().to_string(), "id: missing");
+        assert_eq!(read::<User>("{\"id\":\"5\",\"bot\":\"yes\"}").unwrap_err().to_string(), "bot: expected true or false");
+        assert_eq!(read::<User>("[]").unwrap_err().to_string(), "expected an object");
+        assert_eq!(read::<Vec<User>>("[{\"id\":\"5\"},7]").unwrap_err().to_string(), "1: expected an object");
+    }
+
+    #[test]
+    fn a_value_discord_adds_later_is_kept() {
+        let kind: ChannelType = read("99").unwrap();
+        assert_eq!((kind, kind.value()), (ChannelType::Unknown(99), 99));
+        assert_eq!(ChannelType::from_value(0), ChannelType::GuildText);
+        let status: Status = read("\"streaming\"").unwrap();
+        assert_eq!(status.to_json(), JsonValue::from("streaming"));
+        assert_eq!(read::<Status>("\"dnd\""), Ok(Status::DoNotDisturb));
+    }
+
+    #[test]
+    fn flags_say_their_names() {
+        let flags = MessageFlags::EPHEMERAL | MessageFlags::from_bits_truncate(1 << 60);
+        assert_eq!(format!("{:?}", flags).as_str(), "MessageFlags(EPHEMERAL | 0x1000000000000000)");
+        assert_eq!(format!("{:?}", MessageFlags::default()).as_str(), "MessageFlags()");
+        assert_eq!((Permissions::SEND_MESSAGES | Permissions::VIEW_CHANNEL).names(), vec!["VIEW_CHANNEL", "SEND_MESSAGES"]);
+        assert_eq!(MessageFlags::EPHEMERAL.to_json(), JsonValue::from(64));
+    }
+
+    #[test]
+    fn a_request_takes_fields_from_the_future() {
+        let message = CreateMessage::from("Hello").set("new_field", true).set("content", "Hi").set("other", vec![JsonValue::from(1)]);
+        assert_eq!(format!("{}", message.to_json()).as_str(), "{\"content\":\"Hi\",\"new_field\":true,\"other\":[1]}");
+    }
+
+    #[test]
+    fn permissions_travel_as_text() {
+        let permissions: Permissions = read("\"2251799813685256\"").unwrap();
+        assert_eq!(permissions, Permissions::PIN_MESSAGES | Permissions::ADMINISTRATOR);
+        assert_eq!(permissions.to_json(), JsonValue::from("2251799813685256"));
+        assert!(read::<Permissions>("\"many\"").is_err());
+    }
+}

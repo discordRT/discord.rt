@@ -1,0 +1,71 @@
+use crate::declare::{codes, request, Object};
+use crate::*;
+use std::string::String;
+
+codes! {
+    pub enum StageInstancePrivacyLevel {
+        Public = 1,
+        GuildOnly = 2,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct StageInstance {
+    pub id: Snowflake,
+    pub guild_id: Snowflake,
+    pub channel_id: Snowflake,
+    pub topic: String,
+    pub privacy_level: StageInstancePrivacyLevel,
+    pub discoverable_disabled: bool,
+    pub guild_scheduled_event_id: Option<Snowflake>,
+}
+
+request! {
+    pub struct CreateStageInstance(channel_id: Snowflake, topic: String) {
+        privacy_level: StageInstancePrivacyLevel,
+        send_start_notification: bool,
+        guild_scheduled_event_id: Snowflake,
+    }
+}
+
+request! {
+    pub struct ModifyStageInstance {
+        topic: String,
+        privacy_level: StageInstancePrivacyLevel,
+    }
+}
+
+impl Rest {
+    pub fn create_stage_instance(&self, request: impl Into<CreateStageInstance>) -> Result<StageInstance, Error> {
+        self.post("/stage-instances", request.into())
+    }
+
+    pub fn get_stage_instance(&self, channel_id: Snowflake) -> Result<StageInstance, Error> {
+        self.get(format!("/stage-instances/{channel_id}"), ())
+    }
+
+    pub fn modify_stage_instance(&self, channel_id: Snowflake, request: impl Into<ModifyStageInstance>) -> Result<StageInstance, Error> {
+        self.patch(format!("/stage-instances/{channel_id}"), request.into())
+    }
+
+    pub fn delete_stage_instance(&self, channel_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/stage-instances/{channel_id}"), ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "POST /stage-instances" => rest.create_stage_instance(CreateStageInstance::new(id(1), "Questions").send_start_notification(true)),
+            "GET /stage-instances/1" => rest.get_stage_instance(id(1)),
+            "PATCH /stage-instances/1" => rest.modify_stage_instance(id(1), ModifyStageInstance::new().topic("Answers")),
+            "DELETE /stage-instances/1" => rest.delete_stage_instance(id(1)),
+        }
+    }
+}

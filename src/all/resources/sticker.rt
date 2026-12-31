@@ -1,0 +1,129 @@
+use crate::declare::{codes, request, Object};
+use crate::*;
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum StickerType {
+        Standard = 1,
+        Guild = 2,
+    }
+
+    pub enum StickerFormatType {
+        Png = 1,
+        Apng = 2,
+        Lottie = 3,
+        Gif = 4,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Sticker {
+    pub id: Snowflake,
+    pub pack_id: Option<Snowflake>,
+    pub name: String,
+    pub description: Option<String>,
+    pub tags: String,
+    #[json("type", required)]
+    pub kind: StickerType,
+    pub format_type: StickerFormatType,
+    #[json(default = true)]
+    pub available: bool,
+    pub guild_id: Option<Snowflake>,
+    pub user: Option<Box<User>>,
+    pub sort_value: Option<i64>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct StickerItem {
+    pub id: Snowflake,
+    pub name: String,
+    pub format_type: StickerFormatType,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct StickerPack {
+    pub id: Snowflake,
+    pub stickers: Vec<Sticker>,
+    pub name: String,
+    pub sku_id: Snowflake,
+    pub cover_sticker_id: Option<Snowflake>,
+    pub description: String,
+    pub banner_asset_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct StickerPacks {
+    pub sticker_packs: Vec<StickerPack>,
+}
+
+request! {
+    pub struct CreateGuildSticker(name: String, description: String, tags: String, file: Upload) {}
+}
+
+request! {
+    pub struct ModifyGuildSticker {
+        name: String,
+        description: String or clear_description,
+        tags: String,
+    }
+}
+
+impl Rest {
+    pub fn get_sticker(&self, sticker_id: Snowflake) -> Result<Sticker, Error> {
+        self.get(format!("/stickers/{sticker_id}"), ())
+    }
+
+    pub fn list_sticker_packs(&self) -> Result<StickerPacks, Error> {
+        self.get("/sticker-packs", ())
+    }
+
+    pub fn get_sticker_pack(&self, pack_id: Snowflake) -> Result<StickerPack, Error> {
+        self.get(format!("/sticker-packs/{pack_id}"), ())
+    }
+
+    pub fn list_guild_stickers(&self, guild_id: Snowflake) -> Result<Vec<Sticker>, Error> {
+        self.get(format!("/guilds/{guild_id}/stickers"), ())
+    }
+
+    pub fn get_guild_sticker(&self, guild_id: Snowflake, sticker_id: Snowflake) -> Result<Sticker, Error> {
+        self.get(format!("/guilds/{guild_id}/stickers/{sticker_id}"), ())
+    }
+
+    pub fn create_guild_sticker(&self, guild_id: Snowflake, request: impl Into<CreateGuildSticker>) -> Result<Sticker, Error> {
+        self.post(format!("/guilds/{guild_id}/stickers"), request.into())
+    }
+
+    pub fn modify_guild_sticker(&self, guild_id: Snowflake, sticker_id: Snowflake, request: impl Into<ModifyGuildSticker>) -> Result<Sticker, Error> {
+        self.patch(format!("/guilds/{guild_id}/stickers/{sticker_id}"), request.into())
+    }
+
+    pub fn delete_guild_sticker(&self, guild_id: Snowflake, sticker_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/guilds/{guild_id}/stickers/{sticker_id}"), ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /stickers/1" => rest.get_sticker(id(1)),
+            "GET /sticker-packs" => rest.list_sticker_packs(),
+            "GET /sticker-packs/1" => rest.get_sticker_pack(id(1)),
+            "GET /guilds/1/stickers" => rest.list_guild_stickers(id(1)),
+            "GET /guilds/1/stickers/2" => rest.get_guild_sticker(id(1), id(2)),
+            "POST /guilds/1/stickers" => rest.create_guild_sticker(id(1), CreateGuildSticker::new("wave", "A hand", "wave", Upload::new("wave.png", "png"))),
+            "PATCH /guilds/1/stickers/2" => rest.modify_guild_sticker(id(1), id(2), ModifyGuildSticker::new().clear_description()),
+            "DELETE /guilds/1/stickers/2" => rest.delete_guild_sticker(id(1), id(2)),
+        }
+    }
+}

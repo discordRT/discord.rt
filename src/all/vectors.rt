@@ -1,0 +1,54 @@
+use crate::mls_crypto::MlsCipherSuite;
+use crate::value::required;
+use crate::{FromJson, JsonValue};
+use std::string::String;
+use std::vec::Vec;
+
+pub(crate) fn cases(text: &str, count: usize) -> Vec<JsonValue> {
+    match JsonValue::parse(text).unwrap() {
+        JsonValue::Array(cases) => {
+            assert_eq!(cases.len(), count);
+            cases
+        }
+        other => panic!("{:?}", other),
+    }
+}
+
+pub(crate) fn suite(case: &JsonValue) -> MlsCipherSuite {
+    MlsCipherSuite::from_id(number(case, "cipher_suite") as u16).unwrap()
+}
+
+pub(crate) fn read<T: FromJson>(case: &JsonValue, name: &str) -> T {
+    required(case, name).unwrap()
+}
+
+pub(crate) fn list(case: &JsonValue, name: &str) -> Vec<JsonValue> {
+    read(case, name)
+}
+
+pub(crate) fn with_gaps<T: FromJson>(case: &JsonValue, name: &str) -> Vec<Option<T>> {
+    case.get(name).unwrap().as_array().unwrap().iter().map(|item| Option::from_json(item).unwrap()).collect()
+}
+
+pub(crate) fn number(case: &JsonValue, name: &str) -> u32 {
+    read::<u64>(case, name) as u32
+}
+
+pub(crate) fn bytes(case: &JsonValue, name: &str) -> Vec<u8> {
+    hex(read::<String>(case, name).as_str())
+}
+
+pub(crate) fn hex(text: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks(2) {
+        out.push(digit(pair[0]) << 4 | digit(pair[1]));
+    }
+    out
+}
+
+fn digit(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        _ => byte - b'a' + 10,
+    }
+}

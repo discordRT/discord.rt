@@ -45,27 +45,13 @@ jobs:
           path: discord.rt
           fetch-depth: 1
 
-      - name: Checkout Discord API spec
-        uses: actions/checkout@v7
-        with:
-          repository: discord/discord-api-spec
-          ref: 860a27080be053cf05dc1a7f810eec5e0631ef43
-          path: discord-api-spec
-          fetch-depth: 1
-
       - name: Bazel build
         working-directory: discord.rt
         run: bazel build //...
 
       - name: Bazel test
         working-directory: discord.rt
-        run: bazel test //:discord_test //codegen:codegen_test --test_output=errors
-
-      - name: Check codegen determinism
-        working-directory: discord.rt
-        run: |
-          bazel-bin/codegen/generate "$GITHUB_WORKSPACE/discord-api-spec/specs/openapi.json"
-          git diff --exit-code -- src/all/model_generated.rt src/all/rest_generated.rt src/all/typed_generated.rt src/all/enums_generated.rt
+        run: bazel test //:discord_test --test_output=errors
 
       - name: Save build artifacts
         if: always()

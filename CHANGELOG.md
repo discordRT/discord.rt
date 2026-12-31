@@ -4,6 +4,79 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-31
+
+A new API. A bot is a `Bot` and a loop over its events. Each route of Discord has one function, with the name of its documentation, and each object has all its fields.
+
+```rust
+let bot = Bot::new(token, Intents::DEFAULT | Intents::MESSAGE_CONTENT)?;
+for event in bot.events() {
+    match event? {
+        Event::MessageCreate(message) if message.content == "!ping" => {
+            bot.reply(&message, "pong")?;
+        }
+        _ => {}
+    }
+}
+```
+
+Bots written for 0.4 need changes. [From 0.4 to 0.5](https://github.com/discordRT/discord.rt/blob/main/docs/MIGRATION.md) gives the new name of each thing, and the [guide](https://github.com/discordRT/discord.rt/blob/main/docs/GUIDE.md) has the code for each task.
+
+### Added
+
+- `Bot` joins the Gateway, REST and voice. Its copies share the connection and the limits, so a program can work in several threads.
+- `bot.watch` and `bot.wait_for` pick what you are waiting for from the events, inside the loop of the bot.
+- Objects with every field Discord documents. A message brings its attachments, embeds, components and the member who wrote it. A value this version has yet to learn is kept as `Unknown`.
+- `.file(name, bytes)` in every request that takes files: messages, answers to interactions, webhooks, forum posts, stickers and application attachments.
+- `.set(name, value)` in every request that has a body, for the fields Discord adds before the library does.
+- `bot.respond`, `bot.edit_response` and `bot.follow_up` answer interactions. Options and form fields are read by their name, such as `interaction.string("text")`.
+- `bot.with_reason("Spam")` writes the reason in the audit log for any function that takes one.
+- `bot.join` enters a voice channel and gives a `Call`. It plays Opus packets in their time, says who is speaking and follows the bot when someone moves it. `call.listen_to` asks Discord only for the audio of the people you choose.
+- The address of the images of users, members, servers, roles, emojis, stickers and applications, in every format, and `bot.download`.
+- `HttpClient` calls other services, with JSON, redirects and limits of time and size. `public_only` refuses an address that leads inside your own network, such as one written in the chat.
+- `HttpClient::perform_at` and `HttpRequest::connect_to_addresses` send to addresses the caller already checked, while the Host header and TLS check keep the original name. An idle connection is reused only when it reaches one of those addresses.
+- `SSL_CERT_DIR` names one or more folders of trusted authorities, separated by `:`. The default Linux certificate folders are read as well as the default bundle.
+- `verify_and_parse_event` checks and reads the events Discord sends over HTTP, such as someone adding the application or buying something.
+- `OAuth2` and `AuthorizationUrl` log people in with Discord, with PKCE.
+- `Rest::without_token` for programs that only use a webhook, and `Rest::bearer` for the token of a person.
+- `Timestamp`, mentions and dates in text, and emojis in one form everywhere: `"🔥"`, `"<:name:id>"` or an `Emoji`.
+- Permissions of a member in a channel, with the roles and the rules applied: `guild.permissions_in(...)`.
+- The functions of application identity profiles, and `InteractionResponse::sku_purchase_eligibility`, which says whether someone can buy an item.
+- A [guide](https://github.com/discordRT/discord.rt/blob/main/docs/GUIDE.md) that every build compiles, the [list of REST functions](https://github.com/discordRT/discord.rt/blob/main/docs/REST.md) with links to Discord's documentation, and the `form` and `moderation` examples.
+
+### Changed
+
+- The connection has its own thread. A command that takes a minute no longer leaves the bot without heartbeats.
+- Everything the bot sends through the Gateway follows Discord's limit of 120 messages a minute, with room kept for the heartbeats.
+- A field that Discord leaves out reads as empty, so one missing value no longer loses the whole answer.
+- Discord checks lengths and amounts. When it refuses one, the error names the field.
+- `Cache` learns from the events with `cache.update(&event)`, and keeps messages when you ask.
+- Lists of values, such as `ButtonStyle` or `AuditLogEvent`, are enums with the names of Discord's documentation.
+- The code follows the topics of Discord's documentation, one module for each, with its objects, its functions and their tests. The official cases of MLS are part of the test suite.
+- The cryptography is new, takes the same time whatever the key and is faster. Checking the signature of an interaction takes 0.3 ms, where it took 180.
+- TLS 1.3 answers a HelloRetryRequest, echoes its cookie and agrees on P-384, besides X25519 and P-256. It also answers a server that asks for a certificate.
+- The HelloRetryRequest, P-384 and certificate-folder work follows the pull requests from Blip Host.
+- `HttpError` tells apart a machine without root certificates, a certificate that fails its check and a server that stays on TLS 1.2.
+
+### Removed
+
+- `Client`, `GatewayRuntime`, `DiscordRest`, `RestClient`, the `api_*` functions and the builders that ended in `.build()`.
+- The TLS, WebSocket, cryptography, MLS and DAVE modules are private.
+- The functions of routes that Discord no longer documents. `bot.request` calls any route.
+
+### Fixed
+
+- Voice connects to the port Discord gives. It always used 443.
+- Voice heartbeats send `seq_ack` as -1 until a numbered message arrives, as Discord asks. They used to send null.
+- A certificate is accepted when any of its paths leads to an authority you trust. One certificate too many, or one the library cannot read, used to break the chain.
+- An address such as `https://1.1.1.1` works. The certificate can name a server by its number.
+- Ed25519 refuses a point written in a form that RFC 8032 rules out.
+- Slack- and GitHub-compatible webhooks can answer with plain text. The client accepts that answer instead of trying to decode it as JSON when the route has no JSON body.
+
+### Security
+
+- A secure connection ends only with an encrypted goodbye. Versions up to 0.4.5 also believed one in the clear, so someone in the middle could cut an answer that does not say its length and make it look whole.
+
 ## [0.4.5] - 2026-12-30
 
 For programs that open an address someone else wrote, such as a bot that downloads an image from a link in the chat.
@@ -243,7 +316,8 @@ loop {
 - A catalog of Discord REST routes.
 - A REST transport with rate-limit handling and retries.
 
-[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.4.5...HEAD
+[Unreleased]: https://github.com/discordRT/discord.rt/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/discordRT/discord.rt/compare/v0.4.5...v0.5.0
 [0.4.5]: https://github.com/discordRT/discord.rt/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/discordRT/discord.rt/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/discordRT/discord.rt/compare/v0.4.2...v0.4.3

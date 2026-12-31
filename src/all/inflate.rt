@@ -1,9 +1,6 @@
-use std::string::String;
 use std::vec::Vec;
 
-pub const ZLIB_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const ZLIB_WINDOW_BYTES: usize = 32 * 1024;
-pub const ZLIB_SUFFIX: &[u8] = &[0x00, 0x00, 0xff, 0xff];
 
 const MAX_CODE_BITS: u32 = 15;
 const END_OF_BLOCK: u16 = 256;
@@ -383,124 +380,6 @@ fn construct(lengths: &[u16]) -> Result<(Vec<u16>, Vec<u16>), InflateError> {
     Ok((count, symbol))
 }
 
-pub fn inflate_raw(data: &[u8], max_output: usize) -> Result<Vec<u8>, InflateError> {
-    let mut owned: Vec<u8> = Vec::new();
-    owned.extend_from_slice(data);
-    let mut inflater = Inflater {
-        data: owned,
-        pos: 0,
-        bitbuf: 0,
-        bitcnt: 0,
-        out: Vec::new(),
-        max_output,
-        window: Vec::new(),
-    };
-    loop {
-        let last = match inflater.bits(1) {
-            Ok(value) => value,
-            Err(error) => return Err(error),
-        };
-        let block_type = match inflater.bits(2) {
-            Ok(value) => value,
-            Err(error) => return Err(error),
-        };
-        let result = match block_type {
-            0 => inflater.stored_block(),
-            1 => inflater.fixed_block(),
-            2 => inflater.dynamic_block(),
-            _ => Err(InflateError::InvalidBlockType),
-        };
-        match result {
-            Ok(_) => {}
-            Err(error) => return Err(error),
-        }
-        if last == 1 {
-            break;
-        }
-    }
-    Ok(inflater.out)
-}
-
-pub fn adler32(data: &[u8]) -> u32 {
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    let mut i: usize = 0;
-    while i < data.len() {
-        a += data[i] as u32;
-        if a >= 65521 {
-            a -= 65521;
-        }
-        b += a;
-        if b >= 65521 {
-            b %= 65521;
-        }
-        i += 1;
-    }
-    (b << 16) | a
-}
-
-pub fn zlib_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, InflateError> {
-    if data.len() < 6 {
-        return Err(InflateError::InvalidZlibHeader);
-    }
-    let cmf = data[0] as u32;
-    let flg = data[1] as u32;
-    if (cmf & 0x0f) != 8 {
-        return Err(InflateError::InvalidZlibHeader);
-    }
-    if ((cmf << 8) | flg) % 31 != 0 {
-        return Err(InflateError::InvalidZlibHeader);
-    }
-    if (flg & 0x20) != 0 {
-        return Err(InflateError::InvalidZlibHeader);
-    }
-    let body_end = data.len() - 4;
-    let out = match inflate_raw(&data[2..body_end], max_output) {
-        Ok(value) => value,
-        Err(error) => return Err(error),
-    };
-    let expected = ((data[body_end] as u32) << 24)
-        | ((data[body_end + 1] as u32) << 16)
-        | ((data[body_end + 2] as u32) << 8)
-        | (data[body_end + 3] as u32);
-    if adler32(out.as_slice()) != expected {
-        return Err(InflateError::ChecksumMismatch);
-    }
-    Ok(out)
-}
-
-pub fn zlib_compress_stored(data: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    out.push(0x78);
-    out.push(0x01);
-    let mut offset: usize = 0;
-    loop {
-        let remaining = data.len() - offset;
-        let chunk = if remaining > 65535 { 65535 } else { remaining };
-        let last = offset + chunk >= data.len();
-        out.push(if last { 1 } else { 0 });
-        out.push((chunk & 0xff) as u8);
-        out.push(((chunk >> 8) & 0xff) as u8);
-        out.push((!chunk & 0xff) as u8);
-        out.push(((!chunk >> 8) & 0xff) as u8);
-        let mut i: usize = 0;
-        while i < chunk {
-            out.push(data[offset + i]);
-            i += 1;
-        }
-        offset += chunk;
-        if last {
-            break;
-        }
-    }
-    let checksum = adler32(data);
-    out.push(((checksum >> 24) & 0xff) as u8);
-    out.push(((checksum >> 16) & 0xff) as u8);
-    out.push(((checksum >> 8) & 0xff) as u8);
-    out.push((checksum & 0xff) as u8);
-    out
-}
-
 pub fn ends_with_zlib_suffix(data: &[u8]) -> bool {
     if data.len() < 4 {
         return false;
@@ -525,10 +404,6 @@ impl ZlibStream {
             history: Vec::new(),
             max_message_bytes,
         }
-    }
-
-    pub fn is_finished(&self) -> bool {
-        self.finished
     }
 
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, InflateError> {
@@ -605,20 +480,16 @@ impl ZlibStream {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        adler32, ends_with_zlib_suffix, inflate_raw, zlib_compress_stored, zlib_decompress,
-        InflateError, ZlibStream, ZLIB_MAX_OUTPUT_BYTES,
-    };
-    use crate::base64::encode_base64;
-    use crate::crypto_hash::sha1_bytes;
-    use crate::all::damage::Damage;
+    use super::*;
+    use crate::damage::Damage;
     use crate::gateway_ws::GatewaySocket;
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use crate::test_server::accept_socket;
+    use std::net::TcpListener;
     use std::string::String;
     use std::thread;
-    use std::time::Duration;
     use std::vec::Vec;
+
+    const ZLIB_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
     const FIXED_DEFLATE: &[u8] = &[
         243, 72, 205, 201, 201, 215, 81, 72, 201, 44, 78, 206, 47, 74, 209, 43, 42, 81, 72, 79,
@@ -769,189 +640,148 @@ mod tests {
         }
     }
 
-    fn server_handshake(stream: &mut TcpStream) -> bool {
-        let request = read_http_request(stream);
-        let key = match find_key(request.as_slice()) {
-            Some(value) => value,
-            None => return false,
+    #[test]
+    fn a_compressed_connection_is_read_across_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let mut peer = accept_socket(&listener);
+            peer.send_binary(&STREAM_CHUNK1[..8]);
+            peer.send_binary(&STREAM_CHUNK1[8..]);
+            peer.send_binary(STREAM_CHUNK2);
+            peer.send_binary(b"not compressed\x00\x00\xff\xff");
+            peer.wait_until_closed();
+        });
+        let mut socket = GatewaySocket::open(format!("ws://127.0.0.1:{}/", port).as_str(), 5_000, true, true).unwrap();
+        assert_eq!(socket.receive_text(5_000).unwrap().as_str(), STREAM_PLAIN1);
+        assert_eq!(socket.receive_text(5_000).unwrap().as_str(), STREAM_PLAIN2);
+        assert!(socket.receive_text(5_000).is_err());
+        drop(socket);
+        handle.join().unwrap();
+    }
+
+    fn zlib_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, InflateError> {
+        if data.len() < 6 {
+            return Err(InflateError::InvalidZlibHeader);
+        }
+        let cmf = data[0] as u32;
+        let flg = data[1] as u32;
+        if (cmf & 0x0f) != 8 {
+            return Err(InflateError::InvalidZlibHeader);
+        }
+        if ((cmf << 8) | flg) % 31 != 0 {
+            return Err(InflateError::InvalidZlibHeader);
+        }
+        if (flg & 0x20) != 0 {
+            return Err(InflateError::InvalidZlibHeader);
+        }
+        let body_end = data.len() - 4;
+        let out = match inflate_raw(&data[2..body_end], max_output) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
         };
-        let mut combined: Vec<u8> = Vec::new();
-        combined.extend_from_slice(key.as_slice());
-        combined.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-        let digest = sha1_bytes(combined.as_slice());
-        let accept = encode_base64(digest.as_slice());
-        let mut response = String::from(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
-        );
-        response.push_str(accept.as_str());
-        response.push_str("\r\n\r\n");
-        stream.write_all(response.as_bytes()).is_ok()
+        let expected = ((data[body_end] as u32) << 24)
+            | ((data[body_end + 1] as u32) << 16)
+            | ((data[body_end + 2] as u32) << 8)
+            | (data[body_end + 3] as u32);
+        if adler32(out.as_slice()) != expected {
+            return Err(InflateError::ChecksumMismatch);
+        }
+        Ok(out)
     }
 
-    fn write_binary_frame(stream: &mut TcpStream, payload: &[u8]) -> bool {
-        let mut frame: Vec<u8> = Vec::new();
-        frame.push(0x82);
-        frame.push(payload.len() as u8);
-        frame.extend_from_slice(payload);
-        stream.write_all(frame.as_slice()).is_ok()
-    }
-
-    #[test]
-    fn gateway_socket_reassembles_zlib_stream_transport() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = thread::spawn(move || {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                    if !server_handshake(&mut stream) {
-                        return false;
-                    }
-                    if !write_binary_frame(&mut stream, &STREAM_CHUNK1[0..8]) {
-                        return false;
-                    }
-                    if !write_binary_frame(&mut stream, &STREAM_CHUNK1[8..STREAM_CHUNK1.len()]) {
-                        return false;
-                    }
-                    write_binary_frame(&mut stream, STREAM_CHUNK2)
-                }
-                Err(_) => false,
-            }
-        });
-        let url = format!("ws://127.0.0.1:{}/", port);
-        let mut socket = GatewaySocket::open_compressed(url.as_str(), 5_000, true).unwrap();
-        let first = socket.recv_message(5_000).unwrap();
-        assert_eq!(first.as_str(), STREAM_PLAIN1);
-        let second = socket.recv_message(5_000).unwrap();
-        assert_eq!(second.as_str(), STREAM_PLAIN2);
-        assert!(handle.join().unwrap());
-    }
-
-    fn read_exact_stream(stream: &mut TcpStream, out: &mut [u8]) -> bool {
+    fn zlib_compress_stored(data: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.push(0x78);
+        out.push(0x01);
         let mut offset: usize = 0;
-        let end = out.len();
-        while offset < end {
-            match stream.read(&mut out[offset..end]) {
-                Ok(0) => return false,
-                Ok(count) => offset += count,
-                Err(_) => return false,
-            }
-        }
-        true
-    }
-
-    fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
-        let mut data: Vec<u8> = Vec::new();
         loop {
-            let mut byte = [0u8; 1];
-            if !read_exact_stream(stream, &mut byte) {
-                return data;
+            let remaining = data.len() - offset;
+            let chunk = if remaining > 65535 { 65535 } else { remaining };
+            let last = offset + chunk >= data.len();
+            out.push(if last { 1 } else { 0 });
+            out.push((chunk & 0xff) as u8);
+            out.push(((chunk >> 8) & 0xff) as u8);
+            out.push((!chunk & 0xff) as u8);
+            out.push(((!chunk >> 8) & 0xff) as u8);
+            let mut i: usize = 0;
+            while i < chunk {
+                out.push(data[offset + i]);
+                i += 1;
             }
-            data.push(byte[0]);
-            let len = data.len();
-            if len >= 4
-                && data[len - 4] == b'\r'
-                && data[len - 3] == b'\n'
-                && data[len - 2] == b'\r'
-                && data[len - 1] == b'\n'
-            {
-                return data;
+            offset += chunk;
+            if last {
+                break;
             }
-            if len > 65536 {
-                return data;
-            }
+        }
+        let checksum = adler32(data);
+        out.push(((checksum >> 24) & 0xff) as u8);
+        out.push(((checksum >> 16) & 0xff) as u8);
+        out.push(((checksum >> 8) & 0xff) as u8);
+        out.push((checksum & 0xff) as u8);
+        out
+    }
+
+    impl ZlibStream {
+        fn is_finished(&self) -> bool {
+            self.finished
         }
     }
 
-    fn find_key(request: &[u8]) -> Option<Vec<u8>> {
-        let name = b"sec-websocket-key";
-        let mut start: usize = 0;
-        while start < request.len() {
-            let mut end = start;
-            while end + 1 < request.len() {
-                if request[end] == b'\r' && request[end + 1] == b'\n' {
-                    break;
-                }
-                end += 1;
+    fn inflate_raw(data: &[u8], max_output: usize) -> Result<Vec<u8>, InflateError> {
+        let mut owned: Vec<u8> = Vec::new();
+        owned.extend_from_slice(data);
+        let mut inflater = Inflater {
+            data: owned,
+            pos: 0,
+            bitbuf: 0,
+            bitcnt: 0,
+            out: Vec::new(),
+            max_output,
+            window: Vec::new(),
+        };
+        loop {
+            let last = match inflater.bits(1) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            let block_type = match inflater.bits(2) {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            };
+            let result = match block_type {
+                0 => inflater.stored_block(),
+                1 => inflater.fixed_block(),
+                2 => inflater.dynamic_block(),
+                _ => Err(InflateError::InvalidBlockType),
+            };
+            match result {
+                Ok(_) => {}
+                Err(error) => return Err(error),
             }
-            if end + 1 >= request.len() {
-                return None;
+            if last == 1 {
+                break;
             }
-            let line = &request[start..end];
-            if line.len() >= name.len() + 1 && line[name.len()] == b':' {
-                let mut matches = true;
-                let mut i: usize = 0;
-                while i < name.len() {
-                    let mut byte = line[i];
-                    if byte >= b'A' && byte <= b'Z' {
-                        byte += 32;
-                    }
-                    if byte != name[i] {
-                        matches = false;
-                        break;
-                    }
-                    i += 1;
-                }
-                if matches {
-                    let mut value_start = name.len() + 1;
-                    while value_start < line.len()
-                        && (line[value_start] == b' ' || line[value_start] == b'\t')
-                    {
-                        value_start += 1;
-                    }
-                    let mut value: Vec<u8> = Vec::new();
-                    value.extend_from_slice(&line[value_start..line.len()]);
-                    return Some(value);
-                }
-            }
-            start = end + 2;
         }
-        None
+        Ok(inflater.out)
     }
 
-    #[test]
-    fn gateway_socket_inflates_binary_payload_compression() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = thread::spawn(move || {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                    let request = read_http_request(&mut stream);
-                    let key = match find_key(request.as_slice()) {
-                        Some(value) => value,
-                        None => return false,
-                    };
-                    let mut combined: Vec<u8> = Vec::new();
-                    combined.extend_from_slice(key.as_slice());
-                    combined.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-                    let digest = sha1_bytes(combined.as_slice());
-                    let accept = encode_base64(digest.as_slice());
-                    let mut response = String::from(
-                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
-                    );
-                    response.push_str(accept.as_str());
-                    response.push_str("\r\n\r\n");
-                    if stream.write_all(response.as_bytes()).is_err() {
-                        return false;
-                    }
-                    let payload = zlib_compress_stored(b"{\"op\":11}");
-                    let mut frame: Vec<u8> = Vec::new();
-                    frame.push(0x82);
-                    frame.push(payload.len() as u8);
-                    frame.extend_from_slice(payload.as_slice());
-                    stream.write_all(frame.as_slice()).is_ok()
-                }
-                Err(_) => false,
+    fn adler32(data: &[u8]) -> u32 {
+        let mut a: u32 = 1;
+        let mut b: u32 = 0;
+        let mut i: usize = 0;
+        while i < data.len() {
+            a += data[i] as u32;
+            if a >= 65521 {
+                a -= 65521;
             }
-        });
-        let url = format!("ws://127.0.0.1:{}/", port);
-        let mut socket = GatewaySocket::open(url.as_str(), 5_000, true).unwrap();
-        let message = socket.recv_message(5_000).unwrap();
-        assert_eq!(message.as_str(), "{\"op\":11}");
-        assert!(handle.join().unwrap());
+            b += a;
+            if b >= 65521 {
+                b %= 65521;
+            }
+            i += 1;
+        }
+        (b << 16) | a
     }
 
     #[test]

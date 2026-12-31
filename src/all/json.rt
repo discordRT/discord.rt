@@ -1,38 +1,46 @@
-//! Strict RFC 8259 JSON reader and writer for Discord API payloads.
-//!
-//! Numbers are preserved as their exact digit text so large snowflakes and
-//! decimal values never lose precision. Object member order and duplicate keys
-//! are preserved on read; lookup returns the first matching key.
-
 use core::char::from_u32;
+use std::fmt;
 use std::string::String;
 use std::vec::Vec;
 
-/// Maximum nesting depth accepted while reading JSON.
 pub const MAX_JSON_DEPTH: usize = 64;
 
-/// Why a JSON document was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JsonError {
-    /// A byte outside the RFC 8259 grammar or whitespace set appeared.
     InvalidSyntax,
-    /// A string escape was not one of the allowed forms.
     InvalidEscape,
-    /// A '\uD800'-'\uDBFF' escape was not followed by a low surrogate.
     LoneSurrogate,
-    /// A number did not match the RFC 8259 number grammar.
     InvalidNumber,
-    /// Nesting exceeded MAX_JSON_DEPTH.
     DepthExceeded,
-    /// Non-whitespace data followed the parsed value.
     TrailingData,
-    /// A UTF-8 byte sequence inside a string was invalid.
     InvalidUtf8,
 }
 
-/// A JSON value, with exact number text and ordered object members.
-#[derive(Drop, Clone, PartialEq, Eq)]
+impl JsonError {
+    pub fn reason(self) -> &'static str {
+        match self {
+            JsonError::InvalidSyntax => "the text is not JSON",
+            JsonError::InvalidEscape => "a text has an escape JSON does not have",
+            JsonError::LoneSurrogate => "a text has half of a character",
+            JsonError::InvalidNumber => "a number is not written as JSON",
+            JsonError::DepthExceeded => "the JSON is nested too deeply",
+            JsonError::TrailingData => "there is something after the JSON",
+            JsonError::InvalidUtf8 => "a text is not valid UTF-8",
+        }
+    }
+}
+
+impl fmt::Display for JsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for JsonError {}
+
+#[derive(Drop, Clone, Default, PartialEq, Eq)]
 pub enum JsonValue {
+    #[default]
     Null,
     Bool(bool),
     Number(String),
@@ -42,7 +50,10 @@ pub enum JsonValue {
 }
 
 impl JsonValue {
-    /// Returns the string value if this is a JSON string.
+    pub fn parse(text: &str) -> Result<JsonValue, JsonError> {
+        parse(text)
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             JsonValue::String(value) => Some(value.as_str()),
@@ -50,7 +61,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns the exact number text if this is a JSON number.
     pub fn as_number(&self) -> Option<&str> {
         match self {
             JsonValue::Number(value) => Some(value.as_str()),
@@ -58,7 +68,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns the boolean value if this is a JSON boolean.
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             JsonValue::Bool(value) => Some(*value),
@@ -66,7 +75,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns true if this value is JSON null.
     pub fn is_null(&self) -> bool {
         match self {
             JsonValue::Null => true,
@@ -74,7 +82,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns the array items if this is a JSON array.
     pub fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             JsonValue::Array(value) => Some(value.as_slice()),
@@ -82,7 +89,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns the object members if this is a JSON object.
     pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
         match self {
             JsonValue::Object(value) => Some(value.as_slice()),
@@ -90,7 +96,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns the first member with a matching name, case-sensitively.
     pub fn get(&self, name: &str) -> Option<&JsonValue> {
         match self {
             JsonValue::Object(members) => {
@@ -107,8 +112,7 @@ impl JsonValue {
         }
     }
 
-    /// Serializes the value back into valid RFC 8259 JSON.
-    pub fn to_json(&self, output: &mut String) {
+    pub fn write(&self, output: &mut String) {
         match self {
             JsonValue::Null => output.push_str("null"),
             JsonValue::Bool(value) => boolean(output, *value),
@@ -121,7 +125,7 @@ impl JsonValue {
                     if index > 0 {
                         output.push(',');
                     }
-                    items[index].to_json(output);
+                    items[index].write(output);
                     index += 1;
                 }
                 output.push(']');
@@ -135,12 +139,96 @@ impl JsonValue {
                     }
                     string(output, members[index].0.as_str());
                     output.push(':');
-                    members[index].1.to_json(output);
+                    members[index].1.write(output);
                     index += 1;
                 }
                 output.push('}');
             }
         }
+    }
+}
+
+impl fmt::Display for JsonValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut text = String::new();
+        self.write(&mut text);
+        f.write_str(text.as_str())
+    }
+}
+
+impl fmt::Debug for JsonValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl From<&str> for JsonValue {
+    fn from(text: &str) -> JsonValue {
+        JsonValue::String(String::from(text))
+    }
+}
+
+impl From<String> for JsonValue {
+    fn from(text: String) -> JsonValue {
+        JsonValue::String(text)
+    }
+}
+
+impl From<bool> for JsonValue {
+    fn from(value: bool) -> JsonValue {
+        JsonValue::Bool(value)
+    }
+}
+
+impl From<i32> for JsonValue {
+    fn from(number: i32) -> JsonValue {
+        JsonValue::Number(format!("{}", number))
+    }
+}
+
+impl From<u32> for JsonValue {
+    fn from(number: u32) -> JsonValue {
+        JsonValue::Number(format!("{}", number))
+    }
+}
+
+impl From<i64> for JsonValue {
+    fn from(number: i64) -> JsonValue {
+        JsonValue::Number(format!("{}", number))
+    }
+}
+
+impl From<u64> for JsonValue {
+    fn from(number: u64) -> JsonValue {
+        JsonValue::Number(format!("{}", number))
+    }
+}
+
+impl From<f64> for JsonValue {
+    fn from(number: f64) -> JsonValue {
+        if number.is_finite() { JsonValue::Number(format!("{}", number)) } else { JsonValue::Null }
+    }
+}
+
+impl From<Vec<JsonValue>> for JsonValue {
+    fn from(items: Vec<JsonValue>) -> JsonValue {
+        JsonValue::Array(items)
+    }
+}
+
+impl<const N: usize> From<[JsonValue; N]> for JsonValue {
+    fn from(items: [JsonValue; N]) -> JsonValue {
+        JsonValue::Array(Vec::from(items))
+    }
+}
+
+impl<T: Into<JsonValue>, const N: usize> From<[(&str, T); N]> for JsonValue {
+    fn from(members: [(&str, T); N]) -> JsonValue {
+        let mut out: Vec<(String, JsonValue)> = Vec::with_capacity(N);
+        for (name, value) in members {
+            out.push((String::from(name), value.into()));
+        }
+        JsonValue::Object(out)
     }
 }
 
@@ -150,7 +238,6 @@ enum Frame {
     Object(Vec<(String, JsonValue)>, Option<String>),
 }
 
-/// Parses one complete RFC 8259 JSON document using an explicit stack.
 pub fn parse(text: &str) -> Result<JsonValue, JsonError> {
     let bytes = text.as_bytes();
     if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
@@ -559,7 +646,7 @@ fn parse_number(bytes: &[u8], index: &mut usize) -> Result<String, JsonError> {
 #[cfg(test)]
 mod tests {
     use super::{parse, JsonError, JsonValue, MAX_JSON_DEPTH};
-    use crate::all::damage::Damage;
+    use crate::damage::Damage;
     use std::string::String;
 
     #[test]
@@ -631,8 +718,21 @@ mod tests {
         let original = "{\"a\":\"line\\n😀\",\"b\":[true,false,null,12345678901234567890,-0.5e2]}";
         let value = parse(original).unwrap();
         let mut output = String::new();
-        value.to_json(&mut output);
+        value.write(&mut output);
         assert_eq!(parse(output.as_str()).unwrap(), value);
+    }
+
+    #[test]
+    fn values_become_json() {
+        let value = JsonValue::from([
+            ("name", JsonValue::from("rattle")),
+            ("count", JsonValue::from(3)),
+            ("share", JsonValue::from(0.5)),
+            ("list", JsonValue::from([JsonValue::from(true), JsonValue::default()])),
+        ]);
+        assert_eq!(format!("{}", value), "{\"name\":\"rattle\",\"count\":3,\"share\":0.5,\"list\":[true,null]}");
+        assert_eq!(format!("{:?}", JsonValue::from(f64::NAN)), "null");
+        assert_eq!(format!("{}", parse("[1,]").unwrap_err()), "the text is not JSON");
     }
 
     #[test]
@@ -648,7 +748,7 @@ mod tests {
 
     #[test]
     fn damaged_json_never_stops_the_program() {
-        let sample = "{\"id\":\"18446744073709551615\",\"n\":-0.000123e+10,\"ok\":true,\"no\":false,\"nil\":null,\"list\":[1,2.0,\"\\u00e9\\uD83D\\uDE00\\n\"],\"in\":{\"a\":[[],{}],\"b\":\"señal\"}}";
+        let sample = "{\"id\":\"18446744073709551615\",\"n\":-0.000123e+10,\"ok\":true,\"no\":false,\"nil\":null,\"list\":[1,2.0,\"\\u00e9\\uD83D\\uDE00\\n\"],\"in\":{\"a\":[[],{}],\"b\":\"se\u{F1}al\"}}";
         let marks = b"\\\"{}[]:,u0-.eE+tfn ";
         let mut damage = Damage::new();
         let mut read: usize = 0;

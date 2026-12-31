@@ -1,0 +1,134 @@
+use crate::crypto_curve::ed25519_verify_detached;
+use crate::value::{DecodeError, FromJson};
+use crate::{Interaction, JsonValue, WebhookEventPayload};
+use core::str::from_utf8;
+use std::fmt;
+use std::vec::Vec;
+
+#[derive(Drop, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SignedRequestError {
+    InvalidSignature,
+    Decode(DecodeError),
+}
+
+impl fmt::Display for SignedRequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SignedRequestError::InvalidSignature => f.write_str("Discord did not sign this request"),
+            SignedRequestError::Decode(error) => write!(f, "the request could not be read: {}", error),
+        }
+    }
+}
+
+impl std::error::Error for SignedRequestError {}
+
+pub fn verify_discord_signature(public_key: &str, signature: &str, timestamp: &str, body: impl AsRef<[u8]>) -> bool {
+    let (public_key, signature) = match (from_hex(public_key), from_hex(signature)) {
+        (Some(public_key), Some(signature)) => (public_key, signature),
+        _ => return false,
+    };
+    let mut message: Vec<u8> = Vec::from(timestamp.as_bytes());
+    message.extend_from_slice(body.as_ref());
+    ed25519_verify_detached(public_key.as_slice(), message.as_slice(), signature.as_slice())
+}
+
+pub fn verify_and_parse(public_key: &str, signature: &str, timestamp: &str, body: impl AsRef<[u8]>) -> Result<Interaction, SignedRequestError> {
+    read_signed(public_key, signature, timestamp, body.as_ref())
+}
+
+pub fn verify_and_parse_event(public_key: &str, signature: &str, timestamp: &str, body: impl AsRef<[u8]>) -> Result<WebhookEventPayload, SignedRequestError> {
+    read_signed(public_key, signature, timestamp, body.as_ref())
+}
+
+fn read_signed<T: FromJson>(public_key: &str, signature: &str, timestamp: &str, body: &[u8]) -> Result<T, SignedRequestError> {
+    if !verify_discord_signature(public_key, signature, timestamp, body) {
+        return Err(SignedRequestError::InvalidSignature);
+    }
+    let read = match from_utf8(body) {
+        Ok(text) => JsonValue::parse(text).map_err(|error| DecodeError::new(error.reason())),
+        Err(_) => Err(DecodeError::new("the text is not valid UTF-8")),
+    };
+    match read.and_then(|value| T::from_json(&value)) {
+        Ok(request) => Ok(request),
+        Err(error) => Err(SignedRequestError::Decode(error)),
+    }
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out.push((high * 16 + low) as u8);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{verify_and_parse, verify_and_parse_event, verify_discord_signature, SignedRequestError};
+    use crate::crypto_curve::{ed25519_public_key, ed25519_sign_detached};
+    use crate::{InteractionType, Snowflake, WebhookPayloadType};
+    use std::string::String;
+    use std::vec::Vec;
+
+    const PING: &str = r#"{"app_permissions":"562949953601536","application_id":"7","attachment_size_limit":10485760,"authorizing_integration_owners":{},"entitlements":[],"id":"9","token":"abc","type":1,"user":{"avatar":null,"discriminator":"0","id":"8","username":"discord"},"version":1}"#;
+
+    fn hex(bytes: &[u8]) -> String {
+        let mut out = String::new();
+        for byte in bytes {
+            out.push_str(format!("{:02x}", byte).as_str());
+        }
+        out
+    }
+
+    fn signed(timestamp: &str, body: &[u8]) -> (String, String) {
+        let public_key = ed25519_public_key(&[3u8; 32]);
+        let mut secret = vec![3u8; 32];
+        secret.extend_from_slice(&public_key);
+        let mut message: Vec<u8> = Vec::from(timestamp.as_bytes());
+        message.extend_from_slice(body);
+        (hex(&public_key), hex(&ed25519_sign_detached(secret.as_slice(), message.as_slice())))
+    }
+
+    #[test]
+    fn a_signed_interaction_is_read() {
+        let (key, signature) = signed("1700000000", PING.as_bytes());
+        let interaction = verify_and_parse(key.as_str(), signature.as_str(), "1700000000", PING).unwrap();
+        assert_eq!((interaction.id, interaction.kind), (Snowflake::new(9), InteractionType::Ping));
+        assert!(verify_discord_signature(key.to_uppercase().as_str(), signature.as_str(), "1700000000", PING.as_bytes()));
+        for (key, signature, timestamp, body) in [
+            (key.as_str(), signature.as_str(), "1700000001", PING),
+            (key.as_str(), signature.as_str(), "1700000000", "{}"),
+            (key.as_str(), "00", "1700000000", PING),
+            (key.as_str(), &signature.as_str()[1..], "1700000000", PING),
+            ("zz", signature.as_str(), "1700000000", PING),
+            ("", "", "", ""),
+        ] {
+            assert_eq!(verify_and_parse(key, signature, timestamp, body), Err(SignedRequestError::InvalidSignature));
+        }
+    }
+
+    #[test]
+    fn a_signed_event_is_read() {
+        let body = r#"{"version":1,"application_id":"7","type":0}"#;
+        let (key, signature) = signed("1700000000", body.as_bytes());
+        let ping = verify_and_parse_event(key.as_str(), signature.as_str(), "1700000000", body).unwrap();
+        assert_eq!((ping.application_id, ping.kind), (Snowflake::new(7), WebhookPayloadType::Ping));
+        assert_eq!(verify_and_parse_event(key.as_str(), signature.as_str(), "1700000001", body), Err(SignedRequestError::InvalidSignature));
+    }
+
+    #[test]
+    fn a_signed_body_can_still_be_wrong() {
+        for body in ["not json", "{}", "[]"] {
+            let (key, signature) = signed("1", body.as_bytes());
+            assert!(matches!(verify_and_parse(key.as_str(), signature.as_str(), "1", body), Err(SignedRequestError::Decode(_))));
+        }
+        let (key, signature) = signed("1", &[0xff]);
+        assert!(matches!(verify_and_parse(key.as_str(), signature.as_str(), "1", [0xffu8]), Err(SignedRequestError::Decode(_))));
+    }
+}

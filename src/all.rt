@@ -1,241 +1,86 @@
-
 #![dialect(Rust)]
 
-pub mod action_row;
-pub mod base64;
-pub mod bitfield;
-pub mod button;
-pub mod cache;
-pub mod crypto_aead;
-pub mod crypto_bigint;
-pub mod crypto_curve;
-pub mod crypto_der;
-pub mod crypto_ecdsa;
-pub mod crypto_hash;
-pub mod crypto_rsa;
-pub mod button_style;
-pub mod ordered_map;
-pub mod channel_type;
-pub mod color;
-pub mod component_type;
-pub mod components_v2;
-pub mod embed;
+pub(crate) mod api;
+pub(crate) mod base64;
+pub(crate) mod bot;
+pub(crate) mod cache;
+pub(crate) mod call;
+pub(crate) mod color;
+pub(crate) mod crypto_aead;
+pub(crate) mod crypto_curve;
+pub(crate) mod crypto_der;
+pub(crate) mod crypto_ecdsa;
+pub(crate) mod crypto_hash;
+pub(crate) mod crypto_modular;
+pub(crate) mod crypto_rsa;
 #[cfg(test)]
-mod damage;
-pub mod dave;
-pub mod dave_frame;
-pub mod gateway;
-pub mod gateway_events;
-pub mod gateway_session;
-pub mod gateway_shard;
-pub mod gateway_runtime;
-pub mod gateway_ws;
-pub mod http;
-pub mod inflate;
-pub mod enums_generated;
-pub mod entity_select;
-pub mod json;
-pub mod message_create;
-pub mod model;
-pub mod model_generated;
-pub mod hpke;
-pub mod mls_codec;
-pub mod mls_crypto;
-pub mod mls_group;
-pub mod mls_tree;
-pub mod mls_wire;
-pub mod client;
-pub mod markdown;
-pub mod app_commands;
-pub mod interaction_http;
-pub mod modal;
-pub mod permissions_calc;
-pub mod modal_components;
-pub mod rest_api;
-pub mod rest_resources;
-pub mod rest_resources_more;
-pub mod rest_api_extra;
-pub mod rest_generated;
-pub mod guild_requests;
-pub mod intents;
-mod rate_limits;
-mod text;
-pub mod message_type;
-pub mod permissions;
-pub mod rest;
-pub mod routes;
-pub mod snowflake;
-pub mod string_select;
-pub mod text_input;
-pub mod interactions_layer;
-pub mod text_input_style;
-pub mod tls;
-pub mod typed_checks;
-pub mod typed_generated;
-pub use typed_generated::*;
-pub mod voice_crypto;
-pub mod voice_media;
-pub mod voice_gateway;
-pub mod voice_rtp;
-pub mod voice_runtime;
-pub mod voice_udp;
-pub mod webhooks_layer;
-pub mod websocket;
-pub mod x509;
+pub(crate) mod damage;
+pub(crate) mod dave;
+pub(crate) mod dave_frame;
+pub(crate) mod declare;
+pub(crate) mod dial;
+pub(crate) mod events;
+pub(crate) mod formatting;
+pub(crate) mod gateway;
+pub(crate) mod gateway_loop;
+pub(crate) mod gateway_ws;
+pub(crate) mod hpke;
+pub(crate) mod http;
+pub(crate) mod images;
+pub(crate) mod inflate;
+pub(crate) mod intents;
+pub(crate) mod json;
+pub(crate) mod media;
+pub(crate) mod mls_codec;
+pub(crate) mod mls_crypto;
+pub(crate) mod mls_group;
+pub(crate) mod mls_tree;
+pub(crate) mod mls_wire;
+pub(crate) mod oauth2;
+pub(crate) mod permissions;
+pub(crate) mod random;
+pub(crate) mod rate_limits;
+pub(crate) mod request;
+pub(crate) mod resources;
+pub(crate) mod rest;
+#[cfg(test)]
+pub(crate) mod samples;
+pub(crate) mod signature;
+pub(crate) mod snowflake;
+#[cfg(test)]
+pub(crate) mod test_server;
+pub(crate) mod timestamp;
+pub(crate) mod tls;
+pub(crate) mod value;
+#[cfg(test)]
+pub(crate) mod vectors;
+pub(crate) mod voice;
+pub(crate) mod waker;
+pub(crate) mod webhook_events;
+pub(crate) mod websocket;
+pub(crate) mod x509;
 
-pub use action_row::{ActionRow, ActionRowBuildError, ActionRowBuilder, MAX_BUTTONS_PER_ROW};
-pub use bitfield::Bitfield;
-pub use cache::{Cache, DEFAULT_MESSAGE_CACHE_LIMIT};
-pub use button::{
-    Button, ButtonBuildError, ButtonBuilder, MAX_BUTTON_CUSTOM_ID_LENGTH, MAX_BUTTON_LABEL_LENGTH,
-    MAX_BUTTON_URL_LENGTH,
-};
-pub use button_style::ButtonStyle;
-pub use ordered_map::OrderedMap;
-pub use channel_type::ChannelType;
+pub use api::{DiscordError, Error, FieldError, Rest};
+pub use bot::{Bot, BotOptions, Events, Watch};
+pub use cache::{Cache, CachedGuild};
+pub use call::{Audio, Call, CallEvent, CallEvents, Speaking, VoiceError};
 pub use color::Color;
-pub use components_v2::{
-    Collapsible, CollapsibleBuilder, CollapsibleItem, CollapsibleItemBuilder, ComponentBuildError,
-    ComponentV2, ComponentsV2, Container, ContainerBuilder, ContainerChild,
-    File, FileBuilder, Label, LabelBuilder, LabelComponent, MediaGallery, MediaGalleryBuilder,
-    MediaGalleryItem, MediaGalleryItemBuilder, MediaItem, Section, SectionAccessory, SectionBuilder,
-    Separator, SeparatorBuilder, SeparatorSpacing, TextDisplay, TextDisplayBuilder, Thumbnail,
-    ThumbnailBuilder, ThumbnailSize, MAX_ACCENT_COLOR, MAX_CONTAINER_CHILDREN,
-    MAX_LABEL_DESCRIPTION_LENGTH, MAX_LABEL_LENGTH, MAX_MEDIA_DESCRIPTION_LENGTH,
-    MAX_MEDIA_GALLERY_ITEMS, MAX_MEDIA_URL_LENGTH, MAX_MESSAGE_COMPONENTS,
-    MAX_SECTION_TEXT_COMPONENTS, MAX_TEXT_DISPLAY_LENGTH, MESSAGE_FLAG_IS_COMPONENTS_V2,
+pub use events::*;
+pub use formatting::{
+    block_quote, bold, code_block, escape_markdown, inline_code, italic, mention_channel, mention_command, mention_game, mention_role, mention_user, spoiler,
+    strikethrough, truncate, underline, GuildNavigation, TimestampStyle,
 };
-pub use component_type::ComponentType;
-pub use embed::{
-    Embed, EmbedAuthor, EmbedBuildError, EmbedBuilder, EmbedField, EmbedFooter,
-    MAX_EMBED_AUTHOR_NAME_LENGTH, MAX_EMBED_DESCRIPTION_LENGTH, MAX_EMBED_FIELDS,
-    MAX_EMBED_FIELD_NAME_LENGTH, MAX_EMBED_FIELD_VALUE_LENGTH, MAX_EMBED_FOOTER_LENGTH,
-    MAX_EMBED_TITLE_LENGTH, MAX_EMBED_TOTAL_LENGTH,
-};
-pub use enums_generated::*;
-pub use entity_select::{
-    EntitySelectMenu, EntitySelectMenuBuildError, EntitySelectMenuBuilder,
-    EntitySelectType, SelectDefaultValue, MAX_ENTITY_SELECT_CUSTOM_ID_LENGTH,
-    MAX_ENTITY_SELECT_PLACEHOLDER_LENGTH, MAX_ENTITY_SELECT_VALUES,
-};
-pub use model::{
-    ActivityInstance, Application, ApplicationCommand, ApplicationCommandPermissions, ApplicationRoleConnection, ApplicationRoleConnectionMetadata, Attachment, AuditLog, AuditLogEntry, AutoModerationAction, AutoModerationRule, Channel, CurrentUserGuild, DiscordApiError, Emoji, Entitlement, FollowedChannel, GatewayUrl, Guild,
-    GuildBan, GuildMember, GuildOnboarding, GuildPreview, GuildScheduledEvent, GuildScheduledEventUser, GuildTemplate, GuildVanityUrl, GuildWidget, GuildWidgetSettings, Integration, IntegrationAccount, Interaction, Invite, MemberVerification, Message, MessagePin, MessagePinList, MfaLevel, ModelError, OAuth2Authorization, OAuth2TokenResponse, Poll, PollAnswer, PruneCount, Role, Sku, SoundboardSound, SoundboardSoundList, StageInstance, Sticker, StickerPack, Subscription, ThreadList, ThreadMember,
-    User, VoiceRegion, VoiceState, Webhook, OnboardingPrompt, OnboardingPromptOption, WelcomeScreen, WelcomeScreenChannel,
-};
-pub use rest_api::{ApiFailure, DiscordRest};
-pub use message_create::{
-    AllowedMentions, MessageAttachmentPayload, MessageCreate, MessageCreateBuildError,
-    MessageCreateBuilder, MessageNonce, MessageReference, PollAnswerRequest, PollCreate,
-    PollMediaRequest, MAX_MESSAGE_ACTION_ROWS, MAX_MESSAGE_CONTENT_LENGTH,
-    MAX_MESSAGE_EMBED_TOTAL_LENGTH, MAX_MESSAGE_EMBEDS,
-};
-pub use modal_components::{
-    Checkbox, CheckboxBuilder, CheckboxGroup, CheckboxGroupBuilder, ChoiceOption,
-    ChoiceOptionBuilder, ColorPicker, ColorPickerBuilder, FileUpload, FileUploadBuilder,
-    RadioGroup, RadioGroupBuilder, MAX_CHOICE_OPTIONS, MAX_FILE_TYPES, MAX_FILE_TYPE_LENGTH,
-    MAX_OPTION_TEXT_LENGTH, MIN_RADIO_OPTIONS,
-};
-pub use mls_wire::{
-    open_welcome, WireCapabilities, WireCommit, WireCredential,
-    WireEncryptedGroupSecrets, WireFramedContent, WireFramedContentBody, WireGroupContext,
-    WireGroupInfo, WireGroupSecrets, WireKeyPackage, WireLeafNode, WireLifetime, WireMlsMessage,
-    WireMlsMessageBody, WireNode, WireParentNode, WirePreSharedKeyId, WirePrivateMessage,
-    WireProposal, WireProposalOrRef, WirePublicMessage, WireRatchetTree, WireReInit, WireSender,
-    WireUpdatePath, WireUpdatePathNode, WireWelcome, WireWelcomeJoin,
-};
-pub use mls_codec::MlsError;
-pub use client::{Client, ClientError, ClientEvent};
-pub use markdown::{
-    block_quote, bold, code_block, custom_emoji, escape_markdown, inline_code, italic,
-    mention_channel, mention_command, mention_role, mention_user, spoiler, strikethrough,
-    truncate_utf16, underline, unix_timestamp, TIMESTAMP_STYLE_DEFAULT, TIMESTAMP_STYLE_LONG_DATE,
-    TIMESTAMP_STYLE_LONG_DATE_TIME, TIMESTAMP_STYLE_LONG_TIME, TIMESTAMP_STYLE_RELATIVE,
-    TIMESTAMP_STYLE_SHORT_DATE, TIMESTAMP_STYLE_SHORT_TIME,
-};
-pub use app_commands::{
-    attachment_option, boolean_option, channel_option, focused_option_name, integer_option,
-    mentionable_option, number_option, option_bool, option_integer, option_snowflake,
-    option_string, role_option, string_option, subcommand_option, user_option, AppCommand,
-    AppCommandError, AppCommandOption, AppCommandSet, COMMAND_TYPE_CHAT_INPUT,
-    COMMAND_TYPE_MESSAGE, COMMAND_TYPE_USER, OPTION_ATTACHMENT, OPTION_BOOLEAN, OPTION_CHANNEL,
-    OPTION_INTEGER, OPTION_MENTIONABLE, OPTION_NUMBER, OPTION_ROLE, OPTION_STRING,
-    OPTION_SUB_COMMAND, OPTION_SUB_COMMAND_GROUP, OPTION_USER,
-};
-pub use interaction_http::{
-    decode_hex, encode_hex, verify_and_parse, verify_discord_signature, InteractionHttpError,
-};
-pub use permissions_calc::{
-    all_permissions, apply_channel_overwrites, channel_permissions, compute_base_permissions,
-    has_channel_permission, parse_permission_bits, role_permissions, PermissionError,
-    PermissionOverwrite, OVERWRITE_MEMBER, OVERWRITE_ROLE,
-};
-pub use modal::{
-    Modal, ModalBuildError, ModalBuilder, MAX_MODAL_CUSTOM_ID_LENGTH,
-    MAX_MODAL_TEXT_INPUTS, MAX_MODAL_TITLE_LENGTH,
-};
-pub use gateway::{GatewayAction, GatewayDispatch, GatewayError, GatewayPayload, GatewayState, ReadyEvent, close_reason as gateway_close_reason, is_resumable_close, EVENT_CHANNEL_CREATE, EVENT_CHANNEL_DELETE, EVENT_CHANNEL_PINS_UPDATE, EVENT_CHANNEL_UPDATE, EVENT_GUILD_BAN_ADD, EVENT_GUILD_BAN_REMOVE, EVENT_GUILD_CREATE, EVENT_GUILD_DELETE, EVENT_GUILD_MEMBER_ADD, EVENT_GUILD_MEMBER_REMOVE, EVENT_GUILD_MEMBER_UPDATE, EVENT_GUILD_ROLE_CREATE, EVENT_GUILD_ROLE_DELETE, EVENT_GUILD_ROLE_UPDATE, EVENT_GUILD_UPDATE, EVENT_INTERACTION_CREATE, EVENT_INVITE_CREATE, EVENT_INVITE_DELETE, EVENT_MESSAGE_CREATE, EVENT_MESSAGE_DELETE, EVENT_MESSAGE_DELETE_BULK, EVENT_MESSAGE_REACTION_ADD, EVENT_MESSAGE_REACTION_REMOVE, EVENT_MESSAGE_UPDATE, EVENT_READY, EVENT_RESUMED, EVENT_THREAD_CREATE, EVENT_THREAD_DELETE, EVENT_THREAD_UPDATE, EVENT_TYPING_START, EVENT_VOICE_SERVER_UPDATE, EVENT_VOICE_STATE_UPDATE, EVENT_WEBHOOKS_UPDATE, EVENT_GUILD_AUDIT_LOG_ENTRY_CREATE, EVENT_GUILD_EMOJIS_UPDATE, EVENT_GUILD_STICKERS_UPDATE, EVENT_GUILD_INTEGRATIONS_UPDATE, EVENT_THREAD_MEMBERS_UPDATE, EVENT_MESSAGE_REACTION_REMOVE_ALL, EVENT_MESSAGE_REACTION_REMOVE_EMOJI, EVENT_MESSAGE_POLL_VOTE_ADD, EVENT_MESSAGE_POLL_VOTE_REMOVE, EVENT_ENTITLEMENT_CREATE, EVENT_ENTITLEMENT_UPDATE, EVENT_ENTITLEMENT_DELETE, EVENT_SUBSCRIPTION_CREATE, EVENT_SUBSCRIPTION_UPDATE, EVENT_SUBSCRIPTION_DELETE, EVENT_GUILD_SOUNDBOARD_SOUND_CREATE, EVENT_GUILD_SOUNDBOARD_SOUND_UPDATE, EVENT_GUILD_SOUNDBOARD_SOUND_DELETE, EVENT_SOUNDBOARD_SOUNDS, MAX_GATEWAY_PAYLOAD_BYTES};
-pub use gateway_session::{close_code_action, connect_url, drive_payload, GatewaySession, SessionError, SessionOutcome, DEFAULT_GATEWAY_TIMEOUT_MS, GATEWAY_URL};
-pub use gateway_shard::{
-    is_fatal_close_code, IdentifyLimiter, ReconnectBackoff, ShardConnect, ShardError, ShardEvent,
-    ShardManager, ShardPhase, ShardRuntime, ShardSpec, DEFAULT_BACKOFF_BASE_MS,
-    IDENTIFY_RATE_WINDOW_MS, MAX_BACKOFF_MS,
-};
-pub use gateway_events::TypedDispatch;
-pub use inflate::{adler32, ends_with_zlib_suffix, inflate_raw, zlib_compress_stored, zlib_decompress, InflateError, ZlibStream, ZLIB_MAX_OUTPUT_BYTES, ZLIB_SUFFIX, ZLIB_WINDOW_BYTES};
-pub use gateway_runtime::{connect_auto, GatewayRuntime, RuntimeError, RuntimeEvent, DEFAULT_POLL_TIMEOUT_MS, DEFAULT_SEND_TIMEOUT_MS};
-pub use gateway_ws::{GatewaySocket, GatewaySocketError, MAX_GATEWAY_MESSAGE_BYTES};
-pub use websocket::{WebSocketConnection, WebSocketError, WebSocketMessage};
-pub use voice_gateway::{
-    is_resumable_close as is_voice_resumable_close, VoiceDaveMessage, VoiceGatewayAction, VoiceGatewayError,
-    VoiceGatewayPayload, VoiceGatewayState, VoiceReady, VoiceSessionDescription,
-    MAX_VOICE_PAYLOAD_BYTES,
-};
-pub use voice_runtime::{voice_gateway_url, AudioClock, VoiceEvent, VoiceJoin, VoicePhase, VoiceRuntime, VoiceRuntimeError, DEFAULT_RECONNECT_DELAY_MS, DEFAULT_VOICE_POLL_TIMEOUT_MS, DEFAULT_VOICE_TIMEOUT_MS, MAX_RECONNECT_DELAY_MS, OPUS_FRAME_MS, OPUS_SAMPLES_PER_FRAME, OPUS_SILENCE_FRAME, SILENCE_FRAMES_ON_STOP, SPEAKING_MICROPHONE, SPEAKING_PRIORITY, SPEAKING_SOUNDSHARE, VOICE_GATEWAY_VERSION};
-pub use voice_udp::{
-    ip_discovery_request, parse_ip_discovery_response, IpDiscoveryResult, VoiceUdpError,
-    VoiceUdpSocket, IP_DISCOVERY_PACKET_BYTES, MAX_VOICE_DATAGRAM_BYTES,
-};
-pub use guild_requests::{
-    CreateGuildRequest, GuildBanListQuery, GuildMemberListQuery, GuildMemberSearchQuery,
-    GuildPruneCountQuery, GuildWidgetImageQuery, ModifyGuildRequest,
-};
-pub use interactions_layer::{
-    AutocompleteChoice, FollowupMessageBody, InteractionCallbackData, InteractionResponse,
-    CALLBACK_APPLICATION_COMMAND_AUTOCOMPLETE_RESULT, CALLBACK_CHANNEL_MESSAGE_WITH_SOURCE,
-    CALLBACK_DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE, CALLBACK_DEFERRED_UPDATE_MESSAGE,
-    CALLBACK_LAUNCH_ACTIVITY, CALLBACK_MODAL, CALLBACK_PONG, CALLBACK_PREMIUM_REQUIRED,
-    CALLBACK_UPDATE_MESSAGE,
-};
-pub use webhooks_layer::{
-    WebhookExecuteBody, WebhookExecuteQuery, WebhookMessageEditBody, WebhookMessageQuery,
-};
+pub use http::{HttpClient, HttpError, HttpRequest, HttpResponse};
+pub use images::{ImageFormat, ImageUrl};
 pub use intents::Intents;
-pub use json::{JsonError, JsonValue, MAX_JSON_DEPTH};
-pub use message_type::MessageType;
+pub use json::{JsonError, JsonValue};
+pub use oauth2::{AccessToken, AuthorizationInformation, AuthorizationUrl, OAuth2, OAuth2Scope, OpenIdUserInfo, Prompt, PublicKey, PublicKeys};
 pub use permissions::Permissions;
-pub use rest::{
-    RestBinaryResponse,
-    DEFAULT_GLOBAL_REQUESTS_PER_SECOND,
-    RestClient, RestError, RestHeader, MultipartFile, MultipartForm, RestResponse, API_BASE_URL,
-    DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_TIMEOUT_MS, MAX_MULTIPART_FILES,
-    MAX_MULTIPART_PARTS, MAX_RESPONSE_BYTES, MAX_RESPONSE_HEADER_BYTES, MAX_RESPONSE_HEADERS,
-    MAX_RETRY_DELAY_MS, REST_USER_AGENT,
-};
-pub use routes::{
-    ArchivedThreadType, Routes, ThreadMemberTarget, WebhookPlatform, API_VERSION,
-    REST_ROUTE_COUNT,
-};
+pub use request::{DataUri, Upload};
+pub use resources::*;
+pub use rest::RestOptions;
+pub use signature::{verify_and_parse, verify_and_parse_event, verify_discord_signature, SignedRequestError};
 pub use snowflake::Snowflake;
-pub use string_select::{
-    StringSelectMenu, StringSelectMenuBuildError, StringSelectMenuBuilder,
-    StringSelectOption, StringSelectOptionBuildError, StringSelectOptionBuilder,
-    MAX_STRING_SELECT_CUSTOM_ID_LENGTH, MAX_STRING_SELECT_OPTIONS,
-    MAX_STRING_SELECT_OPTION_TEXT_LENGTH, MAX_STRING_SELECT_PLACEHOLDER_LENGTH,
-};
-pub use text_input::{
-    TextInput, TextInputBuildError, TextInputBuilder, MAX_TEXT_INPUT_CUSTOM_ID_LENGTH,
-    MAX_TEXT_INPUT_LABEL_LENGTH, MAX_TEXT_INPUT_MAX_LENGTH, MAX_TEXT_INPUT_MIN_LENGTH,
-    MAX_TEXT_INPUT_PLACEHOLDER_LENGTH, MAX_TEXT_INPUT_VALUE_LENGTH,
-};
-pub use text_input_style::TextInputStyle;
+pub use timestamp::Timestamp;
+pub use value::{DecodeError, FromJson, OptionValue, ToJson};
+pub use webhook_events::*;

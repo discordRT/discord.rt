@@ -1,15 +1,17 @@
-
 use std::io::{ErrorKind, Read, Write};
+use std::mem::replace;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::fd::AsRawFd;
-use std::os::linux::getrandom;
+use std::os::fd::{AsRawFd, RawFd};
 use std::string::String;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use crate::base64::encode_base64;
 use crate::crypto_hash::sha1_bytes;
+use crate::random::fill_random;
+use crate::dial::{dial, DialError};
 use crate::tls::{connect as tls_connect, TlsConnection, TlsError};
+use crate::waker::is_readable;
 
 pub const WS_OPCODE_CONTINUATION: u8 = 0x0;
 pub const WS_OPCODE_TEXT: u8 = 0x1;
@@ -54,6 +56,10 @@ impl WebSocketMessage {
         self.data.as_slice()
     }
 
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
     pub fn is_text(&self) -> bool {
         self.opcode == WS_OPCODE_TEXT
     }
@@ -70,49 +76,38 @@ enum WsTransport {
 }
 
 impl WsTransport {
-    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, WebSocketError> {
+    fn descriptor(&self) -> RawFd {
         match self {
-            WsTransport::Plain(stream) => match stream.read(buffer) {
-                Ok(count) => Ok(count),
-                Err(error) => Err(map_io_error(error)),
-            },
-            WsTransport::Tls(connection) => match connection.read(buffer) {
-                Ok(count) => Ok(count),
-                Err(error) => Err(map_tls_error(error)),
-            },
+            WsTransport::Plain(stream) => stream.as_raw_fd(),
+            WsTransport::Tls(connection) => connection.descriptor(),
         }
     }
 
-    fn write_all(&mut self, data: &[u8]) -> Result<(), WebSocketError> {
-        match self {
-            WsTransport::Plain(stream) => match stream.write_all(data) {
-                Ok(_) => Ok(()),
-                Err(error) => Err(map_io_error(error)),
-            },
-            WsTransport::Tls(connection) => match connection.write_all(data) {
-                Ok(_) => Ok(()),
-                Err(error) => Err(map_tls_error(error)),
-            },
-        }
-    }
-
-    fn set_timeout_ms(&mut self, timeout_ms: u32) -> Result<(), WebSocketError> {
+    fn read(&mut self, buffer: &mut [u8], timeout_ms: u32) -> Result<usize, WebSocketError> {
         match self {
             WsTransport::Plain(stream) => {
-                match stream.set_read_timeout(Some(Duration::from_millis(timeout_ms as u64))) {
-                    Ok(_) => {}
-                    Err(error) => return Err(map_io_error(error)),
+                if !is_readable(stream.as_raw_fd(), timeout_ms as u64) {
+                    return Err(WebSocketError::Timeout);
                 }
-                match stream.set_write_timeout(Some(Duration::from_millis(timeout_ms as u64))) {
-                    Ok(_) => {}
-                    Err(error) => return Err(map_io_error(error)),
-                }
-                Ok(())
+                stream.read(buffer).map_err(map_io_error)
             }
-            WsTransport::Tls(connection) => match connection.set_timeout_ms(timeout_ms) {
-                Ok(_) => Ok(()),
-                Err(error) => Err(map_tls_error(error)),
-            },
+            WsTransport::Tls(connection) => {
+                connection.set_timeout_ms(timeout_ms);
+                connection.read(buffer).map_err(map_tls_error)
+            }
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8], timeout_ms: u32) -> Result<(), WebSocketError> {
+        match self {
+            WsTransport::Plain(stream) => {
+                stream.set_write_timeout(Some(Duration::from_millis(timeout_ms as u64))).map_err(map_io_error)?;
+                stream.write_all(data).map_err(map_io_error)
+            }
+            WsTransport::Tls(connection) => {
+                connection.set_timeout_ms(timeout_ms);
+                connection.write_all(data).map_err(map_tls_error)
+            }
         }
     }
 
@@ -120,20 +115,6 @@ impl WsTransport {
         match self {
             WsTransport::Plain(_) => {}
             WsTransport::Tls(connection) => connection.close(),
-        }
-    }
-
-    fn raw_fd(&self) -> i32 {
-        match self {
-            WsTransport::Plain(stream) => stream.as_raw_fd(),
-            WsTransport::Tls(connection) => connection.raw_fd(),
-        }
-    }
-
-    fn has_buffered_data(&self) -> bool {
-        match self {
-            WsTransport::Plain(_) => false,
-            WsTransport::Tls(connection) => connection.has_buffered_data(),
         }
     }
 }
@@ -171,7 +152,6 @@ fn map_io_error(error: std::io::Error) -> WebSocketError {
 fn map_tls_error(error: TlsError) -> WebSocketError {
     match error {
         TlsError::Timeout => WebSocketError::Timeout,
-        TlsError::ConnectionFailed => WebSocketError::ConnectionFailed,
         TlsError::Closed => WebSocketError::Closed,
         TlsError::Io => WebSocketError::Io,
         _ => WebSocketError::Tls,
@@ -191,18 +171,6 @@ fn remaining_ms(deadline: Instant) -> Result<u32, WebSocketError> {
         return Ok(0xffffffffu32);
     }
     Ok(millis as u32)
-}
-
-fn fill_random(out: &mut [u8]) -> Result<(), WebSocketError> {
-    let mut offset: usize = 0;
-    while offset < out.len() {
-        let got = getrandom(&mut out[offset..], 0);
-        if got <= 0 {
-            return Err(WebSocketError::Io);
-        }
-        offset += got as usize;
-    }
-    Ok(())
 }
 
 fn starts_with_text(text: &str, prefix: &str) -> bool {
@@ -492,45 +460,14 @@ fn parse_ws_url(url: &str, allow_loopback: bool) -> Result<ParsedWsUrl, WebSocke
     })
 }
 
-fn connect_plain(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, WebSocketError> {
-    let addresses = match (host, port).to_socket_addrs() {
-        Ok(value) => value,
-        Err(_) => return Err(WebSocketError::ConnectionFailed),
-    };
-    let mut saw_timeout = false;
-    for address in addresses {
-        let millis = remaining_ms(deadline)?;
-        match TcpStream::connect_timeout(&address, Duration::from_millis(millis as u64)) {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Err(error) => {
-                if is_timeout_kind(error.kind()) {
-                    saw_timeout = true;
-                }
-            }
-        }
-    }
-    if saw_timeout {
-        Err(WebSocketError::Timeout)
-    } else {
-        Err(WebSocketError::ConnectionFailed)
-    }
-}
-
 fn open_transport(url: &ParsedWsUrl, deadline: Instant) -> Result<WsTransport, WebSocketError> {
-    let millis = remaining_ms(deadline)?;
+    let stream = dial(url.host.as_str(), url.port, false, deadline).map_err(|error| match error {
+        DialError::Timeout => WebSocketError::Timeout,
+        _ => WebSocketError::ConnectionFailed,
+    })?;
     if url.secure {
-        let connection = match tls_connect(url.host.as_str(), url.port, millis) {
-            Ok(value) => value,
-            Err(error) => return Err(map_tls_error(error)),
-        };
-        Ok(WsTransport::Tls(connection))
+        Ok(WsTransport::Tls(tls_connect(stream, url.host.as_str(), deadline).map_err(map_tls_error)?))
     } else {
-        let stream = connect_plain(url.host.as_str(), url.port, deadline)?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(millis as u64)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(millis as u64)));
         Ok(WsTransport::Plain(stream))
     }
 }
@@ -710,7 +647,9 @@ impl WebSocketConnection {
         let transport = open_transport(&parsed, deadline)?;
 
         let mut key_bytes = [0u8; 16];
-        fill_random(&mut key_bytes)?;
+        if !fill_random(&mut key_bytes) {
+            return Err(WebSocketError::Io);
+        }
         let key = encode_base64(&key_bytes);
 
         let mut combined: Vec<u8> = Vec::new();
@@ -739,87 +678,34 @@ impl WebSocketConnection {
         };
         connection.write_all_deadline(request.as_slice(), deadline)?;
 
-        let mut response: Vec<u8> = Vec::new();
-        loop {
-            if response.len() >= MAX_HANDSHAKE_BYTES {
+        let end = loop {
+            if let Some(at) = connection.inbound.windows(4).position(|window| window == b"\r\n\r\n") {
+                break at + 4;
+            }
+            if connection.inbound.len() >= MAX_HANDSHAKE_BYTES {
                 return Err(WebSocketError::Protocol);
             }
-            let mut byte = [0u8; 1];
-            connection.read_exact_deadline(&mut byte, deadline)?;
-            response.push(byte[0]);
-            let len = response.len();
-            if len >= 4
-                && response[len - 4] == b'\r'
-                && response[len - 3] == b'\n'
-                && response[len - 2] == b'\r'
-                && response[len - 1] == b'\n'
-            {
-                break;
-            }
-        }
+            connection.fill(MAX_HANDSHAKE_BYTES, deadline)?;
+        };
+        let rest = connection.inbound.split_off(end);
+        let response = replace(&mut connection.inbound, rest);
         parse_handshake_response(response.as_slice(), expected_accept.as_str())?;
-        Ok(connection)
-    }
+        Ok(connection)    }
 
     pub fn timeout_ms(&self) -> u32 {
         self.timeout_ms
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.closed
     }
 
     pub fn close_code(&self) -> Option<u16> {
         self.close_code
     }
 
-    pub fn in_message(&self) -> bool {
-        self.fragment_opcode != 0
-    }
-
-    pub(crate) fn raw_fd(&self) -> i32 {
-        self.transport.raw_fd()
-    }
-
-    pub(crate) fn has_buffered_data(&self) -> bool {
-        self.closed || self.transport.has_buffered_data()
-    }
-
-    fn refresh_timeout(&mut self, deadline: Instant) -> Result<(), WebSocketError> {
-        let millis = remaining_ms(deadline)?;
-        self.transport.set_timeout_ms(millis)
+    pub fn descriptor(&self) -> RawFd {
+        self.transport.descriptor()
     }
 
     fn write_all_deadline(&mut self, data: &[u8], deadline: Instant) -> Result<(), WebSocketError> {
-        self.refresh_timeout(deadline)?;
-        self.transport.write_all(data)
-    }
-
-    fn read_exact_deadline(&mut self, out: &mut [u8], deadline: Instant) -> Result<(), WebSocketError> {
-        let mut offset: usize = 0;
-        while offset < out.len() {
-            let want = out.len() - offset;
-            let mut temp = [0u8; 4096];
-            let cap = if temp.len() < want { temp.len() } else { want };
-            self.refresh_timeout(deadline)?;
-            let count = match self.transport.read(&mut temp[0..cap]) {
-                Ok(value) => value,
-                Err(error) => return Err(error),
-            };
-            if count == 0 {
-                return Err(WebSocketError::Closed);
-            }
-            if count > cap {
-                return Err(WebSocketError::Protocol);
-            }
-            let mut copied: usize = 0;
-            while copied < count {
-                out[offset + copied] = temp[copied];
-                copied += 1;
-            }
-            offset += count;
-        }
-        Ok(())
+        self.transport.write_all(data, remaining_ms(deadline)?)
     }
 
     fn send_frame(
@@ -856,7 +742,9 @@ impl WebSocketConnection {
             frame.push((value & 0xff) as u8);
         }
         let mut mask = [0u8; 4];
-        fill_random(&mut mask)?;
+        if !fill_random(&mut mask) {
+            return Err(WebSocketError::Io);
+        }
         frame.push(mask[0]);
         frame.push(mask[1]);
         frame.push(mask[2]);
@@ -912,8 +800,8 @@ impl WebSocketConnection {
     fn fill(&mut self, missing: usize, deadline: Instant) -> Result<(), WebSocketError> {
         let mut chunk = [0u8; 4096];
         let cap = if missing < chunk.len() { missing } else { chunk.len() };
-        self.refresh_timeout(deadline)?;
-        let count = match self.transport.read(&mut chunk[0..cap]) {
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32;
+        let count = match self.transport.read(&mut chunk[0..cap], left) {
             Ok(value) => value,
             Err(error) => return Err(error),
         };
@@ -995,9 +883,6 @@ impl WebSocketConnection {
         timeout_ms: u32,
         max_message_bytes: usize,
     ) -> Result<WebSocketMessage, WebSocketError> {
-        if timeout_ms == 0 || max_message_bytes == 0 {
-            return Err(WebSocketError::InvalidArgument);
-        }
         if self.closed {
             return Err(WebSocketError::Closed);
         }
@@ -1033,9 +918,8 @@ impl WebSocketConnection {
                             return Err(WebSocketError::Protocol);
                         }
                     }
-                    if !self.closed {
-                        let _ = self.send_frame(WS_OPCODE_CLOSE, payload.as_slice(), deadline);
-                    }
+                    let reply_by = Instant::now() + Duration::from_millis(self.timeout_ms as u64);
+                    let _ = self.send_frame(WS_OPCODE_CLOSE, payload.as_slice(), reply_by);
                     self.closed = true;
                     self.fragment_opcode = 0;
                     self.fragments.clear();
@@ -1080,13 +964,10 @@ impl WebSocketConnection {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ascii_eq_ignore_case, frame_length, parse_handshake_response, WebSocketConnection, WebSocketError, WS_OPCODE_BINARY,
-        WS_OPCODE_CONTINUATION, WS_OPCODE_CLOSE, WS_OPCODE_PING, WS_OPCODE_PONG, WS_OPCODE_TEXT,
-    };
+    use super::*;
+    use crate::damage::Damage;
     use crate::base64::encode_base64;
     use crate::crypto_hash::sha1_bytes;
-    use crate::all::damage::Damage;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::string::String;
@@ -1536,6 +1417,12 @@ mod tests {
         assert!(timeouts > 0);
         connection.close(1000);
         handle.join().unwrap();
+    }
+
+    impl WebSocketConnection {
+        fn in_message(&self) -> bool {
+            self.fragment_opcode != 0
+        }
     }
 
     #[test]

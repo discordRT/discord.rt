@@ -4,5 +4,5 @@
 
 - [ ] `bazel build //...`
 - [ ] `bazel test //:discord_test`
-- [ ] README updated if the public API changed
+- [ ] Guide and changelog updated if the public API changed
 - [ ] No tokens or secrets included

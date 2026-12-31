@@ -1,0 +1,798 @@
+use crate::declare::{build, codes, flags, names, request, Object};
+use crate::request::Parts;
+use crate::*;
+use std::boxed::Box;
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum MessageType {
+        Default = 0,
+        RecipientAdd = 1,
+        RecipientRemove = 2,
+        Call = 3,
+        ChannelNameChange = 4,
+        ChannelIconChange = 5,
+        ChannelPinnedMessage = 6,
+        UserJoin = 7,
+        GuildBoost = 8,
+        GuildBoostTier1 = 9,
+        GuildBoostTier2 = 10,
+        GuildBoostTier3 = 11,
+        ChannelFollowAdd = 12,
+        GuildDiscoveryDisqualified = 14,
+        GuildDiscoveryRequalified = 15,
+        GuildDiscoveryGracePeriodInitialWarning = 16,
+        GuildDiscoveryGracePeriodFinalWarning = 17,
+        ThreadCreated = 18,
+        Reply = 19,
+        ChatInputCommand = 20,
+        ThreadStarterMessage = 21,
+        GuildInviteReminder = 22,
+        ContextMenuCommand = 23,
+        AutoModerationAction = 24,
+        RoleSubscriptionPurchase = 25,
+        InteractionPremiumUpsell = 26,
+        StageStart = 27,
+        StageEnd = 28,
+        StageSpeaker = 29,
+        StageTopic = 31,
+        GuildApplicationPremiumSubscription = 32,
+        GuildIncidentAlertModeEnabled = 36,
+        GuildIncidentAlertModeDisabled = 37,
+        GuildIncidentReportRaid = 38,
+        GuildIncidentReportFalseAlarm = 39,
+        PurchaseNotification = 44,
+        PollResult = 46,
+        HdStreamingUpgraded = 55,
+    }
+
+    pub enum MessageActivityType {
+        Join = 1,
+        Spectate = 2,
+        Listen = 3,
+        JoinRequest = 5,
+        StreamRequest = 6,
+    }
+
+    pub enum MessageReferenceType {
+        Default = 0,
+        Forward = 1,
+    }
+
+    pub enum PurchaseType {
+        GuildProduct = 0,
+    }
+
+    pub enum BaseTheme {
+        Unset = 0,
+        Dark = 1,
+        Light = 2,
+        Darker = 3,
+        Midnight = 4,
+    }
+
+    pub enum ReactionType {
+        Normal = 0,
+        Burst = 1,
+    }
+}
+
+flags! {
+    pub struct MessageFlags {
+        CROSSPOSTED = 1 << 0,
+        IS_CROSSPOST = 1 << 1,
+        SUPPRESS_EMBEDS = 1 << 2,
+        SOURCE_MESSAGE_DELETED = 1 << 3,
+        URGENT = 1 << 4,
+        HAS_THREAD = 1 << 5,
+        EPHEMERAL = 1 << 6,
+        LOADING = 1 << 7,
+        FAILED_TO_MENTION_SOME_ROLES_IN_THREAD = 1 << 8,
+        SUPPRESS_NOTIFICATIONS = 1 << 12,
+        IS_VOICE_MESSAGE = 1 << 13,
+        HAS_SNAPSHOT = 1 << 14,
+        IS_COMPONENTS_V2 = 1 << 15,
+    }
+
+    pub struct AttachmentFlags {
+        IS_CLIP = 1 << 0,
+        IS_THUMBNAIL = 1 << 1,
+        IS_REMIX = 1 << 2,
+        IS_SPOILER = 1 << 3,
+        CONTAINS_EXPLICIT_CONTENT = 1 << 4,
+        IS_ANIMATED = 1 << 5,
+        CONTAINS_GORE_CONTENT = 1 << 6,
+        CONTAINS_SELF_HARM_CONTENT = 1 << 7,
+    }
+}
+
+names! {
+    pub enum AllowedMentionType {
+        Roles = "roles",
+        Users = "users",
+        Everyone = "everyone",
+    }
+
+    pub enum SearchSortMode {
+        Timestamp = "timestamp",
+        Relevance = "relevance",
+    }
+
+    pub enum SearchAuthorType {
+        User = "user",
+        Bot = "bot",
+        Webhook = "webhook",
+        NoUser = "-user",
+        NoBot = "-bot",
+        NoWebhook = "-webhook",
+    }
+
+    pub enum SearchHasType {
+        Image = "image",
+        Sound = "sound",
+        Video = "video",
+        File = "file",
+        Sticker = "sticker",
+        Embed = "embed",
+        Link = "link",
+        Poll = "poll",
+        Snapshot = "snapshot",
+        NoImage = "-image",
+        NoSound = "-sound",
+        NoVideo = "-video",
+        NoFile = "-file",
+        NoSticker = "-sticker",
+        NoEmbed = "-embed",
+        NoLink = "-link",
+        NoPoll = "-poll",
+        NoSnapshot = "-snapshot",
+    }
+
+    pub enum SearchEmbedType {
+        Image = "image",
+        Video = "video",
+        Gif = "gif",
+        Sound = "sound",
+        Article = "article",
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Message {
+    pub id: Snowflake,
+    pub channel_id: Snowflake,
+    #[json(required)]
+    pub author: User,
+    pub content: String,
+    pub timestamp: Timestamp,
+    pub edited_timestamp: Option<Timestamp>,
+    pub tts: bool,
+    pub mention_everyone: bool,
+    pub mentions: Vec<User>,
+    pub mention_roles: Vec<Snowflake>,
+    pub mention_channels: Vec<ChannelMention>,
+    pub attachments: Vec<Attachment>,
+    pub embeds: Vec<Embed>,
+    pub reactions: Vec<Reaction>,
+    pub nonce: Option<String>,
+    pub pinned: bool,
+    pub webhook_id: Option<Snowflake>,
+    #[json("type")]
+    pub kind: MessageType,
+    pub activity: Option<MessageActivity>,
+    pub application: Option<Box<Application>>,
+    pub application_id: Option<Snowflake>,
+    pub flags: MessageFlags,
+    pub message_reference: Option<MessageReference>,
+    pub message_snapshots: Vec<MessageSnapshot>,
+    pub referenced_message: Option<Box<Message>>,
+    pub interaction_metadata: Option<Box<MessageInteractionMetadata>>,
+    pub interaction: Option<Box<MessageInteraction>>,
+    pub thread: Option<Box<Channel>>,
+    pub components: Vec<Component>,
+    pub sticker_items: Vec<StickerItem>,
+    pub stickers: Vec<Sticker>,
+    pub position: Option<i64>,
+    pub role_subscription_data: Option<RoleSubscriptionData>,
+    pub resolved: Option<Box<ResolvedData>>,
+    pub poll: Option<Box<Poll>>,
+    pub call: Option<MessageCall>,
+    pub shared_client_theme: Option<SharedClientTheme>,
+    pub purchase_notification: Option<PurchaseNotification>,
+    pub lobby_member: Option<MessageLobbyMember>,
+    pub actor: Option<Box<User>>,
+    pub guild_id: Option<Snowflake>,
+    pub member: Option<Box<GuildMember>>,
+    pub channel_type: Option<ChannelType>,
+    pub hit: bool,
+    pub restriction_count: Option<i64>,
+    pub author_restriction_count: Option<i64>,
+    pub source_author_restriction_count: Option<i64>,
+    pub forward_source_author_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Attachment {
+    pub id: Snowflake,
+    pub filename: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub content_type: Option<String>,
+    pub size: i64,
+    pub url: String,
+    pub proxy_url: String,
+    pub height: Option<i64>,
+    pub width: Option<i64>,
+    pub placeholder: Option<String>,
+    pub placeholder_version: Option<i64>,
+    pub ephemeral: bool,
+    pub duration_secs: Option<f64>,
+    pub waveform: Option<String>,
+    pub flags: AttachmentFlags,
+    pub clip_participants: Vec<User>,
+    pub clip_created_at: Option<Timestamp>,
+    pub application: Option<Box<Application>>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Reaction {
+    pub count: i64,
+    pub count_details: ReactionCountDetails,
+    pub me: bool,
+    pub me_burst: bool,
+    pub emoji: PartialEmoji,
+    pub burst_colors: Vec<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ReactionCountDetails {
+    pub burst: i64,
+    pub normal: i64,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageActivity {
+    #[json("type", required)]
+    pub kind: MessageActivityType,
+    pub party_id: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageReference {
+    #[json("type")]
+    pub kind: Option<MessageReferenceType>,
+    pub message_id: Option<Snowflake>,
+    pub channel_id: Option<Snowflake>,
+    pub guild_id: Option<Snowflake>,
+    #[json(default = true)]
+    pub fail_if_not_exists: bool,
+}
+
+build! {
+    MessageReference(message_id: Snowflake) {
+        kind as "type": MessageReferenceType,
+        channel_id: Snowflake,
+        guild_id: Snowflake,
+        fail_if_not_exists: bool,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageSnapshot {
+    #[json(required)]
+    pub message: SnapshotMessage,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct SnapshotMessage {
+    #[json("type", required)]
+    pub kind: MessageType,
+    pub content: String,
+    pub embeds: Vec<Embed>,
+    pub attachments: Vec<Attachment>,
+    pub timestamp: Timestamp,
+    pub edited_timestamp: Option<Timestamp>,
+    pub flags: MessageFlags,
+    pub mentions: Vec<User>,
+    pub mention_roles: Vec<Snowflake>,
+    pub stickers: Vec<Sticker>,
+    pub sticker_items: Vec<StickerItem>,
+    pub components: Vec<Component>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageInteraction {
+    pub id: Snowflake,
+    #[json("type", required)]
+    pub kind: InteractionType,
+    pub name: String,
+    pub name_localized: Option<String>,
+    pub user: Option<Box<User>>,
+    pub member: Option<Box<GuildMember>>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageInteractionMetadata {
+    pub id: Snowflake,
+    #[json("type", required)]
+    pub kind: InteractionType,
+    pub user: Option<Box<User>>,
+    pub authorizing_integration_owners: BTreeMap<String, Snowflake>,
+    pub original_response_message_id: Option<Snowflake>,
+    pub target_user: Option<Box<User>>,
+    pub target_message_id: Option<Snowflake>,
+    pub interacted_message_id: Option<Snowflake>,
+    pub triggering_interaction_metadata: Option<Box<MessageInteractionMetadata>>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ChannelMention {
+    pub id: Snowflake,
+    pub guild_id: Snowflake,
+    #[json("type", required)]
+    pub kind: ChannelType,
+    pub name: String,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageCall {
+    pub participants: Vec<Snowflake>,
+    pub ended_timestamp: Option<Timestamp>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct RoleSubscriptionData {
+    pub role_subscription_listing_id: Snowflake,
+    pub tier_name: String,
+    pub total_months_subscribed: i64,
+    pub is_renewal: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PurchaseNotification {
+    #[json("type", required)]
+    pub kind: PurchaseType,
+    pub guild_product_purchase: Option<GuildProductPurchase>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildProductPurchase {
+    pub listing_id: Snowflake,
+    pub product_name: String,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageLobbyMember {
+    pub additional_name: String,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct SharedClientTheme {
+    pub colors: Vec<String>,
+    pub gradient_angle: i64,
+    pub base_mix: i64,
+    pub base_theme: Option<BaseTheme>,
+}
+
+build! {
+    SharedClientTheme(colors: [String], gradient_angle: i64, base_mix: i64) {
+        base_theme: BaseTheme,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ResolvedData {
+    pub users: BTreeMap<Snowflake, User>,
+    pub members: BTreeMap<Snowflake, GuildMember>,
+    pub roles: BTreeMap<Snowflake, Role>,
+    pub channels: BTreeMap<Snowflake, Channel>,
+    pub messages: BTreeMap<Snowflake, Message>,
+    pub attachments: BTreeMap<Snowflake, Attachment>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ChannelPins {
+    pub items: Vec<MessagePin>,
+    pub has_more: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessagePin {
+    pub pinned_at: Timestamp,
+    #[json(required)]
+    pub message: Message,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildMessageSearch {
+    pub doing_deep_historical_index: bool,
+    pub documents_indexed: Option<i64>,
+    pub total_results: i64,
+    pub messages: Vec<Vec<Message>>,
+    pub threads: Vec<Channel>,
+    pub members: Vec<ThreadMember>,
+}
+
+request! {
+    pub struct AllowedMentions {
+        "parse" = JsonValue::Array(Vec::new()),
+        parse: [AllowedMentionType],
+        roles: [Snowflake] with role,
+        users: [Snowflake] with user,
+        replied_user: bool,
+    }
+}
+
+request! {
+    pub struct AttachmentRequest(id: Snowflake) {
+        filename: String,
+        title: String,
+        description: String,
+        duration_secs: f64,
+        waveform: String,
+        is_spoiler: bool,
+    }
+}
+
+request! {
+    pub struct CreateMessage through as_message {
+        content: String,
+        nonce: String,
+        tts: bool,
+        embeds: [Embed] with embed or_empty clear_embeds,
+        allowed_mentions: AllowedMentions,
+        message_reference: MessageReference,
+        components: [Component] with component or_empty clear_components,
+        sticker_ids: [Snowflake] with sticker_id,
+        attachments: [AttachmentRequest] with attachment or_empty clear_attachments,
+        flags: MessageFlags,
+        enforce_nonce: bool,
+        poll: PollCreateRequest,
+        shared_client_theme: SharedClientTheme,
+    }
+}
+
+request! {
+    pub struct EditMessage through as_message {
+        content: String,
+        embeds: [Embed] with embed or_empty clear_embeds,
+        flags: MessageFlags,
+        allowed_mentions: AllowedMentions,
+        components: [Component] with component or_empty clear_components,
+        sticker_ids: [Snowflake] with sticker_id,
+        attachments: [AttachmentRequest] with attachment or_empty clear_attachments,
+    }
+}
+
+macro_rules! from_content {
+    ($($name:ident)*) => {$(
+        impl From<&str> for $name {
+            fn from(content: &str) -> $name {
+                $name::from(CreateMessage::new().content(content))
+            }
+        }
+
+        impl From<&String> for $name {
+            fn from(content: &String) -> $name {
+                $name::from(CreateMessage::new().content(content.as_str()))
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(content: String) -> $name {
+                $name::from(CreateMessage::new().content(content))
+            }
+        }
+
+        impl From<Embed> for $name {
+            fn from(embed: Embed) -> $name {
+                $name::from(CreateMessage::new().embed(embed))
+            }
+        }
+
+        impl From<Component> for $name {
+            fn from(component: Component) -> $name {
+                $name::from(CreateMessage::new().component(component))
+            }
+        }
+    )*};
+}
+
+macro_rules! with_files {
+    ($($name:ident)*) => {$(
+        impl $name {
+            pub fn file(self, name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> $name {
+                self.upload(Upload::new(name, bytes))
+            }
+
+            pub fn upload(mut self, upload: impl Into<Upload>) -> $name {
+                self.parts.file(upload.into());
+                self
+            }
+        }
+    )*};
+}
+
+pub(crate) use {from_content, with_files};
+
+from_content! {
+    CreateMessage
+    EditMessage
+}
+
+with_files! {
+    CreateMessage
+    EditMessage
+}
+
+impl From<CreateMessage> for EditMessage {
+    fn from(message: CreateMessage) -> EditMessage {
+        EditMessage { parts: Parts::from(message) }
+    }
+}
+
+request! {
+    pub struct GetChannelMessages ? {
+        around: Snowflake,
+        before: Snowflake,
+        after: Snowflake,
+        limit: i64,
+    }
+}
+
+request! {
+    pub struct GetChannelPins ? {
+        before: Timestamp,
+        limit: i64,
+    }
+}
+
+request! {
+    pub struct GetReactions ? {
+        kind as "type": ReactionType,
+        after: Snowflake,
+        limit: i64,
+    }
+}
+
+request! {
+    pub struct BulkDeleteMessages(messages: [Snowflake]) {}
+}
+
+request! {
+    pub struct SearchGuildMessages ? {
+        limit: i64,
+        offset: i64,
+        max_id: Snowflake,
+        min_id: Snowflake,
+        slop: i64,
+        content: String,
+        channel_ids as "channel_id": [Snowflake] with channel_id,
+        author_types as "author_type": [SearchAuthorType] with author_type,
+        author_ids as "author_id": [Snowflake] with author_id,
+        mentions: [Snowflake] with mention,
+        mentions_role_ids as "mentions_role_id": [Snowflake] with mentions_role_id,
+        mention_everyone: bool,
+        replied_to_user_ids as "replied_to_user_id": [Snowflake] with replied_to_user_id,
+        replied_to_message_ids as "replied_to_message_id": [Snowflake] with replied_to_message_id,
+        pinned: bool,
+        has: [SearchHasType],
+        embed_types as "embed_type": [SearchEmbedType] with embed_type,
+        embed_providers as "embed_provider": [String] with embed_provider,
+        link_hostnames as "link_hostname": [String] with link_hostname,
+        attachment_filenames as "attachment_filename": [String] with attachment_filename,
+        attachment_extensions as "attachment_extension": [String] with attachment_extension,
+        sort_by: SearchSortMode,
+        sort_order: SortOrder,
+        include_nsfw: bool,
+    }
+}
+
+impl Rest {
+    pub fn reply(&self, message: &Message, request: impl Into<CreateMessage>) -> Result<Message, Error> {
+        let request: CreateMessage = request.into();
+        self.create_message(message.channel_id, request.message_reference(message.id))
+    }
+
+    pub fn get_channel_messages(&self, channel_id: Snowflake, request: impl Into<GetChannelMessages>) -> Result<Vec<Message>, Error> {
+        self.get(format!("/channels/{channel_id}/messages"), request.into())
+    }
+
+    pub fn search_guild_messages(&self, guild_id: Snowflake, request: impl Into<SearchGuildMessages>) -> Result<GuildMessageSearch, Error> {
+        self.get(format!("/guilds/{guild_id}/messages/search"), request.into())
+    }
+
+    pub fn get_channel_message(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<Message, Error> {
+        self.get(format!("/channels/{channel_id}/messages/{message_id}"), ())
+    }
+
+    pub fn create_message(&self, channel_id: Snowflake, request: impl Into<CreateMessage>) -> Result<Message, Error> {
+        self.post(format!("/channels/{channel_id}/messages"), request.into())
+    }
+
+    pub fn crosspost_message(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<Message, Error> {
+        self.post(format!("/channels/{channel_id}/messages/{message_id}/crosspost"), ())
+    }
+
+    pub fn edit_message(&self, channel_id: Snowflake, message_id: Snowflake, request: impl Into<EditMessage>) -> Result<Message, Error> {
+        self.patch(format!("/channels/{channel_id}/messages/{message_id}"), request.into())
+    }
+
+    pub fn delete_message(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/channels/{channel_id}/messages/{message_id}"), ())
+    }
+
+    pub fn bulk_delete_messages(&self, channel_id: Snowflake, request: impl Into<BulkDeleteMessages>) -> Result<(), Error> {
+        self.post(format!("/channels/{channel_id}/messages/bulk-delete"), request.into())
+    }
+
+    pub fn get_channel_pins(&self, channel_id: Snowflake, request: impl Into<GetChannelPins>) -> Result<ChannelPins, Error> {
+        self.get(format!("/channels/{channel_id}/messages/pins"), request.into())
+    }
+
+    pub fn pin_message(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), Error> {
+        self.put(format!("/channels/{channel_id}/messages/pins/{message_id}"), ())
+    }
+
+    pub fn unpin_message(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/channels/{channel_id}/messages/pins/{message_id}"), ())
+    }
+
+    pub fn create_reaction(&self, channel_id: Snowflake, message_id: Snowflake, emoji: impl Into<PartialEmoji>) -> Result<(), Error> {
+        self.put(format!("{}/@me", reactions(channel_id, message_id, emoji.into())), ())
+    }
+
+    pub fn delete_own_reaction(&self, channel_id: Snowflake, message_id: Snowflake, emoji: impl Into<PartialEmoji>) -> Result<(), Error> {
+        self.delete(format!("{}/@me", reactions(channel_id, message_id, emoji.into())), ())
+    }
+
+    pub fn delete_user_reaction(
+        &self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        emoji: impl Into<PartialEmoji>,
+        user_id: Snowflake,
+    ) -> Result<(), Error> {
+        self.delete(format!("{}/{user_id}", reactions(channel_id, message_id, emoji.into())), ())
+    }
+
+    pub fn get_reactions(
+        &self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        emoji: impl Into<PartialEmoji>,
+        request: impl Into<GetReactions>,
+    ) -> Result<Vec<User>, Error> {
+        self.get(reactions(channel_id, message_id, emoji.into()), request.into())
+    }
+
+    pub fn delete_all_reactions(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/channels/{channel_id}/messages/{message_id}/reactions"), ())
+    }
+
+    pub fn delete_all_reactions_for_emoji(
+        &self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        emoji: impl Into<PartialEmoji>,
+    ) -> Result<(), Error> {
+        self.delete(reactions(channel_id, message_id, emoji.into()), ())
+    }
+}
+
+fn reactions(channel_id: Snowflake, message_id: Snowflake, emoji: PartialEmoji) -> String {
+    format!("/channels/{channel_id}/messages/{message_id}/reactions/{}", emoji.in_route())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    fn json(message: impl Into<CreateMessage>) -> String {
+        let message: CreateMessage = message.into();
+        format!("{}", message.to_json())
+    }
+
+    #[test]
+    fn every_function_asks_its_route() {
+        let search = SearchGuildMessages::new().content("rattle").author_id(id(5)).author_id(id(6)).has([SearchHasType::Image, SearchHasType::NoLink]);
+        routes! { rest
+            "GET /channels/1/messages?before=9&limit=5" => rest.get_channel_messages(id(1), GetChannelMessages::new().before(id(9)).limit(5)),
+            "GET /guilds/1/messages/search?content=rattle&author_id=5&author_id=6&has=image&has=-link" => rest.search_guild_messages(id(1), search),
+            "GET /channels/1/messages/2" => rest.get_channel_message(id(1), id(2)),
+            "POST /channels/1/messages" => rest.create_message(id(1), "hi"),
+            "POST /channels/1/messages/2/crosspost" => rest.crosspost_message(id(1), id(2)),
+            "PATCH /channels/1/messages/2" => rest.edit_message(id(1), id(2), "bye"),
+            "DELETE /channels/1/messages/2" => rest.delete_message(id(1), id(2)),
+            "POST /channels/1/messages/bulk-delete" => rest.bulk_delete_messages(id(1), [id(2), id(3)]),
+            "GET /channels/1/messages/pins?limit=5" => rest.get_channel_pins(id(1), GetChannelPins::new().limit(5)),
+            "PUT /channels/1/messages/pins/2" => rest.pin_message(id(1), id(2)),
+            "DELETE /channels/1/messages/pins/2" => rest.unpin_message(id(1), id(2)),
+            "PUT /channels/1/messages/2/reactions/%F0%9F%94%A5/@me" => rest.create_reaction(id(1), id(2), "\u{1F525}"),
+            "DELETE /channels/1/messages/2/reactions/wave%3A7/@me" => rest.delete_own_reaction(id(1), id(2), "<:wave:7>"),
+            "DELETE /channels/1/messages/2/reactions/wave%3A7/3" => rest.delete_user_reaction(id(1), id(2), "wave:7", id(3)),
+            "GET /channels/1/messages/2/reactions/wave%3A7?type=1&limit=5" => rest.get_reactions(id(1), id(2), "wave:7", GetReactions::new().kind(ReactionType::Burst).limit(5)),
+            "DELETE /channels/1/messages/2/reactions" => rest.delete_all_reactions(id(1), id(2)),
+            "DELETE /channels/1/messages/2/reactions/wave%3A7" => rest.delete_all_reactions_for_emoji(id(1), id(2), "wave:7"),
+        }
+    }
+
+    #[test]
+    fn a_message_can_start_from_what_it_says() {
+        assert_eq!(json("hi"), "{\"content\":\"hi\"}");
+        assert_eq!(json(String::from("hi")), "{\"content\":\"hi\"}");
+        assert_eq!(json(Embed::new().title("hi").color(Color::BLURPLE)), "{\"embeds\":[{\"title\":\"hi\",\"color\":5793266}]}");
+    }
+
+    #[test]
+    fn buttons_travel_in_a_row() {
+        let row = ActionRow::new()
+            .component(Button::new(ButtonStyle::Primary).custom_id("yes").label("Yes"))
+            .component(Button::new(ButtonStyle::Link).url("https://discord.com").label("Open"));
+        assert_eq!(
+            json(CreateMessage::new().content("Sure?").component(row)),
+            "{\"content\":\"Sure?\",\"components\":[{\"type\":1,\"components\":[{\"type\":2,\"style\":1,\"label\":\"Yes\",\"custom_id\":\"yes\"},{\"type\":2,\"style\":5,\"label\":\"Open\",\"url\":\"https://discord.com\"}]}]}"
+        );
+    }
+
+    #[test]
+    fn what_a_message_had_can_be_taken_away() {
+        assert_eq!(json(CreateMessage::from("Done").clear_components()), "{\"content\":\"Done\",\"components\":[]}");
+        assert_eq!(format!("{}", EditMessage::new().clear_embeds().clear_attachments().to_json()), "{\"embeds\":[],\"attachments\":[]}");
+    }
+
+    #[test]
+    fn a_container_needs_nothing_else() {
+        let message = CreateMessage::new()
+            .component(Container::new().accent_color(0x5865F2).component(TextDisplay::new("# Hi")))
+            .flags(MessageFlags::SUPPRESS_NOTIFICATIONS);
+        assert_eq!(
+            json(message),
+            "{\"components\":[{\"type\":17,\"components\":[{\"type\":10,\"content\":\"# Hi\"}],\"accent_color\":5793266}],\"flags\":36864}"
+        );
+        let menu = OverflowMenu::new().group(OverflowMenuGroup::new().component(MenuActionItem::new("Mute").custom_id("mute")));
+        assert!(json(CreateMessage::new().component(ActionRow::new().component(menu))).ends_with("\"flags\":32768}"));
+    }
+
+    #[test]
+    fn mentions_are_off_unless_named() {
+        let mentions = AllowedMentions::new().user(id(5)).replied_user(true);
+        assert_eq!(
+            json(CreateMessage::from("<@5> <@6>").allowed_mentions(mentions)),
+            "{\"content\":\"<@5> <@6>\",\"allowed_mentions\":{\"parse\":[],\"users\":[\"5\"],\"replied_user\":true}}"
+        );
+        assert_eq!(format!("{}", AllowedMentions::new().parse([AllowedMentionType::Users]).to_json()), "{\"parse\":[\"users\"]}");
+    }
+
+    #[test]
+    fn an_answer_can_outlive_what_it_answers() {
+        let answer = CreateMessage::from("hi").message_reference(MessageReference::new(id(9)).fail_if_not_exists(false));
+        assert_eq!(json(answer), "{\"content\":\"hi\",\"message_reference\":{\"message_id\":\"9\",\"fail_if_not_exists\":false}}");
+        let forward = CreateMessage::new().message_reference(MessageReference::new(id(9)).kind(MessageReferenceType::Forward).channel_id(id(1)));
+        assert_eq!(json(forward), "{\"message_reference\":{\"message_id\":\"9\",\"type\":1,\"channel_id\":\"1\"}}");
+    }
+}

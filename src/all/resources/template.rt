@@ -1,0 +1,162 @@
+use crate::declare::{request, Object};
+use crate::request::encode_path_segment;
+use crate::*;
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildTemplate {
+    pub code: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub usage_count: i64,
+    pub creator_id: Snowflake,
+    pub creator: Option<Box<User>>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub source_guild_id: Snowflake,
+    pub serialized_source_guild: GuildTemplateSnapshot,
+    pub is_dirty: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildTemplateSnapshot {
+    pub name: String,
+    pub description: Option<String>,
+    pub region: Option<String>,
+    pub verification_level: VerificationLevel,
+    pub default_message_notifications: DefaultMessageNotificationLevel,
+    pub explicit_content_filter: ExplicitContentFilter,
+    pub preferred_locale: String,
+    pub afk_channel_id: Option<Snowflake>,
+    pub afk_timeout: i64,
+    pub system_channel_id: Option<Snowflake>,
+    pub system_channel_flags: SystemChannelFlags,
+    pub roles: Vec<GuildTemplateRole>,
+    pub channels: Vec<GuildTemplateChannel>,
+    pub icon_hash: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildTemplateRole {
+    pub id: i64,
+    pub name: String,
+    pub permissions: Permissions,
+    pub color: Color,
+    pub colors: Option<RoleColors>,
+    pub hoist: bool,
+    pub mentionable: bool,
+    pub icon: Option<String>,
+    pub unicode_emoji: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildTemplateChannel {
+    pub id: Option<i64>,
+    #[json("type", required)]
+    pub kind: ChannelType,
+    pub name: Option<String>,
+    pub position: Option<i64>,
+    pub topic: Option<String>,
+    pub bitrate: i64,
+    pub user_limit: i64,
+    pub nsfw: bool,
+    pub rate_limit_per_user: i64,
+    pub parent_id: Option<Snowflake>,
+    pub default_auto_archive_duration: Option<i64>,
+    pub permission_overwrites: Vec<Overwrite>,
+    pub available_tags: Vec<GuildTemplateTag>,
+    pub template: String,
+    pub default_reaction_emoji: Option<DefaultReaction>,
+    pub default_thread_rate_limit_per_user: Option<i64>,
+    pub default_sort_order: Option<ForumSortOrder>,
+    pub default_forum_layout: Option<ForumLayout>,
+    pub default_tag_setting: Option<ThreadTagSetting>,
+    pub theme_color: Option<Color>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildTemplateTag {
+    pub id: Option<i64>,
+    pub name: String,
+    pub emoji_id: Option<Snowflake>,
+    pub emoji_name: Option<String>,
+    pub moderated: bool,
+}
+
+request! {
+    pub struct CreateGuildTemplate(name: String) {
+        description: String,
+    }
+}
+
+request! {
+    pub struct ModifyGuildTemplate {
+        name: String,
+        description: String or clear_description,
+    }
+}
+
+impl Rest {
+    pub fn get_guild_template(&self, code: &str) -> Result<GuildTemplate, Error> {
+        let code = encode_path_segment(code);
+        self.get(format!("/guilds/templates/{code}"), ())
+    }
+
+    pub fn get_guild_templates(&self, guild_id: Snowflake) -> Result<Vec<GuildTemplate>, Error> {
+        self.get(format!("/guilds/{guild_id}/templates"), ())
+    }
+
+    pub fn create_guild_template(&self, guild_id: Snowflake, request: impl Into<CreateGuildTemplate>) -> Result<GuildTemplate, Error> {
+        self.post(format!("/guilds/{guild_id}/templates"), request.into())
+    }
+
+    pub fn sync_guild_template(&self, guild_id: Snowflake, code: &str) -> Result<GuildTemplate, Error> {
+        let code = encode_path_segment(code);
+        self.put(format!("/guilds/{guild_id}/templates/{code}"), ())
+    }
+
+    pub fn modify_guild_template(&self, guild_id: Snowflake, code: &str, request: impl Into<ModifyGuildTemplate>) -> Result<GuildTemplate, Error> {
+        let code = encode_path_segment(code);
+        self.patch(format!("/guilds/{guild_id}/templates/{code}"), request.into())
+    }
+
+    pub fn delete_guild_template(&self, guild_id: Snowflake, code: &str) -> Result<GuildTemplate, Error> {
+        let code = encode_path_segment(code);
+        self.delete(format!("/guilds/{guild_id}/templates/{code}"), ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /guilds/templates/hgM48av5Q69A" => rest.get_guild_template("hgM48av5Q69A"),
+            "GET /guilds/1/templates" => rest.get_guild_templates(id(1)),
+            "POST /guilds/1/templates" => rest.create_guild_template(id(1), "Friends & Family"),
+            "PUT /guilds/1/templates/abc" => rest.sync_guild_template(id(1), "abc"),
+            "PATCH /guilds/1/templates/abc" => rest.modify_guild_template(id(1), "abc", ModifyGuildTemplate::new().clear_description()),
+            "DELETE /guilds/1/templates/abc" => rest.delete_guild_template(id(1), "abc"),
+        }
+    }
+
+    #[test]
+    fn what_a_template_keeps_has_small_numbers_for_ids() {
+        let text = "{\"code\":\"hgM48av5Q69A\",\"name\":\"Friends\",\"description\":\"\",\"usage_count\":49605,\"creator_id\":\"132837293881950208\",\"created_at\":\"2020-04-02T21:10:38+00:00\",\"updated_at\":\"2020-05-01T17:57:38+00:00\",\"source_guild_id\":\"678070694164299796\",\"serialized_source_guild\":{\"name\":\"Friends\",\"roles\":[{\"id\":0,\"name\":\"@everyone\",\"permissions\":104689217,\"color\":0}],\"channels\":[{\"name\":\"Text Channels\",\"position\":1,\"topic\":null,\"parent_id\":null,\"id\":1,\"type\":4}]},\"is_dirty\":null}";
+        let template = GuildTemplate::from_json(&JsonValue::parse(text).unwrap()).unwrap();
+        assert_eq!(template.serialized_source_guild.roles[0].id, 0);
+        assert_eq!(template.serialized_source_guild.channels[0].kind, ChannelType::GuildCategory);
+        assert_eq!(template.serialized_source_guild.channels[0].id, Some(1));
+        assert!(!template.is_dirty);
+    }
+}

@@ -1,1075 +1,746 @@
-//! Discord Gateway protocol (v10, JSON encoding) from developers/events/*.
-//!
-//! Pure protocol state machine: no sockets and no live Discord calls. Handles
-//! Hello, Identify, Heartbeat / Heartbeat ACK, Dispatch sequence tracking,
-//! READY resume metadata, Reconnect, Invalid Session, and close-code
-//! resumability. Payload and serialization limits follow developers/events/gateway.
-
-use crate::{json::{parse, JsonError, JsonValue}, snowflake::Snowflake, Intents};
+use crate::value::FromJson;
+use crate::{Intents, JsonValue};
+use std::collections::VecDeque;
 use std::string::String;
+use std::vec::Vec;
 
-/// Maximum size of an outbound Gateway payload in bytes.
-pub const MAX_GATEWAY_PAYLOAD_BYTES: usize = 4096;
+pub(crate) const MAX_PAYLOAD_BYTES: usize = 4096;
 
-pub const OP_DISPATCH: u8 = 0;
-pub const OP_HEARTBEAT: u8 = 1;
-pub const OP_IDENTIFY: u8 = 2;
-pub const OP_PRESENCE_UPDATE: u8 = 3;
-pub const OP_VOICE_STATE_UPDATE: u8 = 4;
-pub const OP_RESUME: u8 = 6;
-pub const OP_RECONNECT: u8 = 7;
-pub const OP_REQUEST_GUILD_MEMBERS: u8 = 8;
-pub const OP_INVALID_SESSION: u8 = 9;
-pub const OP_HELLO: u8 = 10;
-pub const OP_HEARTBEAT_ACK: u8 = 11;
-pub const OP_REQUEST_SOUNDBOARD_SOUNDS: u8 = 31;
-pub const OP_REQUEST_CHANNEL_INFO: u8 = 43;
+const DISPATCH: u64 = 0;
+const HEARTBEAT: u64 = 1;
+const IDENTIFY: u64 = 2;
+const PRESENCE_UPDATE: u64 = 3;
+const RESUME: u64 = 6;
+const RECONNECT: u64 = 7;
+const INVALID_SESSION: u64 = 9;
+const HELLO: u64 = 10;
+const HEARTBEAT_ACK: u64 = 11;
 
-/// Why a Gateway payload could not be processed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GatewayError {
-    /// Payload was not valid RFC 8259 JSON.
-    InvalidJson(JsonError),
-    /// Payload was missing a required field or had the wrong type.
-    InvalidPayload,
-    /// An outbound payload would exceed MAX_GATEWAY_PAYLOAD_BYTES.
-    PayloadTooLarge,
-    /// Hello had no positive heartbeat_interval.
-    InvalidHeartbeatInterval,
-    /// Heartbeat was sent without a prior Hello.
-    NoHeartbeatInterval,
+const FIRST_DELAY_MS: u64 = 1_000;
+const LONGEST_DELAY_MS: u64 = 60_000;
+const STEADY_MS: u64 = 60_000;
+const HELLO_TIMEOUT_MS: u64 = 30_000;
+const START_TIMEOUT_MS: u64 = 60_000;
+const IDENTIFY_WINDOW_MS: u64 = 5_000;
+const IDENTIFY_RESERVE: u64 = 10;
+const DAY_MS: u64 = 86_400_000;
+const COMMAND_WINDOW_MS: u64 = 60_000;
+const COMMANDS_PER_WINDOW: usize = 110;
+
+pub(crate) fn payload(op: u64, data: JsonValue) -> String {
+    format!("{}", JsonValue::from([("op", JsonValue::from(op)), ("d", data)]))
 }
 
-/// One Gateway payload: op, optional data JSON text, sequence and event name.
-#[derive(Drop, PartialEq, Eq)]
-pub struct GatewayPayload {
-    op: u8,
-    data_json: Option<String>,
-    sequence: Option<u32>,
-    event: Option<String>,
+#[derive(Drop, Debug, PartialEq)]
+pub(crate) struct Payload {
+    pub(crate) op: u64,
+    pub(crate) data: JsonValue,
+    pub(crate) sequence: Option<u64>,
+    pub(crate) name: String,
 }
 
-impl GatewayPayload {
-    /// Parses a JSON Gateway payload and validates op, s and t types.
-    pub fn parse(text: &str) -> Result<GatewayPayload, GatewayError> {
-        let value = match parse(text) {
-            Ok(value) => value,
-            Err(error) => return Err(GatewayError::InvalidJson(error)),
+impl Payload {
+    pub(crate) fn parse(text: &str) -> Option<Payload> {
+        let members = match JsonValue::parse(text) {
+            Ok(JsonValue::Object(members)) => members,
+            _ => return None,
         };
-        let raw_op = match value.get("op") {
-            Some(JsonValue::Number(number)) => match parse_u32(number.as_str()) {
-                Some(op) => op,
-                None => return Err(GatewayError::InvalidPayload),
-            },
-            _ => return Err(GatewayError::InvalidPayload),
-        };
-        if raw_op > u8::MAX as u32 {
-            return Err(GatewayError::InvalidPayload);
-        }
-        let sequence = match value.get("s") {
-            None | Some(JsonValue::Null) => None,
-            Some(JsonValue::Number(number)) => match parse_u32(number.as_str()) {
-                Some(sequence) => Some(sequence),
-                None => return Err(GatewayError::InvalidPayload),
-            },
-            _ => return Err(GatewayError::InvalidPayload),
-        };
-        let event = match value.get("t") {
-            None | Some(JsonValue::Null) => None,
-            Some(JsonValue::String(name)) => Some(String::from(name.as_str())),
-            _ => return Err(GatewayError::InvalidPayload),
-        };
-        let data_json = match value.get("d") {
-            None => None,
-            Some(data) => {
-                let mut text = String::new();
-                data.to_json(&mut text);
-                Some(text)
-            }
-        };
-        Ok(GatewayPayload {
-            op: raw_op as u8,
-            data_json,
-            sequence,
-            event,
-        })
-    }
-
-    pub fn op(&self) -> u8 { self.op }
-    pub fn data_json(&self) -> Option<&str> { option_str(&self.data_json) }
-    pub fn sequence(&self) -> Option<u32> { self.sequence }
-    pub fn event(&self) -> Option<&str> { option_str(&self.event) }
-}
-
-/// A dispatch event with its official name, sequence and raw data JSON.
-#[derive(Drop)]
-pub struct GatewayDispatch {
-    name: String,
-    sequence: u32,
-    data_json: String,
-}
-
-impl GatewayDispatch {
-    pub fn name(&self) -> &str { self.name.as_str() }
-    pub fn sequence(&self) -> u32 { self.sequence }
-    pub fn data_json(&self) -> &str { self.data_json.as_str() }
-
-    /// Returns true when this dispatch event name matches.
-    pub fn is_event(&self, name: &str) -> bool { self.name.as_str() == name }
-
-    /// Creates an owned copy of this dispatch event.
-    pub fn new(name: &str, sequence: u32, data_json: &str) -> GatewayDispatch {
-        GatewayDispatch { name: String::from(name), sequence, data_json: String::from(data_json) }
-    }
-
-    pub fn clone_event(&self) -> GatewayDispatch {
-        GatewayDispatch {
-            name: String::from(self.name.as_str()),
-            sequence: self.sequence,
-            data_json: String::from(self.data_json.as_str()),
-        }
-    }
-}
-
-/// What the connection loop should do after processing a payload.
-#[derive(Drop)]
-pub enum GatewayAction {
-    None,
-    /// Send the returned JSON payload over the socket.
-    Send(String),
-    /// Yield an op 0 dispatch event to the caller.
-    Dispatch(GatewayDispatch),
-    /// Close and reconnect; true means a Resume is possible.
-    Reconnect(bool),
-    /// Fatal close code; do not reconnect.
-    FatalClose(u16),
-}
-
-
-
-// Common Gateway dispatch event names (official).
-pub const EVENT_READY: &str = "READY";
-pub const EVENT_RESUMED: &str = "RESUMED";
-pub const EVENT_MESSAGE_CREATE: &str = "MESSAGE_CREATE";
-pub const EVENT_MESSAGE_UPDATE: &str = "MESSAGE_UPDATE";
-pub const EVENT_MESSAGE_DELETE: &str = "MESSAGE_DELETE";
-pub const EVENT_INTERACTION_CREATE: &str = "INTERACTION_CREATE";
-pub const EVENT_GUILD_CREATE: &str = "GUILD_CREATE";
-pub const EVENT_GUILD_UPDATE: &str = "GUILD_UPDATE";
-pub const EVENT_GUILD_DELETE: &str = "GUILD_DELETE";
-pub const EVENT_CHANNEL_CREATE: &str = "CHANNEL_CREATE";
-pub const EVENT_CHANNEL_UPDATE: &str = "CHANNEL_UPDATE";
-pub const EVENT_CHANNEL_DELETE: &str = "CHANNEL_DELETE";
-pub const EVENT_TYPING_START: &str = "TYPING_START";
-pub const EVENT_MESSAGE_DELETE_BULK: &str = "MESSAGE_DELETE_BULK";
-pub const EVENT_GUILD_BAN_ADD: &str = "GUILD_BAN_ADD";
-pub const EVENT_GUILD_BAN_REMOVE: &str = "GUILD_BAN_REMOVE";
-pub const EVENT_GUILD_MEMBER_ADD: &str = "GUILD_MEMBER_ADD";
-pub const EVENT_GUILD_MEMBER_UPDATE: &str = "GUILD_MEMBER_UPDATE";
-pub const EVENT_GUILD_MEMBER_REMOVE: &str = "GUILD_MEMBER_REMOVE";
-pub const EVENT_GUILD_ROLE_CREATE: &str = "GUILD_ROLE_CREATE";
-pub const EVENT_GUILD_ROLE_UPDATE: &str = "GUILD_ROLE_UPDATE";
-pub const EVENT_GUILD_ROLE_DELETE: &str = "GUILD_ROLE_DELETE";
-pub const EVENT_THREAD_CREATE: &str = "THREAD_CREATE";
-pub const EVENT_THREAD_UPDATE: &str = "THREAD_UPDATE";
-pub const EVENT_THREAD_DELETE: &str = "THREAD_DELETE";
-pub const EVENT_VOICE_STATE_UPDATE: &str = "VOICE_STATE_UPDATE";
-pub const EVENT_VOICE_SERVER_UPDATE: &str = "VOICE_SERVER_UPDATE";
-pub const EVENT_INVITE_CREATE: &str = "INVITE_CREATE";
-pub const EVENT_INVITE_DELETE: &str = "INVITE_DELETE";
-pub const EVENT_MESSAGE_REACTION_ADD: &str = "MESSAGE_REACTION_ADD";
-pub const EVENT_MESSAGE_REACTION_REMOVE: &str = "MESSAGE_REACTION_REMOVE";
-pub const EVENT_CHANNEL_PINS_UPDATE: &str = "CHANNEL_PINS_UPDATE";
-pub const EVENT_WEBHOOKS_UPDATE: &str = "WEBHOOKS_UPDATE";
-pub const EVENT_GUILD_AUDIT_LOG_ENTRY_CREATE: &str = "GUILD_AUDIT_LOG_ENTRY_CREATE";
-pub const EVENT_GUILD_EMOJIS_UPDATE: &str = "GUILD_EMOJIS_UPDATE";
-pub const EVENT_GUILD_STICKERS_UPDATE: &str = "GUILD_STICKERS_UPDATE";
-pub const EVENT_GUILD_INTEGRATIONS_UPDATE: &str = "GUILD_INTEGRATIONS_UPDATE";
-pub const EVENT_THREAD_MEMBERS_UPDATE: &str = "THREAD_MEMBERS_UPDATE";
-pub const EVENT_MESSAGE_REACTION_REMOVE_ALL: &str = "MESSAGE_REACTION_REMOVE_ALL";
-pub const EVENT_MESSAGE_REACTION_REMOVE_EMOJI: &str = "MESSAGE_REACTION_REMOVE_EMOJI";
-pub const EVENT_MESSAGE_POLL_VOTE_ADD: &str = "MESSAGE_POLL_VOTE_ADD";
-pub const EVENT_MESSAGE_POLL_VOTE_REMOVE: &str = "MESSAGE_POLL_VOTE_REMOVE";
-pub const EVENT_ENTITLEMENT_CREATE: &str = "ENTITLEMENT_CREATE";
-pub const EVENT_ENTITLEMENT_UPDATE: &str = "ENTITLEMENT_UPDATE";
-pub const EVENT_ENTITLEMENT_DELETE: &str = "ENTITLEMENT_DELETE";
-pub const EVENT_SUBSCRIPTION_CREATE: &str = "SUBSCRIPTION_CREATE";
-pub const EVENT_SUBSCRIPTION_UPDATE: &str = "SUBSCRIPTION_UPDATE";
-pub const EVENT_SUBSCRIPTION_DELETE: &str = "SUBSCRIPTION_DELETE";
-pub const EVENT_GUILD_SOUNDBOARD_SOUND_CREATE: &str = "GUILD_SOUNDBOARD_SOUND_CREATE";
-pub const EVENT_GUILD_SOUNDBOARD_SOUND_UPDATE: &str = "GUILD_SOUNDBOARD_SOUND_UPDATE";
-pub const EVENT_GUILD_SOUNDBOARD_SOUND_DELETE: &str = "GUILD_SOUNDBOARD_SOUND_DELETE";
-pub const EVENT_SOUNDBOARD_SOUNDS: &str = "SOUNDBOARD_SOUNDS";
-
-
-pub const EVENT_STAGE_INSTANCE_CREATE: &str = "STAGE_INSTANCE_CREATE";
-pub const EVENT_STAGE_INSTANCE_UPDATE: &str = "STAGE_INSTANCE_UPDATE";
-pub const EVENT_STAGE_INSTANCE_DELETE: &str = "STAGE_INSTANCE_DELETE";
-pub const EVENT_GUILD_SCHEDULED_EVENT_CREATE: &str = "GUILD_SCHEDULED_EVENT_CREATE";
-pub const EVENT_GUILD_SCHEDULED_EVENT_UPDATE: &str = "GUILD_SCHEDULED_EVENT_UPDATE";
-pub const EVENT_GUILD_SCHEDULED_EVENT_DELETE: &str = "GUILD_SCHEDULED_EVENT_DELETE";
-pub const EVENT_GUILD_SCHEDULED_EVENT_USER_ADD: &str = "GUILD_SCHEDULED_EVENT_USER_ADD";
-pub const EVENT_GUILD_SCHEDULED_EVENT_USER_REMOVE: &str = "GUILD_SCHEDULED_EVENT_USER_REMOVE";
-pub const EVENT_AUTO_MODERATION_RULE_CREATE: &str = "AUTO_MODERATION_RULE_CREATE";
-pub const EVENT_AUTO_MODERATION_RULE_UPDATE: &str = "AUTO_MODERATION_RULE_UPDATE";
-pub const EVENT_AUTO_MODERATION_RULE_DELETE: &str = "AUTO_MODERATION_RULE_DELETE";
-pub const EVENT_AUTO_MODERATION_ACTION_EXECUTION: &str = "AUTO_MODERATION_ACTION_EXECUTION";
-pub const EVENT_INTEGRATION_CREATE: &str = "INTEGRATION_CREATE";
-pub const EVENT_INTEGRATION_UPDATE: &str = "INTEGRATION_UPDATE";
-pub const EVENT_INTEGRATION_DELETE: &str = "INTEGRATION_DELETE";
-pub const EVENT_GUILD_MEMBERS_CHUNK: &str = "GUILD_MEMBERS_CHUNK";
-pub const EVENT_CHANNEL_INFO: &str = "CHANNEL_INFO";
-pub const EVENT_APPLICATION_COMMAND_PERMISSIONS_UPDATE: &str = "APPLICATION_COMMAND_PERMISSIONS_UPDATE";
-pub const EVENT_THREAD_LIST_SYNC: &str = "THREAD_LIST_SYNC";
-pub const EVENT_THREAD_MEMBER_UPDATE: &str = "THREAD_MEMBER_UPDATE";
-pub const EVENT_GUILD_SOUNDBOARD_SOUNDS_UPDATE: &str = "GUILD_SOUNDBOARD_SOUNDS_UPDATE";
-pub const EVENT_PRESENCE_UPDATE: &str = "PRESENCE_UPDATE";
-pub const EVENT_USER_UPDATE: &str = "USER_UPDATE";
-pub const EVENT_VOICE_CHANNEL_EFFECT_SEND: &str = "VOICE_CHANNEL_EFFECT_SEND";
-pub const EVENT_VOICE_CHANNEL_START_TIME_UPDATE: &str = "VOICE_CHANNEL_START_TIME_UPDATE";
-pub const EVENT_VOICE_CHANNEL_STATUS_UPDATE: &str = "VOICE_CHANNEL_STATUS_UPDATE";
-pub const EVENT_RATE_LIMITED: &str = "RATE_LIMITED";
-
-
-/// Parsed READY dispatch data (official Gateway READY event fields used by session setup).
-#[derive(Drop, PartialEq, Eq)]
-pub struct ReadyEvent {
-    session_id: String,
-    resume_gateway_url: String,
-    application_id: Option<String>,
-    user_id: Option<String>,
-}
-
-impl ReadyEvent {
-    /// Parses READY event data JSON.
-    pub fn from_data_json(text: &str) -> Result<ReadyEvent, GatewayError> {
-        let value = match parse(text) { Ok(v) => v, Err(e) => return Err(GatewayError::InvalidJson(e)) };
-        let session_id = match value.get("session_id") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(GatewayError::InvalidPayload) };
-        let resume_gateway_url = match value.get("resume_gateway_url") { Some(JsonValue::String(s)) => String::from(s.as_str()), _ => return Err(GatewayError::InvalidPayload) };
-        let application_id = match value.get("application") {
-            Some(JsonValue::Object(_)) => match value.get("application").and_then(|a| a.get("id")) {
-                Some(JsonValue::String(s)) => Some(String::from(s.as_str())),
-                _ => None,
-            },
-            _ => None,
-        };
-        let user_id = match value.get("user") {
-            Some(JsonValue::Object(_)) => match value.get("user").and_then(|u| u.get("id")) {
-                Some(JsonValue::String(s)) => Some(String::from(s.as_str())),
-                _ => None,
-            },
-            _ => None,
-        };
-        Ok(ReadyEvent { session_id, resume_gateway_url, application_id, user_id })
-    }
-    pub fn session_id(&self) -> &str { self.session_id.as_str() }
-    pub fn resume_gateway_url(&self) -> &str { self.resume_gateway_url.as_str() }
-    pub fn application_id(&self) -> Option<&str> { option_str(&self.application_id) }
-    pub fn user_id(&self) -> Option<&str> { option_str(&self.user_id) }
-}
-/// Client-side Gateway session state.
-#[derive(Drop)]
-pub struct GatewayState {
-    token: String,
-    intents: Intents,
-    heartbeat_interval_ms: Option<u64>,
-    last_heartbeat_ms: Option<u64>,
-    next_heartbeat_ms: Option<u64>,
-    first_heartbeat_share: u64,
-    last_ack_ms: Option<u64>,
-    sequence: Option<u32>,
-    session_id: Option<String>,
-    resume_url: Option<String>,
-    identified: bool,
-    shard: Option<(u32, u32)>,
-}
-
-impl GatewayState {
-    /// Creates a fresh session state for the given bot token and intents.
-    pub fn new(token: &str, intents: Intents) -> GatewayState {
-        GatewayState {
-            token: String::from(token),
-            intents,
-            heartbeat_interval_ms: None,
-            last_heartbeat_ms: None,
-            next_heartbeat_ms: None,
-            first_heartbeat_share: 1_000,
-            last_ack_ms: None,
-            sequence: None,
-            session_id: None,
-            resume_url: None,
-            identified: false,
-            shard: None,
-        }
-    }
-
-    pub fn set_shard(&mut self, shard_id: u32, shard_count: u32) {
-        self.shard = Some((shard_id, shard_count));
-    }
-
-    pub fn shard(&self) -> Option<(u32, u32)> {
-        self.shard
-    }
-
-    pub fn reset_session(&mut self) {
-        self.session_id = None;
-        self.resume_url = None;
-        self.sequence = None;
-        self.identified = false;
-        self.on_disconnected();
-    }
-
-    pub fn on_disconnected(&mut self) {
-        self.heartbeat_interval_ms = None;
-        self.last_heartbeat_ms = None;
-        self.next_heartbeat_ms = None;
-        self.last_ack_ms = None;
-    }
-
-    pub fn sequence(&self) -> Option<u32> { self.sequence }
-    pub fn session_id(&self) -> Option<&str> { option_str(&self.session_id) }
-    pub fn resume_url(&self) -> Option<&str> { option_str(&self.resume_url) }
-    pub fn heartbeat_interval_ms(&self) -> Option<u64> { self.heartbeat_interval_ms }
-    pub fn next_heartbeat_ms(&self) -> Option<u64> { self.next_heartbeat_ms }
-    pub fn is_identified(&self) -> bool { self.identified }
-    pub fn intents(&self) -> Intents { self.intents }
-
-    pub fn set_first_heartbeat_share(&mut self, per_mille: u32) {
-        self.first_heartbeat_share = per_mille.min(1_000) as u64;
-    }
-
-    pub fn heartbeat_due(&mut self, now_ms: u64) -> Result<GatewayAction, GatewayError> {
-        self.next_heartbeat(now_ms, true)
-    }
-
-    pub fn heartbeat_while_reading(&mut self, now_ms: u64) -> Result<GatewayAction, GatewayError> {
-        self.next_heartbeat(now_ms, false)
-    }
-
-    fn next_heartbeat(&mut self, now_ms: u64, caught_up: bool) -> Result<GatewayAction, GatewayError> {
-        let interval = match self.heartbeat_interval_ms {
-            Some(interval) => interval,
-            None => return Err(GatewayError::NoHeartbeatInterval),
-        };
-        let (last, due) = match (self.last_heartbeat_ms, self.next_heartbeat_ms) {
-            (Some(last), Some(due)) => (last, due),
-            _ => return Ok(GatewayAction::None),
-        };
-        if now_ms < due {
-            return Ok(GatewayAction::None);
-        }
-        if caught_up && (self.last_ack_ms.is_none() || self.last_ack_ms.unwrap() < last) {
-            self.on_disconnected();
-            return Ok(GatewayAction::Reconnect(true));
-        }
-        self.last_heartbeat_ms = Some(now_ms);
-        self.next_heartbeat_ms = Some(now_ms + interval);
-        Ok(GatewayAction::Send(heartbeat_json(self.sequence)))
-    }
-
-    /// Processes one inbound Gateway payload and returns the next action.
-    pub fn handle(
-        &mut self,
-        payload: &GatewayPayload,
-        now_ms: u64,
-    ) -> Result<GatewayAction, GatewayError> {
-        match payload.op {
-            OP_HELLO => {
-                let interval = match payload.data_json {
-                    Some(ref text) => match parse(text.as_str()) {
-                        Ok(data) => match data.get("heartbeat_interval") {
-                            Some(JsonValue::Number(number)) => match parse_u64(number.as_str()) {
-                                Some(value) if value > 0 => value,
-                                _ => return Err(GatewayError::InvalidHeartbeatInterval),
-                            },
-                            _ => return Err(GatewayError::InvalidHeartbeatInterval),
-                        },
-                        Err(error) => return Err(GatewayError::InvalidJson(error)),
-                    },
-                    None => return Err(GatewayError::InvalidHeartbeatInterval),
-                };
-                self.heartbeat_interval_ms = Some(interval);
-                self.last_heartbeat_ms = Some(now_ms);
-                self.next_heartbeat_ms = Some(now_ms + interval * self.first_heartbeat_share / 1_000);
-                self.last_ack_ms = Some(now_ms);
-                let resume_session = match self.session_id {
-                    Some(ref id) => Some(String::from(id.as_str())),
-                    None => None,
-                };
-                let resume_sequence = self.sequence;
-                if self.identified && resume_session.is_some() && resume_sequence.is_some() {
-                    return Ok(GatewayAction::Send(resume_json(
-                        self.token.as_str(),
-                        resume_session.unwrap().as_str(),
-                        resume_sequence.unwrap(),
-                    )?));
-                }
-                let mut options = IdentifyOptions::new();
-                match self.shard {
-                    Some((shard_id, shard_count)) => options.set_shard(shard_id, shard_count),
-                    None => {}
-                }
-                Ok(GatewayAction::Send(identify_json_ex(
-                    self.token.as_str(),
-                    self.intents,
-                    &options,
-                )?))
-            }
-            OP_HEARTBEAT_ACK => {
-                self.last_ack_ms = Some(now_ms);
-                Ok(GatewayAction::None)
-            }
-            OP_HEARTBEAT => {
-                self.last_heartbeat_ms = Some(now_ms);
-                self.next_heartbeat_ms = match self.heartbeat_interval_ms {
-                    Some(interval) => Some(now_ms + interval),
-                    None => None,
-                };
-                Ok(GatewayAction::Send(heartbeat_json(self.sequence)))
-            }
-            OP_DISPATCH => {
-                if let Some(sequence) = payload.sequence {
-                    self.sequence = Some(sequence);
-                }
-                if let Some(ref event) = payload.event {
-                    if event.as_str() == "READY" {
-                        if let Some(ref text) = payload.data_json {
-                            if let Ok(data) = parse(text.as_str()) {
-                                if let Some(JsonValue::String(id)) = data.get("session_id") {
-                                    self.session_id = Some(String::from(id.as_str()));
-                                }
-                                if let Some(JsonValue::String(url)) = data.get("resume_gateway_url") {
-                                    self.resume_url = Some(String::from(url.as_str()));
-                                }
-                            }
-                        }
-                        self.identified = true;
-                    } else if event.as_str() == "RESUMED" {
-                        self.identified = true;
+        let mut op: Option<u64> = None;
+        let mut found = Payload { op: 0, data: JsonValue::Null, sequence: None, name: String::new() };
+        for (name, value) in members {
+            match name.as_str() {
+                "op" => op = u64::from_json(&value).ok(),
+                "d" => found.data = value,
+                "s" | "seq" => found.sequence = u64::from_json(&value).ok(),
+                "t" => {
+                    if let JsonValue::String(text) = value {
+                        found.name = text;
                     }
-                    let sequence = self.sequence.unwrap_or(0);
-                    let data_json = match payload.data_json {
-                        Some(ref text) => String::from(text.as_str()),
-                        None => String::from("{}"),
-                    };
-                    return Ok(GatewayAction::Dispatch(GatewayDispatch {
-                        name: String::from(event.as_str()),
-                        sequence,
-                        data_json,
-                    }));
                 }
-                Ok(GatewayAction::None)
+                _ => {}
             }
-            OP_RECONNECT => {
-                self.on_disconnected();
-                Ok(GatewayAction::Reconnect(true))
-            }
-            OP_INVALID_SESSION => {
-                let resumable = match payload.data_json {
-                    Some(ref text) => match parse(text.as_str()) {
-                        Ok(JsonValue::Bool(flag)) => flag,
-                        _ => false,
-                    },
-                    None => false,
-                };
-                if !resumable {
-                    self.session_id = None;
-                    self.resume_url = None;
-                    self.sequence = None;
-                    self.identified = false;
-                }
-                self.on_disconnected();
-                Ok(GatewayAction::Reconnect(resumable))
-            }
-            _ => Ok(GatewayAction::None),
         }
+        found.op = op?;
+        Some(found)
     }
 }
 
-pub fn close_reason(code: u16) -> &'static str {
-    match code {
-        4000 => "Discord had an unknown error",
-        4001 => "an opcode or its payload is not valid",
-        4002 => "a payload could not be decoded",
-        4003 => "a payload was sent before identifying",
-        4004 => "the token is not valid",
-        4005 => "the shard identified twice",
-        4007 => "the sequence sent to resume is not valid",
-        4008 => "payloads were sent too quickly",
-        4009 => "the session timed out",
-        4010 => "the shard is not valid",
-        4011 => "the bot is in too many servers for this number of shards",
-        4012 => "the Gateway version is not valid",
-        4013 => "an intent is not valid",
-        4014 => "an intent is not enabled for the bot in the Developer Portal",
-        _ => "the connection was closed",
+#[derive(Drop, Clone)]
+pub(crate) struct Identity {
+    pub(crate) token: String,
+    pub(crate) intents: Intents,
+    pub(crate) large_threshold: Option<u32>,
+    pub(crate) presence: Option<JsonValue>,
+}
+
+impl Identity {
+    fn identify(&self, shard: u32, count: u32) -> String {
+        let mut members = vec![
+            (String::from("token"), JsonValue::from(self.token.as_str())),
+            (String::from("intents"), JsonValue::from(self.intents.bits())),
+            (
+                String::from("properties"),
+                JsonValue::from([("os", "linux"), ("browser", "discord.rt"), ("device", "discord.rt")]),
+            ),
+            (String::from("shard"), JsonValue::Array(vec![JsonValue::from(shard), JsonValue::from(count)])),
+        ];
+        if let Some(large_threshold) = self.large_threshold {
+            members.push((String::from("large_threshold"), JsonValue::from(large_threshold)));
+        }
+        if let Some(presence) = &self.presence {
+            members.push((String::from("presence"), presence.clone()));
+        }
+        payload(IDENTIFY, JsonValue::Object(members))
+    }
+
+    fn resume(&self, session: &Session) -> String {
+        payload(
+            RESUME,
+            JsonValue::from([
+                ("token", JsonValue::from(self.token.as_str())),
+                ("session_id", JsonValue::from(session.id.as_str())),
+                ("seq", JsonValue::from(session.sequence)),
+            ]),
+        )
     }
 }
 
-pub fn is_resumable_close(code: u16) -> bool {
-    match code {
-        4004 | 4007 | 4009 | 4010 | 4011 | 4012 | 4013 | 4014 => false,
-        1000 => false,
-        _ => true,
-    }
+#[derive(Drop, Debug, PartialEq)]
+pub(crate) enum Step {
+    Identify(String),
+    Send(String),
+    Event(String, JsonValue),
+    Reconnect { resuming: bool, delay: u64, code: Option<u16> },
+    Stop(u16),
 }
 
-/// Optional Identify fields beyond token/intents/properties defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Waiting,
+    Connecting,
+    Starting,
+    Ready,
+    Stopped,
+}
+
 #[derive(Drop)]
-pub struct IdentifyOptions {
-    os: String,
-    browser: String,
-    device: String,
-    capabilities: Option<u64>,
-    compress: Option<bool>,
-    large_threshold: Option<u32>,
-    shard: Option<(u32, u32)>,
-    presence_json: Option<String>,
+struct Session {
+    id: String,
+    resume_url: String,
+    sequence: u64,
 }
-impl IdentifyOptions {
-    pub fn new() -> IdentifyOptions {
-        IdentifyOptions { os: String::from("linux"), browser: String::from("discord.rt"), device: String::from("discord.rt"), capabilities: None, compress: None, large_threshold: None, shard: None, presence_json: None }
+
+#[derive(Clone, Copy)]
+pub(crate) struct Pulse {
+    interval: u64,
+    sent_at: u64,
+    next_at: u64,
+    answered_at: u64,
+}
+
+impl Pulse {
+    pub(crate) fn new(interval: u64, first_in: u64, now: u64) -> Pulse {
+        Pulse { interval, sent_at: now, next_at: now.saturating_add(first_in), answered_at: now }
     }
-    pub fn set_os(&mut self, v: &str) { self.os = String::from(v); }
-    pub fn set_browser(&mut self, v: &str) { self.browser = String::from(v); }
-    pub fn set_device(&mut self, v: &str) { self.device = String::from(v); }
-    pub fn set_capabilities(&mut self, v: u64) { self.capabilities = Some(v); }
-    pub fn set_compress(&mut self, v: bool) { self.compress = Some(v); }
-    pub fn set_large_threshold(&mut self, v: u32) { self.large_threshold = Some(v); }
-    pub fn set_shard(&mut self, shard_id: u32, shard_count: u32) { self.shard = Some((shard_id, shard_count)); }
-    pub fn set_presence_json(&mut self, v: &str) { self.presence_json = Some(String::from(v)); }
-    pub fn shard(&self) -> Option<(u32, u32)> { self.shard }
+
+    pub(crate) fn next_at(&self) -> u64 {
+        self.next_at
+    }
+
+    pub(crate) fn is_due(&self, now: u64) -> bool {
+        now >= self.next_at
+    }
+
+    pub(crate) fn is_unanswered(&self) -> bool {
+        self.answered_at < self.sent_at
+    }
+
+    pub(crate) fn answer(&mut self, now: u64) {
+        self.answered_at = now;
+    }
+
+    pub(crate) fn beat(&mut self, now: u64) {
+        self.sent_at = now;
+        self.next_at = now.saturating_add(self.interval);
+    }
 }
 
-/// Builds an OP 2 Identify payload with optional official fields.
-pub fn identify_json_ex(token: &str, intents: Intents, options: &IdentifyOptions) -> Result<String, GatewayError> {
-    let mut body = String::new();
-    body.push_str("{\"op\":2,\"d\":{\"token\":");
-    crate::json::string(&mut body, token);
-    match options.capabilities { Some(v) => { body.push_str(",\"capabilities\":"); body.push_str(v.to_string().as_str()); } None => {} }
-    body.push_str(",\"properties\":{\"os\":");
-    crate::json::string(&mut body, options.os.as_str());
-    body.push_str(",\"browser\":");
-    crate::json::string(&mut body, options.browser.as_str());
-    body.push_str(",\"device\":");
-    crate::json::string(&mut body, options.device.as_str());
-    body.push_str("}");
-    match &options.presence_json { Some(v) => { body.push_str(",\"presence\":"); body.push_str(v.as_str()); } None => {} }
-    match options.compress { Some(v) => { body.push_str(",\"compress\":"); if v { body.push_str("true"); } else { body.push_str("false"); } } None => {} }
-    match options.large_threshold { Some(v) => { body.push_str(",\"large_threshold\":"); body.push_str(v.to_string().as_str()); } None => {} }
-    match options.shard { Some((id, count)) => { body.push_str(",\"shard\":["); body.push_str(id.to_string().as_str()); body.push_str(","); body.push_str(count.to_string().as_str()); body.push_str("]"); } None => {} }
-    body.push_str(",\"intents\":");
-    body.push_str(intents.bits().to_string().as_str());
-    body.push_str("}}");
-    check_payload_size(&body)?;
-    Ok(body)
+#[derive(Clone, Copy)]
+pub(crate) struct Delays {
+    next: u64,
 }
 
-/// Builds an OP 3 Presence Update payload. activities_json is a raw JSON array or None.
-pub fn presence_update_json(status: &str, since_ms: Option<u64>, activities_json: Option<&str>, afk: bool) -> Result<String, GatewayError> {
-    let mut body = String::new();
-    body.push_str("{\"op\":3,\"d\":{\"since\":");
-    match since_ms { Some(v) => { body.push_str(v.to_string().as_str()); } None => { body.push_str("null"); } }
-    body.push_str(",\"activities\":");
-    match activities_json { Some(v) => { body.push_str(v); } None => { body.push_str("[]"); } }
-    body.push_str(",\"status\":");
-    crate::json::string(&mut body, status);
-    body.push_str(",\"afk\":");
-    if afk { body.push_str("true"); } else { body.push_str("false"); }
-    body.push_str("}}");
-    check_payload_size(&body)?;
-    Ok(body)
+impl Delays {
+    pub(crate) fn new() -> Delays {
+        Delays { next: FIRST_DELAY_MS }
+    }
+
+    pub(crate) fn next(&mut self) -> u64 {
+        let delay = self.next;
+        self.next = (delay * 2).min(LONGEST_DELAY_MS);
+        delay
+    }
 }
 
-/// Builds an OP 4 Voice State Update payload.
-pub fn voice_state_update_json(guild_id: Snowflake, channel_id: Option<Snowflake>, self_mute: bool, self_deaf: bool) -> Result<String, GatewayError> {
-    let mut body = String::new();
-    body.push_str("{\"op\":4,\"d\":{\"guild_id\":");
-    crate::json::string(&mut body, guild_id.to_string().as_str());
-    body.push_str(",\"channel_id\":");
-    match channel_id { Some(v) => { crate::json::string(&mut body, v.to_string().as_str()); } None => { body.push_str("null"); } }
-    body.push_str(",\"self_mute\":");
-    if self_mute { body.push_str("true"); } else { body.push_str("false"); }
-    body.push_str(",\"self_deaf\":");
-    if self_deaf { body.push_str("true"); } else { body.push_str("false"); }
-    body.push_str("}}");
-    check_payload_size(&body)?;
-    Ok(body)
+#[derive(Drop)]
+pub(crate) struct Shard {
+    id: u32,
+    count: u32,
+    phase: Phase,
+    session: Option<Session>,
+    pulse: Option<Pulse>,
+    first_share: u64,
+    delays: Delays,
+    connect_at: u64,
+    phase_since: u64,
+    main_url_next: bool,
+    presence: Option<String>,
+    commands: VecDeque<String>,
+    sent: VecDeque<u64>,
 }
 
-/// Builds an OP 8 Request Guild Members payload (official chunking request).
-pub fn request_guild_members_json(guild_id: Snowflake, query: Option<&str>, user_ids: Option<&Vec<Snowflake>>, limit: Option<u32>, presences: bool, nonce: Option<&str>) -> Result<String, GatewayError> {
-    let mut body = String::new();
-    body.push_str("{\"op\":8,\"d\":{\"guild_id\":");
-    crate::json::string(&mut body, guild_id.to_string().as_str());
-    match query { Some(v) => { body.push_str(",\"query\":"); crate::json::string(&mut body, v); } None => {} }
-    match limit { Some(v) => { body.push_str(",\"limit\":"); body.push_str(v.to_string().as_str()); } None => {} }
-    if presences { body.push_str(",\"presences\":true"); }
-    match user_ids {
-        Some(ids) => {
-            body.push_str(",\"user_ids\":[");
-            for i in 0..ids.len() {
-                if i > 0 { body.push_str(","); }
-                crate::json::string(&mut body, ids[i].to_string().as_str());
+impl Shard {
+    pub(crate) fn new(id: u32, count: u32) -> Shard {
+        Shard {
+            id,
+            count,
+            phase: Phase::Waiting,
+            session: None,
+            pulse: None,
+            first_share: 1_000,
+            delays: Delays::new(),
+            connect_at: 0,
+            phase_since: 0,
+            main_url_next: false,
+            presence: None,
+            commands: VecDeque::new(),
+            sent: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub(crate) fn is_due(&self, now: u64) -> bool {
+        self.phase == Phase::Waiting && now >= self.connect_at
+    }
+
+    pub(crate) fn wakes_at(&self) -> u64 {
+        let limit = match self.phase {
+            Phase::Waiting => self.connect_at,
+            Phase::Connecting => self.phase_since + HELLO_TIMEOUT_MS,
+            Phase::Starting => self.phase_since + START_TIMEOUT_MS,
+            Phase::Ready | Phase::Stopped => u64::MAX,
+        };
+        match &self.pulse {
+            Some(pulse) => limit.min(pulse.next_at()),
+            None => limit,
+        }
+    }
+
+    pub(crate) fn has_session(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub(crate) fn connect<'a>(&'a mut self, now: u64, first_share: u64, main_url: &'a str) -> &'a str {
+        self.enter(Phase::Connecting, now);
+        self.first_share = first_share.min(1_000);
+        match &self.session {
+            Some(session) if !self.main_url_next => session.resume_url.as_str(),
+            _ => main_url,
+        }
+    }
+
+    pub(crate) fn hold(&mut self, now: u64, until: u64) -> Step {
+        self.connect_at = until;
+        Step::Reconnect { resuming: false, delay: until.saturating_sub(now), code: None }
+    }
+
+    pub(crate) fn read(&mut self, payload: Payload, now: u64, identity: &Identity) -> Vec<Step> {
+        let mut out: Vec<Step> = Vec::new();
+        match payload.op {
+            HELLO => self.on_hello(&payload.data, now, identity, &mut out),
+            HEARTBEAT_ACK => {
+                if let Some(pulse) = &mut self.pulse {
+                    pulse.answer(now);
+                }
             }
-            body.push_str("]");
+            HEARTBEAT => self.beat(now, &mut out),
+            DISPATCH => self.on_dispatch(payload, now, &mut out),
+            RECONNECT => out.push(self.reconnect(now, true)),
+            INVALID_SESSION => out.push(self.reconnect(now, payload.data.as_bool() == Some(true))),
+            _ => {}
         }
-        None => {}
-    }
-    match nonce { Some(v) => { body.push_str(",\"nonce\":"); crate::json::string(&mut body, v); } None => {} }
-    body.push_str("}}");
-    check_payload_size(&body)?;
-    Ok(body)
-}
-
-/// Builds an OP 31 Request Soundboard Sounds payload.
-pub fn request_soundboard_sounds_json(guild_ids: &Vec<Snowflake>) -> Result<String, GatewayError> {
-    let mut body = String::new();
-    body.push_str("{\"op\":31,\"d\":{\"guild_ids\":[");
-    for i in 0..guild_ids.len() {
-        if i > 0 { body.push_str(","); }
-        crate::json::string(&mut body, guild_ids[i].to_string().as_str());
-    }
-    body.push_str("]}}");
-    check_payload_size(&body)?;
-    Ok(body)
-}
-
-/// Builds an OP 43 Request Channel Info payload.
-pub fn request_channel_info_json(guild_id: Snowflake, fields: &Vec<String>) -> Result<String, GatewayError> {
-    let mut body = String::new();
-    body.push_str("{\"op\":43,\"d\":{\"guild_id\":");
-    crate::json::string(&mut body, guild_id.to_string().as_str());
-    body.push_str(",\"fields\":[");
-    for i in 0..fields.len() {
-        if i > 0 { body.push_str(","); }
-        crate::json::string(&mut body, fields[i].as_str());
-    }
-    body.push_str("]}}");
-    check_payload_size(&body)?;
-    Ok(body)
-}
-
-/// Builds an OP 2 Identify payload with the official properties object.
-pub fn identify_json(token: &str, intents: Intents) -> Result<String, GatewayError> {
-    identify_json_ex(token, intents, &IdentifyOptions::new())
-}
-
-/// Builds an OP 6 Resume payload.
-pub fn resume_json(token: &str, session_id: &str, sequence: u32) -> Result<String, GatewayError> {
-    let mut body = String::new();
-    body.push_str("{\"op\":6,\"d\":{\"token\":");
-    crate::json::string(&mut body, token);
-    body.push_str(",\"session_id\":");
-    crate::json::string(&mut body, session_id);
-    body.push_str(",\"seq\":");
-    body.push_str(sequence.to_string().as_str());
-    body.push_str("}}");
-    check_payload_size(&body)?;
-    Ok(body)
-}
-
-/// Builds an OP 1 Heartbeat payload carrying the last sequence or null.
-pub fn heartbeat_json(sequence: Option<u32>) -> String {
-    let mut body = String::new();
-    match sequence {
-        Some(value) => {
-            body.push_str("{\"op\":1,\"d\":");
-            body.push_str(value.to_string().as_str());
-            body.push('}');
+        if self.beat_is_due(now) {
+            self.beat(now, &mut out);
         }
-        None => body.push_str("{\"op\":1,\"d\":null}"),
+        out
     }
-    body
-}
 
-fn check_payload_size(body: &str) -> Result<(), GatewayError> {
-    if body.as_bytes().len() > MAX_GATEWAY_PAYLOAD_BYTES {
-        return Err(GatewayError::PayloadTooLarge);
+    pub(crate) fn tick(&mut self, now: u64) -> Vec<Step> {
+        let limit = match self.phase {
+            Phase::Connecting => Some(HELLO_TIMEOUT_MS),
+            Phase::Starting => Some(START_TIMEOUT_MS),
+            _ => None,
+        };
+        if limit.is_some_and(|limit| now >= self.phase_since + limit) {
+            return vec![self.reconnect(now, true)];
+        }
+        let mut out: Vec<Step> = Vec::new();
+        if self.beat_is_due(now) {
+            if self.pulse.is_some_and(|pulse| pulse.is_unanswered()) {
+                return vec![self.reconnect(now, true)];
+            }
+            self.beat(now, &mut out);
+        }
+        out
     }
-    Ok(())
-}
 
-fn option_str(value: &Option<String>) -> Option<&str> {
-    match value {
-        Some(text) => Some(text.as_str()),
-        None => None,
+    pub(crate) fn closed(&mut self, code: Option<u16>, now: u64) -> Step {
+        match code {
+            Some(code) if is_final(code) => {
+                self.enter(Phase::Stopped, now);
+                self.pulse = None;
+                Step::Stop(code)
+            }
+            Some(code) => match self.reconnect(now, keeps_the_session(code)) {
+                Step::Reconnect { resuming, delay, .. } => Step::Reconnect { resuming, delay, code: Some(code) },
+                other => other,
+            },
+            None => self.reconnect(now, true),
+        }
     }
-}
 
-fn parse_u32(text: &str) -> Option<u32> {
-    let bytes = text.as_bytes();
-    if bytes.len() == 0 {
-        return None;
+    pub(crate) fn show(&mut self, presence: &JsonValue) {
+        self.presence = Some(payload(PRESENCE_UPDATE, presence.clone()));
     }
-    let mut value: u32 = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte < b'0' || byte > b'9' {
+
+    pub(crate) fn order(&mut self, command: String) {
+        self.commands.push_back(command);
+    }
+
+    pub(crate) fn put_back(&mut self, command: String) {
+        self.commands.push_front(command);
+    }
+
+    pub(crate) fn next_command(&mut self, now: u64) -> Option<String> {
+        if self.phase != Phase::Ready {
             return None;
         }
-        let digit = (byte - b'0') as u32;
-        if value > (u32::MAX - digit) / 10 {
+        while self.sent.front().is_some_and(|at| now >= *at + COMMAND_WINDOW_MS) {
+            self.sent.pop_front();
+        }
+        if self.sent.len() >= COMMANDS_PER_WINDOW {
             return None;
         }
-        value = value * 10 + digit;
-        index += 1;
+        let command = match self.presence.take() {
+            Some(presence) => presence,
+            None => self.commands.pop_front()?,
+        };
+        self.sent.push_back(now);
+        Some(command)
     }
-    Some(value)
+
+    fn enter(&mut self, phase: Phase, now: u64) {
+        self.phase = phase;
+        self.phase_since = now;
+    }
+
+    fn on_hello(&mut self, data: &JsonValue, now: u64, identity: &Identity, out: &mut Vec<Step>) {
+        let interval = match data.get("heartbeat_interval").map(u64::from_json) {
+            Some(Ok(interval)) if interval > 0 => interval,
+            _ => {
+                out.push(self.reconnect(now, true));
+                return;
+            }
+        };
+        self.pulse = Some(Pulse::new(interval, interval.saturating_mul(self.first_share) / 1_000, now));
+        match &self.session {
+            Some(session) => out.push(Step::Send(identity.resume(session))),
+            None => {
+                self.presence = None;
+                out.push(Step::Identify(identity.identify(self.id, self.count)));
+            }
+        }
+        self.enter(Phase::Starting, now);
+    }
+
+    fn on_dispatch(&mut self, payload: Payload, now: u64, out: &mut Vec<Step>) {
+        if let (Some(session), Some(sequence)) = (&mut self.session, payload.sequence) {
+            session.sequence = sequence;
+        }
+        match payload.name.as_str() {
+            "READY" => {
+                self.session = match (payload.data.get("session_id"), payload.data.get("resume_gateway_url")) {
+                    (Some(JsonValue::String(id)), Some(JsonValue::String(resume_url))) => {
+                        Some(Session { id: id.clone(), resume_url: resume_url.clone(), sequence: payload.sequence.unwrap_or(0) })
+                    }
+                    _ => None,
+                };
+                self.main_url_next = false;
+                self.enter(Phase::Ready, now);
+            }
+            "RESUMED" => {
+                self.main_url_next = false;
+                self.enter(Phase::Ready, now);
+            }
+            _ => {}
+        }
+        out.push(Step::Event(payload.name, payload.data));
+    }
+
+    fn beat_is_due(&self, now: u64) -> bool {
+        self.pulse.is_some_and(|pulse| pulse.is_due(now))
+    }
+
+    fn beat(&mut self, now: u64, out: &mut Vec<Step>) {
+        if let Some(pulse) = &mut self.pulse {
+            pulse.beat(now);
+        }
+        let sequence = match &self.session {
+            Some(session) => JsonValue::from(session.sequence),
+            None => JsonValue::Null,
+        };
+        out.push(Step::Send(payload(HEARTBEAT, sequence)));
+    }
+
+    fn reconnect(&mut self, now: u64, resume: bool) -> Step {
+        if self.phase == Phase::Ready && now >= self.phase_since + STEADY_MS {
+            self.delays = Delays::new();
+        }
+        self.main_url_next = self.phase == Phase::Connecting && !self.main_url_next;
+        if !resume {
+            self.session = None;
+        }
+        self.pulse = None;
+        self.sent.clear();
+        self.enter(Phase::Waiting, now);
+        let delay = self.delays.next();
+        self.connect_at = now + delay;
+        Step::Reconnect { resuming: self.session.is_some(), delay, code: None }
+    }
 }
 
-fn parse_u64(text: &str) -> Option<u64> {
-    let bytes = text.as_bytes();
-    if bytes.len() == 0 {
-        return None;
+fn is_final(code: u16) -> bool {
+    matches!(code, 4004 | 4010 | 4011 | 4012 | 4013 | 4014)
+}
+
+fn keeps_the_session(code: u16) -> bool {
+    !matches!(code, 1000 | 4007 | 4009)
+}
+
+#[derive(Clone, Copy)]
+struct Turn {
+    free_at: u64,
+    holder: Option<u32>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Turns {
+    keys: Vec<Turn>,
+    total: u64,
+    left: u64,
+    renews_at: u64,
+}
+
+impl Turns {
+    pub(crate) fn new(max_concurrency: u32, total: u64, left: u64, renews_in: u64) -> Turns {
+        Turns { keys: vec![Turn { free_at: 0, holder: None }; max_concurrency.max(1) as usize], total, left, renews_at: renews_in }
     }
-    let mut value: u64 = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte < b'0' || byte > b'9' {
-            return None;
+
+    pub(crate) fn held_until(&self, now: u64) -> Option<u64> {
+        if self.left <= IDENTIFY_RESERVE.min(self.total / 2) && now < self.renews_at {
+            Some(self.renews_at)
+        } else {
+            None
         }
-        let digit = (byte - b'0') as u64;
-        if value > (u64::MAX - digit) / 10 {
-            return None;
-        }
-        value = value * 10 + digit;
-        index += 1;
     }
-    Some(value)
+
+    pub(crate) fn opens_at(&self, shard: u32, now: u64) -> u64 {
+        let turn = &self.keys[self.key(shard)];
+        if turn.holder.is_some() {
+            return u64::MAX;
+        }
+        turn.free_at.max(self.held_until(now).unwrap_or(0))
+    }
+
+    pub(crate) fn reserve(&mut self, shard: u32, now: u64) -> bool {
+        let key = self.key(shard);
+        if self.keys[key].holder.is_some() || now < self.keys[key].free_at || self.held_until(now).is_some() {
+            return false;
+        }
+        self.keys[key].holder = Some(shard);
+        true
+    }
+
+    pub(crate) fn spend(&mut self, shard: u32, now: u64) {
+        let key = self.key(shard);
+        self.keys[key] = Turn { free_at: now + IDENTIFY_WINDOW_MS, holder: None };
+        if now >= self.renews_at {
+            self.left = self.total;
+            self.renews_at = now + DAY_MS;
+        }
+        self.left = self.left.saturating_sub(1);
+    }
+
+    pub(crate) fn give_back(&mut self, shard: u32) {
+        let key = self.key(shard);
+        if self.keys[key].holder == Some(shard) {
+            self.keys[key].holder = None;
+        }
+    }
+
+    fn key(&self, shard: u32) -> usize {
+        shard as usize % self.keys.len()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        close_reason, heartbeat_json, identify_json, is_resumable_close, resume_json, GatewayAction,
-        GatewayError, GatewayPayload, GatewayState, OP_DISPATCH, OP_HEARTBEAT_ACK, OP_HELLO,
-        OP_INVALID_SESSION, OP_RECONNECT,
-    };
-    use crate::Intents;
+    use super::{Delays, Identity, Payload, Shard, Step, Turns, COMMANDS_PER_WINDOW};
+    use crate::damage::Damage;
+    use crate::{Intents, JsonValue};
+    use std::string::String;
+    use std::vec::Vec;
 
-    #[test]
-    fn parses_gateway_payloads() {
-        let payload = GatewayPayload::parse(
-            r#"{"op":0,"t":"MESSAGE_CREATE","s":42,"d":{"id":"123"}}"#,
-        )
-        .unwrap();
-        assert_eq!(payload.op(), OP_DISPATCH);
-        assert_eq!(payload.sequence(), Some(42));
-        assert_eq!(payload.event(), Some("MESSAGE_CREATE"));
-        assert_eq!(payload.data_json(), Some("{\"id\":\"123\"}"));
-        assert_eq!(
-            GatewayPayload::parse(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#)
-                .unwrap()
-                .op(),
-            OP_HELLO
-        );
-        assert_eq!(
-            GatewayPayload::parse("{}").err(),
-            Some(GatewayError::InvalidPayload)
-        );
+    const MAIN: &str = "wss://gateway.discord.gg";
+    const HELLO: &str = r#"{"op":10,"d":{"heartbeat_interval":1000}}"#;
+    const READY: &str = r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"abc","resume_gateway_url":"wss://resume.discord.gg"}}"#;
+
+    fn identity() -> Identity {
+        Identity { token: String::from("secret"), intents: Intents::GUILDS, large_threshold: None, presence: None }
     }
 
-    #[test]
-    fn the_first_heartbeat_waits_its_share_of_the_interval() {
-        let mut state = GatewayState::new("token", Intents::default());
-        state.set_first_heartbeat_share(250);
-        let hello = GatewayPayload::parse("{\"op\":10,\"d\":{\"heartbeat_interval\":40000}}").unwrap();
-        let _ = state.handle(&hello, 1_000).unwrap();
-        assert!(!sends(state.heartbeat_due(10_999).unwrap()));
-        assert!(sends(state.heartbeat_due(11_000).unwrap()));
-        let ack = GatewayPayload::parse("{\"op\":11}").unwrap();
-        let _ = state.handle(&ack, 11_100).unwrap();
-        assert!(!sends(state.heartbeat_due(50_999).unwrap()));
-        assert!(sends(state.heartbeat_due(51_000).unwrap()));
+    fn read(shard: &mut Shard, text: &str, now: u64) -> Vec<Step> {
+        shard.read(Payload::parse(text).unwrap(), now, &identity())
     }
 
-    fn sends(action: GatewayAction) -> bool {
-        match action {
-            GatewayAction::Send(_) => true,
-            _ => false,
+    fn ready(now: u64) -> Shard {
+        let mut shard = Shard::new(0, 1);
+        assert_eq!(shard.connect(now, 1_000, MAIN), MAIN);
+        read(&mut shard, HELLO, now);
+        read(&mut shard, READY, now);
+        shard
+    }
+
+    fn sent(steps: &Vec<Step>) -> JsonValue {
+        match &steps[0] {
+            Step::Send(text) | Step::Identify(text) => JsonValue::parse(text.as_str()).unwrap(),
+            other => panic!("{:?}", other),
         }
     }
 
     #[test]
-    fn hello_drives_identify_and_heartbeat_ack() {
-        let mut state = GatewayState::new("bot-token", Intents::default());
-        let hello = GatewayPayload::parse(r#"{"op":10,"d":{"heartbeat_interval":1000}}"#).unwrap();
-        match state.handle(&hello, 0).unwrap() {
-            GatewayAction::Send(text) => {
-                assert!(text.starts_with("{\"op\":2,\"d\":{\"token\":\"bot-token\""));
-                assert!(text.contains("\"browser\":\"discord.rt\""));
+    fn payloads_are_read_whole() {
+        let payload = Payload::parse(r#"{"t":"TYPING_START","s":7,"op":0,"d":{"user_id":"1"}}"#).unwrap();
+        assert_eq!(payload.op, 0);
+        assert_eq!(payload.sequence, Some(7));
+        assert_eq!(payload.name.as_str(), "TYPING_START");
+        assert_eq!(payload.data.get("user_id").and_then(|id| id.as_str()), Some("1"));
+        assert_eq!(Payload::parse(r#"{"op":11}"#).unwrap().data, JsonValue::Null);
+        assert_eq!(Payload::parse(r#"{"d":{}}"#), None);
+        assert_eq!(Payload::parse("nothing"), None);
+    }
+
+    #[test]
+    fn a_shard_introduces_itself_once_and_then_resumes() {
+        let mut shard = Shard::new(3, 16);
+        assert!(shard.is_due(0));
+        assert_eq!(shard.connect(0, 1_000, MAIN), MAIN);
+        let first = read(&mut shard, HELLO, 0);
+        assert!(matches!(first[0], Step::Identify(_)));
+        let data = sent(&first).get("d").unwrap().clone();
+        assert_eq!(data.get("token").and_then(|token| token.as_str()), Some("secret"));
+        assert_eq!(format!("{}", data.get("shard").unwrap()).as_str(), "[3,16]");
+        assert_eq!(format!("{}", data.get("intents").unwrap()).as_str(), "1");
+        assert!(data.get("presence").is_none());
+
+        assert_eq!(read(&mut shard, READY, 10).len(), 1);
+        read(&mut shard, r#"{"op":0,"s":42,"t":"TYPING_START","d":{}}"#, 20);
+        assert_eq!(read(&mut shard, r#"{"op":7,"d":null}"#, 30), vec![Step::Reconnect { resuming: true, delay: 1_000, code: None }]);
+        assert!(!shard.is_due(1_029));
+        assert!(shard.is_due(1_030));
+
+        assert_eq!(shard.connect(1_030, 1_000, MAIN), "wss://resume.discord.gg");
+        let again = sent(&read(&mut shard, HELLO, 1_040));
+        assert_eq!(format!("{}", again).as_str(), r#"{"op":6,"d":{"token":"secret","session_id":"abc","seq":42}}"#);
+    }
+
+    #[test]
+    fn heartbeats_carry_the_sequence_and_follow_the_interval() {
+        let mut shard = Shard::new(0, 1);
+        shard.connect(0, 250, MAIN);
+        read(&mut shard, HELLO, 0);
+        assert!(shard.tick(249).is_empty());
+        assert_eq!(format!("{}", sent(&shard.tick(250))).as_str(), r#"{"op":1,"d":null}"#);
+        read(&mut shard, r#"{"op":11}"#, 260);
+        read(&mut shard, READY, 300);
+        assert!(shard.tick(1_249).is_empty());
+        assert_eq!(format!("{}", sent(&shard.tick(1_250))).as_str(), r#"{"op":1,"d":1}"#);
+        assert_eq!(format!("{}", sent(&read(&mut shard, r#"{"op":1,"d":null}"#, 1_300))).as_str(), r#"{"op":1,"d":1}"#);
+    }
+
+    #[test]
+    fn a_connection_that_stops_answering_is_replaced() {
+        let mut shard = ready(0);
+        assert_eq!(shard.tick(1_000).len(), 1);
+        assert_eq!(shard.tick(2_000), vec![Step::Reconnect { resuming: true, delay: 1_000, code: None }]);
+    }
+
+    #[test]
+    fn a_backlog_is_not_a_dead_connection() {
+        let mut shard = ready(0);
+        assert_eq!(shard.tick(1_000).len(), 1);
+        let steps = read(&mut shard, r#"{"op":0,"s":2,"t":"TYPING_START","d":{}}"#, 5_000);
+        assert!(matches!(steps[0], Step::Event(_, _)));
+        assert!(matches!(steps[1], Step::Send(_)));
+        read(&mut shard, r#"{"op":11}"#, 5_001);
+        assert!(shard.tick(5_002).is_empty());
+    }
+
+    #[test]
+    fn an_expired_session_starts_over() {
+        for (text, resuming) in [(r#"{"op":9,"d":false}"#, false), (r#"{"op":9,"d":true}"#, true)] {
+            let mut shard = ready(0);
+            assert_eq!(read(&mut shard, text, 10), vec![Step::Reconnect { resuming, delay: 1_000, code: None }]);
+            assert_eq!(shard.has_session(), resuming);
+        }
+    }
+
+    #[test]
+    fn close_codes_decide_what_comes_next() {
+        for code in [4004, 4010, 4011, 4012, 4013, 4014] {
+            let mut shard = ready(0);
+            assert_eq!(shard.closed(Some(code), 10), Step::Stop(code));
+            assert!(!shard.is_due(1_000_000));
+        }
+        for (code, resuming) in [(Some(4000), true), (Some(4008), true), (Some(1001), true), (Some(4007), false), (Some(4009), false), (Some(1000), false), (None, true)] {
+            assert_eq!(ready(0).closed(code, 10), Step::Reconnect { resuming, delay: 1_000, code });
+        }
+    }
+
+    #[test]
+    fn a_resume_address_that_fails_gives_way_to_the_main_one() {
+        let mut shard = ready(0);
+        shard.closed(None, 10);
+        assert_eq!(shard.connect(2_000, 1_000, MAIN), "wss://resume.discord.gg");
+        shard.closed(None, 2_010);
+        assert_eq!(shard.connect(5_000, 1_000, MAIN), MAIN);
+        shard.closed(None, 5_010);
+        assert_eq!(shard.connect(10_000, 1_000, MAIN), "wss://resume.discord.gg");
+        assert!(shard.has_session());
+    }
+
+    #[test]
+    fn a_silent_gateway_is_given_up_on() {
+        let mut shard = Shard::new(0, 1);
+        shard.connect(0, 1_000, MAIN);
+        assert!(shard.tick(29_999).is_empty());
+        assert_eq!(shard.tick(30_000), vec![Step::Reconnect { resuming: false, delay: 1_000, code: None }]);
+        shard.connect(40_000, 1_000, MAIN);
+        read(&mut shard, r#"{"op":10,"d":{"heartbeat_interval":90000}}"#, 40_000);
+        assert!(shard.tick(99_999).is_empty());
+        assert_eq!(shard.tick(100_000), vec![Step::Reconnect { resuming: false, delay: 2_000, code: None }]);
+    }
+
+    #[test]
+    fn waits_grow_until_a_connection_lasts() {
+        let mut delays = Delays::new();
+        let mut seen: Vec<u64> = Vec::new();
+        for _ in 0..8 {
+            seen.push(delays.next());
+        }
+        assert_eq!(seen, vec![1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]);
+
+        let mut shard = ready(0);
+        assert_eq!(shard.closed(None, 59_999), Step::Reconnect { resuming: true, delay: 1_000, code: None });
+        shard.connect(61_000, 1_000, MAIN);
+        read(&mut shard, HELLO, 61_000);
+        read(&mut shard, r#"{"op":0,"s":2,"t":"RESUMED","d":{}}"#, 61_000);
+        assert_eq!(shard.closed(None, 62_000), Step::Reconnect { resuming: true, delay: 2_000, code: None });
+        shard.connect(64_000, 1_000, MAIN);
+        read(&mut shard, HELLO, 64_000);
+        read(&mut shard, r#"{"op":0,"s":2,"t":"RESUMED","d":{}}"#, 64_000);
+        assert_eq!(shard.closed(None, 124_000), Step::Reconnect { resuming: true, delay: 1_000, code: None });
+    }
+
+    #[test]
+    fn commands_wait_for_the_session_and_for_their_limit() {
+        let mut shard = Shard::new(0, 1);
+        for index in 0..COMMANDS_PER_WINDOW + 5 {
+            shard.order(format!("{}", index));
+        }
+        assert_eq!(shard.next_command(0), None);
+        shard.connect(0, 1_000, MAIN);
+        read(&mut shard, HELLO, 0);
+        assert_eq!(shard.next_command(0), None);
+        read(&mut shard, READY, 0);
+        for index in 0..COMMANDS_PER_WINDOW {
+            assert_eq!(shard.next_command(index as u64), Some(format!("{}", index)));
+        }
+        assert_eq!(shard.next_command(59_999), None);
+        assert_eq!(shard.next_command(60_000), Some(format!("{}", COMMANDS_PER_WINDOW)));
+        assert_eq!(shard.next_command(60_000), None);
+    }
+
+    #[test]
+    fn only_the_last_presence_is_sent() {
+        let mut shard = ready(0);
+        shard.order(String::from("other"));
+        shard.show(&JsonValue::from("first"));
+        shard.show(&JsonValue::from("second"));
+        assert_eq!(shard.next_command(0).unwrap().as_str(), r#"{"op":3,"d":"second"}"#);
+        assert_eq!(shard.next_command(0).unwrap().as_str(), "other");
+        assert_eq!(shard.next_command(0), None);
+    }
+
+    #[test]
+    fn shards_with_the_same_key_take_turns() {
+        let mut turns = Turns::new(2, 1_000, 1_000, 60_000);
+        assert!(turns.reserve(0, 0));
+        assert!(turns.reserve(1, 0));
+        assert!(!turns.reserve(2, 0));
+        turns.spend(0, 700);
+        assert!(!turns.reserve(2, 5_699));
+        assert!(turns.reserve(2, 5_700));
+        turns.give_back(3);
+        assert!(!turns.reserve(3, 900));
+        turns.give_back(1);
+        assert!(turns.reserve(3, 900));
+    }
+
+    #[test]
+    fn the_daily_starts_are_never_used_up() {
+        let mut turns = Turns::new(1, 1_000, 11, 60_000);
+        assert!(turns.reserve(0, 0));
+        turns.spend(0, 0);
+        assert_eq!(turns.held_until(5_000), Some(60_000));
+        assert!(!turns.reserve(0, 5_000));
+        assert!(turns.reserve(0, 60_000));
+        turns.spend(0, 60_000);
+        assert_eq!(turns.held_until(65_000), None);
+        let mut shard = Shard::new(0, 1);
+        assert_eq!(shard.hold(5_000, 60_000), Step::Reconnect { resuming: false, delay: 55_000, code: None });
+        assert!(!shard.is_due(59_999));
+        assert!(shard.is_due(60_000));
+    }
+
+    #[test]
+    fn damaged_payloads_never_stop_the_program() {
+        let samples = [HELLO, READY, r#"{"op":0,"s":42,"t":"TYPING_START","d":{}}"#, r#"{"op":9,"d":true}"#, r#"{"op":1,"d":null}"#, r#"{"op":11}"#, r#"{"op":7,"d":null}"#];
+        let mut damage = Damage::new();
+        let mut shard = ready(0);
+        for round in 0..7_000 {
+            let now = round as u64 * 100;
+            if shard.is_due(now) {
+                shard.connect(now, 1_000, MAIN);
             }
-            _ => panic!("expected identify"),
-        }
-        assert_eq!(state.heartbeat_interval_ms(), Some(1000));
-        match state.heartbeat_due(999).unwrap() {
-            GatewayAction::None => {}
-            _ => panic!("not due yet"),
-        }
-        match state.heartbeat_due(1000).unwrap() {
-            GatewayAction::Send(text) => assert_eq!(text, "{\"op\":1,\"d\":null}"),
-            _ => panic!("expected heartbeat"),
-        }
-        let ack = GatewayPayload::parse(r#"{"op":11,"d":null}"#).unwrap();
-        assert_eq!(ack.op(), OP_HEARTBEAT_ACK);
-        match state.handle(&ack, 1010).unwrap() {
-            GatewayAction::None => {}
-            _ => panic!("expected no action"),
-        }
-    }
-
-    #[test]
-    fn dispatch_tracks_sequence_and_ready_resume_metadata() {
-        let mut state = GatewayState::new("bot-token", Intents::default());
-        let ready = GatewayPayload::parse(
-            r#"{"op":0,"t":"READY","s":7,"d":{"session_id":"sess-1","resume_gateway_url":"wss://resume.example"}}"#,
-        )
-        .unwrap();
-        match state.handle(&ready, 0).unwrap() {
-            GatewayAction::Dispatch(event) => {
-                assert_eq!(event.name(), "READY");
-                assert_eq!(event.sequence(), 7);
+            let text = format!("{}", damage.json(&JsonValue::parse(samples[round % samples.len()]).unwrap()));
+            if let Some(payload) = Payload::parse(text.as_str()) {
+                let _ = shard.read(payload, now, &identity());
             }
-            _ => panic!("expected dispatch"),
+            let _ = shard.tick(now);
         }
-        assert_eq!(state.sequence(), Some(7));
-        assert_eq!(state.session_id(), Some("sess-1"));
-        assert_eq!(state.resume_url(), Some("wss://resume.example"));
-        assert!(state.is_identified());
-
-        let hello = GatewayPayload::parse(r#"{"op":10,"d":{"heartbeat_interval":1000}}"#).unwrap();
-        match state.handle(&hello, 100).unwrap() {
-            GatewayAction::Send(text) => {
-                assert!(text.starts_with("{\"op\":6,\"d\":{\"token\":\"bot-token\""));
-                assert!(text.contains("\"session_id\":\"sess-1\",\"seq\":7"));
-            }
-            _ => panic!("expected resume"),
-        }
-    }
-
-    #[test]
-    fn close_codes_explain_themselves() {
-        assert_eq!(close_reason(4004), "the token is not valid");
-        assert_eq!(close_reason(4014), "an intent is not enabled for the bot in the Developer Portal");
-        assert_eq!(close_reason(1006), "the connection was closed");
-    }
-
-    #[test]
-    fn reconnect_invalid_session_and_close_codes() {
-        let mut state = GatewayState::new("bot-token", Intents::default());
-        let reconnect = GatewayPayload::parse(r#"{"op":7,"d":null}"#).unwrap();
-        assert_eq!(reconnect.op(), OP_RECONNECT);
-        match state.handle(&reconnect, 0).unwrap() {
-            GatewayAction::Reconnect(resumable) => assert!(resumable),
-            _ => panic!("expected reconnect"),
-        }
-        let invalid = GatewayPayload::parse(r#"{"op":9,"d":false}"#).unwrap();
-        assert_eq!(invalid.op(), OP_INVALID_SESSION);
-        match state.handle(&invalid, 0).unwrap() {
-            GatewayAction::Reconnect(resumable) => assert!(!resumable),
-            _ => panic!("expected non-resumable reconnect"),
-        }
-        assert!(is_resumable_close(4000));
-        assert!(is_resumable_close(4008));
-        assert!(!is_resumable_close(4007));
-        assert!(!is_resumable_close(4009));
-        assert!(!is_resumable_close(4004));
-        assert!(!is_resumable_close(4014));
-        assert!(!is_resumable_close(1000));
-    }
-
-    #[test]
-    fn builds_official_payloads() {
-        assert_eq!(heartbeat_json(Some(42)), "{\"op\":1,\"d\":42}");
-        assert_eq!(heartbeat_json(None), "{\"op\":1,\"d\":null}");
-        let resume = resume_json("tok", "sess", 42).unwrap();
-        assert!(resume.contains("\"seq\":42"));
-        let identify = identify_json("tok", Intents::default()).unwrap();
-        assert!(identify.as_bytes().len() <= 4096);
-    }
-}
-
-#[cfg(test)]
-mod session_builders_tests {
-    use super::{identify_json_ex, presence_update_json, request_channel_info_json, request_guild_members_json, request_soundboard_sounds_json, voice_state_update_json, GatewayAction, GatewayPayload, GatewayState, IdentifyOptions, OP_REQUEST_CHANNEL_INFO, OP_REQUEST_SOUNDBOARD_SOUNDS};
-    use crate::{snowflake::Snowflake, Intents};
-
-    #[test]
-    fn identify_ex_defaults_and_options() {
-        let plain = identify_json_ex("tok", Intents::default(), &IdentifyOptions::new()).unwrap();
-        assert!(plain.starts_with("{\"op\":2,\"d\":{\"token\":\"tok\""));
-        assert!(plain.contains("\"browser\":\"discord.rt\""));
-        let mut options = IdentifyOptions::new();
-        options.set_shard(2, 4);
-        options.set_compress(true);
-        options.set_large_threshold(250);
-        let rich = identify_json_ex("tok", Intents::default(), &options).unwrap();
-        assert!(rich.contains("\"shard\":[2,4]"));
-        assert!(rich.contains("\"compress\":true"));
-        assert!(rich.contains("\"large_threshold\":250"));
-        assert_eq!(options.shard(), Some((2, 4)));
-    }
-
-    #[test]
-    fn presence_and_voice_state_builders() {
-        let presence = presence_update_json("idle", None, None, true).unwrap();
-        assert!(presence.contains("\"op\":3"));
-        assert!(presence.contains("\"since\":null"));
-        assert!(presence.contains("\"activities\":[]"));
-        assert!(presence.contains("\"status\":\"idle\""));
-        assert!(presence.contains("\"afk\":true"));
-        let voice = voice_state_update_json(Snowflake::new(7), None, true, false).unwrap();
-        assert!(voice.contains("\"op\":4"));
-        assert!(voice.contains("\"guild_id\":\"7\""));
-        assert!(voice.contains("\"channel_id\":null"));
-        assert!(voice.contains("\"self_mute\":true"));
-        assert!(voice.contains("\"self_deaf\":false"));
-    }
-
-    #[test]
-    fn chunking_and_info_request_builders() {
-        let mut ids: Vec<Snowflake> = Vec::new();
-        ids.push(Snowflake::new(1));
-        ids.push(Snowflake::new(2));
-        let members = request_guild_members_json(Snowflake::new(7), Some(""), Some(&ids), Some(0), true, Some("n1")).unwrap();
-        assert!(members.contains("\"op\":8"));
-        assert!(members.contains("\"guild_id\":\"7\""));
-        assert!(members.contains("\"user_ids\":[\"1\",\"2\"]"));
-        assert!(members.contains("\"presences\":true"));
-        assert!(members.contains("\"nonce\":\"n1\""));
-        let sounds = request_soundboard_sounds_json(&ids).unwrap();
-        assert!(sounds.contains("\"op\":31"));
-        assert!(sounds.contains("\"guild_ids\":[\"1\",\"2\"]"));
-        assert_eq!(OP_REQUEST_SOUNDBOARD_SOUNDS, 31);
-        let mut fields: Vec<String> = Vec::new();
-        fields.push(String::from("status"));
-        let info = request_channel_info_json(Snowflake::new(7), &fields).unwrap();
-        assert!(info.contains("\"op\":43"));
-        assert!(info.contains("\"fields\":[\"status\"]"));
-        assert_eq!(OP_REQUEST_CHANNEL_INFO, 43);
-    }
-
-    #[test]
-    fn heartbeat_zombie_reconnects_after_missed_ack() {
-        let mut state = GatewayState::new("bot-token", Intents::default());
-        let hello = GatewayPayload::parse("{\"op\":10,\"d\":{\"heartbeat_interval\":1000}}").unwrap();
-        let _ = state.handle(&hello, 0).unwrap();
-        match state.heartbeat_due(1000).unwrap() {
-            GatewayAction::Send(_) => {}
-            _ => panic!("expected heartbeat send"),
-        }
-        match state.heartbeat_due(2000).unwrap() {
-            GatewayAction::Reconnect(true) => {}
-            _ => panic!("expected zombie reconnect"),
-        }
-    }
-
-    #[test]
-    fn invalid_session_false_clears_resume_state() {
-        let mut state = GatewayState::new("bot-token", Intents::default());
-        let hello = GatewayPayload::parse("{\"op\":10,\"d\":{\"heartbeat_interval\":1000}}").unwrap();
-        let _ = state.handle(&hello, 0).unwrap();
-        let ready = GatewayPayload::parse("{\"t\":\"READY\",\"s\":1,\"op\":0,\"d\":{\"session_id\":\"abc\",\"resume_gateway_url\":\"wss://x\"}}").unwrap();
-        let _ = state.handle(&ready, 1).unwrap();
-        assert_eq!(state.session_id(), Some("abc"));
-        let invalid = GatewayPayload::parse("{\"op\":9,\"d\":false}").unwrap();
-        match state.handle(&invalid, 2).unwrap() {
-            GatewayAction::Reconnect(false) => {}
-            _ => panic!("expected non-resumable reconnect"),
-        }
-        assert_eq!(state.session_id(), None);
-        assert_eq!(state.sequence(), None);
-    }
-}
-
-/// Hello (OP 10) data: heartbeat interval offered by the Gateway.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HelloEvent {
-    heartbeat_interval_ms: u64,
-}
-impl HelloEvent {
-    pub fn from_data_json(text: &str) -> Result<HelloEvent, GatewayError> {
-        let value = match parse(text) { Ok(v) => v, Err(e) => return Err(GatewayError::InvalidJson(e)) };
-        let heartbeat_interval_ms = match value.get("heartbeat_interval") {
-            Some(JsonValue::Number(number)) => match parse_u64(number.as_str()) {
-                Some(value) if value > 0 => value,
-                _ => return Err(GatewayError::InvalidHeartbeatInterval),
-            },
-            _ => return Err(GatewayError::InvalidHeartbeatInterval),
-        };
-        Ok(HelloEvent { heartbeat_interval_ms })
-    }
-    pub fn heartbeat_interval_ms(&self) -> u64 { self.heartbeat_interval_ms }
-}
-
-fn limit_num_u32(value: &JsonValue, name: &str) -> Result<u32, GatewayError> {
-    match value.get(name) {
-        Some(JsonValue::Number(number)) => match parse_u32(number.as_str()) {
-            Some(v) => Ok(v),
-            None => Err(GatewayError::InvalidPayload),
-        },
-        _ => Err(GatewayError::InvalidPayload),
-    }
-}
-
-fn limit_num_u64(value: &JsonValue, name: &str) -> Result<u64, GatewayError> {
-    match value.get(name) {
-        Some(JsonValue::Number(number)) => match parse_u64(number.as_str()) {
-            Some(v) => Ok(v),
-            None => Err(GatewayError::InvalidPayload),
-        },
-        _ => Err(GatewayError::InvalidPayload),
-    }
-}
-
-/// Session start limit from GET /gateway/bot (identify pacing).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SessionStartLimit {
-    total: u32,
-    remaining: u32,
-    max_concurrency: u32,
-    reset_after_ms: u64,
-}
-impl SessionStartLimit {
-    pub fn from_json(value: &JsonValue) -> Result<SessionStartLimit, GatewayError> {
-        let total = limit_num_u32(value, "total")?;
-        let remaining = limit_num_u32(value, "remaining")?;
-        let max_concurrency = limit_num_u32(value, "max_concurrency")?;
-        let reset_after_ms = limit_num_u64(value, "reset_after")?;
-        Ok(SessionStartLimit { total, remaining, max_concurrency, reset_after_ms })
-    }
-    pub fn from_data_json(text: &str) -> Result<SessionStartLimit, GatewayError> {
-        match parse(text) {
-            Ok(v) => SessionStartLimit::from_json(&v),
-            Err(e) => Err(GatewayError::InvalidJson(e)),
-        }
-    }
-    pub fn total(&self) -> u32 { self.total }
-    pub fn remaining(&self) -> u32 { self.remaining }
-    pub fn max_concurrency(&self) -> u32 { self.max_concurrency }
-    pub fn reset_after_ms(&self) -> u64 { self.reset_after_ms }
-}
-
-#[cfg(test)]
-mod gateway_receive_tests {
-    use super::{HelloEvent, SessionStartLimit};
-
-    #[test]
-    fn parses_hello_interval() {
-        let hello = HelloEvent::from_data_json("{\"heartbeat_interval\":41250}").unwrap();
-        assert_eq!(hello.heartbeat_interval_ms(), 41250);
-        assert!(HelloEvent::from_data_json("{}").is_err());
-    }
-
-    #[test]
-    fn parses_session_start_limit() {
-        let limit = SessionStartLimit::from_data_json("{\"total\":1000,\"remaining\":999,\"reset_after\":86400000,\"max_concurrency\":16}").unwrap();
-        assert_eq!(limit.total(), 1000);
-        assert_eq!(limit.remaining(), 999);
-        assert_eq!(limit.max_concurrency(), 16);
-        assert_eq!(limit.reset_after_ms(), 86400000);
     }
 }

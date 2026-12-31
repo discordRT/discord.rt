@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::net::IpAddr;
+use std::path::Path;
 use std::string::String;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,8 +16,8 @@ use crate::crypto_ecdsa::{ecdsa_verify_der, EcCurve};
 use crate::crypto_rsa::{parse_rsa_public_key_pkcs1, HashAlg, RsaPublicKey};
 
 const MAX_CHAIN_CERTIFICATES: usize = 16;
+const MAX_CHAIN_CHECKS: usize = 64;
 const MAX_SALT_BYTES: u64 = 64;
-const MIN_RSA_BITS: usize = 2048;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum SignatureAlgorithm {
@@ -50,6 +52,7 @@ pub struct X509Certificate {
     has_eku: bool,
     eku_server_auth: bool,
     san_dns: Vec<String>,
+    san_ips: Vec<Vec<u8>>,
     common_name: Option<String>,
     permitted_dns: Vec<String>,
     excluded_dns: Vec<String>,
@@ -257,11 +260,7 @@ fn parse_spki(spki_der: &[u8]) -> Option<PublicKey> {
         return None;
     }
     if oid.as_str() == "1.2.840.113549.1.1.1" {
-        let key = parse_rsa_public_key_pkcs1(bits.as_slice())?;
-        if key.modulus_bits() < MIN_RSA_BITS {
-            return None;
-        }
-        return Some(PublicKey::Rsa(key));
+        return Some(PublicKey::Rsa(parse_rsa_public_key_pkcs1(bits.as_slice())?));
     }
     if oid.as_str() == "1.2.840.10045.2.1" {
         if alg_kids.len() != 2 || alg_kids[1].tag != 0x06 {
@@ -340,7 +339,7 @@ fn parse_key_usage(der: &[u8]) -> Option<u32> {
     Some(mask)
 }
 
-fn parse_san(der: &[u8]) -> Option<Vec<String>> {
+fn parse_san(der: &[u8]) -> Option<(Vec<String>, Vec<Vec<u8>>)> {
     let outer = der_single(der)?;
     if outer.tag != 0x30 {
         return None;
@@ -348,8 +347,12 @@ fn parse_san(der: &[u8]) -> Option<Vec<String>> {
     let body = der_body(der, &outer);
     let kids = der_children(&body)?;
     let mut out: Vec<String> = Vec::new();
+    let mut ips: Vec<Vec<u8>> = Vec::new();
     let mut i: usize = 0;
     while i < kids.len() {
+        if kids[i].tag == 0x87 {
+            ips.push(der_body(&body, &kids[i]));
+        }
         if kids[i].tag == 0x82 {
             let slice = &body[kids[i].body_start..kids[i].end];
             let mut name = String::new();
@@ -368,7 +371,7 @@ fn parse_san(der: &[u8]) -> Option<Vec<String>> {
         }
         i += 1;
     }
-    Some(out)
+    Some((out, ips))
 }
 
 fn parse_eku(der: &[u8]) -> Option<bool> {
@@ -548,10 +551,6 @@ impl X509Certificate {
         self.is_ca
     }
 
-    pub fn path_len_constraint(&self) -> Option<usize> {
-        self.path_len
-    }
-
     pub fn not_before(&self) -> i64 {
         self.not_before
     }
@@ -560,19 +559,11 @@ impl X509Certificate {
         self.not_after
     }
 
-    pub fn serial_bytes(&self) -> &[u8] {
-        self.serial.as_slice()
-    }
-
     pub fn common_name(&self) -> Option<&str> {
         match &self.common_name {
             Some(name) => Some(name.as_str()),
             None => None,
         }
-    }
-
-    pub fn san_names(&self) -> &[String] {
-        self.san_dns.as_slice()
     }
 
     pub fn time_valid(&self, now_unix: i64) -> bool {
@@ -591,10 +582,6 @@ impl X509Certificate {
             Some(mask) => (mask & 1) != 0,
             None => true,
         }
-    }
-
-    pub fn has_unknown_critical_extension(&self) -> bool {
-        self.unknown_critical
     }
 
     pub fn permits_hostname(&self, hostname: &str) -> bool {
@@ -644,6 +631,11 @@ impl X509Certificate {
     }
 
     pub fn matches_hostname(&self, hostname: &str) -> bool {
+        match hostname.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => return self.san_ips.iter().any(|name| name == &ip.octets()),
+            Ok(IpAddr::V6(ip)) => return self.san_ips.iter().any(|name| name == &ip.octets()),
+            Err(_) => {}
+        }
         let host = ascii_lower(hostname);
         let mut i: usize = 0;
         while i < self.san_dns.len() {
@@ -655,7 +647,7 @@ impl X509Certificate {
         false
     }
 
-    pub fn verify_issued_by(&self, issuer: &X509Certificate) -> bool {
+    fn verify_issued_by(&self, issuer: &X509Certificate) -> bool {
         if !bytes_eq(self.issuer.as_slice(), issuer.subject.as_slice()) {
             return false;
         }
@@ -782,6 +774,7 @@ pub fn parse_certificate(der: &[u8]) -> Option<X509Certificate> {
     let mut has_eku = false;
     let mut eku_server_auth = false;
     let mut san_dns: Vec<String> = Vec::new();
+    let mut san_ips: Vec<Vec<u8>> = Vec::new();
     let mut permitted_dns: Vec<String> = Vec::new();
     let mut excluded_dns: Vec<String> = Vec::new();
     let mut unknown_critical = false;
@@ -838,7 +831,9 @@ pub fn parse_certificate(der: &[u8]) -> Option<X509Certificate> {
                 } else if eoid.as_str() == "2.5.29.15" {
                     key_usage = Some(parse_key_usage(val.as_slice())?);
                 } else if eoid.as_str() == "2.5.29.17" {
-                    san_dns = parse_san(val.as_slice())?;
+                    let parsed = parse_san(val.as_slice())?;
+                    san_dns = parsed.0;
+                    san_ips = parsed.1;
                 } else if eoid.as_str() == "2.5.29.37" {
                     has_eku = true;
                     eku_server_auth = parse_eku(val.as_slice())?;
@@ -870,6 +865,7 @@ pub fn parse_certificate(der: &[u8]) -> Option<X509Certificate> {
         has_eku,
         eku_server_auth,
         san_dns,
+        san_ips,
         common_name,
         permitted_dns,
         excluded_dns,
@@ -948,158 +944,112 @@ pub fn load_pem_certificates(pem: &str) -> Vec<Vec<u8>> {
 }
 
 const ROOTS_SECONDS: u64 = 3600;
-const MAX_CERT_DIR_FILES: usize = 2048;
-const MAX_CERT_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_SYSTEM_ROOTS: usize = 4096;
+const MAX_ROOT_FILES: usize = 2_048;
+const MAX_ROOT_FILE_BYTES: u64 = 4 << 20;
+const MAX_ROOT_CERTIFICATES: usize = 4_096;
+const ROOT_FILES: [&str; 5] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+const ROOT_FOLDERS: [&str; 2] = ["/etc/ssl/certs", "/etc/pki/tls/certs"];
 
 struct LoadedRoots {
-    file: String,
-    dir: String,
+    source: RootSource,
     loaded: Instant,
     roots: Arc<Vec<X509Certificate>>,
 }
 
 static LOADED: Mutex<Option<LoadedRoots>> = Mutex::new(None);
 
-fn chosen_bundle() -> String {
-    match std::env::var("SSL_CERT_FILE") {
-        Ok(path) => path,
-        Err(_) => String::new(),
-    }
+#[derive(Drop, Default, PartialEq, Eq)]
+struct RootSource {
+    file: String,
+    folders: String,
 }
 
-fn chosen_cert_dir() -> String {
-    match std::env::var("SSL_CERT_DIR") {
-        Ok(path) => path,
-        Err(_) => String::new(),
+impl RootSource {
+    fn chosen() -> RootSource {
+        let value = |name: &str| std::env::var(name).unwrap_or_default();
+        RootSource { file: value("SSL_CERT_FILE"), folders: value("SSL_CERT_DIR") }
     }
-}
 
-fn push_unique_roots(out: &mut Vec<Vec<u8>>, seen: &mut HashSet<Vec<u8>>, certs: Vec<Vec<u8>>) {
-    for cert in certs {
-        if out.len() >= MAX_SYSTEM_ROOTS {
-            break;
-        }
-        if seen.insert(cert.clone()) {
-            out.push(cert);
-        }
+    fn read(&self) -> Vec<Vec<u8>> {
+        self.read_with(ROOT_FILES.as_slice(), ROOT_FOLDERS.as_slice())
     }
-}
 
-fn read_bundle(path: &str) -> Vec<Vec<u8>> {
-    match std::fs::metadata(path) {
-        Ok(meta) => {
-            if !meta.is_file() || meta.len() > MAX_CERT_FILE_BYTES {
-                return Vec::new();
+    fn read_with(&self, default_files: &[&str], default_folders: &[&str]) -> Vec<Vec<u8>> {
+        let mut reader = RootReader::new();
+        if self.file.is_empty() {
+            for file in default_files {
+                reader.add_bundle(*file);
             }
+        } else {
+            reader.add_bundle(self.file.as_str());
         }
-        Err(_) => return Vec::new(),
-    }
-    match std::fs::read_to_string(path) {
-        Ok(pem) => load_pem_certificates(pem.as_str()),
-        Err(_) => Vec::new(),
-    }
-}
-
-fn read_cert_dir(dir: &str, out: &mut Vec<Vec<u8>>, seen: &mut HashSet<Vec<u8>>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(iter) => iter,
-        Err(_) => return,
-    };
-    let mut files_checked: usize = 0;
-    for entry_result in entries {
-        if files_checked >= MAX_CERT_DIR_FILES || out.len() >= MAX_SYSTEM_ROOTS {
-            break;
-        }
-        let entry = match entry_result {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        let file_name = entry.file_name();
-        match file_name.as_os_str().to_str() {
-            Some(name) if name.starts_with('.') => continue,
-            _ => {}
-        }
-        let path = entry.path();
-        match std::fs::metadata(&path) {
-            Ok(meta) => {
-                if !meta.is_file() || meta.len() > MAX_CERT_FILE_BYTES {
-                    continue;
+        if self.folders.is_empty() {
+            for folder in default_folders {
+                reader.add_folder(*folder);
+            }
+        } else {
+            for folder in self.folders.split(':') {
+                if !folder.is_empty() {
+                    reader.add_folder(folder);
                 }
             }
-            Err(_) => continue,
         }
-        files_checked += 1;
-        match std::fs::read_to_string(&path) {
-            Ok(pem) => push_unique_roots(out, seen, load_pem_certificates(pem.as_str())),
-            Err(_) => {}
+        reader.certificates
+    }
+}
+
+struct RootReader {
+    certificates: Vec<Vec<u8>>,
+    seen: HashSet<Vec<u8>>,
+}
+
+impl RootReader {
+    fn new() -> RootReader {
+        RootReader { certificates: Vec::new(), seen: HashSet::new() }
+    }
+
+    fn add(&mut self, certificates: Vec<Vec<u8>>) {
+        for certificate in certificates {
+            if self.certificates.len() >= MAX_ROOT_CERTIFICATES {
+                break;
+            }
+            if self.seen.insert(certificate.clone()) {
+                self.certificates.push(certificate);
+            }
+        }
+    }
+
+    fn add_bundle(&mut self, path: impl AsRef<Path>) {
+        self.add(read_bundle(path));
+    }
+
+    fn add_folder(&mut self, folder: &str) {
+        if let Ok(entries) = std::fs::read_dir(folder) {
+            for entry in entries.flatten().take(MAX_ROOT_FILES) {
+                if self.certificates.len() >= MAX_ROOT_CERTIFICATES {
+                    break;
+                }
+                let hidden = entry.file_name().to_str().is_some_and(|name| name.starts_with('.'));
+                if !hidden {
+                    self.add_bundle(entry.path());
+                }
+            }
         }
     }
 }
 
-fn load_roots_from_dirs(dirs: &str, out: &mut Vec<Vec<u8>>, seen: &mut HashSet<Vec<u8>>) {
-    for dir in dirs.split(':') {
-        if dir.is_empty() {
-            continue;
-        }
-        read_cert_dir(dir, out, seen);
-        if out.len() >= MAX_SYSTEM_ROOTS {
-            break;
-        }
+fn read_bundle(path: impl AsRef<Path>) -> Vec<Vec<u8>> {
+    let is_readable = std::fs::metadata(&path).is_ok_and(|about| about.is_file() && about.len() <= MAX_ROOT_FILE_BYTES);
+    if !is_readable {
+        return Vec::new();
     }
-}
-
-fn load_roots_from_sources(chosen_file: &str, chosen_dir: &str) -> Vec<Vec<u8>> {
-    if !chosen_file.is_empty() || !chosen_dir.is_empty() {
-        let mut out: Vec<Vec<u8>> = Vec::new();
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
-        if !chosen_file.is_empty() {
-            push_unique_roots(&mut out, &mut seen, read_bundle(chosen_file));
-        }
-        if !chosen_dir.is_empty() {
-            load_roots_from_dirs(chosen_dir, &mut out, &mut seen);
-        }
-        return out;
-    }
-    let paths: [&str; 5] = [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/ca-bundle.pem",
-        "/etc/ssl/cert.pem",
-    ];
-    let mut i: usize = 0;
-    while i < paths.len() {
-        let found = read_bundle(paths[i]);
-        if !found.is_empty() {
-            return found;
-        }
-        i += 1;
-    }
-    let default_dirs: [&str; 3] = [
-        "/etc/ssl/certs",
-        "/etc/pki/tls/certs",
-        "/system/etc/security/cacerts",
-    ];
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    let mut seen: HashSet<Vec<u8>> = HashSet::new();
-    let mut d: usize = 0;
-    while d < default_dirs.len() {
-        read_cert_dir(default_dirs[d], &mut out, &mut seen);
-        if !out.is_empty() {
-            return out;
-        }
-        d += 1;
-    }
-    out
-}
-
-fn load_roots_from(chosen: &str) -> Vec<Vec<u8>> {
-    load_roots_from_sources(chosen, "")
-}
-
-pub fn load_system_roots() -> Vec<Vec<u8>> {
-    load_roots_from_sources(chosen_bundle().as_str(), chosen_cert_dir().as_str())
+    std::fs::read_to_string(&path).map(|pem| load_pem_certificates(pem.as_str())).unwrap_or_default()
 }
 
 pub fn parse_roots(root_ders: &[Vec<u8>]) -> Vec<X509Certificate> {
@@ -1116,37 +1066,22 @@ pub fn parse_roots(root_ders: &[Vec<u8>]) -> Vec<X509Certificate> {
 }
 
 pub fn system_roots() -> Arc<Vec<X509Certificate>> {
-    let file = chosen_bundle();
-    let dir = chosen_cert_dir();
+    let source = RootSource::chosen();
     let mut loaded = match LOADED.lock() {
         Ok(value) => value,
-        Err(_) => {
-            return Arc::new(parse_roots(
-                load_roots_from_sources(file.as_str(), dir.as_str()).as_slice(),
-            ));
-        }
+        Err(_) => return Arc::new(parse_roots(source.read().as_slice())),
     };
     match &*loaded {
         Some(known) => {
-            if known.file == file
-                && known.dir == dir
-                && known.loaded.elapsed() < Duration::from_secs(ROOTS_SECONDS)
-            {
+            if known.source == source && known.loaded.elapsed() < Duration::from_secs(ROOTS_SECONDS) {
                 return known.roots.clone();
             }
         }
         None => {}
     }
-    let roots = Arc::new(parse_roots(
-        load_roots_from_sources(file.as_str(), dir.as_str()).as_slice(),
-    ));
+    let roots = Arc::new(parse_roots(source.read().as_slice()));
     if !roots.is_empty() {
-        *loaded = Some(LoadedRoots {
-            file,
-            dir,
-            loaded: Instant::now(),
-            roots: roots.clone(),
-        });
+        *loaded = Some(LoadedRoots { source, loaded: Instant::now(), roots: roots.clone() });
     }
     roots
 }
@@ -1159,116 +1094,86 @@ pub fn unix_now() -> i64 {
     }
 }
 
-pub fn verify_server_chain(
-    chain_der: &[Vec<u8>],
-    root_ders: &[Vec<u8>],
-    hostname: &str,
+struct Search<'a> {
+    others: &'a [X509Certificate],
+    roots: &'a [X509Certificate],
+    hostname: &'a str,
     now_unix: i64,
-) -> Result<X509Certificate, X509Error> {
-    let roots = parse_roots(root_ders);
-    verify_server_chain_with(chain_der, roots.as_slice(), hostname, now_unix)
+    checks_left: usize,
 }
 
-pub fn verify_server_chain_with(
+impl Search<'_> {
+    fn is_issued(&mut self, certificate: &X509Certificate, issuer: &X509Certificate, below: usize) -> bool {
+        if self.checks_left == 0 || certificate.issuer != issuer.subject || !issuer.may_issue(self.hostname, below, self.now_unix) {
+            return false;
+        }
+        self.checks_left -= 1;
+        certificate.verify_issued_by(issuer)
+    }
+
+    fn reaches_a_root(&mut self, certificate: &X509Certificate, below: usize, used: u32) -> bool {
+        if is_weak(&certificate.signature_algorithm) {
+            return false;
+        }
+        let (others, roots) = (self.others, self.roots);
+        if roots.iter().any(|root| self.is_issued(certificate, root, below)) {
+            return true;
+        }
+        others.iter().enumerate().any(|(place, other)| {
+            used >> place & 1 == 0 && self.is_issued(certificate, other, below) && self.reaches_a_root(other, below + 1, used | 1 << place)
+        })
+    }
+}
+
+pub fn verify_server_chain(
     chain_der: &[Vec<u8>],
     roots: &[X509Certificate],
     hostname: &str,
     now_unix: i64,
 ) -> Result<X509Certificate, X509Error> {
-    if chain_der.is_empty() {
+    let Some((first, rest)) = chain_der.split_first() else {
         return Err(X509Error::EmptyChain);
-    }
-    if chain_der.len() > MAX_CHAIN_CERTIFICATES {
-        return Err(X509Error::MalformedCertificate);
-    }
-    let mut chain: Vec<X509Certificate> = Vec::new();
-    let mut ci: usize = 0;
-    while ci < chain_der.len() {
-        match parse_certificate(chain_der[ci].as_slice()) {
-            Some(cert) => chain.push(cert),
-            None => return Err(X509Error::MalformedCertificate),
-        }
-        ci += 1;
-    }
-    if now_unix < chain[0].not_before {
+    };
+    let leaf = match parse_certificate(first.as_slice()) {
+        Some(leaf) if chain_der.len() <= MAX_CHAIN_CERTIFICATES => leaf,
+        _ => return Err(X509Error::MalformedCertificate),
+    };
+    if now_unix < leaf.not_before {
         return Err(X509Error::CertificateNotYetValid);
     }
-    if now_unix > chain[0].not_after {
+    if now_unix > leaf.not_after {
         return Err(X509Error::CertificateExpired);
     }
-    if !chain[0].matches_hostname(hostname) {
+    if !leaf.matches_hostname(hostname) {
         return Err(X509Error::HostnameMismatch);
     }
-    if chain[0].is_ca || !chain[0].server_auth_allowed() || !chain[0].digital_signature_allowed() {
+    if leaf.is_ca || !leaf.server_auth_allowed() || !leaf.digital_signature_allowed() {
         return Err(X509Error::NotServerCertificate);
     }
-    if chain[0].unknown_critical {
+    if leaf.unknown_critical {
         return Err(X509Error::UnknownCriticalExtension);
     }
-    let mut current_index: usize = 0;
-    let mut intermediates_below: usize = 0;
-    while intermediates_below < chain.len() {
-        let current = &chain[current_index];
-        if is_weak(&current.signature_algorithm) {
-            return Err(X509Error::WeakSignature);
-        }
-        let mut root_idx: usize = 0;
-        while root_idx < roots.len() {
-            let root = &roots[root_idx];
-            if bytes_eq(root.subject.as_slice(), current.issuer.as_slice())
-                && root.may_issue(hostname, intermediates_below, now_unix)
-                && current.verify_issued_by(root)
-            {
-                return Ok(chain[0].clone());
-            }
-            root_idx += 1;
-        }
-        let mut found: usize = 0;
-        let mut idx: usize = 1;
-        while idx < chain.len() && found == 0 {
-            if idx != current_index
-                && bytes_eq(chain[idx].subject.as_slice(), current.issuer.as_slice())
-                && chain[idx].may_issue(hostname, intermediates_below, now_unix)
-                && current.verify_issued_by(&chain[idx])
-            {
-                found = idx;
-            }
-            idx += 1;
-        }
-        if found == 0 {
-            return Err(X509Error::UntrustedRoot);
-        }
-        current_index = found;
-        intermediates_below += 1;
+    if is_weak(&leaf.signature_algorithm) {
+        return Err(X509Error::WeakSignature);
     }
-    Err(X509Error::UntrustedRoot)
+    let others: Vec<X509Certificate> = rest.iter().filter_map(|der| parse_certificate(der.as_slice())).collect();
+    let mut search = Search { others: others.as_slice(), roots, hostname, now_unix, checks_left: MAX_CHAIN_CHECKS };
+    if search.reaches_a_root(&leaf, 0, 0) { Ok(leaf) } else { Err(X509Error::UntrustedRoot) }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        load_pem_certificates, load_roots_from, load_roots_from_sources, parse_certificate,
-        parse_spki, system_roots, verify_server_chain, PublicKey, SignatureAlgorithm, X509Error,
-    };
+pub(crate) mod tests {
+    use super::*;
     use crate::base64::encode_base64;
     use crate::crypto_ecdsa::{encode_der_signature, p256_public_key, p256_sign, p256_sign_der_with_sha};
     use crate::crypto_rsa::HashAlg;
-    use std::collections::HashSet;
-use std::string::String;
+    use crate::vectors::hex;
+    use std::string::String;
     use std::sync::Arc;
     use std::vec::Vec;
 
-    fn from_hex(text: &str) -> Vec<u8> {
-        let raw = text.as_bytes();
-        let mut out: Vec<u8> = Vec::new();
-        let mut i: usize = 0;
-        while i + 1 < raw.len() {
-            let hi = if raw[i] >= b'a' { raw[i] - b'a' + 10 } else { raw[i] - b'0' };
-            let lo = if raw[i + 1] >= b'a' { raw[i + 1] - b'a' + 10 } else { raw[i + 1] - b'0' };
-            out.push((hi << 4) | lo);
-            i += 2;
-        }
-        out
+    fn verified(chain: &[Vec<u8>], roots: &[Vec<u8>], hostname: &str, now: i64) -> Result<X509Certificate, X509Error> {
+        verify_server_chain(chain, parse_roots(roots).as_slice(), hostname, now)
     }
 
     const P384_SPKI: &str = "3076301006072a8648ce3d020106052b8104002203620004bbc6e9837dd6940358644f7a221269798d172cc58dbd2b42f6c3f0709e28330f3e348c342377955fcba0f274dd664d07e551b75b59462f5d6298a9abaf3b34bfb5178ac1b89708bf5ded661a0b17ad85afc2000aa1a1e7292bceb18fcc8a43da";
@@ -1279,9 +1184,9 @@ use std::string::String;
 
     #[test]
     fn p384_ecdsa_signature_verifies_via_spki() {
-        let spki = from_hex(P384_SPKI);
+        let spki = hex(P384_SPKI);
         let key = parse_spki(spki.as_slice()).unwrap();
-        let sig = from_hex(SIG_P384);
+        let sig = hex(SIG_P384);
         let msg = b"discord.rt ecdsa p384 vector";
         assert!(key.verify(&SignatureAlgorithm::Ecdsa(HashAlg::Sha384), msg, sig.as_slice()));
         assert!(!key.verify(&SignatureAlgorithm::Ecdsa(HashAlg::Sha256), msg, sig.as_slice()));
@@ -1294,9 +1199,9 @@ use std::string::String;
 
     #[test]
     fn parses_and_verifies_generated_chain() {
-        let root = from_hex(ROOT_DER);
-        let int = from_hex(INT_DER);
-        let leaf = from_hex(LEAF_DER);
+        let root = hex(ROOT_DER);
+        let int = hex(INT_DER);
+        let leaf = hex(LEAF_DER);
         let cert = parse_certificate(leaf.as_slice()).unwrap();
         assert!(!cert.is_ca());
         assert_eq!(cert.common_name().unwrap(), "test.discord.rt");
@@ -1315,25 +1220,25 @@ use std::string::String;
         chain.push(int.clone());
         let mut roots: Vec<Vec<u8>> = Vec::new();
         roots.push(root.clone());
-        let ok = verify_server_chain(chain.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
+        let ok = verified(chain.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
         assert!(ok.is_ok());
-        let ok_wild = verify_server_chain(chain.as_slice(), roots.as_slice(), "foo.example.test", 1800000000);
+        let ok_wild = verified(chain.as_slice(), roots.as_slice(), "foo.example.test", 1800000000);
         assert!(ok_wild.is_ok());
-        let bad_name = verify_server_chain(chain.as_slice(), roots.as_slice(), "a.b.example.test", 1800000000);
+        let bad_name = verified(chain.as_slice(), roots.as_slice(), "a.b.example.test", 1800000000);
         assert!(matches!(bad_name, Err(X509Error::HostnameMismatch)));
-        let bad_root = verify_server_chain(chain.as_slice(), Vec::new().as_slice(), "test.discord.rt", 1800000000);
+        let bad_root = verified(chain.as_slice(), Vec::new().as_slice(), "test.discord.rt", 1800000000);
         assert!(bad_root.is_err());
-        let expired = verify_server_chain(chain.as_slice(), roots.as_slice(), "test.discord.rt", 5000000000);
+        let expired = verified(chain.as_slice(), roots.as_slice(), "test.discord.rt", 5000000000);
         assert!(matches!(expired, Err(X509Error::CertificateExpired)));
-        let early = verify_server_chain(chain.as_slice(), roots.as_slice(), "test.discord.rt", 1700000000);
+        let early = verified(chain.as_slice(), roots.as_slice(), "test.discord.rt", 1700000000);
         assert!(matches!(early, Err(X509Error::CertificateNotYetValid)));
     }
 
     #[test]
     fn rejects_tampered_chain_and_wrong_order() {
-        let root = from_hex(ROOT_DER);
-        let int = from_hex(INT_DER);
-        let leaf = from_hex(LEAF_DER);
+        let root = hex(ROOT_DER);
+        let int = hex(INT_DER);
+        let leaf = hex(LEAF_DER);
         let mut roots: Vec<Vec<u8>> = Vec::new();
         roots.push(root.clone());
         let mut tampered_int = int.clone();
@@ -1341,20 +1246,20 @@ use std::string::String;
         let mut bad_chain: Vec<Vec<u8>> = Vec::new();
         bad_chain.push(leaf.clone());
         bad_chain.push(tampered_int);
-        let bad = verify_server_chain(bad_chain.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
+        let bad = verified(bad_chain.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
         assert!(bad.is_err());
         let mut missing_int: Vec<Vec<u8>> = Vec::new();
         missing_int.push(leaf.clone());
-        let missing = verify_server_chain(missing_int.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
+        let missing = verified(missing_int.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
         assert!(missing.is_err());
         let mut leaf_only: Vec<Vec<u8>> = Vec::new();
         leaf_only.push(leaf.clone());
-        let missing = verify_server_chain(leaf_only.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
+        let missing = verified(leaf_only.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
         assert!(missing.is_err());
         let mut full_chain: Vec<Vec<u8>> = Vec::new();
         full_chain.push(leaf.clone());
         full_chain.push(int.clone());
-        let ok = verify_server_chain(full_chain.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
+        let ok = verified(full_chain.as_slice(), roots.as_slice(), "test.discord.rt", 1800000000);
         assert!(ok.is_ok());
         let mut pem = String::new();
         pem.push_str("-----BEGIN CERTIFICATE-----\n");
@@ -1374,6 +1279,16 @@ use std::string::String;
         let parsed = load_pem_certificates(pem.as_str());
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].len(), root.len());
+    }
+
+    impl X509Certificate {
+        fn path_len_constraint(&self) -> Option<usize> {
+            self.path_len
+        }
+
+        fn san_names(&self) -> &[String] {
+            self.san_dns.as_slice()
+        }
     }
 
     const OID_NAME: &[u8] = &[0x55, 0x04, 0x03];
@@ -1490,9 +1405,13 @@ use std::string::String;
         tlv(0x30, join(&[body, alg, bits(signature.as_slice())]).as_slice())
     }
 
+    pub(crate) fn signed_chain(host: &str) -> (Vec<u8>, Vec<u8>) {
+        (issue(1, "Root", "Bot", 2, &[reaches(host)]), issue(1, "Root", "Root", 1, &[authority()]))
+    }
+
     fn check(chain: &[Vec<u8>], host: &str) -> Result<(), X509Error> {
         let root = issue(1, "Root", "Root", 1, &[authority()]);
-        match verify_server_chain(chain, &[root], host, NOW) {
+        match verified(chain, &[root], host, NOW) {
             Ok(_) => Ok(()),
             Err(error) => Err(error),
         }
@@ -1513,6 +1432,56 @@ use std::string::String;
         assert!(direct(&[reaches(HOST)]).is_ok());
         assert!(through(&[authority()], HOST).is_ok());
         assert!(through(&[authority(), purpose(FOR_SERVERS)], HOST).is_ok());
+    }
+
+    #[test]
+    fn a_certificate_nobody_needs_does_not_break_a_chain() {
+        let middle = issue(1, "Root", "Middle", 3, &[authority()]);
+        let leaf = issue(3, "Middle", "Bot", 2, &[reaches(HOST)]);
+        let unreadable = tlv(0x30, &[1, 2, 3]);
+        assert!(check(&[leaf.clone(), unreadable.clone(), middle.clone()], HOST).is_ok());
+        assert!(matches!(check(&[unreadable, leaf, middle], HOST), Err(X509Error::MalformedCertificate)));
+    }
+
+    #[test]
+    fn every_path_to_a_root_is_tried() {
+        let known = issue(1, "Root", "Middle", 3, &[authority()]);
+        let unknown = issue(9, "Old Root", "Middle", 3, &[authority()]);
+        let circle = issue(3, "Middle", "Old Root", 9, &[authority()]);
+        let leaf = issue(3, "Middle", "Bot", 2, &[reaches(HOST)]);
+        for chain in [
+            [leaf.clone(), known.clone(), unknown.clone(), circle.clone()],
+            [leaf.clone(), unknown.clone(), circle.clone(), known.clone()],
+        ] {
+            assert!(check(&chain, HOST).is_ok());
+        }
+        assert!(matches!(check(&[leaf, unknown, circle], HOST), Err(X509Error::UntrustedRoot)));
+    }
+
+    #[test]
+    fn many_equal_names_do_not_stretch_a_check() {
+        let mut chain: Vec<Vec<u8>> = vec![issue(3, "Middle", "Bot", 2, &[reaches(HOST)])];
+        while chain.len() < MAX_CHAIN_CERTIFICATES {
+            chain.push(issue(3, "Middle", "Middle", 3, &[authority()]));
+        }
+        let started = Instant::now();
+        assert!(matches!(check(chain.as_slice(), HOST), Err(X509Error::UntrustedRoot)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        chain.push(chain[1].clone());
+        assert!(matches!(check(chain.as_slice(), HOST), Err(X509Error::MalformedCertificate)));
+    }
+
+    #[test]
+    fn a_server_can_be_named_by_its_address() {
+        let named = |kind: u8, name: &[u8]| issue(1, "Root", "Bot", 2, &[extension(OID_SAN, false, tlv(0x30, tlv(kind, name).as_slice()).as_slice())]);
+        let four = named(0x87, &[192, 0, 2, 7]);
+        let six = named(0x87, &[0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        for (leaf, host) in [(&four, "192.0.2.7"), (&six, "2001:db8::1"), (&six, "2001:DB8:0:0::1")] {
+            assert!(check(&[leaf.clone()], host).is_ok(), "{}", host);
+        }
+        for (leaf, host) in [(&four, "192.0.2.8"), (&six, "2001:db8::2"), (&four, "example.test"), (&named(0x82, b"192.0.2.7"), "192.0.2.7")] {
+            assert!(matches!(check(&[leaf.clone()], host), Err(X509Error::HostnameMismatch)), "{}", host);
+        }
     }
 
     #[test]
@@ -1626,7 +1595,7 @@ use std::string::String;
     #[test]
     fn damaged_certificates_never_stop_the_program() {
         let middle = issue(1, "Root", "Middle", 3, &[authority(), limited(0xa0, "example.test")]);
-        let samples: [Vec<u8>; 4] = [from_hex(ROOT_DER), from_hex(INT_DER), from_hex(LEAF_DER), middle];
+        let samples: [Vec<u8>; 4] = [hex(ROOT_DER), hex(INT_DER), hex(LEAF_DER), middle];
         let mut state: u32 = 0x2545f491;
         let mut round: usize = 0;
         while round < 20000 {
@@ -1660,51 +1629,50 @@ use std::string::String;
         assert!(first.len() > 50);
         let second = system_roots();
         assert!(Arc::ptr_eq(&first, &second));
-        assert!(load_roots_from("/nowhere/bundle.pem").is_empty());
-        assert!(load_roots_from("").len() >= first.len());
-    }
-
-    fn pem_block(der: &[u8]) -> String {
-        let encoded = encode_base64(der);
-        format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", encoded)
+        assert!(RootSource::default().read().len() >= first.len());
     }
 
     #[test]
-    fn roots_are_loaded_from_cert_directories() {
-        let root_der = from_hex(ROOT_DER);
-        let int_der = from_hex(INT_DER);
-        let root_pem = pem_block(root_der.as_slice());
-        let int_pem = pem_block(int_der.as_slice());
+    fn the_authorities_come_from_the_file_and_the_folders_you_choose() {
+        let place = std::env::temp_dir().join(format!("discord-rt-roots-{}", std::process::id()));
+        let path = |name: &str| String::from(place.join(name).to_str().unwrap());
+        let (root, other) = (hex(ROOT_DER), hex(INT_DER));
+        let pem = |der: &[u8]| format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", encode_base64(der));
+        for folder in ["one/inside", "two"] {
+            std::fs::create_dir_all(place.join(folder)).unwrap();
+        }
+        for (name, text) in [
+            ("one/root.pem", pem(root.as_slice())),
+            ("one/9ab62355.0", pem(root.as_slice())),
+            ("one/.hidden.pem", pem(other.as_slice())),
+            ("one/inside/other.pem", pem(other.as_slice())),
+            ("one/notes.txt", String::from("not a certificate")),
+            ("two/other.pem", pem(other.as_slice())),
+            ("bundle.pem", pem(root.as_slice())),
+        ] {
+            std::fs::write(place.join(name), text.as_bytes()).unwrap();
+        }
+        let read = |file: &str, folders: String| {
+            RootSource { file: if file.is_empty() { String::new() } else { path(file) }, folders }.read_with(&[], &[])
+        };
+        assert_eq!(read("", path("one")), [root.clone()]);
+        assert_eq!(read("bundle.pem", String::new()), [root.clone()]);
+        assert_eq!(read("bundle.pem", path("two")), [root.clone(), other.clone()]);
+        assert_eq!(read("bundle.pem", format!("{}::{}:{}", path("one"), path("two"), path("missing"))), [root.clone(), other.clone()]);
+        assert!(read("missing.pem", String::new()).is_empty());
+        assert!(read("", path("missing")).is_empty());
+        assert!(read("two", String::new()).is_empty());
 
-        let base = format!("/tmp/discord_rt_ssl_cert_dir_{}", std::process::id());
-        let dir1 = format!("{}/dir1", base);
-        let dir2 = format!("{}/dir2", base);
-        let nested = format!("{}/subdir", dir1);
-        let bundle = format!("{}/bundle.pem", base);
-        let _ = std::fs::remove_dir_all(base.as_str());
-        assert!(std::fs::create_dir_all(nested.as_str()).is_ok());
-        assert!(std::fs::create_dir_all(dir2.as_str()).is_ok());
-        assert!(std::fs::write(format!("{}/root.pem", dir1), root_pem.as_bytes()).is_ok());
-        assert!(std::fs::write(format!("{}/9ab62355.0", dir1), root_pem.as_bytes()).is_ok());
-        assert!(std::fs::write(format!("{}/.hidden.pem", dir1), int_pem.as_bytes()).is_ok());
-        assert!(std::fs::write(format!("{}/notes.txt", dir1), b"not a certificate").is_ok());
-        assert!(std::fs::write(format!("{}/nested.pem", nested), int_pem.as_bytes()).is_ok());
-        assert!(std::fs::write(format!("{}/extra.pem", dir2), int_pem.as_bytes()).is_ok());
-        assert!(std::fs::write(bundle.as_str(), root_pem.as_bytes()).is_ok());
+        let default_folder = path("two");
+        let source = RootSource { file: path("bundle.pem"), folders: String::new() };
+        assert_eq!(source.read_with(&[], &[default_folder.as_str()]), [root.clone(), other.clone()]);
 
-        let from_dir1 = load_roots_from_sources("", dir1.as_str());
-        assert_eq!(from_dir1.len(), 1);
-        assert_eq!(from_dir1[0], root_der);
+        let default_file = path("bundle.pem");
+        let source = RootSource { file: String::new(), folders: path("one") };
+        assert_eq!(source.read_with(&[default_file.as_str()], &[]), [root.clone()]);
 
-        let both_dirs = format!("{}:{}", dir1, dir2);
-        let from_both_dirs = load_roots_from_sources("", both_dirs.as_str());
-        assert_eq!(from_both_dirs.len(), 2);
-
-        let from_file_and_dir = load_roots_from_sources(bundle.as_str(), dir2.as_str());
-        assert_eq!(from_file_and_dir.len(), 2);
-
-        assert!(load_roots_from_sources("", "/nowhere/cert_dir").is_empty());
-
-        let _ = std::fs::remove_dir_all(base.as_str());
+        let source = RootSource { file: String::new(), folders: path("two") };
+        assert_eq!(source.read_with(&[default_file.as_str()], &[]), [root, other]);
+        std::fs::remove_dir_all(&place).unwrap();
     }
 }

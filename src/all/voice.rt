@@ -1,0 +1,539 @@
+use crate::call::{CallEvent, Speaking};
+use crate::dave::{DaveKeys, DaveMessage, DaveSession, DAVE_PROTOCOL_VERSION};
+use crate::gateway::{payload, Payload, Pulse};
+use crate::gateway_ws::{GatewaySocket, SocketError};
+use crate::media::{Media, Mode};
+use crate::mls_codec::MlsError;
+use crate::value::{find, ToJson};
+use crate::{JsonValue, Snowflake, SpeakingFlags};
+use core::str::from_utf8;
+use std::net::UdpSocket;
+use std::os::fd::{AsRawFd, RawFd};
+use std::string::String;
+use std::sync::{Arc, Mutex};
+use std::vec::Vec;
+
+const IDENTIFY: u64 = 0;
+const SELECT_PROTOCOL: u64 = 1;
+const READY: u64 = 2;
+const HEARTBEAT: u64 = 3;
+const SESSION_DESCRIPTION: u64 = 4;
+const SPEAKING: u64 = 5;
+const HEARTBEAT_ACK: u64 = 6;
+const RESUME: u64 = 7;
+const HELLO: u64 = 8;
+const RESUMED: u64 = 9;
+const CLIENTS_CONNECT: u64 = 11;
+const CLIENT_DISCONNECT: u64 = 13;
+const MEDIA_SINK_WANTS: u64 = 15;
+
+const CONNECT_TIMEOUT_MS: u32 = 10_000;
+const SEND_TIMEOUT_MS: u32 = 10_000;
+const SETUP_TIMEOUT_MS: u64 = 15_000;
+const DISCOVERY_RETRY_MS: u64 = 1_000;
+const DISCOVERY_BYTES: usize = 74;
+const MESSAGES_PER_TURN: u32 = 64;
+const UNKNOWN_MODE: u16 = 4016;
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub(crate) struct Ticket {
+    pub(crate) guild_id: Snowflake,
+    pub(crate) channel_id: Snowflake,
+    pub(crate) user_id: Snowflake,
+    pub(crate) session_id: String,
+    pub(crate) token: String,
+    pub(crate) endpoint: String,
+}
+
+pub(crate) type Speakers = Arc<Mutex<Vec<(u32, Snowflake)>>>;
+
+#[derive(Drop, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ears {
+    Closed,
+    Open,
+    Only(Arc<Vec<Snowflake>>),
+}
+
+impl Ears {
+    pub(crate) fn hear(&self, user_id: Snowflake) -> bool {
+        match self {
+            Ears::Closed => false,
+            Ears::Open => true,
+            Ears::Only(user_ids) => user_ids.contains(&user_id),
+        }
+    }
+}
+
+pub(crate) struct Wire {
+    pub(crate) socket: UdpSocket,
+    pub(crate) media: Mutex<Media>,
+    pub(crate) keys: Arc<Mutex<DaveKeys>>,
+    pub(crate) speakers: Speakers,
+}
+
+#[derive(Drop)]
+pub(crate) enum Report {
+    Ready(Arc<Wire>),
+    Resumed,
+    Event(CallEvent),
+    Lost(Option<u16>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Greeting,
+    Discovering,
+    Selecting,
+    Open,
+}
+
+pub(crate) struct Line {
+    ticket: Ticket,
+    local: bool,
+    ears: Ears,
+    dave: DaveSession,
+    speakers: Speakers,
+    stage: Stage,
+    since: u64,
+    socket: Option<GatewaySocket>,
+    pulse: Option<Pulse>,
+    sequence: i64,
+    ssrc: u32,
+    mode: Mode,
+    udp: Option<UdpSocket>,
+    asked_at: u64,
+    wire: Option<Arc<Wire>>,
+    is_behind: bool,
+}
+
+impl Line {
+    pub(crate) fn new(ticket: Ticket, local: bool, ears: Ears) -> Option<Line> {
+        let dave = DaveSession::new(ticket.user_id.get(), ticket.channel_id.get()).ok()?;
+        Some(Line {
+            ticket,
+            local,
+            ears,
+            dave,
+            speakers: Arc::new(Mutex::new(Vec::new())),
+            stage: Stage::Greeting,
+            since: 0,
+            socket: None,
+            pulse: None,
+            sequence: -1,
+            ssrc: 0,
+            mode: Mode::Aes256Gcm,
+            udp: None,
+            asked_at: 0,
+            wire: None,
+            is_behind: false,
+        })
+    }
+
+    pub(crate) fn ticket(&self) -> &Ticket {
+        &self.ticket
+    }
+
+    pub(crate) fn can_resume(&self) -> bool {
+        self.wire.is_some()
+    }
+
+    pub(crate) fn privacy_code(&self) -> Option<String> {
+        self.dave.privacy_code()
+    }
+
+    pub(crate) fn connect(&mut self, now: u64) -> bool {
+        let scheme = if self.local { "ws" } else { "wss" };
+        let url = format!("{}://{}/?v=8", scheme, self.ticket.endpoint);
+        self.stage = Stage::Greeting;
+        self.since = now;
+        self.pulse = None;
+        self.udp = None;
+        self.socket = GatewaySocket::open(url.as_str(), CONNECT_TIMEOUT_MS, self.local, false);
+        self.socket.is_some()
+    }
+
+    pub(crate) fn close(&mut self) {
+        if let Some(mut socket) = self.socket.take() {
+            socket.close();
+        }
+    }
+
+    pub(crate) fn doors(&self) -> Vec<RawFd> {
+        let mut doors: Vec<RawFd> = Vec::new();
+        if let Some(socket) = &self.socket {
+            doors.push(socket.descriptor());
+        }
+        if let Some(udp) = &self.udp {
+            doors.push(udp.as_raw_fd());
+        }
+        doors
+    }
+
+    pub(crate) fn wakes_at(&self) -> u64 {
+        if self.is_behind {
+            return 0;
+        }
+        let limit = match self.stage {
+            Stage::Open => u64::MAX,
+            Stage::Discovering => (self.asked_at + DISCOVERY_RETRY_MS).min(self.since + SETUP_TIMEOUT_MS),
+            _ => self.since + SETUP_TIMEOUT_MS,
+        };
+        match &self.pulse {
+            Some(pulse) => limit.min(pulse.next_at()),
+            None => limit,
+        }
+    }
+
+    pub(crate) fn listen(&mut self, ears: Ears, out: &mut Vec<Report>) {
+        if self.ears == ears {
+            return;
+        }
+        self.ears = ears;
+        if self.stage == Stage::Open {
+            self.ask_for_audio(out);
+        }
+    }
+
+    pub(crate) fn read(&mut self, now: u64, out: &mut Vec<Report>) {
+        self.is_behind = false;
+        for _ in 0..MESSAGES_PER_TURN {
+            let received = match &mut self.socket {
+                Some(socket) => socket.receive(0),
+                None => return,
+            };
+            match received {
+                Ok(message) if message.is_binary() => self.on_binary(message.into_data(), now, out),
+                Ok(message) => match from_utf8(message.data()).ok().and_then(Payload::parse) {
+                    Some(payload) => self.on_payload(payload, now, out),
+                    None => self.lose(None, out),
+                },
+                Err(SocketError::Timeout) => {
+                    if self.stage == Stage::Discovering {
+                        self.discover(now, out);
+                    }
+                    self.tick(now, out);
+                    return;
+                }
+                Err(SocketError::Failed) => {
+                    let code = self.socket.as_ref().and_then(|socket| socket.close_code());
+                    self.lose(code, out);
+                    return;
+                }
+            }
+        }
+        self.is_behind = true;
+    }
+
+    fn tick(&mut self, now: u64, out: &mut Vec<Report>) {
+        if self.stage != Stage::Open && now >= self.since + SETUP_TIMEOUT_MS {
+            self.lose(None, out);
+            return;
+        }
+        if let Some(pulse) = &mut self.pulse {
+            if !pulse.is_due(now) {
+                return;
+            }
+            if pulse.is_unanswered() {
+                self.lose(None, out);
+                return;
+            }
+            pulse.beat(now);
+            let data = JsonValue::from([("t", JsonValue::from(now)), ("seq_ack", JsonValue::from(self.sequence))]);
+            self.send(payload(HEARTBEAT, data), out);
+        }
+    }
+
+    fn lose(&mut self, code: Option<u16>, out: &mut Vec<Report>) {
+        if self.socket.take().is_some() {
+            self.pulse = None;
+            out.push(Report::Lost(code));
+        }
+    }
+
+    fn send(&mut self, text: String, out: &mut Vec<Report>) {
+        let is_sent = match &mut self.socket {
+            Some(socket) => socket.send_text(text.as_str(), SEND_TIMEOUT_MS),
+            None => return,
+        };
+        if !is_sent {
+            self.lose(None, out);
+        }
+    }
+
+    fn on_payload(&mut self, payload: Payload, now: u64, out: &mut Vec<Report>) {
+        if let Some(sequence) = payload.sequence {
+            self.sequence = sequence as i64;
+        }
+        let data = payload.data;
+        match payload.op {
+            HELLO => self.on_hello(&data, now, out),
+            HEARTBEAT_ACK => {
+                if let Some(pulse) = &mut self.pulse {
+                    pulse.answer(now);
+                }
+            }
+            READY => self.on_ready(&data, now, out),
+            SESSION_DESCRIPTION => self.on_description(&data, out),
+            RESUMED => {
+                self.stage = Stage::Open;
+                self.ask_for_audio(out);
+                out.push(Report::Resumed);
+            }
+            SPEAKING => {
+                if let (Some(user_id), Some(ssrc)) = (find::<Snowflake>(&data, "user_id"), find::<u64>(&data, "ssrc")) {
+                    let ssrc = ssrc as u32;
+                    let flags = SpeakingFlags::from_bits_truncate(find::<u64>(&data, "speaking").unwrap_or(0));
+                    let mut speakers = self.speakers.lock().unwrap();
+                    let is_known = speakers.contains(&(ssrc, user_id));
+                    if !is_known {
+                        speakers.retain(|speaker| speaker.0 != ssrc);
+                        speakers.push((ssrc, user_id));
+                    }
+                    drop(speakers);
+                    if !is_known && matches!(self.ears, Ears::Only(_)) && self.ears.hear(user_id) {
+                        self.ask_for_audio(out);
+                    }
+                    out.push(Report::Event(CallEvent::Speaking(Speaking::new(user_id, ssrc, flags))));
+                }
+            }
+            CLIENTS_CONNECT => {
+                let user_ids: Vec<Snowflake> = find(&data, "user_ids").unwrap_or_default();
+                for user_id in &user_ids {
+                    self.dave.user_connected(user_id.get());
+                }
+                out.push(Report::Event(CallEvent::UsersConnect(user_ids)));
+            }
+            CLIENT_DISCONNECT => {
+                if let Some(user_id) = find::<Snowflake>(&data, "user_id") {
+                    self.dave.user_disconnected(user_id.get());
+                    self.speakers.lock().unwrap().retain(|speaker| speaker.1 != user_id);
+                    out.push(Report::Event(CallEvent::UserDisconnect(user_id)));
+                }
+            }
+            op => {
+                let answer = self.dave.handle_text(op, &data, now);
+                self.on_dave(answer, out);
+            }
+        }
+    }
+
+    fn on_hello(&mut self, data: &JsonValue, now: u64, out: &mut Vec<Report>) {
+        let interval = match find::<f64>(data, "heartbeat_interval") {
+            Some(interval) if interval >= 1.0 => interval as u64,
+            _ => {
+                self.lose(None, out);
+                return;
+            }
+        };
+        self.pulse = Some(Pulse::new(interval, interval, now));
+        let ticket = &self.ticket;
+        let mut members = vec![
+            (String::from("server_id"), ticket.guild_id.to_json()),
+            (String::from("session_id"), ticket.session_id.to_json()),
+            (String::from("token"), ticket.token.to_json()),
+        ];
+        let op = if self.can_resume() {
+            members.push((String::from("seq_ack"), JsonValue::from(self.sequence)));
+            RESUME
+        } else {
+            members.push((String::from("user_id"), ticket.user_id.to_json()));
+            members.push((String::from("max_dave_protocol_version"), JsonValue::from(DAVE_PROTOCOL_VERSION as u32)));
+            IDENTIFY
+        };
+        self.send(payload(op, JsonValue::Object(members)), out);
+    }
+
+    fn on_ready(&mut self, data: &JsonValue, now: u64, out: &mut Vec<Report>) {
+        let modes: Vec<String> = find(data, "modes").unwrap_or_default();
+        self.mode = match Mode::best_of(&modes) {
+            Some(mode) => mode,
+            None => {
+                self.lose(Some(UNKNOWN_MODE), out);
+                return;
+            }
+        };
+        self.ssrc = find::<u64>(data, "ssrc").unwrap_or(0) as u32;
+        let address: String = find(data, "ip").unwrap_or_default();
+        self.udp = open_udp(address.as_str(), find::<u64>(data, "port").unwrap_or(0) as u16);
+        if self.udp.is_none() {
+            self.lose(None, out);
+            return;
+        }
+        self.stage = Stage::Discovering;
+        self.ask_for_address(now);
+    }
+
+    fn ask_for_address(&mut self, now: u64) {
+        self.asked_at = now;
+        let mut request = [0u8; DISCOVERY_BYTES];
+        request[1] = 1;
+        request[3] = 70;
+        request[4..8].copy_from_slice(&self.ssrc.to_be_bytes());
+        if let Some(udp) = &self.udp {
+            let _ = udp.send(&request);
+        }
+    }
+
+    fn discover(&mut self, now: u64, out: &mut Vec<Report>) {
+        let mut packet = [0u8; 256];
+        let mut found: Option<(String, u16)> = None;
+        if let Some(udp) = &self.udp {
+            while found.is_none() {
+                match udp.recv(&mut packet) {
+                    Ok(count) => found = address_in(&packet[..count]),
+                    Err(_) => break,
+                }
+            }
+        }
+        match found {
+            Some((address, port)) => {
+                self.stage = Stage::Selecting;
+                let data = JsonValue::from([
+                    ("address", JsonValue::from(address)),
+                    ("port", JsonValue::from(port as u32)),
+                    ("mode", JsonValue::from(self.mode.name())),
+                ]);
+                self.send(payload(SELECT_PROTOCOL, JsonValue::from([("protocol", JsonValue::from("udp")), ("data", data)])), out);
+            }
+            None => {
+                if now >= self.asked_at + DISCOVERY_RETRY_MS {
+                    self.ask_for_address(now);
+                }
+            }
+        }
+    }
+
+    fn on_description(&mut self, data: &JsonValue, out: &mut Vec<Report>) {
+        let mode = Mode::best_of(&vec![find::<String>(data, "mode").unwrap_or_default()]);
+        let key: Vec<u8> = find::<Vec<u64>>(data, "secret_key").unwrap_or_default().into_iter().map(|number| number as u8).collect();
+        let Some(media) = mode.and_then(|mode| Media::new(mode, key.as_slice(), self.ssrc)) else {
+            self.lose(Some(UNKNOWN_MODE), out);
+            return;
+        };
+        let version = find::<u64>(data, "dave_protocol_version").unwrap_or(0) as u16;
+        let answer = self.dave.start(version);
+        self.stage = Stage::Open;
+        let speaking = JsonValue::from([
+            ("speaking", JsonValue::from(SpeakingFlags::MICROPHONE.bits())),
+            ("delay", JsonValue::from(0u32)),
+            ("ssrc", JsonValue::from(self.ssrc)),
+        ]);
+        self.send(payload(SPEAKING, speaking), out);
+        self.ask_for_audio(out);
+        self.on_dave(answer, out);
+        if let Some(wire) = &self.wire {
+            *wire.media.lock().unwrap() = media;
+            return;
+        }
+        if let Some(socket) = self.udp.take() {
+            let wire = Arc::new(Wire { socket, media: Mutex::new(media), keys: self.dave.keys(), speakers: self.speakers.clone() });
+            self.wire = Some(wire.clone());
+            out.push(Report::Ready(wire));
+        }
+    }
+
+    fn ask_for_audio(&mut self, out: &mut Vec<Report>) {
+        let share: u32 = if self.ears == Ears::Open { 100 } else { 0 };
+        let mut wants = vec![(String::from("any"), JsonValue::from(share))];
+        if let Ears::Only(user_ids) = &self.ears {
+            for (ssrc, user_id) in self.speakers.lock().unwrap().iter() {
+                if user_ids.contains(user_id) {
+                    wants.push((ssrc.to_string(), JsonValue::from(100u32)));
+                }
+            }
+        }
+        self.send(payload(MEDIA_SINK_WANTS, JsonValue::Object(wants)), out);
+    }
+
+    fn on_binary(&mut self, data: Vec<u8>, now: u64, out: &mut Vec<Report>) {
+        if data.len() < 3 {
+            return;
+        }
+        self.sequence = u16::from_be_bytes([data[0], data[1]]) as i64;
+        let answer = self.dave.handle_binary(data[2], &data[3..], now);
+        self.on_dave(answer, out);
+    }
+
+    fn on_dave(&mut self, answer: Result<Vec<DaveMessage>, MlsError>, out: &mut Vec<Report>) {
+        for message in answer.unwrap_or_default() {
+            match message {
+                DaveMessage::Text(text) => self.send(text, out),
+                DaveMessage::Binary(data) => {
+                    let is_sent = match &mut self.socket {
+                        Some(socket) => socket.send_binary(data.as_slice(), SEND_TIMEOUT_MS),
+                        None => return,
+                    };
+                    if !is_sent {
+                        self.lose(None, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn open_udp(address: &str, port: u16) -> Option<UdpSocket> {
+    let from = if address.contains(':') { "[::]:0" } else { "0.0.0.0:0" };
+    let socket = UdpSocket::bind(from).ok()?;
+    socket.connect((address, port)).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    Some(socket)
+}
+
+fn address_in(packet: &[u8]) -> Option<(String, u16)> {
+    if packet.len() < DISCOVERY_BYTES || packet[0] != 0 || packet[1] != 2 {
+        return None;
+    }
+    let text = from_utf8(&packet[8..72]).ok()?.trim_end_matches('\0');
+    if text.is_empty() {
+        return None;
+    }
+    Some((String::from(text), u16::from_be_bytes([packet[72], packet[73]])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ears, Line, Report, Ticket};
+    use crate::damage::Damage;
+    use crate::gateway::Payload;
+    use crate::{JsonValue, Snowflake};
+    use std::string::String;
+    use std::sync::Arc;
+    use std::vec::Vec;
+
+    #[test]
+    fn damaged_payloads_never_stop_the_program() {
+        let samples = [
+            r#"{"op":8,"d":{"heartbeat_interval":41250.0}}"#,
+            r#"{"op":4,"d":{"mode":"aead_aes256_gcm_rtpsize","secret_key":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32],"dave_protocol_version":1}}"#,
+            r#"{"op":5,"d":{"user_id":"7","ssrc":42,"speaking":1}}"#,
+            r#"{"op":11,"d":{"user_ids":["7","8"]}}"#,
+            r#"{"op":13,"d":{"user_id":"7"}}"#,
+            r#"{"op":6,"d":{"t":1}}"#,
+            r#"{"op":9,"d":null}"#,
+            r#"{"op":21,"d":{"transition_id":7,"protocol_version":1}}"#,
+            r#"{"op":22,"d":{"transition_id":7}}"#,
+            r#"{"op":24,"d":{"transition_id":7,"epoch":1}}"#,
+        ];
+        let ticket = Ticket {
+            guild_id: Snowflake::new(1),
+            channel_id: Snowflake::new(2),
+            user_id: Snowflake::new(3),
+            session_id: String::from("s"),
+            token: String::from("t"),
+            endpoint: String::from("127.0.0.1:1"),
+        };
+        let mut line = Line::new(ticket, true, Ears::Only(Arc::new(vec![Snowflake::new(7)]))).unwrap();
+        let mut damage = Damage::new();
+        for round in 0..2_000 {
+            let now = round as u64 * 100;
+            let mut out: Vec<Report> = Vec::new();
+            let text = format!("{}", damage.json(&JsonValue::parse(samples[round % samples.len()]).unwrap()));
+            if let Some(payload) = Payload::parse(text.as_str()) {
+                line.on_payload(payload, now, &mut out);
+            }
+            line.tick(now, &mut out);
+            let _ = (line.wakes_at(), line.privacy_code());
+        }
+    }
+}

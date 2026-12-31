@@ -1,17 +1,24 @@
+use crate::crypto_modular::{is_less, minus};
+use crate::JsonValue;
 use std::vec::Vec;
 
+const EDGES: [u8; 8] = [0, 1, 0x3f, 0x40, 0x7f, 0x80, 0xbf, 0xff];
+const NUMBERS: [&str; 7] = ["0", "-1", "0.5", "1e400", "9223372036854775807", "-9223372036854775808", "18446744073709551615"];
+const TEXTS: [&str; 6] = ["\"\"", "\"x\"", "\"9223372036854775807\"", "\"18446744073709551615\"", "\"0000-01-01T00:00:00Z\"", "\"9999-12-31T23:59:60+23:59\""];
+const OTHERS: [&str; 6] = ["null", "true", "false", "[]", "{}", "[null, [], {}]"];
+
 #[derive(Drop)]
-pub struct Damage {
+pub(crate) struct Damage {
     state: u32,
     round: usize,
 }
 
 impl Damage {
-    pub fn new() -> Damage {
+    pub(crate) fn new() -> Damage {
         Damage { state: 0x2545f491, round: 0 }
     }
 
-    pub fn below(&mut self, limit: usize) -> usize {
+    pub(crate) fn below(&mut self, limit: usize) -> usize {
         self.state ^= self.state << 13;
         self.state ^= self.state >> 17;
         self.state ^= self.state << 5;
@@ -21,31 +28,44 @@ impl Damage {
         (self.state >> 3) as usize % limit
     }
 
-    pub fn of(&mut self, sample: &[u8]) -> Vec<u8> {
-        let mut out: Vec<u8> = Vec::new();
-        out.extend_from_slice(sample);
+    pub(crate) fn number<const N: usize>(&mut self, limit: &[u64; N]) -> [u64; N] {
+        let mut out = [0u64; N];
+        for limb in &mut out {
+            *limb = match self.below(8) {
+                0 => 0,
+                1 => u64::MAX,
+                _ => (self.below(1 << 29) as u64) << 40 ^ (self.below(1 << 29) as u64) << 20 ^ self.below(1 << 29) as u64,
+            };
+        }
+        let mut one = [0u64; N];
+        one[0] = 1;
+        match self.below(16) {
+            0 => out = [0; N],
+            1 => out = one,
+            2 => out = minus(limit, &one).0,
+            _ => {}
+        }
+        while !is_less(&out, limit) {
+            out[N - 1] >>= 1;
+        }
+        out
+    }
+
+    pub(crate) fn of(&mut self, sample: &[u8]) -> Vec<u8> {
+        let mut out = Vec::from(sample);
         if out.is_empty() {
             return out;
         }
-        let edges = [0u8, 1, 0x3f, 0x40, 0x7f, 0x80, 0xbf, 0xff];
         let round = self.round;
         self.round += 1;
-        let mut edits: usize = 0;
-        while edits <= round % 3 {
+        for _ in 0..round % 3 + 1 {
             let place = self.below(out.len());
-            if self.below(2) == 0 {
-                out[place] = edges[self.below(edges.len())];
-            } else {
-                out[place] = self.below(256) as u8;
-            }
-            edits += 1;
+            out[place] = if self.below(2) == 0 { EDGES[self.below(EDGES.len())] } else { self.below(256) as u8 };
         }
         if round % 5 == 4 {
             let place = self.below(out.len());
-            let mut run: usize = 0;
-            while run < 4 && place + run < out.len() {
-                out[place + run] = 0xff;
-                run += 1;
+            for byte in out.iter_mut().skip(place).take(4) {
+                *byte = 0xff;
             }
         }
         if round % 7 == 6 {
@@ -53,13 +73,42 @@ impl Damage {
             out.truncate(kept);
         }
         if round % 11 == 10 {
-            let extra = 1 + self.below(12);
-            let mut added: usize = 0;
-            while added < extra {
+            for _ in 0..self.below(12) + 1 {
                 out.push(self.below(256) as u8);
-                added += 1;
             }
         }
         out
+    }
+
+    pub(crate) fn json(&mut self, value: &JsonValue) -> JsonValue {
+        let goes_in = self.below(9) != 0;
+        match value {
+            JsonValue::Array(items) if goes_in && !items.is_empty() => {
+                let place = self.below(items.len());
+                let mut out = items.clone();
+                out[place] = self.json(&items[place]);
+                JsonValue::Array(out)
+            }
+            JsonValue::Object(members) if goes_in && !members.is_empty() => {
+                let place = self.below(members.len());
+                let mut out = members.clone();
+                out[place].1 = self.json(&members[place].1);
+                JsonValue::Object(out)
+            }
+            _ => {
+                let kind = match value {
+                    _ if self.below(4) == 0 => self.below(3),
+                    JsonValue::Number(_) => 0,
+                    JsonValue::String(_) => 1,
+                    _ => 2,
+                };
+                let odd = match kind {
+                    0 => NUMBERS[self.below(NUMBERS.len())],
+                    1 => TEXTS[self.below(TEXTS.len())],
+                    _ => OTHERS[self.below(OTHERS.len())],
+                };
+                JsonValue::parse(odd).unwrap()
+            }
+        }
     }
 }

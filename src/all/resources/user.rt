@@ -1,0 +1,305 @@
+use crate::declare::{codes, flags, names, request, Object};
+use crate::*;
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+flags! {
+    pub struct UserFlags {
+        STAFF = 1 << 0,
+        PARTNER = 1 << 1,
+        HYPESQUAD = 1 << 2,
+        BUG_HUNTER_LEVEL_1 = 1 << 3,
+        HYPESQUAD_ONLINE_HOUSE_1 = 1 << 6,
+        HYPESQUAD_ONLINE_HOUSE_2 = 1 << 7,
+        HYPESQUAD_ONLINE_HOUSE_3 = 1 << 8,
+        PREMIUM_EARLY_SUPPORTER = 1 << 9,
+        TEAM_PSEUDO_USER = 1 << 10,
+        BUG_HUNTER_LEVEL_2 = 1 << 14,
+        VERIFIED_BOT = 1 << 16,
+        VERIFIED_DEVELOPER = 1 << 17,
+        CERTIFIED_MODERATOR = 1 << 18,
+        BOT_HTTP_INTERACTIONS = 1 << 19,
+    }
+}
+
+codes! {
+    pub enum PremiumType {
+        None = 0,
+        NitroClassic = 1,
+        Nitro = 2,
+        NitroBasic = 3,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct User {
+    pub id: Snowflake,
+    pub username: String,
+    pub discriminator: String,
+    pub global_name: Option<String>,
+    pub avatar: Option<String>,
+    pub bot: bool,
+    pub system: bool,
+    pub mfa_enabled: bool,
+    pub banner: Option<String>,
+    pub accent_color: Option<Color>,
+    pub locale: Option<String>,
+    pub verified: Option<bool>,
+    pub email: Option<String>,
+    pub flags: UserFlags,
+    pub premium_type: Option<PremiumType>,
+    pub public_flags: UserFlags,
+    pub avatar_decoration_data: Option<AvatarDecorationData>,
+    pub collectibles: Option<Collectibles>,
+    pub primary_guild: Option<UserPrimaryGuild>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct UserPrimaryGuild {
+    pub identity_guild_id: Option<Snowflake>,
+    pub identity_enabled: bool,
+    pub tag: Option<String>,
+    pub badge: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct AvatarDecorationData {
+    pub asset: String,
+    pub sku_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Collectibles {
+    pub nameplate: Option<Nameplate>,
+}
+
+names! {
+    pub enum NameplatePalette {
+        Crimson = "crimson",
+        Berry = "berry",
+        Sky = "sky",
+        Teal = "teal",
+        Forest = "forest",
+        BubbleGum = "bubble_gum",
+        Violet = "violet",
+        Cobalt = "cobalt",
+        Clover = "clover",
+        Lemon = "lemon",
+        White = "white",
+        Black = "black",
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Nameplate {
+    pub sku_id: Option<Snowflake>,
+    pub asset: String,
+    pub label: String,
+    pub palette: NameplatePalette,
+}
+
+names! {
+    pub enum ConnectionService {
+        Battlenet = "battlenet",
+        Bluesky = "bluesky",
+        Bungie = "bungie",
+        Domain = "domain",
+        Ebay = "ebay",
+        EpicGames = "epicgames",
+        Facebook = "facebook",
+        Github = "github",
+        Instagram = "instagram",
+        LeagueOfLegends = "leagueoflegends",
+        Letterboxd = "letterboxd",
+        Mastodon = "mastodon",
+        Paypal = "paypal",
+        Playstation = "playstation",
+        Reddit = "reddit",
+        RiotGames = "riotgames",
+        Roblox = "roblox",
+        Skype = "skype",
+        Spotify = "spotify",
+        Steam = "steam",
+        Tiktok = "tiktok",
+        Twitch = "twitch",
+        Twitter = "twitter",
+        Xbox = "xbox",
+        Youtube = "youtube",
+    }
+}
+
+codes! {
+    pub enum ConnectionVisibility {
+        None = 0,
+        Everyone = 1,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Connection {
+    pub id: String,
+    pub name: Option<String>,
+    #[json("type", required)]
+    pub kind: ConnectionService,
+    pub revoked: bool,
+    pub integrations: Vec<ConnectionIntegration>,
+    pub verified: bool,
+    pub friend_sync: bool,
+    pub show_activity: bool,
+    pub two_way_link: bool,
+    pub visibility: ConnectionVisibility,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ConnectionIntegration {
+    pub id: String,
+    #[json("type", required)]
+    pub kind: IntegrationType,
+    pub account: IntegrationAccount,
+    #[json(required)]
+    pub guild: ConnectionGuild,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ConnectionGuild {
+    pub id: Snowflake,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationRoleConnection {
+    pub platform_name: Option<String>,
+    pub platform_username: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+}
+
+request! {
+    pub struct ModifyCurrentUser {
+        username: String,
+        avatar: DataUri or clear_avatar,
+        banner: DataUri or clear_banner,
+    }
+}
+
+request! {
+    pub struct GetCurrentUserGuilds ? {
+        before: Snowflake,
+        after: Snowflake,
+        limit: i64,
+        with_counts: bool,
+        shard: i64,
+    }
+}
+
+request! {
+    pub struct CreateDm(recipient_id: Snowflake) {}
+}
+
+request! {
+    pub struct CreateGroupDm(access_tokens: [String]) {
+        nicks: {Snowflake => String} with nick,
+    }
+}
+
+request! {
+    pub struct UpdateCurrentUserApplicationRoleConnection {
+        platform_name: String,
+        platform_username: String,
+        metadata: {String => String},
+    }
+}
+
+impl Rest {
+    pub fn get_current_user(&self) -> Result<User, Error> {
+        self.get("/users/@me", ())
+    }
+
+    pub fn get_user(&self, user_id: Snowflake) -> Result<User, Error> {
+        self.get(format!("/users/{user_id}"), ())
+    }
+
+    pub fn modify_current_user(&self, request: impl Into<ModifyCurrentUser>) -> Result<User, Error> {
+        self.patch("/users/@me", request.into())
+    }
+
+    pub fn get_current_user_guilds(&self, request: impl Into<GetCurrentUserGuilds>) -> Result<Vec<UserGuild>, Error> {
+        self.get("/users/@me/guilds", request.into())
+    }
+
+    pub fn get_current_user_guild_member(&self, guild_id: Snowflake) -> Result<GuildMember, Error> {
+        self.get(format!("/users/@me/guilds/{guild_id}/member"), ())
+    }
+
+    pub fn leave_guild(&self, guild_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/users/@me/guilds/{guild_id}"), ())
+    }
+
+    pub fn create_dm(&self, request: impl Into<CreateDm>) -> Result<Channel, Error> {
+        self.post("/users/@me/channels", request.into())
+    }
+
+    pub fn create_group_dm(&self, request: impl Into<CreateGroupDm>) -> Result<Channel, Error> {
+        self.post("/users/@me/channels", request.into())
+    }
+
+    pub fn get_current_user_connections(&self) -> Result<Vec<Connection>, Error> {
+        self.get("/users/@me/connections", ())
+    }
+
+    pub fn get_current_user_application_role_connection(&self, application_id: Snowflake) -> Result<ApplicationRoleConnection, Error> {
+        self.get(format!("/users/@me/applications/{application_id}/role-connection"), ())
+    }
+
+    pub fn update_current_user_application_role_connection(
+        &self,
+        application_id: Snowflake,
+        request: impl Into<UpdateCurrentUserApplicationRoleConnection>,
+    ) -> Result<ApplicationRoleConnection, Error> {
+        self.put(format!("/users/@me/applications/{application_id}/role-connection"), request.into())
+    }
+
+    pub fn delete_current_user_application_role_connection(&self, application_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/users/@me/applications/{application_id}/role-connection"), ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /users/@me" => rest.get_current_user(),
+            "GET /users/1" => rest.get_user(id(1)),
+            "PATCH /users/@me" => rest.modify_current_user(ModifyCurrentUser::new().username("rattle").clear_banner()),
+            "GET /users/@me/guilds?limit=5&with_counts=true" => rest.get_current_user_guilds(GetCurrentUserGuilds::new().limit(5).with_counts(true)),
+            "GET /users/@me/guilds/1/member" => rest.get_current_user_guild_member(id(1)),
+            "DELETE /users/@me/guilds/1" => rest.leave_guild(id(1)),
+            "POST /users/@me/channels" => rest.create_dm(id(1)),
+            "POST /users/@me/channels" => rest.create_group_dm(CreateGroupDm::new(["a", "b"]).nick(id(1), "Ana")),
+            "GET /users/@me/connections" => rest.get_current_user_connections(),
+            "GET /users/@me/applications/1/role-connection" => rest.get_current_user_application_role_connection(id(1)),
+            "PUT /users/@me/applications/1/role-connection" => rest.update_current_user_application_role_connection(id(1), UpdateCurrentUserApplicationRoleConnection::new().metadata([("level", "3")])),
+            "DELETE /users/@me/applications/1/role-connection" => rest.delete_current_user_application_role_connection(id(1)),
+        }
+    }
+
+    #[test]
+    fn names_and_tokens_are_sent_as_discord_reads_them() {
+        let group = CreateGroupDm::new(["a", "b"]).nick(id(1), "Ana").nick(id(2), "Luis");
+        assert_eq!(format!("{}", group.to_json()), "{\"access_tokens\":[\"a\",\"b\"],\"nicks\":{\"1\":\"Ana\",\"2\":\"Luis\"}}");
+    }
+}

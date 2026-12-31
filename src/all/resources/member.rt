@@ -1,0 +1,263 @@
+use crate::declare::{flags, request, Object};
+use crate::*;
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+flags! {
+    pub struct GuildMemberFlags {
+        DID_REJOIN = 1 << 0,
+        COMPLETED_ONBOARDING = 1 << 1,
+        BYPASSES_VERIFICATION = 1 << 2,
+        STARTED_ONBOARDING = 1 << 3,
+        IS_GUEST = 1 << 4,
+        STARTED_HOME_ACTIONS = 1 << 5,
+        COMPLETED_HOME_ACTIONS = 1 << 6,
+        AUTOMOD_QUARANTINED_USERNAME = 1 << 7,
+        DM_SETTINGS_UPSELL_ACKNOWLEDGED = 1 << 9,
+        AUTOMOD_QUARANTINED_GUILD_TAG = 1 << 10,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildMember {
+    pub user: Option<Box<User>>,
+    pub nick: Option<String>,
+    pub avatar: Option<String>,
+    pub banner: Option<String>,
+    pub roles: Vec<Snowflake>,
+    pub joined_at: Option<Timestamp>,
+    pub premium_since: Option<Timestamp>,
+    pub deaf: bool,
+    pub mute: bool,
+    pub flags: GuildMemberFlags,
+    pub pending: bool,
+    pub permissions: Option<Permissions>,
+    pub communication_disabled_until: Option<Timestamp>,
+    pub avatar_decoration_data: Option<AvatarDecorationData>,
+    pub collectibles: Option<Collectibles>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Ban {
+    pub reason: Option<String>,
+    #[json(required)]
+    pub user: User,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct BulkBan {
+    pub banned_users: Vec<Snowflake>,
+    pub failed_users: Vec<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildPrune {
+    pub pruned: Option<i64>,
+}
+
+request! {
+    pub struct ListGuildMembers ? {
+        limit: i64,
+        after: Snowflake,
+    }
+}
+
+request! {
+    pub struct SearchGuildMembers ? (query: String) {
+        limit: i64,
+    }
+}
+
+request! {
+    pub struct AddGuildMember(access_token: String) {
+        nick: String,
+        roles: [Snowflake] with role,
+        mute: bool,
+        deaf: bool,
+        flags: GuildMemberFlags,
+    }
+}
+
+request! {
+    pub struct ModifyGuildMember {
+        nick: String or clear_nick,
+        roles: [Snowflake] with role,
+        mute: bool,
+        deaf: bool,
+        channel_id: Snowflake or clear_channel_id,
+        communication_disabled_until: Timestamp or clear_communication_disabled_until,
+        flags: GuildMemberFlags,
+    }
+}
+
+request! {
+    pub struct ModifyCurrentMember {
+        nick: String or clear_nick,
+        banner: DataUri or clear_banner,
+        avatar: DataUri or clear_avatar,
+        bio: String or clear_bio,
+    }
+}
+
+request! {
+    pub struct GetGuildBans ? {
+        limit: i64,
+        before: Snowflake,
+        after: Snowflake,
+    }
+}
+
+request! {
+    pub struct CreateGuildBan {
+        delete_message_days: i64,
+        delete_message_seconds: i64,
+    }
+}
+
+request! {
+    pub struct BulkGuildBan(user_ids: [Snowflake]) {
+        delete_message_seconds: i64,
+    }
+}
+
+request! {
+    pub struct GetGuildPruneCount ? {
+        days: i64,
+        include_roles: [Snowflake by comma] with include_role,
+    }
+}
+
+request! {
+    pub struct BeginGuildPrune {
+        days: i64,
+        compute_prune_count: bool,
+        include_roles: [Snowflake] with include_role,
+    }
+}
+
+impl Rest {
+    pub fn get_guild_member(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<GuildMember, Error> {
+        self.get(format!("/guilds/{guild_id}/members/{user_id}"), ())
+    }
+
+    pub fn list_guild_members(&self, guild_id: Snowflake, request: impl Into<ListGuildMembers>) -> Result<Vec<GuildMember>, Error> {
+        self.get(format!("/guilds/{guild_id}/members"), request.into())
+    }
+
+    pub fn search_guild_members(&self, guild_id: Snowflake, request: impl Into<SearchGuildMembers>) -> Result<Vec<GuildMember>, Error> {
+        self.get(format!("/guilds/{guild_id}/members/search"), request.into())
+    }
+
+    pub fn add_guild_member(
+        &self,
+        guild_id: Snowflake,
+        user_id: Snowflake,
+        request: impl Into<AddGuildMember>,
+    ) -> Result<Option<GuildMember>, Error> {
+        self.put(format!("/guilds/{guild_id}/members/{user_id}"), request.into())
+    }
+
+    pub fn modify_guild_member(
+        &self,
+        guild_id: Snowflake,
+        user_id: Snowflake,
+        request: impl Into<ModifyGuildMember>,
+    ) -> Result<GuildMember, Error> {
+        self.patch(format!("/guilds/{guild_id}/members/{user_id}"), request.into())
+    }
+
+    pub fn modify_current_member(&self, guild_id: Snowflake, request: impl Into<ModifyCurrentMember>) -> Result<GuildMember, Error> {
+        self.patch(format!("/guilds/{guild_id}/members/@me"), request.into())
+    }
+
+    pub fn add_guild_member_role(&self, guild_id: Snowflake, user_id: Snowflake, role_id: Snowflake) -> Result<(), Error> {
+        self.put(format!("/guilds/{guild_id}/members/{user_id}/roles/{role_id}"), ())
+    }
+
+    pub fn remove_guild_member_role(&self, guild_id: Snowflake, user_id: Snowflake, role_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/guilds/{guild_id}/members/{user_id}/roles/{role_id}"), ())
+    }
+
+    pub fn remove_guild_member(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/guilds/{guild_id}/members/{user_id}"), ())
+    }
+
+    pub fn get_guild_member_permissions(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<PermissionsResponse, Error> {
+        self.get(format!("/guilds/{guild_id}/permissions/member/{user_id}"), ())
+    }
+
+    pub fn get_guild_bans(&self, guild_id: Snowflake, request: impl Into<GetGuildBans>) -> Result<Vec<Ban>, Error> {
+        self.get(format!("/guilds/{guild_id}/bans"), request.into())
+    }
+
+    pub fn get_guild_ban(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<Ban, Error> {
+        self.get(format!("/guilds/{guild_id}/bans/{user_id}"), ())
+    }
+
+    pub fn create_guild_ban(&self, guild_id: Snowflake, user_id: Snowflake, request: impl Into<CreateGuildBan>) -> Result<(), Error> {
+        self.put(format!("/guilds/{guild_id}/bans/{user_id}"), request.into())
+    }
+
+    pub fn remove_guild_ban(&self, guild_id: Snowflake, user_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/guilds/{guild_id}/bans/{user_id}"), ())
+    }
+
+    pub fn bulk_guild_ban(&self, guild_id: Snowflake, request: impl Into<BulkGuildBan>) -> Result<BulkBan, Error> {
+        self.post(format!("/guilds/{guild_id}/bulk-ban"), request.into())
+    }
+
+    pub fn get_guild_prune_count(&self, guild_id: Snowflake, request: impl Into<GetGuildPruneCount>) -> Result<GuildPrune, Error> {
+        self.get(format!("/guilds/{guild_id}/prune"), request.into())
+    }
+
+    pub fn begin_guild_prune(&self, guild_id: Snowflake, request: impl Into<BeginGuildPrune>) -> Result<GuildPrune, Error> {
+        self.post(format!("/guilds/{guild_id}/prune"), request.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /guilds/1/members/2" => rest.get_guild_member(id(1), id(2)),
+            "GET /guilds/1/members?limit=5&after=2" => rest.list_guild_members(id(1), ListGuildMembers::new().limit(5).after(id(2))),
+            "GET /guilds/1/members/search?query=ana&limit=5" => rest.search_guild_members(id(1), SearchGuildMembers::new("ana").limit(5)),
+            "PUT /guilds/1/members/2" => rest.add_guild_member(id(1), id(2), AddGuildMember::new("token").role(id(3))),
+            "PATCH /guilds/1/members/2" => rest.modify_guild_member(id(1), id(2), ModifyGuildMember::new().clear_nick()),
+            "PATCH /guilds/1/members/@me" => rest.modify_current_member(id(1), ModifyCurrentMember::new().nick("Rattle")),
+            "PUT /guilds/1/members/2/roles/3" => rest.add_guild_member_role(id(1), id(2), id(3)),
+            "DELETE /guilds/1/members/2/roles/3" => rest.remove_guild_member_role(id(1), id(2), id(3)),
+            "DELETE /guilds/1/members/2" => rest.remove_guild_member(id(1), id(2)),
+            "GET /guilds/1/permissions/member/2" => rest.get_guild_member_permissions(id(1), id(2)),
+            "GET /guilds/1/bans?limit=5" => rest.get_guild_bans(id(1), GetGuildBans::new().limit(5)),
+            "GET /guilds/1/bans/2" => rest.get_guild_ban(id(1), id(2)),
+            "PUT /guilds/1/bans/2" => rest.create_guild_ban(id(1), id(2), CreateGuildBan::new().delete_message_seconds(3600)),
+            "DELETE /guilds/1/bans/2" => rest.remove_guild_ban(id(1), id(2)),
+            "POST /guilds/1/bulk-ban" => rest.bulk_guild_ban(id(1), [id(2), id(3)]),
+            "GET /guilds/1/prune?days=7&include_roles=2%2C3" => rest.get_guild_prune_count(id(1), GetGuildPruneCount::new().days(7).include_role(id(2)).include_role(id(3))),
+            "POST /guilds/1/prune" => rest.begin_guild_prune(id(1), BeginGuildPrune::new().days(7).compute_prune_count(false)),
+        }
+    }
+
+    #[test]
+    fn a_timeout_starts_and_ends() {
+        let until = Timestamp::parse("2026-12-29T12:00:00Z").unwrap();
+        assert_eq!(
+            format!("{}", ModifyGuildMember::new().communication_disabled_until(until).to_json()),
+            "{\"communication_disabled_until\":\"2026-12-29T12:00:00.000000+00:00\"}"
+        );
+        assert_eq!(
+            format!("{}", ModifyGuildMember::new().clear_communication_disabled_until().to_json()),
+            "{\"communication_disabled_until\":null}"
+        );
+    }
+}

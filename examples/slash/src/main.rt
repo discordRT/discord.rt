@@ -1,96 +1,25 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use discord::app_commands::{string_option, AppCommand, AppCommandSet};
-use discord::{gateway_close_reason, Client, Intents, RuntimeEvent, Snowflake, TypedDispatch};
-use std::string::String;
+use discord::{ApplicationCommandOption, ApplicationCommandOptionType, Bot, CreateApplicationCommand, Error, Event, Intents};
 
-fn die(message: &str) -> ! {
-    println!("error: {}", message);
-    std::process::exit(1)
-}
+fn main() -> Result<(), Error> {
+    let token = std::env::var("DISCORD_TOKEN").unwrap_or_default();
+    let bot = Bot::new(token.as_str(), Intents::NONE)?;
 
-fn env_or_die(name: &str) -> String {
-    match std::env::var(name) {
-        Ok(value) => {
-            if value.len() == 0 {
-                die(name);
+    let text = ApplicationCommandOption::new(ApplicationCommandOptionType::String, "text", "What to say").required(true);
+    let say = CreateApplicationCommand::new("say").description("Repeats what you write").option(text);
+    let application = bot.get_current_application()?;
+    bot.bulk_overwrite_global_application_commands(application.id, [say])?;
+
+    for event in bot.events() {
+        if let Event::InteractionCreate(interaction) = event? {
+            if let Some(text) = interaction.string("text") {
+                if let Err(error) = bot.respond(&interaction, text) {
+                    println!("could not answer: {}", error);
+                }
             }
-            value
-        }
-        Err(_) => die(name),
-    }
-}
-
-fn build_commands() -> AppCommandSet {
-    let mut commands = AppCommandSet::new();
-    let ping = AppCommand::new("ping", "Replies with pong")
-        .add_option(string_option("text", "Optional text to echo back", false));
-    match commands.add(ping) {
-        Ok(_) => {}
-        Err(_) => die("invalid command definition"),
-    }
-    commands
-}
-
-fn main() {
-    let token = env_or_die("DISCORD_TOKEN");
-    let client = match Client::new(token.as_str(), Intents::DEFAULT) {
-        Ok(value) => value,
-        Err(_) => die("invalid token"),
-    };
-    let mut runtime = match client.auto_runtime() {
-        Ok(value) => value,
-        Err(error) => die(error.to_string().as_str()),
-    };
-    let commands = build_commands();
-    let mut registered = false;
-    loop {
-        let events = runtime.poll();
-        let mut index: usize = 0;
-        while index < events.len() {
-            match &events[index] {
-                RuntimeEvent::Event(shard, typed) => match typed {
-                    TypedDispatch::Ready(ready) => {
-                        println!("shard {} ready", shard);
-                        if !registered {
-                            let application_id = match ready.application_id() {
-                                Some(text) => Snowflake::parse(text),
-                                None => None,
-                            };
-                            match application_id {
-                                Some(id) => match client.sync_global_commands(id, &commands) {
-                                    Ok(_) => {
-                                        registered = true;
-                                        println!("slash commands registered");
-                                    }
-                                    Err(error) => println!("could not register the commands: {}", error),
-                                },
-                                None => println!("Discord did not say the application id"),
-                            }
-                        }
-                    }
-                    TypedDispatch::InteractionCreate(interaction) => {
-                        if interaction.kind() == 2 {
-                            let body =
-                                String::from("{\"type\":4,\"data\":{\"content\":\"pong\"}}");
-                            match client.rest().api_create_interaction_response(
-                                interaction.id(),
-                                interaction.token(),
-                                "",
-                                Some(body.as_str()),
-                            ) {
-                                Ok(_) => println!("interaction answered"),
-                                Err(error) => println!("could not answer: {}", error),
-                            }
-                        }
-                    }
-                    _ => {}
-                },
-                RuntimeEvent::Closed(_, code) => die(gateway_close_reason(*code)),
-                _ => {}
-            }
-            index += 1;
         }
     }
+    Ok(())
 }

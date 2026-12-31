@@ -1,0 +1,203 @@
+use crate::declare::{codes, flags, request, Object};
+use crate::*;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum SkuType {
+        Durable = 2,
+        Consumable = 3,
+        Subscription = 5,
+        SubscriptionGroup = 6,
+    }
+
+    pub enum EntitlementType {
+        Purchase = 1,
+        PremiumSubscription = 2,
+        DeveloperGift = 3,
+        TestModePurchase = 4,
+        FreePurchase = 5,
+        UserGift = 6,
+        PremiumPurchase = 7,
+        ApplicationSubscription = 8,
+        QuestReward = 10,
+    }
+
+    pub enum EntitlementFulfillmentStatus {
+        FulfillmentNotNeeded = 1,
+        FulfillmentNeeded = 2,
+        Fulfilled = 3,
+        FulfillmentFailed = 4,
+        UnfulfillmentNeeded = 5,
+        Unfulfilled = 6,
+        UnfulfillmentFailed = 7,
+    }
+
+    pub enum EntitlementOwnerType {
+        Guild = 1,
+        User = 2,
+    }
+
+    pub enum SubscriptionStatus {
+        Active = 0,
+        Inactive = 1,
+        Ending = 2,
+    }
+}
+
+flags! {
+    pub struct SkuFlags {
+        AVAILABLE = 1 << 2,
+        GUILD_SUBSCRIPTION = 1 << 7,
+        USER_SUBSCRIPTION = 1 << 8,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Sku {
+    pub id: Snowflake,
+    #[json("type", required)]
+    pub kind: SkuType,
+    pub application_id: Snowflake,
+    pub name: String,
+    pub slug: String,
+    pub flags: SkuFlags,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Entitlement {
+    pub id: Snowflake,
+    pub sku_id: Snowflake,
+    pub application_id: Snowflake,
+    pub user_id: Option<Snowflake>,
+    #[json("type", required)]
+    pub kind: EntitlementType,
+    pub deleted: bool,
+    pub starts_at: Option<Timestamp>,
+    pub ends_at: Option<Timestamp>,
+    pub guild_id: Option<Snowflake>,
+    pub consumed: bool,
+    pub fulfilled_at: Option<Timestamp>,
+    pub fulfillment_status: Option<EntitlementFulfillmentStatus>,
+    pub gifter_user_id: Option<Snowflake>,
+    pub parent_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Subscription {
+    pub id: Snowflake,
+    pub user_id: Snowflake,
+    pub sku_ids: Vec<Snowflake>,
+    pub entitlement_ids: Vec<Snowflake>,
+    pub renewal_sku_ids: Vec<Snowflake>,
+    pub current_period_start: Timestamp,
+    pub current_period_end: Timestamp,
+    pub status: SubscriptionStatus,
+    pub canceled_at: Option<Timestamp>,
+    pub country: Option<String>,
+}
+
+request! {
+    pub struct ListEntitlements ? {
+        user_id: Snowflake,
+        sku_ids: [Snowflake by comma] with sku_id,
+        before: Snowflake,
+        after: Snowflake,
+        limit: i64,
+        guild_id: Snowflake,
+        exclude_ended: bool,
+        exclude_deleted: bool,
+        exclude_consumed: bool,
+        only_active: bool,
+    }
+}
+
+request! {
+    pub struct CreateTestEntitlement(sku_id: Snowflake, owner_id: Snowflake, owner_type: EntitlementOwnerType) {}
+}
+
+request! {
+    pub struct ListSkuSubscriptions ? {
+        before: Snowflake,
+        after: Snowflake,
+        limit: i64,
+        user_id: Snowflake,
+    }
+}
+
+request! {
+    pub struct GetSkuSubscription ? {
+        user_id: Snowflake,
+    }
+}
+
+impl Rest {
+    pub fn list_skus(&self, application_id: Snowflake) -> Result<Vec<Sku>, Error> {
+        self.get(format!("/applications/{application_id}/skus"), ())
+    }
+
+    pub fn list_entitlements(&self, application_id: Snowflake, request: impl Into<ListEntitlements>) -> Result<Vec<Entitlement>, Error> {
+        self.get(format!("/applications/{application_id}/entitlements"), request.into())
+    }
+
+    pub fn get_entitlement(&self, application_id: Snowflake, entitlement_id: Snowflake) -> Result<Entitlement, Error> {
+        self.get(format!("/applications/{application_id}/entitlements/{entitlement_id}"), ())
+    }
+
+    pub fn consume_entitlement(&self, application_id: Snowflake, entitlement_id: Snowflake) -> Result<(), Error> {
+        self.post(format!("/applications/{application_id}/entitlements/{entitlement_id}/consume"), ())
+    }
+
+    pub fn create_test_entitlement(&self, application_id: Snowflake, request: impl Into<CreateTestEntitlement>) -> Result<Entitlement, Error> {
+        self.post(format!("/applications/{application_id}/entitlements"), request.into())
+    }
+
+    pub fn delete_test_entitlement(&self, application_id: Snowflake, entitlement_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/applications/{application_id}/entitlements/{entitlement_id}"), ())
+    }
+
+    pub fn get_current_user_application_entitlements(
+        &self,
+        application_id: Snowflake,
+        request: impl Into<ListEntitlements>,
+    ) -> Result<Vec<Entitlement>, Error> {
+        self.get(format!("/users/@me/applications/{application_id}/entitlements"), request.into())
+    }
+
+    pub fn list_sku_subscriptions(&self, sku_id: Snowflake, request: impl Into<ListSkuSubscriptions>) -> Result<Vec<Subscription>, Error> {
+        self.get(format!("/skus/{sku_id}/subscriptions"), request.into())
+    }
+
+    pub fn get_sku_subscription(
+        &self,
+        sku_id: Snowflake,
+        subscription_id: Snowflake,
+        request: impl Into<GetSkuSubscription>,
+    ) -> Result<Subscription, Error> {
+        self.get(format!("/skus/{sku_id}/subscriptions/{subscription_id}"), request.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /applications/1/skus" => rest.list_skus(id(1)),
+            "GET /applications/1/entitlements?user_id=2&sku_ids=3%2C4&exclude_ended=true" => rest.list_entitlements(id(1), ListEntitlements::new().user_id(id(2)).sku_ids([id(3), id(4)]).exclude_ended(true)),
+            "GET /applications/1/entitlements/2" => rest.get_entitlement(id(1), id(2)),
+            "POST /applications/1/entitlements/2/consume" => rest.consume_entitlement(id(1), id(2)),
+            "POST /applications/1/entitlements" => rest.create_test_entitlement(id(1), CreateTestEntitlement::new(id(3), id(2), EntitlementOwnerType::User)),
+            "DELETE /applications/1/entitlements/2" => rest.delete_test_entitlement(id(1), id(2)),
+            "GET /users/@me/applications/1/entitlements?limit=5" => rest.get_current_user_application_entitlements(id(1), ListEntitlements::new().limit(5)),
+            "GET /skus/3/subscriptions?user_id=2" => rest.list_sku_subscriptions(id(3), ListSkuSubscriptions::new().user_id(id(2))),
+            "GET /skus/3/subscriptions/4" => rest.get_sku_subscription(id(3), id(4), ()),
+        }
+    }
+}

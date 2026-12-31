@@ -1,10 +1,10 @@
 use std::vec::Vec;
 
-use crate::crypto_aead::{aes_gcm_decrypt, aes_gcm_encrypt};
+use crate::crypto_aead::{Cipher, TAG_BYTES};
 use crate::crypto_curve::{x25519_public_bytes, x25519_shared_bytes};
 use crate::crypto_ecdsa::{p256_public_key, p256_secret_is_valid, p256_shared_secret};
 use crate::crypto_hash::{hkdf_expand_bytes, hkdf_extract_bytes};
-use crate::voice_crypto::random_bytes;
+use crate::random::random_bytes;
 
 pub const HPKE_KEM_P256: u16 = 0x0010;
 pub const HPKE_KEM_X25519: u16 = 0x0020;
@@ -14,7 +14,6 @@ pub const HPKE_AEAD_AES128_GCM: u16 = 0x0001;
 const SECRET_LEN: usize = 32;
 const KEY_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
-const TAG_LEN: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HpkeKem {
@@ -53,10 +52,6 @@ impl HpkeKem {
             HpkeKem::P256 => 65,
             HpkeKem::X25519 => 32,
         }
-    }
-
-    pub fn secret_key_len(&self) -> usize {
-        SECRET_LEN
     }
 }
 
@@ -187,6 +182,7 @@ fn diffie_hellman(kem: HpkeKem, secret: &[u8], public: &[u8]) -> Result<Vec<u8>,
     }
 }
 
+#[cfg(test)]
 pub fn hpke_public_key(kem: HpkeKem, secret: &[u8]) -> Result<Vec<u8>, HpkeError> {
     public_from_secret(kem, secret)
 }
@@ -218,10 +214,7 @@ pub fn hpke_derive_key_pair(kem: HpkeKem, ikm: &[u8]) -> Result<HpkeKeyPair, Hpk
 }
 
 pub fn hpke_generate_key_pair(kem: HpkeKem) -> Result<HpkeKeyPair, HpkeError> {
-    let ikm = match random_bytes(SECRET_LEN) {
-        Ok(value) => value,
-        Err(_) => return Err(HpkeError::Random),
-    };
+    let ikm = random_bytes(SECRET_LEN).ok_or(HpkeError::Random)?;
     hpke_derive_key_pair(kem, ikm.as_slice())
 }
 
@@ -272,7 +265,8 @@ fn seal_with_key_pair(
 ) -> Result<HpkeSealed, HpkeError> {
     let shared_secret = encap(kem, recipient_public, ephemeral)?;
     let context = key_schedule(kem, shared_secret.as_slice(), info);
-    let ciphertext = aes_gcm_encrypt(context.key.as_slice(), context.base_nonce.as_slice(), aad, plaintext);
+    let cipher = Cipher::aes(context.key.as_slice()).ok_or(HpkeError::InvalidKey)?;
+    let ciphertext = cipher.seal(context.base_nonce.as_slice(), aad, plaintext);
     Ok(HpkeSealed { enc: copy(ephemeral.public_key()), ciphertext })
 }
 
@@ -295,69 +289,24 @@ pub fn hpke_open(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, HpkeError> {
-    if ciphertext.len() < TAG_LEN {
+    if ciphertext.len() < TAG_BYTES {
         return Err(HpkeError::InvalidCiphertext);
     }
     let shared_secret = decap(kem, enc, recipient_secret)?;
     let context = key_schedule(kem, shared_secret.as_slice(), info);
-    let body_len = ciphertext.len() - TAG_LEN;
-    let opened = aes_gcm_decrypt(
-        context.key.as_slice(),
-        context.base_nonce.as_slice(),
-        aad,
-        &ciphertext[0..body_len],
-        &ciphertext[body_len..],
-    );
-    match opened {
-        Some(plaintext) => Ok(plaintext),
-        None => Err(HpkeError::OpenFailed),
-    }
+    let cipher = Cipher::aes(context.key.as_slice()).ok_or(HpkeError::InvalidKey)?;
+    let (sealed, tag) = ciphertext.split_at(ciphertext.len() - TAG_BYTES);
+    cipher.open(context.base_nonce.as_slice(), aad, sealed, tag).ok_or(HpkeError::OpenFailed)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        decap, encap, hpke_derive_key_pair, hpke_generate_key_pair, hpke_open, hpke_public_key, hpke_seal,
-        key_schedule, seal_with_key_pair, HpkeError, HpkeKem,
-    };
+    use super::*;
+    use crate::vectors::hex;
     use std::vec::Vec;
 
-    fn nibble(c: u8) -> u8 {
-        if c >= b'0' && c <= b'9' {
-            c - b'0'
-        } else {
-            c - b'a' + 10
-        }
-    }
-
-    fn hex(text: &str) -> Vec<u8> {
-        let bytes = text.as_bytes();
-        let mut out: Vec<u8> = Vec::new();
-        let mut i: usize = 0;
-        while i + 1 < bytes.len() {
-            out.push((nibble(bytes[i]) << 4) | nibble(bytes[i + 1]));
-            i += 2;
-        }
-        out
-    }
-
-    fn same(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut i: usize = 0;
-        while i < a.len() {
-            if a[i] != b[i] {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
     fn is_hex(actual: &[u8], expected: &str) -> bool {
-        let wanted = hex(expected);
-        same(actual, wanted.as_slice())
+        actual == hex(expected).as_slice()
     }
 
     fn failed_with(result: Result<Vec<u8>, HpkeError>, expected: HpkeError) -> bool {
@@ -425,7 +374,7 @@ mod tests {
             sealed.ciphertext(),
         )
         .unwrap();
-        assert!(same(opened.as_slice(), plain.as_slice()));
+        assert_eq!(opened, plain);
 
         let wrong_aad = hpke_open(
             kem,
@@ -444,9 +393,9 @@ mod tests {
         assert_eq!(recipient.secret_key().len(), kem.secret_key_len());
         let first = hpke_seal(kem, recipient.public_key(), b"info", b"aad", b"voice key").unwrap();
         let second = hpke_seal(kem, recipient.public_key(), b"info", b"aad", b"voice key").unwrap();
-        assert!(!same(first.enc(), second.enc()));
+        assert_ne!(first.enc(), second.enc());
         let opened = hpke_open(kem, first.enc(), recipient.secret_key(), b"info", b"aad", first.ciphertext()).unwrap();
-        assert!(same(opened.as_slice(), b"voice key"));
+        assert_eq!(opened.as_slice(), b"voice key");
         let other = hpke_generate_key_pair(kem).unwrap();
         let stolen = hpke_open(kem, first.enc(), other.secret_key(), b"info", b"aad", first.ciphertext());
         assert!(failed_with(stolen, HpkeError::OpenFailed));
@@ -528,5 +477,11 @@ mod tests {
         assert!(sealed.is_err());
         let opened = hpke_open(HpkeKem::P256, bad.as_slice(), recipient.secret_key(), b"", b"", b"0123456789abcdef0");
         assert!(failed_with(opened, HpkeError::InvalidKey));
+    }
+
+    impl HpkeKem {
+        fn secret_key_len(&self) -> usize {
+            SECRET_LEN
+        }
     }
 }

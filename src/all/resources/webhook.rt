@@ -1,0 +1,284 @@
+use crate::declare::{codes, request, Object};
+use crate::request::{encode_path_segment, Parts};
+use crate::resources::message::{from_content, with_files};
+use crate::*;
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum WebhookType {
+        Incoming = 1,
+        ChannelFollower = 2,
+        Application = 3,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Webhook {
+    pub id: Snowflake,
+    #[json("type", required)]
+    pub kind: WebhookType,
+    pub guild_id: Option<Snowflake>,
+    pub channel_id: Option<Snowflake>,
+    pub user: Option<Box<User>>,
+    pub name: Option<String>,
+    pub avatar: Option<String>,
+    pub token: Option<String>,
+    pub application_id: Option<Snowflake>,
+    pub source_guild: Option<WebhookSourceGuild>,
+    pub source_channel: Option<WebhookSourceChannel>,
+    pub url: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct WebhookSourceGuild {
+    pub id: Snowflake,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct WebhookSourceChannel {
+    pub id: Snowflake,
+    pub name: String,
+}
+
+request! {
+    pub struct CreateWebhook(name: String) {
+        avatar: DataUri,
+    }
+}
+
+request! {
+    pub struct ModifyWebhook {
+        name: String,
+        avatar: DataUri or clear_avatar,
+        channel_id: Snowflake,
+    }
+}
+
+request! {
+    pub struct ModifyWebhookWithToken {
+        name: String,
+        avatar: DataUri or clear_avatar,
+    }
+}
+
+request! {
+    pub struct ExecuteWebhook through as_message {
+        content: String,
+        username: String,
+        avatar_url: String,
+        tts: bool,
+        embeds: [Embed] with embed,
+        allowed_mentions: AllowedMentions,
+        components: [Component] with component,
+        attachments: [AttachmentRequest] with attachment,
+        flags: MessageFlags,
+        thread_name: String,
+        applied_tags: [Snowflake] with applied_tag,
+        poll: PollCreateRequest,
+    } ? {
+        wait: bool,
+        thread_id: Snowflake,
+        with_components: bool,
+    }
+}
+
+request! {
+    pub struct EditWebhookMessage through as_message {
+        content: String,
+        embeds: [Embed] with embed or_empty clear_embeds,
+        flags: MessageFlags,
+        allowed_mentions: AllowedMentions,
+        components: [Component] with component or_empty clear_components,
+        attachments: [AttachmentRequest] with attachment or_empty clear_attachments,
+        poll: PollCreateRequest,
+    } ? {
+        thread_id: Snowflake,
+        with_components: bool,
+    }
+}
+
+from_content! {
+    ExecuteWebhook
+    EditWebhookMessage
+}
+
+with_files! {
+    ExecuteWebhook
+    EditWebhookMessage
+}
+
+impl From<CreateMessage> for ExecuteWebhook {
+    fn from(message: CreateMessage) -> ExecuteWebhook {
+        ExecuteWebhook { parts: Parts::from(message) }
+    }
+}
+
+impl From<CreateMessage> for EditWebhookMessage {
+    fn from(message: CreateMessage) -> EditWebhookMessage {
+        EditWebhookMessage { parts: Parts::from(message) }
+    }
+}
+
+request! {
+    pub struct ExecuteSlackCompatibleWebhook(body: JsonValue) {} ? {
+        thread_id: Snowflake,
+        wait: bool,
+    }
+}
+
+request! {
+    pub struct ExecuteGithubCompatibleWebhook(body: JsonValue) {} ? {
+        thread_id: Snowflake,
+        wait: bool,
+    }
+}
+
+request! {
+    pub struct GetWebhookMessage ? {
+        thread_id: Snowflake,
+    }
+}
+
+request! {
+    pub struct DeleteWebhookMessage ? {
+        thread_id: Snowflake,
+    }
+}
+
+impl Rest {
+    pub fn create_webhook(&self, channel_id: Snowflake, request: impl Into<CreateWebhook>) -> Result<Webhook, Error> {
+        self.post(format!("/channels/{channel_id}/webhooks"), request.into())
+    }
+
+    pub fn get_channel_webhooks(&self, channel_id: Snowflake) -> Result<Vec<Webhook>, Error> {
+        self.get(format!("/channels/{channel_id}/webhooks"), ())
+    }
+
+    pub fn get_guild_webhooks(&self, guild_id: Snowflake) -> Result<Vec<Webhook>, Error> {
+        self.get(format!("/guilds/{guild_id}/webhooks"), ())
+    }
+
+    pub fn get_webhook(&self, webhook_id: Snowflake) -> Result<Webhook, Error> {
+        self.get(format!("/webhooks/{webhook_id}"), ())
+    }
+
+    pub fn get_webhook_with_token(&self, webhook_id: Snowflake, token: &str) -> Result<Webhook, Error> {
+        self.get(webhook(webhook_id, token), ())
+    }
+
+    pub fn modify_webhook(&self, webhook_id: Snowflake, request: impl Into<ModifyWebhook>) -> Result<Webhook, Error> {
+        self.patch(format!("/webhooks/{webhook_id}"), request.into())
+    }
+
+    pub fn modify_webhook_with_token(&self, webhook_id: Snowflake, token: &str, request: impl Into<ModifyWebhookWithToken>) -> Result<Webhook, Error> {
+        self.patch(webhook(webhook_id, token), request.into())
+    }
+
+    pub fn delete_webhook(&self, webhook_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/webhooks/{webhook_id}"), ())
+    }
+
+    pub fn delete_webhook_with_token(&self, webhook_id: Snowflake, token: &str) -> Result<(), Error> {
+        self.delete(webhook(webhook_id, token), ())
+    }
+
+    pub fn execute_webhook(&self, webhook_id: Snowflake, token: &str, request: impl Into<ExecuteWebhook>) -> Result<Option<Message>, Error> {
+        self.post(webhook(webhook_id, token), request.into())
+    }
+
+    pub fn execute_slack_compatible_webhook(
+        &self,
+        webhook_id: Snowflake,
+        token: &str,
+        request: impl Into<ExecuteSlackCompatibleWebhook>,
+    ) -> Result<(), Error> {
+        self.post(format!("{}/slack", webhook(webhook_id, token)), request.into())
+    }
+
+    pub fn execute_github_compatible_webhook(
+        &self,
+        webhook_id: Snowflake,
+        token: &str,
+        request: impl Into<ExecuteGithubCompatibleWebhook>,
+    ) -> Result<(), Error> {
+        self.post(format!("{}/github", webhook(webhook_id, token)), request.into())
+    }
+
+    pub fn get_webhook_message(
+        &self,
+        webhook_id: Snowflake,
+        token: &str,
+        message_id: Snowflake,
+        request: impl Into<GetWebhookMessage>,
+    ) -> Result<Message, Error> {
+        self.get(format!("{}/messages/{message_id}", webhook(webhook_id, token)), request.into())
+    }
+
+    pub fn edit_webhook_message(
+        &self,
+        webhook_id: Snowflake,
+        token: &str,
+        message_id: Snowflake,
+        request: impl Into<EditWebhookMessage>,
+    ) -> Result<Message, Error> {
+        self.patch(format!("{}/messages/{message_id}", webhook(webhook_id, token)), request.into())
+    }
+
+    pub fn delete_webhook_message(
+        &self,
+        webhook_id: Snowflake,
+        token: &str,
+        message_id: Snowflake,
+        request: impl Into<DeleteWebhookMessage>,
+    ) -> Result<(), Error> {
+        self.delete(format!("{}/messages/{message_id}", webhook(webhook_id, token)), request.into())
+    }
+}
+
+pub(crate) fn webhook(webhook_id: Snowflake, token: &str) -> String {
+    format!("/webhooks/{webhook_id}/{}", encode_path_segment(token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        let body = JsonValue::from([("text", JsonValue::from("hi"))]);
+        routes! { rest
+            "POST /channels/1/webhooks" => rest.create_webhook(id(1), "News"),
+            "GET /channels/1/webhooks" => rest.get_channel_webhooks(id(1)),
+            "GET /guilds/1/webhooks" => rest.get_guild_webhooks(id(1)),
+            "GET /webhooks/1" => rest.get_webhook(id(1)),
+            "GET /webhooks/1/abc" => rest.get_webhook_with_token(id(1), "abc"),
+            "PATCH /webhooks/1" => rest.modify_webhook(id(1), ModifyWebhook::new().channel_id(id(2)).clear_avatar()),
+            "PATCH /webhooks/1/abc" => rest.modify_webhook_with_token(id(1), "abc", ModifyWebhookWithToken::new().name("News")),
+            "DELETE /webhooks/1" => rest.delete_webhook(id(1)),
+            "DELETE /webhooks/1/abc" => rest.delete_webhook_with_token(id(1), "abc"),
+            "POST /webhooks/1/abc?wait=true&thread_id=5" => rest.execute_webhook(id(1), "abc", ExecuteWebhook::from("hi").wait(true).thread_id(id(5))),
+            "POST /webhooks/1/abc/slack?thread_id=5" => rest.execute_slack_compatible_webhook(id(1), "abc", ExecuteSlackCompatibleWebhook::new(body.clone()).thread_id(id(5))),
+            "POST /webhooks/1/abc/github?wait=true" => rest.execute_github_compatible_webhook(id(1), "abc", ExecuteGithubCompatibleWebhook::new(body).wait(true)),
+            "GET /webhooks/1/abc/messages/2?thread_id=5" => rest.get_webhook_message(id(1), "abc", id(2), GetWebhookMessage::new().thread_id(id(5))),
+            "PATCH /webhooks/1/abc/messages/2" => rest.edit_webhook_message(id(1), "abc", id(2), "bye"),
+            "DELETE /webhooks/1/abc/messages/2" => rest.delete_webhook_message(id(1), "abc", id(2), ()),
+        }
+    }
+
+    #[test]
+    fn a_message_can_go_through_a_webhook() {
+        let sent = ExecuteWebhook::from(CreateMessage::from("Version 2 is out").component(TextDisplay::new("Notes"))).username("Releases");
+        assert_eq!(
+            format!("{}", sent.to_json()),
+            "{\"content\":\"Version 2 is out\",\"components\":[{\"type\":10,\"content\":\"Notes\"}],\"flags\":32768,\"username\":\"Releases\"}"
+        );
+    }
+}

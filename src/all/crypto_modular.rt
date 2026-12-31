@@ -1,0 +1,295 @@
+use std::vec::Vec;
+
+pub struct Modulus<const N: usize> {
+    pub limbs: [u64; N],
+    pub inverse: u64,
+    pub one: [u64; N],
+    pub square: [u64; N],
+}
+
+pub fn plus<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], u64) {
+    let mut out = [0u64; N];
+    let mut carry = 0u64;
+    for i in 0..N {
+        let sum = a[i] as u128 + b[i] as u128 + carry as u128;
+        out[i] = sum as u64;
+        carry = (sum >> 64) as u64;
+    }
+    (out, carry)
+}
+
+pub fn minus<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], u64) {
+    let mut out = [0u64; N];
+    let mut borrow = 0u64;
+    for i in 0..N {
+        let difference = (a[i] as u128).wrapping_sub(b[i] as u128).wrapping_sub(borrow as u128);
+        out[i] = difference as u64;
+        borrow = (difference >> 64) as u64 & 1;
+    }
+    (out, borrow)
+}
+
+pub fn is_zero<const N: usize>(value: &[u64; N]) -> bool {
+    let mut seen = 0u64;
+    for limb in value {
+        seen |= *limb;
+    }
+    seen == 0
+}
+
+pub fn is_less<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
+    minus(a, b).1 == 1
+}
+
+pub fn from_be_bytes<const N: usize>(bytes: &[u8]) -> Option<[u64; N]> {
+    let mut out = [0u64; N];
+    for (place, byte) in bytes.iter().rev().enumerate() {
+        if place < 8 * N {
+            out[place / 8] |= (*byte as u64) << (8 * (place % 8));
+        } else if *byte != 0 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+pub fn to_be_bytes<const N: usize>(value: &[u64; N]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(8 * N);
+    for limb in value.iter().rev() {
+        out.extend_from_slice(&limb.to_be_bytes());
+    }
+    out
+}
+
+impl<const N: usize> Modulus<N> {
+    pub fn new(limbs: [u64; N]) -> Modulus<N> {
+        let mut inverse = 1u64;
+        for _ in 0..6 {
+            inverse = inverse.wrapping_mul(2u64.wrapping_sub(limbs[0].wrapping_mul(inverse)));
+        }
+        let mut out = Modulus { limbs, inverse: inverse.wrapping_neg(), one: [0; N], square: [0; N] };
+        out.one[0] = 1;
+        for _ in 0..64 * N {
+            out.one = out.add(&out.one, &out.one);
+        }
+        let two = out.add(&out.one, &out.one);
+        out.square = out.power(&two, &[64 * N as u64]);
+        out
+    }
+
+    pub fn reduce(&self, value: &[u64; N], top: u64) -> [u64; N] {
+        let (mut out, borrow) = minus(value, &self.limbs);
+        let keeps = top.wrapping_sub(borrow);
+        for i in 0..N {
+            out[i] = (value[i] & keeps) | (out[i] & !keeps);
+        }
+        out
+    }
+
+    pub fn add(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        let (sum, carry) = plus(a, b);
+        self.reduce(&sum, carry)
+    }
+
+    pub fn sub(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        let (difference, borrow) = minus(a, b);
+        let mut back = self.limbs;
+        for limb in &mut back {
+            *limb &= borrow.wrapping_neg();
+        }
+        plus(&difference, &back).0
+    }
+
+    pub fn mul(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        let mut sum = [0u64; N];
+        let mut top = 0u64;
+        for digit in b {
+            let mut carry = 0u64;
+            for i in 0..N {
+                let step = a[i] as u128 * *digit as u128 + sum[i] as u128 + carry as u128;
+                sum[i] = step as u64;
+                carry = (step >> 64) as u64;
+            }
+            let high = top as u128 + carry as u128;
+            let factor = sum[0].wrapping_mul(self.inverse);
+            let first = factor as u128 * self.limbs[0] as u128 + sum[0] as u128;
+            carry = (first >> 64) as u64;
+            for i in 1..N {
+                let step = factor as u128 * self.limbs[i] as u128 + sum[i] as u128 + carry as u128;
+                sum[i - 1] = step as u64;
+                carry = (step >> 64) as u64;
+            }
+            let last = high + carry as u128;
+            sum[N - 1] = last as u64;
+            top = (last >> 64) as u64;
+        }
+        self.reduce(&sum, top)
+    }
+
+    pub fn enter(&self, value: &[u64; N]) -> [u64; N] {
+        self.mul(value, &self.square)
+    }
+
+    pub fn leave(&self, value: &[u64; N]) -> [u64; N] {
+        let mut one = [0u64; N];
+        one[0] = 1;
+        self.mul(value, &one)
+    }
+
+    pub fn power(&self, value: &[u64; N], exponent: &[u64]) -> [u64; N] {
+        let mut out = self.one;
+        for limb in exponent.iter().rev() {
+            for place in (0..64).rev() {
+                out = self.mul(&out, &out);
+                if (limb >> place) & 1 == 1 {
+                    out = self.mul(&out, value);
+                }
+            }
+        }
+        out
+    }
+}
+
+pub fn invert<const N: usize>(prime: &Modulus<N>, value: &[u64; N]) -> [u64; N] {
+    let mut exponent = prime.limbs;
+    exponent[0] -= 2;
+    prime.power(value, &exponent)
+}
+
+pub trait Group<const N: usize, const C: usize> {
+    fn nowhere(&self) -> [[u64; N]; C];
+    fn add(&self, p: &[[u64; N]; C], q: &[[u64; N]; C]) -> [[u64; N]; C];
+    fn double(&self, p: &[[u64; N]; C]) -> [[u64; N]; C];
+
+    fn multiply(&self, terms: &[([[u64; N]; C], [u64; N])]) -> [[u64; N]; C] {
+        let mut tables: Vec<[[[u64; N]; C]; 16]> = Vec::with_capacity(terms.len());
+        for (point, _) in terms {
+            let mut multiples = [self.nowhere(); 16];
+            for i in 1..16 {
+                multiples[i] = self.add(&multiples[i - 1], point);
+            }
+            tables.push(multiples);
+        }
+        let mut sum = self.nowhere();
+        for place in (0..16 * N).rev() {
+            for _ in 0..4 {
+                sum = self.double(&sum);
+            }
+            for (multiples, (_, scalar)) in tables.iter().zip(terms) {
+                sum = self.add(&sum, &pick(multiples, (scalar[place / 16] >> (4 * (place % 16))) & 15));
+            }
+        }
+        sum
+    }
+}
+
+fn pick<const N: usize, const C: usize>(multiples: &[[[u64; N]; C]; 16], digit: u64) -> [[u64; N]; C] {
+    let mut out = [[0u64; N]; C];
+    for (place, point) in multiples.iter().enumerate() {
+        let is_it = ((place as u64 ^ digit).wrapping_sub(1) >> 63).wrapping_neg();
+        for i in 0..C {
+            for j in 0..N {
+                out[i][j] |= point[i][j] & is_it;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::damage::Damage;
+    use crate::vectors::hex;
+
+    fn sum(a: &[u8], b: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; a.len()];
+        let mut carry = 0u16;
+        for i in (0..a.len()).rev() {
+            carry += a[i] as u16 + b[i] as u16;
+            out[i] = carry as u8;
+            carry >>= 8;
+        }
+        out
+    }
+
+    fn within(mut value: Vec<u8>, modulus: &[u8]) -> Vec<u8> {
+        while value.as_slice() >= modulus {
+            let mut borrow = 0i16;
+            for i in (0..value.len()).rev() {
+                borrow += value[i] as i16 - modulus[i] as i16;
+                value[i] = borrow as u8;
+                borrow >>= 8;
+            }
+        }
+        value
+    }
+
+    fn product(a: &[u8], b: &[u8], modulus: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; a.len()];
+        for byte in a {
+            for place in (0..8).rev() {
+                out = within(sum(out.as_slice(), out.as_slice()), modulus);
+                if (byte >> place) & 1 == 1 {
+                    out = within(sum(out.as_slice(), b), modulus);
+                }
+            }
+        }
+        out
+    }
+
+    fn written<const N: usize>(value: &[u64; N]) -> Vec<u8> {
+        let mut out = vec![0u8];
+        out.extend_from_slice(to_be_bytes(value).as_slice());
+        out
+    }
+
+    fn agrees<const N: usize>(limbs: [u64; N], rounds: usize) {
+        let modulus = Modulus::new(limbs);
+        let whole = written(&limbs);
+        assert_eq!(limbs[0].wrapping_mul(modulus.inverse), u64::MAX);
+        let mut damage = Damage::new();
+        for _ in 0..rounds {
+            let (a, b) = (damage.number(&limbs), damage.number(&limbs));
+            let (x, y) = (written(&a), written(&b));
+            assert_eq!(written(&modulus.add(&a, &b)), within(sum(x.as_slice(), y.as_slice()), whole.as_slice()));
+            assert_eq!(modulus.add(&modulus.sub(&a, &b), &b), a);
+            assert_eq!(modulus.leave(&modulus.enter(&a)), a);
+            assert_eq!(written(&modulus.mul(&modulus.enter(&a), &b)), product(x.as_slice(), y.as_slice(), whole.as_slice()));
+            let cube = product(x.as_slice(), product(x.as_slice(), x.as_slice(), whole.as_slice()).as_slice(), whole.as_slice());
+            assert_eq!(written(&modulus.leave(&modulus.power(&modulus.enter(&a), &[3]))), cube);
+        }
+    }
+
+    #[test]
+    fn arithmetic_agrees_with_sums_byte_by_byte() {
+        agrees([3], 40);
+        agrees([u64::MAX], 40);
+        agrees([1, 1 << 63], 40);
+        agrees([u64::MAX - 58, u64::MAX, 1], 40);
+        agrees([0xf3b9cac2fc632551, 0xbce6faada7179e84, u64::MAX, 0xffffffff00000000], 100);
+        agrees([0xffffffff, 0xffffffff00000000, 0xfffffffffffffffe, u64::MAX, u64::MAX, u64::MAX], 100);
+        agrees([u64::MAX; 32], 2);
+    }
+
+    #[test]
+    fn a_large_power_matches_the_reference() {
+        let mut limbs = [0u64; 32];
+        (limbs[0], limbs[31]) = (0xeb, 1 << 63);
+        let modulus = Modulus::new(limbs);
+        let three = modulus.enter(&from_be_bytes(&[3]).unwrap());
+        assert_eq!(
+            to_be_bytes(&modulus.leave(&modulus.power(&three, &[65537]))),
+            hex("6b4cc3c42043445381dffc1609e32e75ac55068d8d959c9b412b456e8fdf2a6ed25de777275ee03cf7e6fbc352dee584d98e996dd2ec4279d1d94bec620abb6a5a51781c0f860d8c4b1574fb4f8e0ce6c5fb35462f0b41725617068a7465706e35c4e12510960a2f2e7c02ff368399feb54017a3d06bce11f3e97ad72ffec11afd0895fb0834c297cf7971a91a4ac159c645b3f2f66ac5a3b3203b24a8bd3e2e8393ff07e209b8a12a087f937ea7bc1150f1e367a7b99081a0c81813d0860a6ead6a5e9b81a85c2d4c097eaffe1417ce6212c5ae255005df01d057c4f9731be5edf601e827d1ad244ccfb6d573e8e2aff3df444ee61481ae156381ec2779f0d6")
+        );
+    }
+
+    #[test]
+    fn bytes_that_do_not_fit_are_refused() {
+        assert_eq!(from_be_bytes::<1>(&[1, 2, 3]), Some([0x010203]));
+        assert_eq!(from_be_bytes::<1>(&[0, 0, 1, 2, 3, 4, 5, 6, 7, 8]), Some([0x0102030405060708]));
+        assert_eq!(from_be_bytes::<1>(&[1, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(from_be_bytes::<2>(&[]), Some([0, 0]));
+        assert_eq!(to_be_bytes(&[2u64, 1]), [0u8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2]);
+    }
+}

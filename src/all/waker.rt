@@ -1,0 +1,117 @@
+use std::io::{pipe, PipeReader, PipeWriter, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::linux::poll;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+use std::vec::Vec;
+
+const WANTS_TO_READ: u8 = 1;
+const INTERRUPTED: isize = -4;
+const WITHOUT_PIPE_MS: u64 = 50;
+
+pub(crate) struct Waker {
+    ends: Option<(PipeReader, PipeWriter)>,
+    called: AtomicBool,
+}
+
+impl Waker {
+    pub(crate) fn new() -> Waker {
+        Waker { ends: pipe().ok(), called: AtomicBool::new(false) }
+    }
+
+    pub(crate) fn wake(&self) {
+        if let Some((_, writer)) = &self.ends {
+            if !self.called.swap(true, Ordering::AcqRel) {
+                let mut writer = writer;
+                let _ = writer.write_all(&[1]);
+            }
+        }
+    }
+
+    pub(crate) fn wait(&self, sockets: &[RawFd], longest_ms: u64) -> Vec<bool> {
+        let reader = match &self.ends {
+            Some((reader, _)) => reader,
+            None => return readable(sockets, longest_ms.min(WITHOUT_PIPE_MS)),
+        };
+        let mut watched: Vec<RawFd> = Vec::new();
+        watched.extend_from_slice(sockets);
+        watched.push(reader.as_raw_fd());
+        let mut ready = readable(watched.as_slice(), longest_ms);
+        if ready.pop() == Some(true) {
+            let mut reader = reader;
+            let _ = reader.read_exact(&mut [0u8; 1]);
+            self.called.store(false, Ordering::Release);
+        }
+        ready
+    }
+}
+
+pub(crate) fn is_readable(socket: RawFd, longest_ms: u64) -> bool {
+    readable(&[socket], longest_ms)[0]
+}
+
+fn readable(sockets: &[RawFd], longest_ms: u64) -> Vec<bool> {
+    if sockets.is_empty() {
+        thread::sleep(Duration::from_millis(longest_ms));
+        return Vec::new();
+    }
+    let mut request: Vec<u8> = Vec::with_capacity(sockets.len() * 8);
+    for socket in sockets {
+        request.extend_from_slice(&socket.to_ne_bytes());
+        request.extend_from_slice(&[WANTS_TO_READ, 0, 0, 0]);
+    }
+    let longest = longest_ms.min(i32::MAX as u64) as u32;
+    while poll(request.as_mut_slice(), sockets.len() as u32, longest) == INTERRUPTED {}
+    let mut ready: Vec<bool> = Vec::with_capacity(sockets.len());
+    for index in 0..sockets.len() {
+        ready.push(request[index * 8 + 6] != 0 || request[index * 8 + 7] != 0);
+    }
+    ready
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_readable, Waker};
+    use std::net::UdpSocket;
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_wait_ends_when_it_is_called() {
+        let waker = Arc::new(Waker::new());
+        let other = waker.clone();
+        let started = Instant::now();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            other.wake();
+            other.wake();
+        });
+        assert!(waker.wait(&[], 10_000).is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        handle.join().unwrap();
+        waker.wake();
+        waker.wake();
+        waker.wait(&[], 10_000);
+        let started = Instant::now();
+        waker.wait(&[], 40);
+        assert!(started.elapsed() >= Duration::from_millis(40));
+    }
+
+    #[test]
+    fn a_wait_says_which_socket_has_something() {
+        let quiet = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let busy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        quiet.send_to(b"hello", busy.local_addr().unwrap()).unwrap();
+        let waker = Waker::new();
+        let sockets = [quiet.as_raw_fd(), busy.as_raw_fd()];
+        assert_eq!(waker.wait(&sockets, 5_000), vec![false, true]);
+        assert!(is_readable(busy.as_raw_fd(), 0));
+        assert!(!is_readable(quiet.as_raw_fd(), 0));
+        let mut text = [0u8; 16];
+        assert_eq!(busy.recv(&mut text).unwrap(), 5);
+        assert_eq!(waker.wait(&sockets, 0), vec![false, false]);
+    }
+}

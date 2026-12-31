@@ -1,0 +1,291 @@
+use crate::*;
+use std::fmt;
+use std::string::String;
+
+const CDN: &str = "https://cdn.discordapp.com";
+const MEDIA: &str = "https://media.discordapp.net";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    WebP,
+    Avif,
+    Gif,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Eq)]
+pub struct ImageUrl {
+    path: String,
+    format: ImageFormat,
+    size: Option<u32>,
+    is_animated: bool,
+    is_always_png: bool,
+}
+
+impl ImageUrl {
+    fn still(path: String) -> ImageUrl {
+        ImageUrl { path, format: ImageFormat::Png, size: None, is_animated: false, is_always_png: false }
+    }
+
+    fn moving(path: String) -> ImageUrl {
+        ImageUrl { format: ImageFormat::WebP, is_animated: true, ..ImageUrl::still(path) }
+    }
+
+    fn of(folder: String, hash: &str) -> ImageUrl {
+        let path = format!("{}/{}", folder, hash);
+        if hash.starts_with("a_") {
+            ImageUrl::moving(path)
+        } else {
+            ImageUrl::still(path)
+        }
+    }
+
+    fn emoji(id: Snowflake, animated: bool) -> ImageUrl {
+        ImageUrl { is_animated: animated, ..ImageUrl::moving(format!("emojis/{}", id)) }
+    }
+
+    pub fn format(mut self, format: ImageFormat) -> ImageUrl {
+        self.format = format;
+        self
+    }
+
+    pub fn size(mut self, size: u32) -> ImageUrl {
+        self.size = Some(size);
+        self
+    }
+
+    pub fn is_animated(&self) -> bool {
+        self.is_animated
+    }
+}
+
+impl fmt::Display for ImageUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let extension = match self.format {
+            _ if self.is_always_png => "png",
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::WebP => "webp",
+            ImageFormat::Avif => "avif",
+            ImageFormat::Gif if self.is_animated => "gif",
+            ImageFormat::Gif => "png",
+        };
+        write!(f, "{}/{}.{}", CDN, self.path, extension)?;
+        let moves = self.is_animated && (self.format == ImageFormat::WebP || self.format == ImageFormat::Avif);
+        if moves {
+            f.write_str("?animated=true")?;
+        }
+        match self.size {
+            Some(size) => write!(f, "{}size={}", if moves { "&" } else { "?" }, size),
+            None => Ok(()),
+        }
+    }
+}
+
+impl From<ImageUrl> for String {
+    fn from(url: ImageUrl) -> String {
+        url.to_string()
+    }
+}
+
+impl From<ImageUrl> for EmbedImage {
+    fn from(url: ImageUrl) -> EmbedImage {
+        EmbedImage::new(url)
+    }
+}
+
+macro_rules! images {
+    ($($owner:ident.$field:ident as $name:ident in $folder:literal through $build:ident;)*) => {
+        $(
+            impl $owner {
+                pub fn $name(&self) -> Option<ImageUrl> {
+                    Some($build($folder, self.id, self.$field.as_deref()?))
+                }
+            }
+        )*
+    };
+}
+
+fn moving(folder: &str, id: Snowflake, hash: &str) -> ImageUrl {
+    ImageUrl::of(format!("{}/{}", folder, id), hash)
+}
+
+fn still(folder: &str, id: Snowflake, hash: &str) -> ImageUrl {
+    ImageUrl::still(format!("{}/{}/{}", folder, id, hash))
+}
+
+images! {
+    User.banner as banner_url in "banners" through moving;
+    Guild.icon as icon_url in "icons" through moving;
+    Guild.banner as banner_url in "banners" through moving;
+    Guild.splash as splash_url in "splashes" through still;
+    Guild.discovery_splash as discovery_splash_url in "discovery-splashes" through still;
+    GuildPreview.icon as icon_url in "icons" through moving;
+    GuildPreview.splash as splash_url in "splashes" through still;
+    GuildPreview.discovery_splash as discovery_splash_url in "discovery-splashes" through still;
+    InviteGuild.icon as icon_url in "icons" through moving;
+    InviteGuild.banner as banner_url in "banners" through moving;
+    InviteGuild.splash as splash_url in "splashes" through still;
+    UserGuild.icon as icon_url in "icons" through moving;
+    UserGuild.banner as banner_url in "banners" through moving;
+    PartialGuild.icon as icon_url in "icons" through moving;
+    Role.icon as icon_url in "role-icons" through still;
+    Team.icon as icon_url in "team-icons" through still;
+    Application.icon as icon_url in "app-icons" through still;
+    Application.cover_image as cover_image_url in "app-icons" through still;
+    GuildScheduledEvent.image as image_url in "guild-events" through still;
+}
+
+impl User {
+    pub fn avatar_url(&self) -> ImageUrl {
+        if let Some(hash) = &self.avatar {
+            return ImageUrl::of(format!("avatars/{}", self.id), hash.as_str());
+        }
+        let index = match self.discriminator.as_str() {
+            "" | "0" => (self.id.get() >> 22) % 6,
+            discriminator => discriminator.parse::<u64>().unwrap_or(0) % 5,
+        };
+        ImageUrl { is_always_png: true, ..ImageUrl::still(format!("embed/avatars/{}", index)) }
+    }
+}
+
+impl GuildMember {
+    pub fn avatar_url(&self, guild_id: Snowflake, user_id: Snowflake) -> Option<ImageUrl> {
+        Some(ImageUrl::of(format!("guilds/{}/users/{}/avatars", guild_id, user_id), self.avatar.as_deref()?))
+    }
+
+    pub fn banner_url(&self, guild_id: Snowflake, user_id: Snowflake) -> Option<ImageUrl> {
+        Some(ImageUrl::of(format!("guilds/{}/users/{}/banners", guild_id, user_id), self.banner.as_deref()?))
+    }
+}
+
+impl UserPrimaryGuild {
+    pub fn badge_url(&self) -> Option<ImageUrl> {
+        Some(still("guild-tag-badges", self.identity_guild_id?, self.badge.as_deref()?))
+    }
+}
+
+impl AvatarDecorationData {
+    pub fn url(&self) -> ImageUrl {
+        ImageUrl::still(format!("avatar-decoration-presets/{}", self.asset))
+    }
+}
+
+impl Emoji {
+    pub fn url(&self) -> ImageUrl {
+        ImageUrl::emoji(self.id, self.animated)
+    }
+}
+
+impl PartialEmoji {
+    pub fn url(&self) -> Option<ImageUrl> {
+        Some(ImageUrl::emoji(self.id?, self.animated))
+    }
+}
+
+impl StickerPack {
+    pub fn banner_url(&self) -> Option<ImageUrl> {
+        Some(ImageUrl::still(format!("app-assets/710982414301790216/store/{}", self.banner_asset_id?)))
+    }
+}
+
+fn sticker_url(id: Snowflake, format: StickerFormatType) -> String {
+    match format {
+        StickerFormatType::Gif => format!("{}/stickers/{}.gif", MEDIA, id),
+        StickerFormatType::Lottie => format!("{}/stickers/{}.json", CDN, id),
+        _ => format!("{}/stickers/{}.png", CDN, id),
+    }
+}
+
+impl Sticker {
+    pub fn url(&self) -> String {
+        sticker_url(self.id, self.format_type)
+    }
+}
+
+impl StickerItem {
+    pub fn url(&self) -> String {
+        sticker_url(self.id, self.format_type)
+    }
+}
+
+impl SoundboardSound {
+    pub fn url(&self) -> String {
+        format!("{}/soundboard-sounds/{}", CDN, self.sound_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: Snowflake = Snowflake::new(80351110224678912);
+
+    fn user(avatar: Option<&str>, discriminator: &str) -> User {
+        User { id: ID, avatar: avatar.map(|hash| String::from(hash)), discriminator: String::from(discriminator), ..Default::default() }
+    }
+
+    #[test]
+    fn an_avatar_keeps_moving_when_it_can() {
+        let still = user(Some("8342729096ea3675442027381ff50dfe"), "0").avatar_url();
+        let path = "https://cdn.discordapp.com/avatars/80351110224678912/8342729096ea3675442027381ff50dfe";
+        assert!(!still.is_animated());
+        assert_eq!(still.to_string(), format!("{}.png", path));
+        assert_eq!(still.clone().format(ImageFormat::WebP).size(512).to_string(), format!("{}.webp?size=512", path));
+        assert_eq!(still.format(ImageFormat::Gif).to_string(), format!("{}.png", path));
+
+        let moving = user(Some("a_1269e74af4df7417b13759eae50c83dc"), "0").avatar_url();
+        let path = "https://cdn.discordapp.com/avatars/80351110224678912/a_1269e74af4df7417b13759eae50c83dc";
+        assert!(moving.is_animated());
+        assert_eq!(moving.to_string(), format!("{}.webp?animated=true", path));
+        assert_eq!(moving.clone().size(64).to_string(), format!("{}.webp?animated=true&size=64", path));
+        assert_eq!(moving.clone().format(ImageFormat::Gif).size(64).to_string(), format!("{}.gif?size=64", path));
+        assert_eq!(moving.clone().format(ImageFormat::Avif).to_string(), format!("{}.avif?animated=true", path));
+        assert_eq!(moving.format(ImageFormat::Jpeg).to_string(), format!("{}.jpg", path));
+    }
+
+    #[test]
+    fn who_has_no_avatar_gets_the_one_discord_shows() {
+        assert_eq!(user(None, "0").avatar_url().to_string(), format!("https://cdn.discordapp.com/embed/avatars/{}.png", (ID.get() >> 22) % 6));
+        assert_eq!(user(None, "1337").avatar_url().to_string(), "https://cdn.discordapp.com/embed/avatars/2.png");
+        assert_eq!(user(None, "0000").avatar_url().format(ImageFormat::WebP).to_string(), "https://cdn.discordapp.com/embed/avatars/0.png");
+        assert_eq!(user(None, "0").banner_url(), None);
+    }
+
+    #[test]
+    fn a_member_and_a_server_have_their_own_images() {
+        let member = GuildMember { avatar: Some(String::from("a_b")), ..Default::default() };
+        assert_eq!(member.avatar_url(Snowflake::new(1), Snowflake::new(2)).unwrap().to_string(), "https://cdn.discordapp.com/guilds/1/users/2/avatars/a_b.webp?animated=true");
+        assert_eq!(member.banner_url(Snowflake::new(1), Snowflake::new(2)), None);
+
+        let guild = Guild { id: Snowflake::new(1), icon: Some(String::from("i")), splash: Some(String::from("a_s")), ..Default::default() };
+        assert_eq!(guild.icon_url().unwrap().to_string(), "https://cdn.discordapp.com/icons/1/i.png");
+        assert_eq!(guild.splash_url().unwrap().to_string(), "https://cdn.discordapp.com/splashes/1/a_s.png");
+        assert_eq!(guild.banner_url(), None);
+        let badge = UserPrimaryGuild { identity_guild_id: Some(Snowflake::new(1)), badge: Some(String::from("b")), ..Default::default() };
+        assert_eq!(badge.badge_url().unwrap().to_string(), "https://cdn.discordapp.com/guild-tag-badges/1/b.png");
+    }
+
+    #[test]
+    fn emojis_stickers_and_sounds_have_a_file() {
+        assert_eq!(PartialEmoji::from("<:wave:7>").url().unwrap().to_string(), "https://cdn.discordapp.com/emojis/7.webp");
+        assert_eq!(PartialEmoji::from("<a:wave:7>").url().unwrap().size(96).to_string(), "https://cdn.discordapp.com/emojis/7.webp?animated=true&size=96");
+        assert_eq!(PartialEmoji::from("\u{1F525}").url(), None);
+        let sticker = |format_type| StickerItem { id: Snowflake::new(7), name: String::from("s"), format_type }.url();
+        assert_eq!(sticker(StickerFormatType::Apng), "https://cdn.discordapp.com/stickers/7.png");
+        assert_eq!(sticker(StickerFormatType::Lottie), "https://cdn.discordapp.com/stickers/7.json");
+        assert_eq!(sticker(StickerFormatType::Gif), "https://media.discordapp.net/stickers/7.gif");
+        let sound = SoundboardSound { sound_id: Snowflake::new(7), ..Default::default() };
+        assert_eq!(sound.url(), "https://cdn.discordapp.com/soundboard-sounds/7");
+    }
+
+    #[test]
+    fn an_image_goes_straight_into_an_embed() {
+        let avatar = user(None, "0000").avatar_url();
+        let embed = Embed::new().thumbnail(avatar.clone()).author(EmbedAuthor::new("rattle").icon_url(avatar));
+        let url = "https://cdn.discordapp.com/embed/avatars/0.png";
+        assert_eq!(embed.thumbnail.unwrap().url, url);
+        assert_eq!(embed.author.unwrap().icon_url.as_deref(), Some(url));
+    }
+}

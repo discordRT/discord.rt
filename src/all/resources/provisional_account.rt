@@ -1,0 +1,102 @@
+use crate::declare::{names, request, Object};
+use crate::*;
+use std::fmt;
+use std::string::String;
+use std::vec::Vec;
+
+names! {
+    pub enum ExternalAuthType {
+        Oidc = "OIDC",
+        SteamSessionTicket = "STEAM_SESSION_TICKET",
+        EpicOnlineServicesAccessToken = "EPIC_ONLINE_SERVICES_ACCESS_TOKEN",
+        EpicOnlineServicesIdToken = "EPIC_ONLINE_SERVICES_ID_TOKEN",
+        UnityServicesIdToken = "UNITY_SERVICES_ID_TOKEN",
+        AppleIdToken = "APPLE_ID_TOKEN",
+        PlaystationNetworkIdToken = "PLAYSTATION_NETWORK_ID_TOKEN",
+        DiscordBotIssuedAccessToken = "DISCORD_BOT_ISSUED_ACCESS_TOKEN",
+    }
+}
+
+#[derive(Drop, Clone, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ProvisionalToken {
+    pub token_type: String,
+    pub access_token: String,
+    pub expires_in: i64,
+    pub scope: String,
+    pub id_token: String,
+    pub refresh_token: Option<String>,
+    pub scopes: Vec<String>,
+    pub expires_at_s: Option<i64>,
+}
+
+impl fmt::Debug for ProvisionalToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ProvisionalToken({}, for {} s)", self.scope, self.expires_in)
+    }
+}
+
+request! {
+    pub struct PartnerSdkToken(client_id: Snowflake, external_auth_type: ExternalAuthType, external_auth_token: String) {
+        client_secret: String,
+    }
+}
+
+request! {
+    pub struct BotPartnerSdkToken(external_user_id: String) {
+        preferred_global_name: String,
+        provisional_user_id: Snowflake,
+    }
+}
+
+request! {
+    pub struct PartnerSdkUnmergeProvisionalAccount(client_id: Snowflake, external_auth_type: ExternalAuthType, external_auth_token: String) {
+        client_secret: String,
+    }
+}
+
+request! {
+    pub struct BotPartnerSdkUnmergeProvisionalAccount(external_user_id: String) {}
+}
+
+impl Rest {
+    pub fn partner_sdk_token(&self, request: impl Into<PartnerSdkToken>) -> Result<ProvisionalToken, Error> {
+        self.post("/partner-sdk/token", request.into())
+    }
+
+    pub fn bot_partner_sdk_token(&self, request: impl Into<BotPartnerSdkToken>) -> Result<ProvisionalToken, Error> {
+        self.post("/partner-sdk/token/bot", request.into())
+    }
+
+    pub fn partner_sdk_unmerge_provisional_account(&self, request: impl Into<PartnerSdkUnmergeProvisionalAccount>) -> Result<(), Error> {
+        self.post("/partner-sdk/provisional-accounts/unmerge", request.into())
+    }
+
+    pub fn bot_partner_sdk_unmerge_provisional_account(&self, request: impl Into<BotPartnerSdkUnmergeProvisionalAccount>) -> Result<(), Error> {
+        self.post("/partner-sdk/provisional-accounts/unmerge/bot", request.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "POST /partner-sdk/token" => rest.partner_sdk_token(PartnerSdkToken::new(id(1), ExternalAuthType::Oidc, "token").client_secret("secret")),
+            "POST /partner-sdk/token/bot" => rest.bot_partner_sdk_token(BotPartnerSdkToken::new("player-7").preferred_global_name("Vex")),
+            "POST /partner-sdk/provisional-accounts/unmerge" => rest.partner_sdk_unmerge_provisional_account(PartnerSdkUnmergeProvisionalAccount::new(id(1), ExternalAuthType::SteamSessionTicket, "token")),
+            "POST /partner-sdk/provisional-accounts/unmerge/bot" => rest.bot_partner_sdk_unmerge_provisional_account("player-7"),
+        }
+    }
+
+    #[test]
+    fn a_token_is_not_shown_by_accident() {
+        let text = "{\"token_type\":\"Bearer\",\"access_token\":\"hidden\",\"expires_in\":604800,\"scope\":\"sdk.social_layer\",\"id_token\":\"hidden\"}";
+        let token = ProvisionalToken::from_json(&JsonValue::parse(text).unwrap()).unwrap();
+        assert_eq!(token.access_token, "hidden");
+        assert_eq!(format!("{:?}", token), "ProvisionalToken(sdk.social_layer, for 604800 s)");
+    }
+}

@@ -1,0 +1,947 @@
+use crate::api::{Error, Rest};
+use crate::call::{start_call, Call, CallLink, Desk, News, VoiceError};
+use crate::events::{GatewayError, Reconnecting};
+use crate::gateway::{payload, Delays, Identity, MAX_PAYLOAD_BYTES};
+use crate::gateway_loop::{shard_of, Gateway, Signal, Wiring};
+use crate::rest::RestOptions;
+use crate::value::{find, gather, ToJson};
+use crate::waker::Waker;
+use crate::{Event, GatewayBot, Intents, JsonValue, RequestGuildMembers, Snowflake, UpdatePresence, UpdateVoiceState};
+use std::boxed::Box;
+use std::collections::VecDeque;
+use std::fmt;
+use std::mem::take;
+use std::ops::Deref;
+use std::string::String;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+const FIRST_TRIES: u32 = 4;
+const GOODBYE: Duration = Duration::from_secs(2);
+const SHARDING_REQUIRED: u16 = 4011;
+const LONGEST_ENDING_MS: u64 = 1_000;
+
+const VOICE_STATE_UPDATE: u64 = 4;
+const REQUEST_GUILD_MEMBERS: u64 = 8;
+const REQUEST_SOUNDBOARD_SOUNDS: u64 = 31;
+const REQUEST_CHANNEL_INFO: u64 = 43;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BotOptions {
+    shards: Option<u32>,
+    large_threshold: Option<u32>,
+    compression: bool,
+    rest: RestOptions,
+}
+
+impl BotOptions {
+    pub fn new() -> BotOptions {
+        BotOptions { shards: None, large_threshold: None, compression: true, rest: RestOptions::new() }
+    }
+
+    pub fn shards(mut self, shards: u32) -> BotOptions {
+        self.shards = Some(shards.max(1));
+        self
+    }
+
+    pub fn large_threshold(mut self, large_threshold: u32) -> BotOptions {
+        self.large_threshold = Some(large_threshold);
+        self
+    }
+
+    pub fn compression(mut self, compression: bool) -> BotOptions {
+        self.compression = compression;
+        self
+    }
+
+    pub fn rest(mut self, rest: RestOptions) -> BotOptions {
+        self.rest = rest;
+        self
+    }
+}
+
+impl Default for BotOptions {
+    fn default() -> BotOptions {
+        BotOptions::new()
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct Bot {
+    rest: Rest,
+    link: Arc<Link>,
+}
+
+impl Bot {
+    pub fn new(token: &str, intents: Intents) -> Result<Bot, Error> {
+        Ok(Bot::over(Rest::new(token)?, String::from(token), intents, BotOptions::new()))
+    }
+
+    fn over(rest: Rest, token: String, intents: Intents, options: BotOptions) -> Bot {
+        Bot { rest, link: Arc::new(Link { token, intents, options, hub: Arc::new(Hub::new()) }) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_port(port: u16, intents: Intents) -> Bot {
+        Bot::over(Rest::on_port(port), String::from("test-token"), intents, BotOptions::new().compression(false))
+    }
+
+    pub fn with_options(&self, options: BotOptions) -> Bot {
+        Bot::over(self.rest.with_options(options.rest), self.link.token.clone(), self.link.intents, options)
+    }
+
+    pub fn events(&self) -> Events {
+        self.link.start(&self.rest);
+        Events { link: self.link.clone() }
+    }
+
+    pub fn watch<T: Send + 'static>(&self, mut find: impl FnMut(&Event) -> Option<T> + Send + 'static) -> Watch<T> {
+        let open = Arc::new(AtomicBool::new(true));
+        let (sender, found) = channel::<T>();
+        self.link.hub.add_watcher(Watcher {
+            open: open.clone(),
+            check: Box::new(move |event: &Event| {
+                if let Some(item) = find(event) {
+                    let _ = sender.send(item);
+                }
+            }),
+        });
+        Watch { open, found }
+    }
+
+    pub fn wait_for<T: Send + 'static>(&self, timeout: Duration, find: impl FnMut(&Event) -> Option<T> + Send + 'static) -> Option<T> {
+        self.watch::<T>(find).next_within(timeout)
+    }
+
+    pub fn join(&self, guild_id: Snowflake, channel_id: Snowflake) -> Result<Call, Error> {
+        if !self.link.intents.contains(Intents::GUILD_VOICE_STATES) {
+            return Err(Error::Voice(VoiceError::MissingIntent));
+        }
+        self.link.start(&self.rest);
+        let call = open_call(&self.link, guild_id, channel_id, self.rest.is_local())?;
+        call.wait_until_connected(channel_id)?;
+        Ok(call)
+    }
+
+    pub fn call(&self, guild_id: Snowflake) -> Option<Call> {
+        self.link.hub.call(guild_id)
+    }
+
+    pub fn update_presence(&self, presence: impl Into<UpdatePresence>) -> Result<(), Error> {
+        let presence: UpdatePresence = presence.into();
+        self.link.hub.order(Order::Show(presence.to_json()))
+    }
+
+    pub fn update_voice_state(&self, state: UpdateVoiceState) -> Result<(), Error> {
+        self.command(VOICE_STATE_UPDATE, state.to_json())
+    }
+
+    pub fn request_guild_members(&self, request: impl Into<RequestGuildMembers>) -> Result<(), Error> {
+        let request: RequestGuildMembers = request.into();
+        let mut data = request.to_json();
+        if let JsonValue::Object(members) = &mut data {
+            let has = |name: &str| members.iter().any(|member| member.0.as_str() == name);
+            let (by_name, by_id, limited) = (has("query"), has("user_ids"), has("limit"));
+            if !by_name && !by_id {
+                members.push((String::from("query"), JsonValue::from("")));
+            }
+            if !by_id && !limited {
+                members.push((String::from("limit"), JsonValue::from(0)));
+            }
+        }
+        self.command(REQUEST_GUILD_MEMBERS, data)
+    }
+
+    pub fn request_soundboard_sounds(&self, guild_ids: impl IntoIterator<Item = Snowflake>) -> Result<(), Error> {
+        for guild_id in guild_ids {
+            let data = JsonValue::from([("guild_ids", JsonValue::Array(vec![guild_id.to_json()]))]);
+            self.link.hub.order(Order::Send(guild_id, payload(REQUEST_SOUNDBOARD_SOUNDS, data)))?;
+        }
+        Ok(())
+    }
+
+    pub fn request_channel_info(&self, guild_id: Snowflake, fields: impl IntoIterator<Item = impl Into<String>>) -> Result<(), Error> {
+        let fields: Vec<String> = gather(fields);
+        self.command(REQUEST_CHANNEL_INFO, JsonValue::from([("guild_id", guild_id.to_json()), ("fields", fields.to_json())]))
+    }
+
+    pub fn stop(&self) {
+        self.link.hub.stop();
+    }
+
+    fn command(&self, op: u64, data: JsonValue) -> Result<(), Error> {
+        let guild_id = match data.get("guild_id") {
+            Some(JsonValue::String(text)) => Snowflake::parse(text.as_str()).unwrap_or_default(),
+            _ => Snowflake::default(),
+        };
+        self.link.hub.order(Order::Send(guild_id, payload(op, data)))
+    }
+}
+
+impl Deref for Bot {
+    type Target = Rest;
+
+    fn deref(&self) -> &Rest {
+        &self.rest
+    }
+}
+
+impl fmt::Debug for Bot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bot").field("intents", &self.link.intents).field("options", &self.link.options).finish()
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct Events {
+    link: Arc<Link>,
+}
+
+impl Iterator for Events {
+    type Item = Result<Event, Error>;
+
+    fn next(&mut self) -> Option<Result<Event, Error>> {
+        self.link.hub.next()
+    }
+}
+
+pub struct Watch<T> {
+    open: Arc<AtomicBool>,
+    found: Receiver<T>,
+}
+
+impl<T> Watch<T> {
+    pub fn next_within(&self, timeout: Duration) -> Option<T> {
+        self.found.recv_timeout(timeout).ok()
+    }
+}
+
+impl<T> Iterator for Watch<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.found.recv().ok()
+    }
+}
+
+impl<T> Drop for Watch<T> {
+    fn drop(&mut self) {
+        self.open.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Drop)]
+struct Watcher {
+    open: Arc<AtomicBool>,
+    check: Box<dyn FnMut(&Event) + Send>,
+}
+
+pub(crate) struct Link {
+    token: String,
+    intents: Intents,
+    options: BotOptions,
+    hub: Arc<Hub>,
+}
+
+impl Link {
+    fn start(&self, rest: &Rest) {
+        if !self.hub.begin() {
+            return;
+        }
+        let runner = Runner {
+            hub: self.hub.clone(),
+            rest: rest.clone(),
+            identity: Identity {
+                token: self.token.clone(),
+                intents: self.intents,
+                large_threshold: self.options.large_threshold,
+                presence: None,
+            },
+            options: self.options,
+            delays: Delays::new(),
+            has_started: false,
+        };
+        thread::spawn(move || {
+            let mut runner = runner;
+            let failure = runner.run();
+            runner.hub.end(failure);
+        });
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.hub.stop();
+    }
+}
+
+fn open_call(bot: &Arc<Link>, guild_id: Snowflake, channel_id: Snowflake, local: bool) -> Result<Call, Error> {
+    loop {
+        let mut state = bot.hub.state.lock().unwrap();
+        if state.stopping || state.over {
+            return Err(Error::Gateway(GatewayError::Stopped));
+        }
+        let known = state.calls.iter().find(|open| open.desk.guild_id() == guild_id).map(|open| (open.desk.clone(), open.link.upgrade()));
+        let (desk, link) = match known {
+            Some(known) => known,
+            None => {
+                let desk = Arc::new(Desk::new(guild_id, channel_id));
+                let link = Arc::new(CallLink::new(desk.clone(), bot.clone()));
+                state.calls.push(OpenCall { desk: desk.clone(), link: Arc::downgrade(&link) });
+                drop(state);
+                start_call(bot.hub.clone(), desk, channel_id, local);
+                return Ok(Call::new(link));
+            }
+        };
+        drop(state);
+        if let Some(link) = link {
+            if !desk.is_ending() {
+                desk.hear(News::Go(channel_id));
+                return Ok(Call::new(link));
+            }
+        }
+        desk.wait_until_over(LONGEST_ENDING_MS);
+    }
+}
+
+#[derive(Drop)]
+enum Item {
+    Raw(String, JsonValue),
+    Event(Event),
+}
+
+impl Item {
+    fn into_event(self) -> Event {
+        match self {
+            Item::Raw(name, data) => Event::read(name.as_str(), data),
+            Item::Event(event) => event,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) enum Order {
+    Show(JsonValue),
+    Send(Snowflake, String),
+}
+
+#[derive(Drop)]
+struct State {
+    items: VecDeque<Item>,
+    failure: Option<Error>,
+    orders: Vec<Order>,
+    watchers: Vec<Watcher>,
+    calls: Vec<OpenCall>,
+    user_id: Option<Snowflake>,
+    up: Vec<u64>,
+    shards: u64,
+    running: bool,
+    stopping: bool,
+    over: bool,
+}
+
+impl State {
+    fn desk_for(&self, data: &JsonValue) -> Option<Arc<Desk>> {
+        let guild_id: Snowflake = find(data, "guild_id")?;
+        self.calls.iter().find(|open| open.desk.guild_id() == guild_id).map(|open| open.desk.clone())
+    }
+}
+
+#[derive(Drop)]
+struct OpenCall {
+    desk: Arc<Desk>,
+    link: Weak<CallLink>,
+}
+
+pub(crate) struct Hub {
+    state: Mutex<State>,
+    changed: Condvar,
+    waker: Waker,
+}
+
+impl Hub {
+    fn new() -> Hub {
+        Hub {
+            state: Mutex::new(State {
+                items: VecDeque::new(),
+                failure: None,
+                orders: Vec::new(),
+                watchers: Vec::new(),
+                calls: Vec::new(),
+                user_id: None,
+                up: Vec::new(),
+                shards: 1,
+                running: false,
+                stopping: false,
+                over: false,
+            }),
+            changed: Condvar::new(),
+            waker: Waker::new(),
+        }
+    }
+
+    fn begin(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.running || state.stopping || state.over {
+            return false;
+        }
+        state.running = true;
+        true
+    }
+
+    fn next(&self) -> Option<Result<Event, Error>> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.stopping {
+                return None;
+            }
+            if let Some(item) = state.items.pop_front() {
+                drop(state);
+                return Some(Ok(item.into_event()));
+            }
+            if let Some(failure) = state.failure.take() {
+                return Some(Err(failure));
+            }
+            if state.over {
+                return None;
+            }
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn add_watcher(&self, watcher: Watcher) {
+        let mut state = self.state.lock().unwrap();
+        if !state.over {
+            state.watchers.push(watcher);
+        }
+    }
+
+    fn call(&self, guild_id: Snowflake) -> Option<Call> {
+        let link = {
+            let state = self.state.lock().unwrap();
+            let open = state.calls.iter().find(|open| open.desk.guild_id() == guild_id && !open.desk.is_ending())?;
+            open.link.upgrade()?
+        };
+        Some(Call::new(link))
+    }
+
+    pub(crate) fn forget_call(&self, desk: &Arc<Desk>) {
+        self.state.lock().unwrap().calls.retain(|open| !Arc::ptr_eq(&open.desk, desk));
+    }
+
+    pub(crate) fn is_up_by_now(&self, desk: &Desk) -> bool {
+        let state = self.state.lock().unwrap();
+        desk.skip_known_sessions();
+        state.up.contains(&shard_of(desk.guild_id(), state.shards))
+    }
+
+    pub(crate) fn is_up(&self, guild_id: Snowflake) -> bool {
+        let state = self.state.lock().unwrap();
+        state.up.contains(&shard_of(guild_id, state.shards))
+    }
+
+    fn tell_calls(&self, item: &Item) {
+        let mut state = self.state.lock().unwrap();
+        let (name, data) = match item {
+            Item::Raw(name, data) => (name.as_str(), data),
+            Item::Event(Event::Reconnecting(Reconnecting { shard, resuming: false, .. })) => {
+                let shard = *shard as u64;
+                state.up.retain(|up| *up != shard);
+                return;
+            }
+            Item::Event(_) => return,
+        };
+        match name {
+            "READY" => {
+                let shard: Vec<u64> = find(data, "shard").unwrap_or_default();
+                let (id, shards) = if shard.len() == 2 { (shard[0], shard[1].max(1)) } else { (0, 1) };
+                state.user_id = data.get("user").and_then(|user| find(user, "id"));
+                state.shards = shards;
+                if !state.up.contains(&id) {
+                    state.up.push(id);
+                }
+                for open in &state.calls {
+                    if shard_of(open.desk.guild_id(), shards) == id {
+                        open.desk.hear(News::NewSession);
+                    }
+                }
+            }
+            "VOICE_STATE_UPDATE" => {
+                if let (Some(desk), Some(user_id)) = (state.desk_for(data), find::<Snowflake>(data, "user_id")) {
+                    if state.user_id == Some(user_id) {
+                        desk.hear(News::Seat {
+                            user_id,
+                            channel_id: find(data, "channel_id"),
+                            session_id: find(data, "session_id").unwrap_or_default(),
+                            self_mute: find(data, "self_mute").unwrap_or(false),
+                            self_deaf: find(data, "self_deaf").unwrap_or(false),
+                        });
+                    }
+                }
+            }
+            "VOICE_SERVER_UPDATE" => {
+                if let Some(desk) = state.desk_for(data) {
+                    desk.hear(News::Server { token: find(data, "token").unwrap_or_default(), endpoint: find(data, "endpoint") });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn order(&self, order: Order) -> Result<(), Error> {
+        let size = match &order {
+            Order::Show(presence) => format!("{}", presence).len(),
+            Order::Send(_, text) => text.len(),
+        };
+        if size > MAX_PAYLOAD_BYTES {
+            return Err(Error::Gateway(GatewayError::PayloadTooLarge));
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.stopping || state.over {
+            return Err(Error::Gateway(GatewayError::Stopped));
+        }
+        state.orders.push(order);
+        drop(state);
+        self.waker.wake();
+        Ok(())
+    }
+
+    fn take_orders(&self) -> Option<Vec<Order>> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopping {
+            return None;
+        }
+        Some(take(&mut state.orders))
+    }
+
+    fn deliver(&self, items: Vec<Item>) {
+        if items.is_empty() {
+            return;
+        }
+        for item in &items {
+            self.tell_calls(item);
+        }
+        let mut watchers = take(&mut self.state.lock().unwrap().watchers);
+        watchers.retain(|watcher| watcher.open.load(Ordering::Acquire));
+        let mut ready: Vec<Item> = Vec::with_capacity(items.len());
+        for item in items {
+            if watchers.is_empty() {
+                ready.push(item);
+                continue;
+            }
+            let event = item.into_event();
+            for watcher in &mut watchers {
+                (watcher.check)(&event);
+            }
+            ready.push(Item::Event(event));
+        }
+        let mut state = self.state.lock().unwrap();
+        state.items.extend(ready);
+        state.watchers.append(&mut watchers);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn rest(&self, pause: Duration) -> bool {
+        let until = Instant::now() + pause;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.stopping {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= until {
+                return true;
+            }
+            state = self.changed.wait_timeout(state, until - now).unwrap().0;
+        }
+    }
+
+    fn stop(&self) {
+        let until = Instant::now() + GOODBYE;
+        let mut state = self.state.lock().unwrap();
+        state.stopping = true;
+        state.items.clear();
+        state.watchers.clear();
+        for open in &state.calls {
+            open.desk.cut(None);
+        }
+        self.changed.notify_all();
+        self.waker.wake();
+        while state.running && !state.over {
+            let now = Instant::now();
+            if now >= until {
+                return;
+            }
+            state = self.changed.wait_timeout(state, until - now).unwrap().0;
+        }
+    }
+
+    fn end(&self, failure: Option<Error>) {
+        let mut state = self.state.lock().unwrap();
+        for open in &state.calls {
+            open.desk.cut(failure.clone());
+        }
+        state.failure = failure;
+        state.watchers.clear();
+        state.over = true;
+        drop(state);
+        self.changed.notify_all();
+    }
+}
+
+#[derive(Drop)]
+struct Runner {
+    hub: Arc<Hub>,
+    rest: Rest,
+    identity: Identity,
+    options: BotOptions,
+    delays: Delays,
+    has_started: bool,
+}
+
+impl Runner {
+    fn run(&mut self) -> Option<Error> {
+        loop {
+            let plan = match self.plan() {
+                Ok(Some(plan)) => plan,
+                Ok(None) => return None,
+                Err(error) => return Some(error),
+            };
+            let wiring = Wiring {
+                shards: self.options.shards.unwrap_or(plan.shards.clamp(1, u32::MAX as i64) as u32),
+                compressed: self.options.compression,
+                local: self.rest.is_local(),
+            };
+            let code = match self.drive(Gateway::new(self.identity.clone(), &plan, wiring)) {
+                Some(code) => code,
+                None => return None,
+            };
+            if code != SHARDING_REQUIRED || self.options.shards.is_some() {
+                return Some(Error::Gateway(GatewayError::of(code)));
+            }
+            if !self.pause(Some(code)) {
+                return None;
+            }
+        }
+    }
+
+    fn plan(&mut self) -> Result<Option<GatewayBot>, Error> {
+        let mut tries = 0;
+        loop {
+            match self.rest.get_gateway_bot() {
+                Ok(plan) => {
+                    self.has_started = true;
+                    return Ok(Some(plan));
+                }
+                Err(error) => {
+                    tries += 1;
+                    let refused = matches!(error.status(), Some(status) if status >= 400 && status < 500 && status != 429);
+                    if refused || (!self.has_started && tries == FIRST_TRIES) {
+                        return Err(error);
+                    }
+                    if !self.pause(None) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn pause(&mut self, code: Option<u16>) -> bool {
+        let delay = Duration::from_millis(self.delays.next());
+        self.hub.deliver(vec![Item::Event(Event::Reconnecting(Reconnecting { shard: 0, resuming: false, delay, code }))]);
+        self.hub.rest(delay)
+    }
+
+    fn drive(&mut self, mut gateway: Gateway) -> Option<u16> {
+        loop {
+            let orders = match self.hub.take_orders() {
+                Some(orders) => orders,
+                None => {
+                    gateway.close();
+                    return None;
+                }
+            };
+            for order in orders {
+                match order {
+                    Order::Show(presence) => {
+                        self.identity.presence = Some(presence.clone());
+                        gateway.show(presence);
+                    }
+                    Order::Send(guild_id, command) => gateway.order(guild_id, command),
+                }
+            }
+            let mut closed: Option<u16> = None;
+            let mut items: Vec<Item> = Vec::new();
+            for signal in gateway.poll(&self.hub.waker) {
+                match signal {
+                    Signal::Event(name, data) => items.push(Item::Raw(name, data)),
+                    Signal::Reconnecting { shard, resuming, delay, code } => {
+                        items.push(Item::Event(Event::Reconnecting(Reconnecting { shard, resuming, delay, code })));
+                    }
+                    Signal::Closed(code) => closed = Some(code),
+                }
+            }
+            self.hub.deliver(items);
+            if closed.is_some() {
+                return closed;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bot, BotOptions, Hub, Item};
+    use crate::api::Error;
+    use crate::call::{start_call, Desk, News};
+    use crate::events::GatewayError;
+    use crate::rest::RestOptions;
+    use crate::test_server::{accept_socket, answer, plan_text, Peer, Server};
+    use crate::{Activity, ActivityType, Event, Intents, JsonValue, RequestGuildMembers, Snowflake, Status, UpdatePresence, UpdateVoiceState};
+    use std::net::TcpListener;
+    use std::string::String;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+    use std::vec::Vec;
+
+    const HELLO: &str = r#"{"op":10,"d":{"heartbeat_interval":45000}}"#;
+
+    fn discord_that<F: FnOnce(Peer) + Send + 'static>(work: F) -> (Bot, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Server::start(vec![answer("200 OK", plan_text(port).as_str())]);
+        let handle = thread::spawn(move || {
+            let mut peer = accept_socket(&listener);
+            peer.send(HELLO);
+            work(peer);
+        });
+        (Bot::on_port(server.port(), Intents::GUILD_MESSAGES), handle)
+    }
+
+    fn ready() -> String {
+        String::from(r#"{"t":"READY","s":1,"op":0,"d":{"v":10,"user":{"id":"7","username":"rattle","discriminator":"0","avatar":null},"guilds":[],"session_id":"abc","resume_gateway_url":"wss://gateway.discord.gg","application":{"id":"7","flags":0}}}"#)
+    }
+
+    fn message(id: u32, content: &str) -> String {
+        format!(
+            "{{\"t\":\"MESSAGE_CREATE\",\"s\":{},\"op\":0,\"d\":{{\"id\":\"{}\",\"channel_id\":\"5\",\"author\":{{\"id\":\"9\",\"username\":\"sam\",\"discriminator\":\"0\",\"avatar\":null}},\"content\":\"{}\",\"timestamp\":\"2026-12-29T00:00:00+00:00\",\"edited_timestamp\":null,\"tts\":false,\"mention_everyone\":false,\"mentions\":[],\"mention_roles\":[],\"attachments\":[],\"embeds\":[],\"pinned\":false,\"type\":0}}}}",
+            id, id, content
+        )
+    }
+
+    #[test]
+    fn a_call_is_asked_for_once() {
+        let hub = Arc::new(Hub::new());
+        let desk = Arc::new(Desk::new(Snowflake::new(5), Snowflake::new(6)));
+        hub.deliver(vec![Item::Raw(String::from("READY"), JsonValue::parse(r#"{"shard":[0,1],"user":{"id":"7"}}"#).unwrap())]);
+        desk.hear(News::NewSession);
+        start_call(hub.clone(), desk.clone(), Snowflake::new(6), true);
+        let mut orders = 0;
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(10));
+            orders += hub.take_orders().unwrap().len();
+        }
+        assert_eq!(orders, 1);
+        desk.leave();
+        desk.wait_until_over(5_000);
+    }
+    #[test]
+    fn a_bot_reads_its_events_until_it_stops() {
+        let (bot, handle) = discord_that(|mut peer| {
+            let identify = JsonValue::parse(peer.receive().as_str()).unwrap();
+            let data = identify.get("d").unwrap();
+            assert_eq!(data.get("token").and_then(|token| token.as_str()), Some("test-token"));
+            assert_eq!(data.get("intents").and_then(|intents| intents.as_number()), Some("512"));
+            peer.send(ready().as_str());
+            peer.send(message(2, "!ping").as_str());
+            assert_eq!(peer.receive_bytes().as_slice(), [0x03u8, 0xe8]);
+        });
+        let mut seen: Vec<String> = Vec::new();
+        for event in bot.events() {
+            match event.unwrap() {
+                Event::Ready(ready) => seen.push(ready.user.username),
+                Event::MessageCreate(message) => {
+                    seen.push(message.content);
+                    bot.stop();
+                }
+                other => panic!("{:?}", other),
+            }
+        }
+        assert_eq!(seen, vec![String::from("rattle"), String::from("!ping")]);
+        handle.join().unwrap();
+        assert_eq!(bot.update_presence(Status::Idle), Err(Error::Gateway(GatewayError::Stopped)));
+        assert!(bot.events().next().is_none());
+    }
+
+    #[test]
+    fn a_refused_bot_says_why_and_ends() {
+        let (bot, handle) = discord_that(|mut peer| {
+            peer.receive();
+            peer.close(4014);
+        });
+        let mut events = bot.events();
+        assert_eq!(events.next(), Some(Err(Error::Gateway(GatewayError::DisallowedIntents))));
+        assert_eq!(events.next(), None);
+        handle.join().unwrap();
+
+        let server = Server::start(vec![answer("401 Unauthorized", r#"{"message":"401: Unauthorized","code":0}"#)]);
+        let mut events = Bot::on_port(server.port(), Intents::NONE).events();
+        match events.next() {
+            Some(Err(error)) => assert_eq!(error.status(), Some(401)),
+            other => panic!("{:?}", other),
+        }
+        assert_eq!(events.next(), None);
+    }
+
+    #[test]
+    fn a_bot_needs_a_token() {
+        assert!(Bot::new("", Intents::NONE).is_err());
+        assert!(Bot::new("two words", Intents::NONE).is_err());
+        assert!(Bot::new("valid.token", Intents::NONE).is_ok());
+    }
+
+    #[test]
+    fn commands_travel_as_discord_expects() {
+        let (bot, handle) = discord_that(|mut peer| {
+            let identify = JsonValue::parse(peer.receive().as_str()).unwrap();
+            let presence = identify.get("d").and_then(|data| data.get("presence")).unwrap().clone();
+            assert_eq!(format!("{}", presence).as_str(), r#"{"since":null,"activities":[],"status":"dnd","afk":false}"#);
+            peer.send(ready().as_str());
+            let mut seen: Vec<String> = Vec::new();
+            for _ in 0..6 {
+                seen.push(peer.receive());
+            }
+            assert_eq!(seen[0].as_str(), r#"{"op":3,"d":{"since":null,"activities":[{"name":"chess","type":0}],"status":"online","afk":false}}"#);
+            assert_eq!(seen[1].as_str(), r#"{"op":4,"d":{"guild_id":"5","channel_id":"6","self_mute":false,"self_deaf":true}}"#);
+            assert_eq!(seen[2].as_str(), r#"{"op":8,"d":{"guild_id":"5","query":"","limit":0}}"#);
+            assert_eq!(seen[3].as_str(), r#"{"op":8,"d":{"guild_id":"5","user_ids":["9"]}}"#);
+            assert_eq!(seen[4].as_str(), r#"{"op":31,"d":{"guild_ids":["5"]}}"#);
+            assert_eq!(seen[5].as_str(), r#"{"op":43,"d":{"guild_id":"5","fields":["status"]}}"#);
+        });
+        let guild_id = Snowflake::new(5);
+        bot.update_presence(Status::DoNotDisturb).unwrap();
+        let mut events = bot.events();
+        assert!(matches!(events.next(), Some(Ok(Event::Ready(_)))));
+        bot.update_presence(Activity::new("chess", ActivityType::Playing)).unwrap();
+        bot.update_voice_state(UpdateVoiceState::new(guild_id).channel_id(Snowflake::new(6)).self_deaf(true)).unwrap();
+        bot.request_guild_members(guild_id).unwrap();
+        bot.request_guild_members(RequestGuildMembers::new(guild_id).user_id(Snowflake::new(9))).unwrap();
+        bot.request_soundboard_sounds([guild_id]).unwrap();
+        bot.request_channel_info(guild_id, ["status"]).unwrap();
+        let huge = UpdatePresence::new().activity(Activity::new("x".repeat(5_000), ActivityType::Playing));
+        assert_eq!(bot.update_presence(huge), Err(Error::Gateway(GatewayError::PayloadTooLarge)));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn waiting_for_an_event_does_not_take_it_away() {
+        let (bot, handle) = discord_that(|mut peer| {
+            peer.receive();
+            peer.send(ready().as_str());
+            assert!(peer.receive().contains("\"op\":3"));
+            for (id, content) in [(2, "red"), (3, "blue"), (4, "blue")] {
+                peer.send(message(id, content).as_str());
+            }
+            peer.wait_until_closed();
+        });
+        let mut events = bot.events();
+        assert!(matches!(events.next(), Some(Ok(Event::Ready(_)))));
+        let blue = bot.watch(|event| match event {
+            Event::MessageCreate(message) if message.content == "blue" => Some(message.id),
+            _ => None,
+        });
+        bot.update_presence(Status::Online).unwrap();
+        assert_eq!(blue.next_within(Duration::from_secs(10)), Some(Snowflake::new(3)));
+        assert_eq!(blue.next_within(Duration::from_secs(10)), Some(Snowflake::new(4)));
+        assert_eq!(blue.next_within(Duration::from_millis(50)), None);
+        drop(blue);
+        let mut seen: Vec<String> = Vec::new();
+        for event in &mut events {
+            if let Ok(Event::MessageCreate(message)) = event {
+                seen.push(message.content);
+            }
+            if seen.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 3);
+        assert_eq!(bot.wait_for(Duration::from_millis(50), |_| Some(1)), None);
+        bot.stop();
+        handle.join().unwrap();
+        assert_eq!(bot.wait_for(Duration::from_secs(10), |_| Some(1)), None);
+    }
+
+    #[test]
+    fn several_threads_share_the_work() {
+        let (bot, handle) = discord_that(|mut peer| {
+            peer.receive();
+            for id in 1..101 {
+                peer.send(message(id, "work").as_str());
+            }
+            peer.wait_until_closed();
+        });
+        let mut workers: Vec<thread::JoinHandle<u32>> = Vec::new();
+        for _ in 0..4 {
+            let bot = bot.clone();
+            workers.push(thread::spawn(move || {
+                let mut done = 0;
+                for event in bot.events() {
+                    if let Ok(Event::MessageCreate(message)) = event {
+                        done += 1;
+                        if message.id == Snowflake::new(100) {
+                            thread::sleep(Duration::from_millis(200));
+                            bot.stop();
+                        }
+                    }
+                }
+                done
+            }));
+        }
+        let mut total = 0;
+        for worker in workers {
+            total += worker.join().unwrap();
+        }
+        assert_eq!(total, 100);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_bot_that_is_dropped_goes_offline() {
+        let (bot, handle) = discord_that(|mut peer| {
+            peer.receive();
+            peer.send(ready().as_str());
+            assert_eq!(peer.receive_bytes().as_slice(), [0x03u8, 0xe8]);
+        });
+        let mut events = bot.events();
+        assert!(events.next().is_some());
+        drop(events);
+        drop(bot);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_network_that_fails_at_the_start_is_reported() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let bot = Bot::on_port(port, Intents::NONE).with_options(BotOptions::new().rest(RestOptions::new().retries(0)));
+        let mut tries = 0;
+        let mut failure: Option<Error> = None;
+        for event in bot.events() {
+            match event {
+                Ok(Event::Reconnecting(_)) => tries += 1,
+                Ok(other) => panic!("{:?}", other),
+                Err(error) => failure = Some(error),
+            }
+        }
+        assert_eq!(tries, 3);
+        assert!(matches!(failure, Some(Error::Http(_))));
+    }
+}

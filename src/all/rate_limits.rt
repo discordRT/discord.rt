@@ -1,4 +1,3 @@
-use crate::rest::{ascii_eq_ignore_case, RestHeader};
 use std::collections::{HashMap, VecDeque};
 use std::string::String;
 use std::vec::Vec;
@@ -98,30 +97,31 @@ pub(crate) struct LimitAnswer {
 }
 
 impl LimitAnswer {
-    pub(crate) fn read(headers: &[RestHeader]) -> LimitAnswer {
+    pub(crate) fn read(headers: &[(String, String)]) -> LimitAnswer {
         let mut bucket: Option<String> = None;
         let mut limit: Option<u64> = None;
         let mut remaining: Option<u64> = None;
         let mut reset_after_ms: Option<u64> = None;
         let mut retry_after_ms: Option<u64> = None;
         let mut scope = LimitScope::Address;
-        for header in headers {
-            let value = header.value();
-            if header.is("x-ratelimit-bucket") {
+        for (name, value) in headers {
+            let is = |known: &str| name.eq_ignore_ascii_case(known);
+            let value = value.as_str();
+            if is("x-ratelimit-bucket") {
                 bucket = Some(String::from(value));
                 if scope == LimitScope::Address {
                     scope = LimitScope::Route;
                 }
-            } else if header.is("x-ratelimit-limit") {
+            } else if is("x-ratelimit-limit") {
                 limit = parse_count(value);
-            } else if header.is("x-ratelimit-remaining") {
+            } else if is("x-ratelimit-remaining") {
                 remaining = parse_count(value);
-            } else if header.is("x-ratelimit-reset-after") {
+            } else if is("x-ratelimit-reset-after") {
                 reset_after_ms = seconds_to_ms(value);
-            } else if header.is("retry-after") {
+            } else if is("retry-after") {
                 retry_after_ms = seconds_to_ms(value);
-            } else if header.is("x-ratelimit-global") || header.is("x-ratelimit-scope") {
-                if ascii_eq_ignore_case(value, "true") || ascii_eq_ignore_case(value, "global") {
+            } else if is("x-ratelimit-global") || is("x-ratelimit-scope") {
+                if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("global") {
                     scope = LimitScope::Global;
                 } else if scope == LimitScope::Address {
                     scope = LimitScope::Route;
@@ -381,14 +381,11 @@ pub(crate) fn seconds_to_ms(raw: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{parse_count, seconds_to_ms, LimitAnswer, Pause, RateLimits, RouteLimit, BUCKETS_BEFORE_SWEEP};
-    use crate::rest::RestHeader;
+    use std::string::String;
     use std::vec::Vec;
 
     fn answer(lines: &[(&str, &str)]) -> LimitAnswer {
-        let mut headers: Vec<RestHeader> = Vec::new();
-        for line in lines {
-            headers.push(RestHeader::new(line.0, line.1));
-        }
+        let headers: Vec<(String, String)> = lines.iter().map(|(name, value)| (String::from(*name), String::from(*value))).collect();
         LimitAnswer::read(headers.as_slice())
     }
 

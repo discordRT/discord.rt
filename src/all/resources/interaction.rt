@@ -1,0 +1,643 @@
+use crate::declare::{codes, request, Object};
+use crate::request::{encode_path_segment, Parts};
+use crate::resources::message::from_content;
+use crate::resources::webhook::webhook;
+use crate::value::gather;
+use crate::*;
+use std::boxed::Box;
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum InteractionType {
+        Ping = 1,
+        ApplicationCommand = 2,
+        MessageComponent = 3,
+        ApplicationCommandAutocomplete = 4,
+        ModalSubmit = 5,
+        SocialLayerSkuPurchaseEligibility = 6,
+    }
+
+    pub enum InteractionCallbackType {
+        Pong = 1,
+        ChannelMessageWithSource = 4,
+        DeferredChannelMessageWithSource = 5,
+        DeferredUpdateMessage = 6,
+        UpdateMessage = 7,
+        ApplicationCommandAutocompleteResult = 8,
+        Modal = 9,
+        PremiumRequired = 10,
+        LaunchActivity = 12,
+        SocialLayerSkuPurchaseEligibility = 13,
+    }
+
+    pub enum SkuIneligibilityReason {
+        Other = 0,
+        OwnsSkuOrBundleComponent = 1,
+        PlatformRestriction = 2,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Interaction {
+    pub id: Snowflake,
+    pub application_id: Snowflake,
+    #[json("type", required)]
+    pub kind: InteractionType,
+    pub data: InteractionData,
+    pub guild: Option<PartialGuild>,
+    pub guild_id: Option<Snowflake>,
+    pub channel: Option<Box<Channel>>,
+    pub channel_id: Option<Snowflake>,
+    pub member: Option<Box<GuildMember>>,
+    pub user: Option<Box<User>>,
+    pub token: String,
+    pub version: i64,
+    pub message: Option<Box<Message>>,
+    pub app_permissions: Permissions,
+    pub locale: Option<String>,
+    pub guild_locale: Option<String>,
+    pub entitlements: Vec<Entitlement>,
+    pub authorizing_integration_owners: BTreeMap<String, Snowflake>,
+    pub context: Option<InteractionContextType>,
+    pub attachment_size_limit: Option<i64>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InteractionData {
+    pub id: Option<Snowflake>,
+    pub name: Option<String>,
+    #[json("type")]
+    pub kind: Option<ApplicationCommandType>,
+    pub resolved: ResolvedData,
+    pub options: Vec<InteractionDataOption>,
+    pub guild_id: Option<Snowflake>,
+    pub target_id: Option<Snowflake>,
+    pub custom_id: Option<String>,
+    pub component_type: Option<ComponentType>,
+    pub values: Vec<String>,
+    pub components: Vec<InteractionComponent>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InteractionDataOption {
+    pub name: String,
+    #[json("type", required)]
+    pub kind: ApplicationCommandOptionType,
+    pub value: Option<OptionValue>,
+    pub options: Vec<InteractionDataOption>,
+    pub focused: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InteractionComponent {
+    #[json("type", required)]
+    pub kind: ComponentType,
+    pub id: Option<i64>,
+    pub custom_id: Option<String>,
+    pub value: Option<JsonValue>,
+    pub values: Vec<String>,
+    pub component: Option<Box<InteractionComponent>>,
+    pub components: Vec<InteractionComponent>,
+    pub resolved: Option<Box<ResolvedData>>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InteractionCallback {
+    #[json(required)]
+    pub interaction: InteractionCallbackInteraction,
+    pub resource: Option<Box<InteractionCallbackResource>>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InteractionCallbackInteraction {
+    pub id: Snowflake,
+    #[json("type", required)]
+    pub kind: InteractionType,
+    pub activity_instance_id: Option<String>,
+    pub response_message_id: Option<Snowflake>,
+    pub response_message_loading: bool,
+    pub response_message_ephemeral: bool,
+    pub channel_id: Option<Snowflake>,
+    pub guild_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InteractionCallbackResource {
+    #[json("type", required)]
+    pub kind: InteractionCallbackType,
+    pub activity_instance: Option<InteractionCallbackActivityInstance>,
+    pub message: Option<Box<Message>>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InteractionCallbackActivityInstance {
+    pub id: String,
+}
+
+request! {
+    pub struct Modal(custom_id: String, title: String) {
+        components: [Component] with component,
+    }
+}
+
+request! {
+    pub struct SkuPurchaseEligibility(eligible: bool) {
+        ineligible_reason: SkuIneligibilityReason,
+        ineligible_reason_description: String,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct InteractionResponse {
+    parts: Parts,
+}
+
+impl InteractionResponse {
+    pub fn message(message: impl Into<CreateMessage>) -> InteractionResponse {
+        let message: CreateMessage = message.into();
+        InteractionResponse::of(InteractionCallbackType::ChannelMessageWithSource).carrying(message.into())
+    }
+
+    pub fn defer() -> InteractionResponse {
+        InteractionResponse::of(InteractionCallbackType::DeferredChannelMessageWithSource)
+    }
+
+    pub fn update(message: impl Into<CreateMessage>) -> InteractionResponse {
+        let message: CreateMessage = message.into();
+        InteractionResponse::of(InteractionCallbackType::UpdateMessage).carrying(message.into())
+    }
+
+    pub fn defer_update() -> InteractionResponse {
+        InteractionResponse::of(InteractionCallbackType::DeferredUpdateMessage)
+    }
+
+    pub fn modal(modal: Modal) -> InteractionResponse {
+        InteractionResponse::of(InteractionCallbackType::Modal).carrying(modal.into())
+    }
+
+    pub fn choices(choices: impl IntoIterator<Item = impl Into<ApplicationCommandOptionChoice>>) -> InteractionResponse {
+        let choices: Vec<ApplicationCommandOptionChoice> = gather(choices);
+        let mut data = Parts::with_body();
+        data.set("choices", choices);
+        InteractionResponse::of(InteractionCallbackType::ApplicationCommandAutocompleteResult).carrying(data)
+    }
+
+    pub fn launch_activity() -> InteractionResponse {
+        InteractionResponse::of(InteractionCallbackType::LaunchActivity)
+    }
+
+    pub fn sku_purchase_eligibility(eligibility: impl Into<SkuPurchaseEligibility>) -> InteractionResponse {
+        let eligibility: SkuPurchaseEligibility = eligibility.into();
+        InteractionResponse::of(InteractionCallbackType::SocialLayerSkuPurchaseEligibility).carrying(eligibility.into())
+    }
+
+    pub fn pong() -> InteractionResponse {
+        InteractionResponse::of(InteractionCallbackType::Pong)
+    }
+
+    pub fn ephemeral(mut self) -> InteractionResponse {
+        self.parts.add_flag(Some("data"), MessageFlags::EPHEMERAL.bits());
+        self
+    }
+
+    pub fn with_response(mut self) -> InteractionResponse {
+        self.parts.ask("with_response", true);
+        self
+    }
+
+    fn of(kind: InteractionCallbackType) -> InteractionResponse {
+        let mut parts = Parts::with_body();
+        parts.set("type", kind);
+        InteractionResponse { parts }
+    }
+
+    fn carrying(mut self, data: Parts) -> InteractionResponse {
+        self.parts.nest("data", data);
+        self
+    }
+}
+
+impl ToJson for InteractionResponse {
+    fn to_json(&self) -> JsonValue {
+        self.parts.to_json()
+    }
+}
+
+impl From<InteractionResponse> for Parts {
+    fn from(response: InteractionResponse) -> Parts {
+        response.parts
+    }
+}
+
+impl From<CreateMessage> for InteractionResponse {
+    fn from(message: CreateMessage) -> InteractionResponse {
+        InteractionResponse::message(message)
+    }
+}
+
+impl From<Modal> for InteractionResponse {
+    fn from(modal: Modal) -> InteractionResponse {
+        InteractionResponse::modal(modal)
+    }
+}
+
+from_content! {
+    InteractionResponse
+}
+
+impl Interaction {
+    pub fn author(&self) -> Option<&User> {
+        match &self.member {
+            Some(member) => member.user.as_deref(),
+            None => self.user.as_deref(),
+        }
+    }
+
+    pub fn command_name(&self) -> Option<&str> {
+        self.data.name.as_deref()
+    }
+
+    pub fn subcommand_group(&self) -> Option<&str> {
+        match self.data.options.first() {
+            Some(option) if is_group(option) => Some(option.name.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn subcommand(&self) -> Option<&str> {
+        match self.data.options.first() {
+            Some(option) if is_subcommand(option) => Some(option.name.as_str()),
+            Some(option) if is_group(option) => option.options.first().map(|inner| inner.name.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn options(&self) -> &[InteractionDataOption] {
+        let mut options = self.data.options.as_slice();
+        while let Some(first) = options.first() {
+            if !is_group(first) && !is_subcommand(first) {
+                break;
+            }
+            options = first.options.as_slice();
+        }
+        options
+    }
+
+    pub fn option(&self, name: &str) -> Option<&OptionValue> {
+        self.options().iter().find(|option| option.name.as_str() == name).and_then(|option| option.value.as_ref())
+    }
+
+    pub fn focused(&self) -> Option<&InteractionDataOption> {
+        self.options().iter().find(|option| option.focused)
+    }
+
+    pub fn custom_id(&self) -> Option<&str> {
+        self.data.custom_id.as_deref()
+    }
+
+    pub fn field(&self, custom_id: &str) -> Option<&InteractionComponent> {
+        named(self.data.components.as_slice(), custom_id)
+    }
+
+    pub fn string(&self, name: &str) -> Option<&str> {
+        match self.option(name) {
+            Some(value) => value.as_str(),
+            None => self.answer(name).and_then(|value| value.as_str()),
+        }
+    }
+
+    pub fn integer(&self, name: &str) -> Option<i64> {
+        match self.option(name) {
+            Some(value) => value.as_i64(),
+            None => self.written(name).and_then(|text| text.parse::<i64>().ok()),
+        }
+    }
+
+    pub fn number(&self, name: &str) -> Option<f64> {
+        match self.option(name) {
+            Some(value) => value.as_f64(),
+            None => self.written(name).and_then(|text| text.parse::<f64>().ok()).filter(|number| number.is_finite()),
+        }
+    }
+
+    pub fn boolean(&self, name: &str) -> Option<bool> {
+        match self.option(name) {
+            Some(value) => value.as_bool(),
+            None => self.answer(name).and_then(|value| value.as_bool()),
+        }
+    }
+
+    pub fn color(&self, name: &str) -> Option<Color> {
+        self.answer(name).and_then(|value| Color::from_json(value).ok())
+    }
+
+    pub fn values(&self, name: &str) -> &[String] {
+        match self.field(name) {
+            Some(field) => field.values.as_slice(),
+            None if self.custom_id() == Some(name) => self.data.values.as_slice(),
+            None => &[],
+        }
+    }
+
+    pub fn id(&self, name: &str) -> Option<Snowflake> {
+        match self.option(name) {
+            Some(value) => value.as_id(),
+            None => self.values(name).first().and_then(|value| Snowflake::parse(value.as_str())),
+        }
+    }
+
+    pub fn user(&self, name: &str) -> Option<&User> {
+        self.resolved(name, |resolved| &resolved.users)
+    }
+
+    pub fn member(&self, name: &str) -> Option<&GuildMember> {
+        self.resolved(name, |resolved| &resolved.members)
+    }
+
+    pub fn role(&self, name: &str) -> Option<&Role> {
+        self.resolved(name, |resolved| &resolved.roles)
+    }
+
+    pub fn channel(&self, name: &str) -> Option<&Channel> {
+        self.resolved(name, |resolved| &resolved.channels)
+    }
+
+    pub fn attachment(&self, name: &str) -> Option<&Attachment> {
+        self.resolved(name, |resolved| &resolved.attachments)
+    }
+
+    pub fn target_user(&self) -> Option<&User> {
+        self.data.resolved.users.get(&self.data.target_id?)
+    }
+
+    pub fn target_message(&self) -> Option<&Message> {
+        self.data.resolved.messages.get(&self.data.target_id?)
+    }
+
+    fn answer(&self, name: &str) -> Option<&JsonValue> {
+        self.field(name).and_then(|field| field.value.as_ref())
+    }
+
+    fn written(&self, name: &str) -> Option<&str> {
+        match self.answer(name) {
+            Some(JsonValue::String(text)) | Some(JsonValue::Number(text)) => Some(text.trim()),
+            _ => None,
+        }
+    }
+
+    fn resolved<T>(&self, name: &str, pick: fn(&ResolvedData) -> &BTreeMap<Snowflake, T>) -> Option<&T> {
+        let id = self.id(name)?;
+        let own = self.field(name).and_then(|field| field.resolved.as_deref());
+        own.and_then(|resolved| pick(resolved).get(&id)).or_else(|| pick(&self.data.resolved).get(&id))
+    }
+}
+
+fn is_group(option: &InteractionDataOption) -> bool {
+    option.kind == ApplicationCommandOptionType::SubCommandGroup
+}
+
+fn is_subcommand(option: &InteractionDataOption) -> bool {
+    option.kind == ApplicationCommandOptionType::SubCommand
+}
+
+fn named<'a>(components: &'a [InteractionComponent], custom_id: &str) -> Option<&'a InteractionComponent> {
+    for component in components {
+        if component.custom_id.as_deref() == Some(custom_id) {
+            return Some(component);
+        }
+        if let Some(inner) = &component.component {
+            if inner.custom_id.as_deref() == Some(custom_id) {
+                return Some(inner);
+            }
+        }
+        if let Some(found) = named(component.components.as_slice(), custom_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+impl Rest {
+    pub fn respond(&self, interaction: &Interaction, response: impl Into<InteractionResponse>) -> Result<(), Error> {
+        self.create_interaction_response(interaction.id, interaction.token.as_str(), response)?;
+        Ok(())
+    }
+
+    pub fn edit_response(&self, interaction: &Interaction, request: impl Into<EditWebhookMessage>) -> Result<Message, Error> {
+        self.edit_original_interaction_response(interaction.application_id, interaction.token.as_str(), request)
+    }
+
+    pub fn delete_response(&self, interaction: &Interaction) -> Result<(), Error> {
+        self.delete_original_interaction_response(interaction.application_id, interaction.token.as_str())
+    }
+
+    pub fn follow_up(&self, interaction: &Interaction, request: impl Into<ExecuteWebhook>) -> Result<Message, Error> {
+        self.create_followup_message(interaction.application_id, interaction.token.as_str(), request)
+    }
+
+    pub fn create_interaction_response(
+        &self,
+        interaction_id: Snowflake,
+        token: &str,
+        response: impl Into<InteractionResponse>,
+    ) -> Result<Option<InteractionCallback>, Error> {
+        let response: InteractionResponse = response.into();
+        self.post(format!("/interactions/{interaction_id}/{}/callback", encode_path_segment(token)), response)
+    }
+
+    pub fn get_original_interaction_response(&self, application_id: Snowflake, token: &str) -> Result<Message, Error> {
+        self.get(format!("{}/messages/@original", webhook(application_id, token)), ())
+    }
+
+    pub fn edit_original_interaction_response(
+        &self,
+        application_id: Snowflake,
+        token: &str,
+        request: impl Into<EditWebhookMessage>,
+    ) -> Result<Message, Error> {
+        self.patch(format!("{}/messages/@original", webhook(application_id, token)), request.into())
+    }
+
+    pub fn delete_original_interaction_response(&self, application_id: Snowflake, token: &str) -> Result<(), Error> {
+        self.delete(format!("{}/messages/@original", webhook(application_id, token)), ())
+    }
+
+    pub fn create_followup_message(&self, application_id: Snowflake, token: &str, request: impl Into<ExecuteWebhook>) -> Result<Message, Error> {
+        self.post(webhook(application_id, token), request.into())
+    }
+
+    pub fn get_followup_message(&self, application_id: Snowflake, token: &str, message_id: Snowflake) -> Result<Message, Error> {
+        self.get(format!("{}/messages/{message_id}", webhook(application_id, token)), ())
+    }
+
+    pub fn edit_followup_message(
+        &self,
+        application_id: Snowflake,
+        token: &str,
+        message_id: Snowflake,
+        request: impl Into<EditWebhookMessage>,
+    ) -> Result<Message, Error> {
+        self.patch(format!("{}/messages/{message_id}", webhook(application_id, token)), request.into())
+    }
+
+    pub fn delete_followup_message(&self, application_id: Snowflake, token: &str, message_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("{}/messages/{message_id}", webhook(application_id, token)), ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    fn json(response: impl Into<InteractionResponse>) -> String {
+        let response: InteractionResponse = response.into();
+        format!("{}", response.to_json())
+    }
+
+    fn read(data: &str) -> Interaction {
+        let text = format!(
+            "{{\"id\":\"1\",\"application_id\":\"2\",\"type\":2,\"token\":\"t\",\"version\":1,\"app_permissions\":\"8\",\"member\":{{\"user\":{{\"id\":\"5\",\"username\":\"rattle\"}},\"roles\":[],\"permissions\":\"8\"}},\"data\":{}}}",
+            data
+        );
+        Interaction::from_json(&JsonValue::parse(text.as_str()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn every_function_asks_its_route() {
+        let interaction = read("{\"id\":\"9\",\"name\":\"ping\",\"type\":1}");
+        routes! { rest
+            "POST /interactions/1/t/callback" => rest.respond(&interaction, "Pong"),
+            "PATCH /webhooks/2/t/messages/@original" => rest.edit_response(&interaction, "Done"),
+            "DELETE /webhooks/2/t/messages/@original" => rest.delete_response(&interaction),
+            "POST /webhooks/2/t" => rest.follow_up(&interaction, "And this"),
+            "POST /interactions/1/a%2Fb/callback?with_response=true" => rest.create_interaction_response(id(1), "a/b", InteractionResponse::defer().with_response()),
+            "GET /webhooks/2/t/messages/@original" => rest.get_original_interaction_response(id(2), "t"),
+            "PATCH /webhooks/2/t/messages/@original" => rest.edit_original_interaction_response(id(2), "t", "Done"),
+            "DELETE /webhooks/2/t/messages/@original" => rest.delete_original_interaction_response(id(2), "t"),
+            "POST /webhooks/2/t" => rest.create_followup_message(id(2), "t", "And this"),
+            "GET /webhooks/2/t/messages/3" => rest.get_followup_message(id(2), "t", id(3)),
+            "PATCH /webhooks/2/t/messages/3" => rest.edit_followup_message(id(2), "t", id(3), "Or this"),
+            "DELETE /webhooks/2/t/messages/3" => rest.delete_followup_message(id(2), "t", id(3)),
+        }
+    }
+
+    #[test]
+    fn answers_have_the_shape_discord_reads() {
+        assert_eq!(json("hi"), "{\"type\":4,\"data\":{\"content\":\"hi\"}}");
+        assert_eq!(json(InteractionResponse::message("hi").ephemeral()), "{\"type\":4,\"data\":{\"content\":\"hi\",\"flags\":64}}");
+        assert_eq!(json(InteractionResponse::defer()), "{\"type\":5}");
+        assert_eq!(json(InteractionResponse::defer().ephemeral()), "{\"type\":5,\"data\":{\"flags\":64}}");
+        assert_eq!(json(InteractionResponse::defer_update()), "{\"type\":6}");
+        assert_eq!(json(InteractionResponse::update("new")), "{\"type\":7,\"data\":{\"content\":\"new\"}}");
+        assert_eq!(
+            json(InteractionResponse::choices([ApplicationCommandOptionChoice::new("One", 1), ApplicationCommandOptionChoice::new("Two", "2")])),
+            "{\"type\":8,\"data\":{\"choices\":[{\"name\":\"One\",\"value\":1},{\"name\":\"Two\",\"value\":\"2\"}]}}"
+        );
+        assert_eq!(json(InteractionResponse::launch_activity()), "{\"type\":12}");
+        assert_eq!(json(InteractionResponse::pong()), "{\"type\":1}");
+        assert_eq!(json(InteractionResponse::sku_purchase_eligibility(true)), "{\"type\":13,\"data\":{\"eligible\":true}}");
+        let owned = SkuPurchaseEligibility::new(false).ineligible_reason(SkuIneligibilityReason::OwnsSkuOrBundleComponent);
+        assert_eq!(json(InteractionResponse::sku_purchase_eligibility(owned)), "{\"type\":13,\"data\":{\"eligible\":false,\"ineligible_reason\":1}}");
+    }
+
+    #[test]
+    fn a_modal_asks_with_labels() {
+        let modal = Modal::new("form", "About you").component(Label::new("Name", TextInput::new("name", TextInputStyle::Short).max_length(40)));
+        assert_eq!(
+            json(modal),
+            "{\"type\":9,\"data\":{\"custom_id\":\"form\",\"title\":\"About you\",\"components\":[{\"type\":18,\"label\":\"Name\",\"component\":{\"type\":4,\"custom_id\":\"name\",\"style\":1,\"max_length\":40}}]}}"
+        );
+    }
+
+    #[test]
+    fn files_and_questions_go_with_an_answer() {
+        let parts = Parts::from(InteractionResponse::message(CreateMessage::from("hi").file("a.txt", "a")).with_response());
+        assert_eq!(parts.query(), "?with_response=true");
+        assert!(parts.encode().0.unwrap().starts_with("multipart/form-data"));
+    }
+
+    #[test]
+    fn options_are_read_by_name() {
+        let interaction = read("{\"id\":\"9\",\"name\":\"say\",\"type\":1,\"options\":[{\"name\":\"text\",\"type\":3,\"value\":\"hi\"},{\"name\":\"times\",\"type\":4,\"value\":3},{\"name\":\"share\",\"type\":10,\"value\":0.5},{\"name\":\"loud\",\"type\":5,\"value\":true},{\"name\":\"who\",\"type\":6,\"value\":\"7\"}],\"resolved\":{\"users\":{\"7\":{\"id\":\"7\",\"username\":\"ana\"}},\"members\":{\"7\":{\"roles\":[],\"permissions\":\"0\",\"nick\":\"Ana\"}}}}");
+        assert_eq!(interaction.command_name(), Some("say"));
+        assert_eq!(interaction.subcommand(), None);
+        assert_eq!(interaction.string("text"), Some("hi"));
+        assert_eq!(interaction.integer("times"), Some(3));
+        assert_eq!(interaction.number("times"), Some(3.0));
+        assert_eq!(interaction.number("share"), Some(0.5));
+        assert_eq!(interaction.boolean("loud"), Some(true));
+        assert_eq!(interaction.string("missing"), None);
+        assert_eq!(interaction.id("who"), Some(id(7)));
+        assert_eq!(interaction.user("who").unwrap().username, "ana");
+        assert_eq!(interaction.member("who").unwrap().nick.as_deref(), Some("Ana"));
+        assert!(interaction.role("who").is_none());
+        assert_eq!(interaction.author().unwrap().username, "rattle");
+    }
+
+    #[test]
+    fn options_of_a_subcommand_are_read_the_same_way() {
+        let interaction = read("{\"id\":\"9\",\"name\":\"role\",\"type\":1,\"options\":[{\"name\":\"staff\",\"type\":2,\"options\":[{\"name\":\"add\",\"type\":1,\"options\":[{\"name\":\"why\",\"type\":3,\"value\":\"new\",\"focused\":true}]}]}]}");
+        assert_eq!(interaction.subcommand_group(), Some("staff"));
+        assert_eq!(interaction.subcommand(), Some("add"));
+        assert_eq!(interaction.string("why"), Some("new"));
+        assert_eq!(interaction.focused().unwrap().name, "why");
+        let interaction = read("{\"id\":\"9\",\"name\":\"role\",\"type\":1,\"options\":[{\"name\":\"list\",\"type\":1}]}");
+        assert_eq!(interaction.subcommand_group(), None);
+        assert_eq!(interaction.subcommand(), Some("list"));
+        assert!(interaction.options().is_empty());
+    }
+
+    #[test]
+    fn a_form_is_read_by_name() {
+        let interaction = read("{\"custom_id\":\"form\",\"components\":[{\"type\":18,\"id\":1,\"component\":{\"type\":4,\"id\":2,\"custom_id\":\"name\",\"value\":\"Ana\"}},{\"type\":18,\"id\":3,\"component\":{\"type\":3,\"id\":4,\"custom_id\":\"likes\",\"values\":[\"a\",\"b\"]}},{\"type\":1,\"id\":5,\"components\":[{\"type\":4,\"id\":6,\"custom_id\":\"old\",\"value\":\"x\"}]},{\"type\":18,\"id\":7,\"component\":{\"type\":23,\"id\":8,\"custom_id\":\"ok\",\"value\":true}}]}");
+        assert_eq!(interaction.custom_id(), Some("form"));
+        assert_eq!(interaction.string("name"), Some("Ana"));
+        assert_eq!(interaction.string("old"), Some("x"));
+        assert_eq!(interaction.values("likes"), &[String::from("a"), String::from("b")]);
+        assert_eq!(interaction.boolean("ok"), Some(true));
+        assert!(interaction.field("none").is_none());
+    }
+
+    #[test]
+    fn a_number_and_a_color_in_a_form_are_read_as_such() {
+        let interaction = read("{\"custom_id\":\"form\",\"components\":[{\"type\":18,\"component\":{\"type\":4,\"custom_id\":\"age\",\"value\":\" 42 \"}},{\"type\":18,\"component\":{\"type\":4,\"custom_id\":\"height\",\"value\":\"1.75\"}},{\"type\":18,\"component\":{\"type\":28,\"custom_id\":\"ink\",\"value\":5793266}},{\"type\":18,\"component\":{\"type\":28,\"custom_id\":\"paper\",\"value\":null}}]}");
+        assert_eq!(interaction.integer("age"), Some(42));
+        assert_eq!(interaction.number("height"), Some(1.75));
+        assert_eq!(interaction.integer("height"), None);
+        assert_eq!(interaction.color("ink"), Some(Color::BLURPLE));
+        assert_eq!(interaction.color("paper"), None);
+        assert_eq!(interaction.number("ink"), Some(5793266.0));
+    }
+
+    #[test]
+    fn who_was_chosen_in_a_form_comes_with_the_form() {
+        let ana = "{\"users\":{\"7\":{\"id\":\"7\",\"username\":\"ana\"}}}";
+        let whole = read(format!("{{\"custom_id\":\"form\",\"resolved\":{},\"components\":[{{\"type\":18,\"component\":{{\"type\":5,\"custom_id\":\"who\",\"values\":[\"7\"]}}}}]}}", ana).as_str());
+        let inside = read(format!("{{\"custom_id\":\"form\",\"components\":[{{\"type\":18,\"component\":{{\"type\":5,\"custom_id\":\"who\",\"values\":[\"7\"],\"resolved\":{}}}}}]}}", ana).as_str());
+        for interaction in [whole, inside] {
+            assert_eq!(interaction.user("who").unwrap().username, "ana");
+            assert!(interaction.role("who").is_none());
+        }
+    }
+
+    #[test]
+    fn a_menu_and_a_target_are_read_too() {
+        let interaction = read("{\"custom_id\":\"who\",\"component_type\":5,\"values\":[\"7\"],\"resolved\":{\"users\":{\"7\":{\"id\":\"7\",\"username\":\"ana\"}}}}");
+        assert_eq!(interaction.values("who"), &[String::from("7")]);
+        assert_eq!(interaction.user("who").unwrap().username, "ana");
+        let interaction = read("{\"id\":\"9\",\"name\":\"Report\",\"type\":2,\"target_id\":\"7\",\"resolved\":{\"users\":{\"7\":{\"id\":\"7\",\"username\":\"ana\"}}}}");
+        assert_eq!(interaction.target_user().unwrap().username, "ana");
+        assert!(interaction.target_message().is_none());
+    }
+}

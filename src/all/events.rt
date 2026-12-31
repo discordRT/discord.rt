@@ -1,0 +1,694 @@
+use crate::declare::{codes, Object};
+use crate::*;
+use std::boxed::Box;
+use std::fmt;
+use std::string::String;
+use std::time::Duration;
+use std::vec::Vec;
+
+macro_rules! events {
+    ($($name:literal => $event:ident($kind:ident),)*) => {
+        #[derive(Drop, Clone, Debug, PartialEq)]
+        #[non_exhaustive]
+        pub enum Event {
+            $($event($kind),)*
+            Resumed,
+            GuildUnavailable(UnavailableGuild),
+            Reconnecting(Reconnecting),
+            Unknown(UnknownEvent),
+        }
+
+        impl Event {
+            pub(crate) fn read(name: &str, data: JsonValue) -> Event {
+                let read = match name {
+                    "RESUMED" => return Event::Resumed,
+                    "GUILD_CREATE" | "GUILD_DELETE" if is_unavailable(&data) => UnavailableGuild::from_json(&data).map(Event::GuildUnavailable),
+                    $($name => $kind::from_json(&data).map(Event::$event),)*
+                    _ => return Event::Unknown(UnknownEvent { name: String::from(name), data, error: None }),
+                };
+                match read {
+                    Ok(event) => event,
+                    Err(error) => Event::Unknown(UnknownEvent { name: String::from(name), data, error: Some(error) }),
+                }
+            }
+        }
+    };
+}
+
+events! {
+    "READY" => Ready(Ready),
+    "RATE_LIMITED" => RateLimited(RateLimited),
+    "APPLICATION_COMMAND_PERMISSIONS_UPDATE" => ApplicationCommandPermissionsUpdate(GuildApplicationCommandPermissions),
+    "AUTO_MODERATION_RULE_CREATE" => AutoModerationRuleCreate(AutoModerationRule),
+    "AUTO_MODERATION_RULE_UPDATE" => AutoModerationRuleUpdate(AutoModerationRule),
+    "AUTO_MODERATION_RULE_DELETE" => AutoModerationRuleDelete(AutoModerationRule),
+    "AUTO_MODERATION_ACTION_EXECUTION" => AutoModerationActionExecution(AutoModerationActionExecution),
+    "CHANNEL_CREATE" => ChannelCreate(Channel),
+    "CHANNEL_UPDATE" => ChannelUpdate(Channel),
+    "CHANNEL_DELETE" => ChannelDelete(Channel),
+    "CHANNEL_INFO" => ChannelInfo(ChannelInfo),
+    "CHANNEL_PINS_UPDATE" => ChannelPinsUpdate(ChannelPinsUpdate),
+    "THREAD_CREATE" => ThreadCreate(Channel),
+    "THREAD_UPDATE" => ThreadUpdate(Channel),
+    "THREAD_DELETE" => ThreadDelete(Channel),
+    "THREAD_LIST_SYNC" => ThreadListSync(ThreadListSync),
+    "THREAD_MEMBER_UPDATE" => ThreadMemberUpdate(ThreadMemberUpdate),
+    "THREAD_MEMBERS_UPDATE" => ThreadMembersUpdate(ThreadMembersUpdate),
+    "ENTITLEMENT_CREATE" => EntitlementCreate(Entitlement),
+    "ENTITLEMENT_UPDATE" => EntitlementUpdate(Entitlement),
+    "ENTITLEMENT_DELETE" => EntitlementDelete(Entitlement),
+    "GUILD_CREATE" => GuildCreate(GuildCreate),
+    "GUILD_UPDATE" => GuildUpdate(Guild),
+    "GUILD_DELETE" => GuildDelete(UnavailableGuild),
+    "GUILD_AUDIT_LOG_ENTRY_CREATE" => GuildAuditLogEntryCreate(GuildAuditLogEntryCreate),
+    "GUILD_BAN_ADD" => GuildBanAdd(GuildBanAdd),
+    "GUILD_BAN_REMOVE" => GuildBanRemove(GuildBanRemove),
+    "GUILD_EMOJIS_UPDATE" => GuildEmojisUpdate(GuildEmojisUpdate),
+    "GUILD_STICKERS_UPDATE" => GuildStickersUpdate(GuildStickersUpdate),
+    "GUILD_INTEGRATIONS_UPDATE" => GuildIntegrationsUpdate(GuildIntegrationsUpdate),
+    "GUILD_MEMBER_ADD" => GuildMemberAdd(GuildMemberAdd),
+    "GUILD_MEMBER_REMOVE" => GuildMemberRemove(GuildMemberRemove),
+    "GUILD_MEMBER_UPDATE" => GuildMemberUpdate(GuildMemberUpdate),
+    "GUILD_MEMBERS_CHUNK" => GuildMembersChunk(GuildMembersChunk),
+    "GUILD_ROLE_CREATE" => GuildRoleCreate(GuildRoleCreate),
+    "GUILD_ROLE_UPDATE" => GuildRoleUpdate(GuildRoleUpdate),
+    "GUILD_ROLE_DELETE" => GuildRoleDelete(GuildRoleDelete),
+    "GUILD_SCHEDULED_EVENT_CREATE" => GuildScheduledEventCreate(GuildScheduledEvent),
+    "GUILD_SCHEDULED_EVENT_UPDATE" => GuildScheduledEventUpdate(GuildScheduledEvent),
+    "GUILD_SCHEDULED_EVENT_DELETE" => GuildScheduledEventDelete(GuildScheduledEvent),
+    "GUILD_SCHEDULED_EVENT_USER_ADD" => GuildScheduledEventUserAdd(GuildScheduledEventUserAdd),
+    "GUILD_SCHEDULED_EVENT_USER_REMOVE" => GuildScheduledEventUserRemove(GuildScheduledEventUserRemove),
+    "GUILD_SOUNDBOARD_SOUND_CREATE" => GuildSoundboardSoundCreate(SoundboardSound),
+    "GUILD_SOUNDBOARD_SOUND_UPDATE" => GuildSoundboardSoundUpdate(SoundboardSound),
+    "GUILD_SOUNDBOARD_SOUND_DELETE" => GuildSoundboardSoundDelete(GuildSoundboardSoundDelete),
+    "GUILD_SOUNDBOARD_SOUNDS_UPDATE" => GuildSoundboardSoundsUpdate(GuildSoundboardSoundsUpdate),
+    "SOUNDBOARD_SOUNDS" => SoundboardSounds(SoundboardSounds),
+    "INTEGRATION_CREATE" => IntegrationCreate(IntegrationCreate),
+    "INTEGRATION_UPDATE" => IntegrationUpdate(IntegrationUpdate),
+    "INTEGRATION_DELETE" => IntegrationDelete(IntegrationDelete),
+    "INTERACTION_CREATE" => InteractionCreate(Interaction),
+    "INVITE_CREATE" => InviteCreate(InviteCreate),
+    "INVITE_DELETE" => InviteDelete(InviteDelete),
+    "MESSAGE_CREATE" => MessageCreate(Message),
+    "MESSAGE_UPDATE" => MessageUpdate(Message),
+    "MESSAGE_DELETE" => MessageDelete(MessageDelete),
+    "MESSAGE_DELETE_BULK" => MessageDeleteBulk(MessageDeleteBulk),
+    "MESSAGE_REACTION_ADD" => MessageReactionAdd(MessageReactionAdd),
+    "MESSAGE_REACTION_REMOVE" => MessageReactionRemove(MessageReactionRemove),
+    "MESSAGE_REACTION_REMOVE_ALL" => MessageReactionRemoveAll(MessageReactionRemoveAll),
+    "MESSAGE_REACTION_REMOVE_EMOJI" => MessageReactionRemoveEmoji(MessageReactionRemoveEmoji),
+    "MESSAGE_POLL_VOTE_ADD" => MessagePollVoteAdd(MessagePollVoteAdd),
+    "MESSAGE_POLL_VOTE_REMOVE" => MessagePollVoteRemove(MessagePollVoteRemove),
+    "PRESENCE_UPDATE" => PresenceUpdate(PresenceUpdate),
+    "STAGE_INSTANCE_CREATE" => StageInstanceCreate(StageInstance),
+    "STAGE_INSTANCE_UPDATE" => StageInstanceUpdate(StageInstance),
+    "STAGE_INSTANCE_DELETE" => StageInstanceDelete(StageInstance),
+    "SUBSCRIPTION_CREATE" => SubscriptionCreate(Subscription),
+    "SUBSCRIPTION_UPDATE" => SubscriptionUpdate(Subscription),
+    "SUBSCRIPTION_DELETE" => SubscriptionDelete(Subscription),
+    "TYPING_START" => TypingStart(TypingStart),
+    "USER_UPDATE" => UserUpdate(User),
+    "VOICE_CHANNEL_EFFECT_SEND" => VoiceChannelEffectSend(VoiceChannelEffectSend),
+    "VOICE_CHANNEL_START_TIME_UPDATE" => VoiceChannelStartTimeUpdate(VoiceChannelStartTimeUpdate),
+    "VOICE_CHANNEL_STATUS_UPDATE" => VoiceChannelStatusUpdate(VoiceChannelStatusUpdate),
+    "VOICE_STATE_UPDATE" => VoiceStateUpdate(VoiceState),
+    "VOICE_SERVER_UPDATE" => VoiceServerUpdate(VoiceServerUpdate),
+    "WEBHOOKS_UPDATE" => WebhooksUpdate(WebhooksUpdate),
+}
+
+fn is_unavailable(data: &JsonValue) -> bool {
+    data.get("unavailable").and_then(|value| value.as_bool()) == Some(true)
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct UnknownEvent {
+    pub name: String,
+    pub data: JsonValue,
+    pub error: Option<DecodeError>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Reconnecting {
+    pub shard: u32,
+    pub resuming: bool,
+    pub delay: Duration,
+    pub code: Option<u16>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Ready {
+    pub v: i64,
+    #[json(required)]
+    pub user: User,
+    pub guilds: Vec<UnavailableGuild>,
+    pub session_id: String,
+    pub resume_gateway_url: String,
+    pub shard: Vec<i64>,
+    #[json(required)]
+    pub application: PartialApplication,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct RateLimited {
+    pub opcode: i64,
+    pub retry_after: f64,
+    pub meta: Option<JsonValue>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct AutoModerationActionExecution {
+    pub guild_id: Snowflake,
+    #[json(required)]
+    pub action: AutoModerationAction,
+    pub rule_id: Snowflake,
+    pub rule_trigger_type: AutoModerationTriggerType,
+    pub user_id: Snowflake,
+    pub channel_id: Option<Snowflake>,
+    pub message_id: Option<Snowflake>,
+    pub alert_system_message_id: Option<Snowflake>,
+    pub content: String,
+    pub matched_keyword: Option<String>,
+    pub matched_content: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ChannelInfo {
+    pub guild_id: Snowflake,
+    pub channels: Vec<ChannelInfoChannel>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ChannelInfoChannel {
+    pub id: Snowflake,
+    pub status: Option<String>,
+    pub voice_start_time: Option<i64>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ChannelPinsUpdate {
+    pub guild_id: Option<Snowflake>,
+    pub channel_id: Snowflake,
+    pub last_pin_timestamp: Option<Timestamp>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ThreadListSync {
+    pub guild_id: Snowflake,
+    pub channel_ids: Vec<Snowflake>,
+    pub threads: Vec<Channel>,
+    pub members: Vec<ThreadMember>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ThreadMemberUpdate {
+    pub guild_id: Snowflake,
+    #[json(flatten)]
+    pub member: ThreadMember,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ThreadMembersUpdate {
+    pub id: Snowflake,
+    pub guild_id: Snowflake,
+    pub member_count: i64,
+    pub added_members: Vec<ThreadMember>,
+    pub removed_member_ids: Vec<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildCreate {
+    #[json(flatten)]
+    pub guild: Guild,
+    pub joined_at: Timestamp,
+    pub large: bool,
+    pub unavailable: bool,
+    pub member_count: i64,
+    pub voice_states: Vec<VoiceState>,
+    pub members: Vec<GuildMember>,
+    pub channels: Vec<Channel>,
+    pub threads: Vec<Channel>,
+    pub presences: Vec<PresenceUpdate>,
+    pub stage_instances: Vec<StageInstance>,
+    pub guild_scheduled_events: Vec<GuildScheduledEvent>,
+    pub soundboard_sounds: Vec<SoundboardSound>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildAuditLogEntryCreate {
+    pub guild_id: Snowflake,
+    #[json(flatten)]
+    pub entry: AuditLogEntry,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildBanAdd {
+    pub guild_id: Snowflake,
+    #[json(required)]
+    pub user: User,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildBanRemove {
+    pub guild_id: Snowflake,
+    #[json(required)]
+    pub user: User,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildEmojisUpdate {
+    pub guild_id: Snowflake,
+    pub emojis: Vec<Emoji>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildStickersUpdate {
+    pub guild_id: Snowflake,
+    pub stickers: Vec<Sticker>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildIntegrationsUpdate {
+    pub guild_id: Snowflake,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildMemberAdd {
+    pub guild_id: Snowflake,
+    #[json(flatten)]
+    pub member: GuildMember,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildMemberRemove {
+    pub guild_id: Snowflake,
+    #[json(required)]
+    pub user: User,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildMemberUpdate {
+    pub guild_id: Snowflake,
+    pub roles: Vec<Snowflake>,
+    #[json(required)]
+    pub user: User,
+    pub nick: Option<String>,
+    pub avatar: Option<String>,
+    pub banner: Option<String>,
+    pub joined_at: Option<Timestamp>,
+    pub premium_since: Option<Timestamp>,
+    pub deaf: Option<bool>,
+    pub mute: Option<bool>,
+    pub pending: bool,
+    pub communication_disabled_until: Option<Timestamp>,
+    pub flags: GuildMemberFlags,
+    pub avatar_decoration_data: Option<AvatarDecorationData>,
+    pub collectibles: Option<Collectibles>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildMembersChunk {
+    pub guild_id: Snowflake,
+    pub members: Vec<GuildMember>,
+    pub chunk_index: i64,
+    pub chunk_count: i64,
+    pub not_found: Vec<String>,
+    pub presences: Vec<PresenceUpdate>,
+    pub nonce: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildRoleCreate {
+    pub guild_id: Snowflake,
+    #[json(required)]
+    pub role: Role,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildRoleUpdate {
+    pub guild_id: Snowflake,
+    #[json(required)]
+    pub role: Role,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildRoleDelete {
+    pub guild_id: Snowflake,
+    pub role_id: Snowflake,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildScheduledEventUserAdd {
+    pub guild_scheduled_event_id: Snowflake,
+    pub user_id: Snowflake,
+    pub guild_id: Snowflake,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildScheduledEventUserRemove {
+    pub guild_scheduled_event_id: Snowflake,
+    pub user_id: Snowflake,
+    pub guild_id: Snowflake,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildSoundboardSoundDelete {
+    pub sound_id: Snowflake,
+    pub guild_id: Snowflake,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildSoundboardSoundsUpdate {
+    pub soundboard_sounds: Vec<SoundboardSound>,
+    pub guild_id: Snowflake,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct SoundboardSounds {
+    pub soundboard_sounds: Vec<SoundboardSound>,
+    pub guild_id: Snowflake,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct IntegrationCreate {
+    pub guild_id: Snowflake,
+    #[json(flatten)]
+    pub integration: Integration,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct IntegrationUpdate {
+    pub guild_id: Snowflake,
+    #[json(flatten)]
+    pub integration: Integration,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct IntegrationDelete {
+    pub id: Snowflake,
+    pub guild_id: Snowflake,
+    pub application_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InviteCreate {
+    pub channel_id: Snowflake,
+    pub code: String,
+    pub created_at: Timestamp,
+    pub guild_id: Option<Snowflake>,
+    pub inviter: Option<Box<User>>,
+    pub max_age: i64,
+    pub max_uses: i64,
+    pub target_type: Option<InviteTargetType>,
+    pub target_user: Option<Box<User>>,
+    pub target_application: Option<PartialApplication>,
+    pub temporary: bool,
+    pub uses: i64,
+    pub expires_at: Option<Timestamp>,
+    pub role_ids: Vec<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct InviteDelete {
+    pub channel_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    pub code: String,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageDelete {
+    pub id: Snowflake,
+    pub channel_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageDeleteBulk {
+    pub ids: Vec<Snowflake>,
+    pub channel_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageReactionAdd {
+    pub user_id: Snowflake,
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    pub member: Option<Box<GuildMember>>,
+    pub emoji: PartialEmoji,
+    pub message_author_id: Option<Snowflake>,
+    pub burst: bool,
+    pub burst_colors: Vec<String>,
+    #[json("type")]
+    pub kind: ReactionType,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageReactionRemove {
+    pub user_id: Snowflake,
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    pub emoji: PartialEmoji,
+    pub burst: bool,
+    #[json("type")]
+    pub kind: ReactionType,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageReactionRemoveAll {
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessageReactionRemoveEmoji {
+    pub channel_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    pub message_id: Snowflake,
+    pub emoji: PartialEmoji,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessagePollVoteAdd {
+    pub user_id: Snowflake,
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    pub answer_id: i64,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct MessagePollVoteRemove {
+    pub user_id: Snowflake,
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    pub answer_id: i64,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct TypingStart {
+    pub channel_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    pub user_id: Snowflake,
+    pub timestamp: i64,
+    pub member: Option<Box<GuildMember>>,
+}
+
+codes! {
+    pub enum VoiceChannelEffectAnimationType {
+        Premium = 0,
+        Basic = 1,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct VoiceChannelEffectSend {
+    pub channel_id: Snowflake,
+    pub guild_id: Snowflake,
+    pub user_id: Snowflake,
+    pub emoji: Option<PartialEmoji>,
+    pub animation_type: Option<VoiceChannelEffectAnimationType>,
+    pub animation_id: Option<i64>,
+    pub sound_id: Option<Snowflake>,
+    pub sound_volume: Option<f64>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct VoiceChannelStartTimeUpdate {
+    pub id: Snowflake,
+    pub guild_id: Snowflake,
+    pub voice_start_time: Option<i64>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct VoiceChannelStatusUpdate {
+    pub id: Snowflake,
+    pub guild_id: Snowflake,
+    pub status: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct VoiceServerUpdate {
+    pub token: String,
+    pub guild_id: Snowflake,
+    pub endpoint: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct WebhooksUpdate {
+    pub guild_id: Snowflake,
+    pub channel_id: Snowflake,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GatewayError {
+    AuthenticationFailed,
+    InvalidShard,
+    ShardingRequired,
+    InvalidApiVersion,
+    InvalidIntents,
+    DisallowedIntents,
+    PayloadTooLarge,
+    Stopped,
+}
+impl GatewayError {
+    pub(crate) fn of(code: u16) -> GatewayError {
+        match code {
+            4004 => GatewayError::AuthenticationFailed,
+            4010 => GatewayError::InvalidShard,
+            4011 => GatewayError::ShardingRequired,
+            4012 => GatewayError::InvalidApiVersion,
+            4013 => GatewayError::InvalidIntents,
+            4014 => GatewayError::DisallowedIntents,
+            _ => GatewayError::Stopped,
+        }
+    }
+}
+
+impl fmt::Display for GatewayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            GatewayError::AuthenticationFailed => "Discord refused the token",
+            GatewayError::InvalidShard => "the shard is not valid",
+            GatewayError::ShardingRequired => "the bot is in too many servers for this number of shards",
+            GatewayError::InvalidApiVersion => "this version of the Gateway is not valid",
+            GatewayError::InvalidIntents => "an intent is not valid",
+            GatewayError::DisallowedIntents => "the bot asks for an intent that is off: turn it on in the Developer Portal, on the Bot page",
+            GatewayError::PayloadTooLarge => "the command is larger than the 4096 bytes the Gateway accepts",
+            GatewayError::Stopped => "the bot has stopped",
+        })
+    }
+}
+
+impl std::error::Error for GatewayError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Event, Snowflake};
+
+    fn read(name: &str, data: &str) -> Event {
+        Event::read(name, JsonValue::parse(data).unwrap())
+    }
+
+    #[test]
+    fn a_server_that_is_down_is_not_a_server_that_left() {
+        match read("GUILD_DELETE", "{\"id\":\"7\",\"unavailable\":true}") {
+            Event::GuildUnavailable(guild) => assert_eq!(guild.id, Snowflake::new(7)),
+            other => panic!("{:?}", other),
+        }
+        match read("GUILD_DELETE", "{\"id\":\"7\"}") {
+            Event::GuildDelete(guild) => assert_eq!(guild.id, Snowflake::new(7)),
+            other => panic!("{:?}", other),
+        }
+        match read("GUILD_CREATE", "{\"id\":\"7\",\"unavailable\":true}") {
+            Event::GuildUnavailable(guild) => assert_eq!(guild.id, Snowflake::new(7)),
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[test]
+    fn an_event_that_cannot_be_read_is_not_lost() {
+        match read("SOMETHING_NEW", "{\"a\":1}") {
+            Event::Unknown(event) => {
+                assert_eq!(event.name, "SOMETHING_NEW");
+                assert_eq!(event.error, None);
+            }
+            other => panic!("{:?}", other),
+        }
+        match read("TYPING_START", "{\"channel_id\":\"1\",\"user_id\":true}") {
+            Event::Unknown(event) => {
+                assert_eq!(event.name, "TYPING_START");
+                assert_eq!(event.error.unwrap().path(), "user_id");
+                assert_eq!(format!("{}", event.data), "{\"channel_id\":\"1\",\"user_id\":true}");
+            }
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_message_brings_its_member_and_server() {
+        let event = read("MESSAGE_CREATE", "{\"id\":\"9\",\"channel_id\":\"1\",\"guild_id\":\"3\",\"type\":0,\"content\":\"!ping\",\"timestamp\":\"2026-12-29T10:00:00.000000+00:00\",\"edited_timestamp\":null,\"tts\":false,\"mention_everyone\":false,\"mentions\":[],\"mention_roles\":[],\"attachments\":[],\"embeds\":[],\"pinned\":false,\"author\":{\"id\":\"5\",\"username\":\"ana\",\"discriminator\":\"0\",\"avatar\":null},\"member\":{\"roles\":[\"4\"],\"nick\":\"Ana\",\"joined_at\":\"2020-01-01T00:00:00+00:00\",\"mute\":false,\"deaf\":false}}");
+        match event {
+            Event::MessageCreate(message) => {
+                assert_eq!(message.guild_id, Some(Snowflake::new(3)));
+                assert_eq!(message.member.unwrap().nick.as_deref(), Some("Ana"));
+                assert_eq!(message.content, "!ping");
+            }
+            other => panic!("{:?}", other),
+        }
+    }
+}

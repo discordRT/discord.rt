@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use discord::{Bot, Cache, Error, Event, Intents, Message, Permissions};
+
+fn can_clean(cache: &Cache, message: &Message) -> bool {
+    let allowed = message.guild_id.and_then(|guild_id| cache.guild(guild_id)).zip(message.member.as_deref());
+    match allowed.and_then(|(guild, member)| guild.permissions_in(message.channel_id, message.author.id, member)) {
+        Some(permissions) => permissions.allows(Permissions::MANAGE_MESSAGES),
+        None => false,
+    }
+}
+
+fn clean(bot: &Bot, cache: &Cache, message: &Message) -> Result<(), Error> {
+    if !can_clean(cache, message) {
+        bot.reply(message, "You need the Manage Messages permission")?;
+        return Ok(());
+    }
+    let seen = cache.messages(message.channel_id);
+    let last: Vec<_> = seen.iter().rev().take(10).map(|message| message.id).collect();
+    if last.len() >= 2 {
+        bot.with_reason("Cleaned with !clean").bulk_delete_messages(message.channel_id, last)?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Error> {
+    let token = std::env::var("DISCORD_TOKEN").unwrap_or_default();
+    let bot = Bot::new(token.as_str(), Intents::DEFAULT | Intents::MESSAGE_CONTENT)?;
+    let mut cache = Cache::new().with_messages(100);
+    for event in bot.events() {
+        let event = event?;
+        cache.update(&event);
+        if let Event::MessageCreate(message) = &event {
+            if message.content == "!clean" {
+                if let Err(error) = clean(&bot, &cache, message) {
+                    println!("could not clean: {}", error);
+                }
+            }
+        }
+    }
+    Ok(())
+}

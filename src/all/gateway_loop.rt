@@ -1,0 +1,524 @@
+use crate::gateway::{Identity, Payload, Shard, Step, Turns};
+use crate::gateway_ws::{GatewaySocket, SocketError};
+use crate::random::fill_random;
+use crate::waker::Waker;
+use crate::{GatewayBot, JsonValue, Snowflake};
+use std::mem::take;
+use std::os::fd::RawFd;
+use std::string::String;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+const CONNECT_TIMEOUT_MS: u32 = 10_000;
+const SEND_TIMEOUT_MS: u32 = 10_000;
+const MESSAGES_PER_TURN: u32 = 64;
+const LONGEST_WAIT_MS: u64 = 1_000;
+
+#[derive(Drop, Debug, PartialEq)]
+pub(crate) enum Signal {
+    Event(String, JsonValue),
+    Reconnecting { shard: u32, resuming: bool, delay: Duration, code: Option<u16> },
+    Closed(u16),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Wiring {
+    pub(crate) shards: u32,
+    pub(crate) compressed: bool,
+    pub(crate) local: bool,
+}
+
+pub(crate) struct Gateway {
+    identity: Identity,
+    url: String,
+    wiring: Wiring,
+    shards: Vec<Shard>,
+    sockets: Vec<Option<GatewaySocket>>,
+    turns: Turns,
+    clock: Instant,
+    is_behind: bool,
+}
+
+impl Gateway {
+    pub(crate) fn new(identity: Identity, plan: &GatewayBot, wiring: Wiring) -> Gateway {
+        let mut shards: Vec<Shard> = Vec::new();
+        let mut sockets: Vec<Option<GatewaySocket>> = Vec::new();
+        for id in 0..wiring.shards.max(1) {
+            shards.push(Shard::new(id, wiring.shards.max(1)));
+            sockets.push(None);
+        }
+        let limit = &plan.session_start_limit;
+        let at_once = positive(limit.max_concurrency).clamp(1, shards.len() as u64) as u32;
+        Gateway {
+            identity,
+            url: plan.url.clone(),
+            wiring,
+            shards,
+            sockets,
+            turns: Turns::new(at_once, positive(limit.total), positive(limit.remaining), positive(limit.reset_after)),
+            clock: Instant::now(),
+            is_behind: false,
+        }
+    }
+
+    pub(crate) fn show(&mut self, presence: JsonValue) {
+        for shard in &mut self.shards {
+            shard.show(&presence);
+        }
+        self.identity.presence = Some(presence);
+    }
+
+    pub(crate) fn order(&mut self, guild_id: Snowflake, command: String) {
+        let index = shard_of(guild_id, self.shards.len() as u64) as usize;
+        self.shards[index].order(command);
+    }
+
+    pub(crate) fn poll(&mut self, waker: &Waker) -> Vec<Signal> {
+        let mut out: Vec<Signal> = Vec::new();
+        for index in 0..self.shards.len() {
+            self.connect(index, &mut out);
+        }
+        let mut open: Vec<usize> = Vec::new();
+        let mut doors: Vec<RawFd> = Vec::new();
+        for (index, socket) in self.sockets.iter().enumerate() {
+            if let Some(socket) = socket {
+                open.push(index);
+                doors.push(socket.descriptor());
+            }
+        }
+        let was_behind = take(&mut self.is_behind);
+        let longest = if was_behind || !out.is_empty() { 0 } else { self.free_ms() };
+        let ready = waker.wait(doors.as_slice(), longest);
+        for (at, index) in open.iter().enumerate() {
+            if (ready[at] || was_behind) && !self.read(*index, &mut out) {
+                self.is_behind = true;
+            } else {
+                let now = self.now();
+                let steps = self.shards[*index].tick(now);
+                self.follow(*index, steps, &mut out);
+            }
+            self.send_commands(*index, &mut out);
+        }
+        out
+    }
+
+    fn free_ms(&self) -> u64 {
+        let now = self.now();
+        let mut until = now + LONGEST_WAIT_MS;
+        for shard in &self.shards {
+            let at = if shard.is_due(now) { self.turns.opens_at(shard.id(), now) } else { shard.wakes_at() };
+            until = until.min(at);
+        }
+        until.saturating_sub(now)
+    }
+
+    pub(crate) fn close(&mut self) {
+        for socket in &mut self.sockets {
+            if let Some(mut socket) = socket.take() {
+                socket.close();
+            }
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.elapsed().as_millis() as u64
+    }
+
+    fn connect(&mut self, index: usize, out: &mut Vec<Signal>) {
+        let now = self.now();
+        let shard = &mut self.shards[index];
+        if !shard.is_due(now) {
+            return;
+        }
+        if !shard.has_session() && !self.turns.reserve(shard.id(), now) {
+            if let Some(until) = self.turns.held_until(now) {
+                let step = shard.hold(now, until);
+                self.follow(index, vec![step], out);
+            }
+            return;
+        }
+        let first_share = if self.wiring.local { 1_000 } else { random_share() };
+        let mut url = String::from(shard.connect(now, first_share, self.url.as_str()).trim_end_matches('/'));
+        url.push_str("/?v=10&encoding=json");
+        if self.wiring.compressed {
+            url.push_str("&compress=zlib-stream");
+        }
+        match GatewaySocket::open(url.as_str(), CONNECT_TIMEOUT_MS, self.wiring.local, self.wiring.compressed) {
+            Some(socket) => {
+                self.sockets[index] = Some(socket);
+                self.is_behind = true;
+            }
+            None => self.lose(index, None, out),
+        }
+    }
+
+    fn read(&mut self, index: usize, out: &mut Vec<Signal>) -> bool {
+        for _ in 0..MESSAGES_PER_TURN {
+            let received = match &mut self.sockets[index] {
+                Some(socket) => socket.receive_text(0),
+                None => return true,
+            };
+            let now = self.now();
+            match received {
+                Ok(text) => match Payload::parse(text.as_str()) {
+                    Some(payload) => {
+                        let steps = self.shards[index].read(payload, now, &self.identity);
+                        self.follow(index, steps, out);
+                    }
+                    None => self.lose(index, None, out),
+                },
+                Err(SocketError::Timeout) => return true,
+                Err(SocketError::Failed) => {
+                    let code = self.sockets[index].as_ref().and_then(|socket| socket.close_code());
+                    self.lose(index, code, out);
+                }
+            }
+        }
+        false
+    }
+
+    fn send_commands(&mut self, index: usize, out: &mut Vec<Signal>) {
+        let now = self.now();
+        while let Some(command) = self.shards[index].next_command(now) {
+            if !self.send(index, command.as_str()) {
+                self.shards[index].put_back(command);
+                self.lose(index, None, out);
+                return;
+            }
+        }
+    }
+
+    fn send(&mut self, index: usize, text: &str) -> bool {
+        match &mut self.sockets[index] {
+            Some(socket) => socket.send_text(text, SEND_TIMEOUT_MS),
+            None => false,
+        }
+    }
+
+    fn lose(&mut self, index: usize, code: Option<u16>, out: &mut Vec<Signal>) {
+        let now = self.now();
+        let step = self.shards[index].closed(code, now);
+        self.follow(index, vec![step], out);
+    }
+
+    fn follow(&mut self, index: usize, steps: Vec<Step>, out: &mut Vec<Signal>) {
+        let shard = self.shards[index].id();
+        for step in steps {
+            match step {
+                Step::Identify(text) => {
+                    let now = self.now();
+                    self.turns.spend(shard, now);
+                    if !self.send(index, text.as_str()) {
+                        self.lose(index, None, out);
+                        return;
+                    }
+                }
+                Step::Send(text) => {
+                    if !self.send(index, text.as_str()) {
+                        self.lose(index, None, out);
+                        return;
+                    }
+                }
+                Step::Event(name, data) => out.push(Signal::Event(name, data)),
+                Step::Reconnect { resuming, delay, code } => {
+                    self.hang_up(index);
+                    out.push(Signal::Reconnecting { shard, resuming, delay: Duration::from_millis(delay), code });
+                }
+                Step::Stop(code) => {
+                    self.hang_up(index);
+                    out.push(Signal::Closed(code));
+                }
+            }
+        }
+    }
+
+    fn hang_up(&mut self, index: usize) {
+        self.sockets[index] = None;
+        self.turns.give_back(self.shards[index].id());
+    }
+}
+
+pub(crate) fn shard_of(guild_id: Snowflake, shards: u64) -> u64 {
+    (guild_id.get() >> 22) % shards.max(1)
+}
+
+fn positive(number: i64) -> u64 {
+    number.max(0) as u64
+}
+
+fn random_share() -> u64 {
+    let mut bytes = [0u8; 4];
+    if !fill_random(&mut bytes) {
+        return 1_000;
+    }
+    (u32::from_le_bytes(bytes) % 1_000 + 1) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{shard_of, Gateway, Signal, Wiring};
+    use crate::gateway::Identity;
+    use crate::test_server::{accept_socket, accept_socket_saying, gateway_plan, Peer};
+    use crate::waker::Waker;
+    use crate::{Intents, JsonValue, Snowflake};
+    use std::net::TcpListener;
+    use std::string::String;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use std::vec::Vec;
+
+    const HELLO: &str = r#"{"op":10,"d":{"heartbeat_interval":45000}}"#;
+
+    fn listen() -> (TcpListener, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    fn gateway_that<F: FnOnce(Peer) + Send + 'static>(work: F) -> (u16, thread::JoinHandle<()>) {
+        let (listener, port) = listen();
+        let handle = thread::spawn(move || work(accept_socket(&listener)));
+        (port, handle)
+    }
+
+    fn gateway(port: u16, shards: u32) -> Gateway {
+        let identity = Identity { token: String::from("valid.token"), intents: Intents::GUILDS, large_threshold: None, presence: None };
+        Gateway::new(identity, &gateway_plan(port), Wiring { shards, compressed: false, local: true })
+    }
+
+    fn ready(port: u16) -> String {
+        format!("{{\"t\":\"READY\",\"s\":1,\"op\":0,\"d\":{{\"session_id\":\"abc\",\"resume_gateway_url\":\"ws://127.0.0.1:{}\"}}}}", port)
+    }
+
+    fn turn(gateway: &mut Gateway) -> Vec<Signal> {
+        gateway.poll(&Waker::new())
+    }
+
+    fn collect(gateway: &mut Gateway, wanted: usize) -> Vec<Signal> {
+        let started = Instant::now();
+        let mut out: Vec<Signal> = Vec::new();
+        while out.len() < wanted && started.elapsed() < Duration::from_secs(20) {
+            out.append(&mut turn(gateway));
+        }
+        out
+    }
+
+    fn name_of(signal: &Signal) -> &str {
+        match signal {
+            Signal::Event(name, _) => name.as_str(),
+            Signal::Reconnecting { .. } => "reconnecting",
+            Signal::Closed(_) => "closed",
+        }
+    }
+
+    #[test]
+    fn a_shard_starts_and_says_goodbye() {
+        let (listener, port) = listen();
+        let handle = thread::spawn(move || {
+            let mut peer = accept_socket(&listener);
+            peer.send(HELLO);
+            let identify = peer.receive();
+            peer.send(ready(port).as_str());
+            (identify, peer.receive_bytes())
+        });
+        let mut gateway = gateway(port, 1);
+        assert_eq!(name_of(&collect(&mut gateway, 1)[0]), "READY");
+        gateway.close();
+        let (identify, goodbye) = handle.join().unwrap();
+        let identify = JsonValue::parse(identify.as_str()).unwrap();
+        assert_eq!(identify.get("op").and_then(|op| op.as_number()), Some("2"));
+        assert_eq!(identify.get("d").and_then(|data| data.get("token")).and_then(|token| token.as_str()), Some("valid.token"));
+        assert_eq!(goodbye.as_slice(), [0x03u8, 0xe8]);
+    }
+
+    #[test]
+    fn a_greeting_that_comes_with_the_handshake_is_answered() {
+        let (listener, port) = listen();
+        let handle = thread::spawn(move || {
+            let mut peer = accept_socket_saying(&listener, HELLO);
+            peer.receive();
+            peer.send(ready(port).as_str());
+            peer.wait_until_closed();
+        });
+        let mut gateway = gateway(port, 1);
+        let started = Instant::now();
+        assert_eq!(name_of(&collect(&mut gateway, 1)[0]), "READY");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        gateway.close();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_refused_token_stops_the_shard() {
+        let (port, handle) = gateway_that(|mut peer| {
+            peer.send(HELLO);
+            peer.receive();
+            peer.close(4004);
+        });
+        let mut gateway = gateway(port, 1);
+        assert_eq!(collect(&mut gateway, 1), vec![Signal::Closed(4004)]);
+        assert!(turn(&mut gateway).is_empty());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn heartbeats_follow_real_time() {
+        let (port, handle) = gateway_that(|mut peer| {
+            let started = Instant::now();
+            peer.send(r#"{"op":10,"d":{"heartbeat_interval":1000}}"#);
+            peer.receive();
+            let heartbeat = peer.receive();
+            let waited = started.elapsed();
+            assert_eq!(heartbeat.as_str(), r#"{"op":1,"d":null}"#);
+            assert!(waited >= Duration::from_millis(900));
+            assert!(waited < Duration::from_millis(2_000));
+        });
+        let mut gateway = gateway(port, 1);
+        assert_eq!(name_of(&collect(&mut gateway, 1)[0]), "reconnecting");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn one_turn_delivers_everything_that_arrived() {
+        let (port, handle) = gateway_that(|mut peer| {
+            peer.send(HELLO);
+            peer.receive();
+            let mut burst: Vec<String> = Vec::new();
+            for sequence in 1..41 {
+                burst.push(format!("{{\"t\":\"SOMETHING_NEW\",\"s\":{},\"op\":0,\"d\":{{}}}}", sequence));
+            }
+            peer.send_together(&burst);
+            peer.wait_until_closed();
+        });
+        let mut gateway = gateway(port, 1);
+        let started = Instant::now();
+        let mut turns = 0;
+        let mut total = 0;
+        while total < 40 && started.elapsed() < Duration::from_secs(20) {
+            let found = turn(&mut gateway).len();
+            if found > 0 {
+                turns += 1;
+                total += found;
+            }
+        }
+        assert_eq!(total, 40);
+        assert!(turns <= 4);
+        gateway.close();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_message_of_any_size_arrives_whole() {
+        let mut large = String::from("{\"t\":\"GUILD_CREATE\",\"s\":2,\"op\":0,\"d\":{\"members\":[");
+        for index in 0..100_000 {
+            if index > 0 {
+                large.push(',');
+            }
+            large.push_str(format!("\"member-{:020}\"", index).as_str());
+        }
+        large.push_str("]}}");
+        assert!(large.len() > 2 * 1_024 * 1_024);
+        let (port, handle) = gateway_that(move |mut peer| {
+            peer.send(HELLO);
+            peer.receive();
+            peer.send(large.as_str());
+            peer.send(r#"{"t":"SOMETHING_NEW","s":3,"op":0,"d":{}}"#);
+            peer.wait_until_closed();
+        });
+        let mut gateway = gateway(port, 1);
+        let found = collect(&mut gateway, 2);
+        match &found[0] {
+            Signal::Event(name, data) => {
+                assert_eq!(name.as_str(), "GUILD_CREATE");
+                assert_eq!(data.get("members").and_then(|members| members.as_array()).map(|members| members.len()), Some(100_000));
+            }
+            other => panic!("{:?}", other),
+        }
+        assert_eq!(name_of(&found[1]), "SOMETHING_NEW");
+        gateway.close();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_session_survives_a_reconnection() {
+        let (listener, port) = listen();
+        let handle = thread::spawn(move || {
+            let mut first = accept_socket(&listener);
+            first.send(HELLO);
+            let identify = first.receive();
+            first.send(ready(port).as_str());
+            first.send(r#"{"op":7,"d":null}"#);
+            let first_close = first.receive_bytes();
+            let mut second = accept_socket(&listener);
+            second.send(HELLO);
+            let resume = second.receive();
+            second.send(r#"{"t":"RESUMED","s":2,"op":0,"d":{}}"#);
+            (identify, first_close, resume, second.receive_bytes())
+        });
+        let mut gateway = gateway(port, 1);
+        let found = collect(&mut gateway, 3);
+        assert_eq!(name_of(&found[0]), "READY");
+        assert_eq!(found[1], Signal::Reconnecting { shard: 0, resuming: true, delay: Duration::from_secs(1), code: None });
+        assert_eq!(name_of(&found[2]), "RESUMED");
+        gateway.close();
+        let (identify, first_close, resume, second_close) = handle.join().unwrap();
+        assert!(identify.contains("\"op\":2"));
+        assert_eq!(first_close.as_slice(), [0x0fu8, 0xa0]);
+        assert_eq!(resume.as_str(), r#"{"op":6,"d":{"token":"valid.token","session_id":"abc","seq":1}}"#);
+        assert_eq!(second_close.as_slice(), [0x03u8, 0xe8]);
+    }
+
+    #[test]
+    fn shards_start_one_after_another() {
+        let (listener, port) = listen();
+        let handle = thread::spawn(move || {
+            let mut shards: Vec<String> = Vec::new();
+            let mut peers: Vec<Peer> = Vec::new();
+            let started = Instant::now();
+            for _ in 0..2 {
+                let mut peer = accept_socket(&listener);
+                peer.send(HELLO);
+                let identify = JsonValue::parse(peer.receive().as_str()).unwrap();
+                shards.push(format!("{}", identify.get("d").and_then(|data| data.get("shard")).unwrap()));
+                peers.push(peer);
+            }
+            let waited = started.elapsed();
+            for peer in &mut peers {
+                peer.wait_until_closed();
+            }
+            (shards, waited)
+        });
+        let mut gateway = gateway(port, 2);
+        let started = Instant::now();
+        while !handle.is_finished() && started.elapsed() < Duration::from_secs(7) {
+            turn(&mut gateway);
+        }
+        gateway.close();
+        let (shards, waited) = handle.join().unwrap();
+        assert_eq!(shards, vec![String::from("[0,2]"), String::from("[1,2]")]);
+        assert!(waited >= Duration::from_millis(4_900));
+    }
+
+    #[test]
+    fn commands_reach_the_shard_of_their_server() {
+        let (port, handle) = gateway_that(|mut peer| {
+            peer.send(HELLO);
+            peer.receive();
+            peer.send(r#"{"t":"READY","s":1,"op":0,"d":{}}"#);
+            for expected in ["first", "second", r#"{"op":3,"d":"away"}"#, "third"] {
+                assert_eq!(peer.receive().as_str(), expected);
+            }
+        });
+        let mut gateway = gateway(port, 1);
+        gateway.order(Snowflake::new(1 << 22), String::from("first"));
+        gateway.order(Snowflake::new(2 << 22), String::from("second"));
+        assert_eq!(name_of(&collect(&mut gateway, 1)[0]), "READY");
+        gateway.order(Snowflake::new(2 << 22), String::from("third"));
+        gateway.show(JsonValue::from("away"));
+        assert_eq!(name_of(&collect(&mut gateway, 1)[0]), "reconnecting");
+        handle.join().unwrap();
+        assert_eq!(shard_of(Snowflake::new(0), 2), 0);
+        assert_eq!(shard_of(Snowflake::new(1 << 22), 2), 1);
+        assert_eq!(shard_of(Snowflake::new(2 << 22), 2), 0);
+    }
+}

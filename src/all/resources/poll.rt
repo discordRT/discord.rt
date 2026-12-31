@@ -1,0 +1,124 @@
+use crate::declare::{build, codes, from_text, request, Object};
+use crate::*;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum PollLayoutType {
+        Default = 1,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Poll {
+    pub question: PollMedia,
+    pub answers: Vec<PollAnswer>,
+    pub expiry: Option<Timestamp>,
+    pub allow_multiselect: bool,
+    pub layout_type: PollLayoutType,
+    pub results: Option<PollResults>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PollMedia {
+    pub text: Option<String>,
+    pub emoji: Option<PartialEmoji>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PollAnswer {
+    pub answer_id: i64,
+    pub poll_media: PollMedia,
+}
+
+build! {
+    PollMedia(text: String) {
+        emoji: PartialEmoji,
+    }
+
+    PollAnswer(poll_media: PollMedia) {}
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PollResults {
+    pub is_finalized: bool,
+    pub answer_counts: Vec<PollAnswerCount>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PollAnswerCount {
+    pub id: i64,
+    pub count: i64,
+    pub me_voted: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct PollAnswerVoters {
+    pub users: Vec<User>,
+}
+
+request! {
+    pub struct PollCreateRequest(question: PollMedia) {
+        answers: [PollAnswer] with answer,
+        duration: i64,
+        allow_multiselect: bool,
+        layout_type: PollLayoutType,
+    }
+}
+
+from_text! {
+    PollAnswer
+    PollCreateRequest
+}
+
+request! {
+    pub struct GetAnswerVoters ? {
+        after: Snowflake,
+        limit: i64,
+    }
+}
+
+impl Rest {
+    pub fn get_answer_voters(
+        &self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        answer_id: i64,
+        request: impl Into<GetAnswerVoters>,
+    ) -> Result<PollAnswerVoters, Error> {
+        self.get(format!("/channels/{channel_id}/polls/{message_id}/answers/{answer_id}"), request.into())
+    }
+
+    pub fn end_poll(&self, channel_id: Snowflake, message_id: Snowflake) -> Result<Message, Error> {
+        self.post(format!("/channels/{channel_id}/polls/{message_id}/expire"), ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /channels/1/polls/2/answers/3?after=4&limit=5" => rest.get_answer_voters(id(1), id(2), 3, GetAnswerVoters::new().after(id(4)).limit(5)),
+            "POST /channels/1/polls/2/expire" => rest.end_poll(id(1), id(2)),
+        }
+    }
+
+    #[test]
+    fn a_poll_reads_like_its_question() {
+        let poll = PollCreateRequest::new("Tea?").answer("Yes").answer(PollMedia::new("No").emoji("\u{1F525}")).duration(24);
+        assert_eq!(
+            format!("{}", poll.to_json()),
+            "{\"question\":{\"text\":\"Tea?\"},\"answers\":[{\"poll_media\":{\"text\":\"Yes\"}},{\"poll_media\":{\"text\":\"No\",\"emoji\":{\"name\":\"\u{1F525}\"}}}],\"duration\":24}"
+        );
+    }
+}

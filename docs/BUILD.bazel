@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+genrule(
+    name = "guide_source",
+    srcs = [
+        "GUIDE.md",
+        "guide.awk",
+    ],
+    outs = ["guide.rt"],
+    cmd = "awk -f $(location guide.awk) $(location GUIDE.md) > $@",
+)
+
+rattle_library(
+    name = "guide",
+    srcs = ["guide.rt"],
+    proved = False,
+    root = "guide.rt",
+    deps = [
+        "//:discord",
+        "@rattle//library/std",
+    ],
+)

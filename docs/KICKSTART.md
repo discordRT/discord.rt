@@ -30,7 +30,7 @@ Create the project next to the `rattle` folder, starting from the ping bot:
 mkdir -p my_bot/src
 cd my_bot
 echo 9.3.1 > .bazelversion
-curl -fsSL -o src/main.rt https://raw.githubusercontent.com/discordRT/discord.rt/v0.4.5/examples/ping/src/main.rt
+curl -fsSL -o src/main.rt https://raw.githubusercontent.com/discordRT/discord.rt/v0.5.0/examples/ping/src/main.rt
 ```
 
 `MODULE.bazel` names discord.rt and the version to use. Bazel downloads it from GitHub:
@@ -42,7 +42,7 @@ bazel_dep(name = "discord_rt")
 git_override(
     module_name = "discord_rt",
     remote = "https://github.com/discordRT/discord.rt.git",
-    tag = "v0.4.5",
+    tag = "v0.5.0",
 )
 
 bazel_dep(name = "rattle")
@@ -73,13 +73,78 @@ Enable the Message Content intent for your bot in the [Developer Portal][develop
 DISCORD_TOKEN=your-token bazel run //:bot
 ```
 
-Send `!ping` in a channel the bot can read and it answers `pong`. When the bot cannot go on, it prints the reason: `401: Unauthorized` means the token is wrong, and a missing intent is enabled in the Developer Portal.
+Send `!ping` in a channel the bot can read and it answers `pong`. When the bot cannot go on it prints the reason: `Discord answered 401: Unauthorized` means that the token is wrong, and an intent that is off is turned on in the Developer Portal.
+
+The [guide][guide] shows the next steps: commands, buttons, forms, files, permissions and more.
 
 To move to a newer discord.rt, change the `tag` to another [release][releases].
 
+## Leave it running
+
+Add `o3 = True` to `rattle_binary` for the bot that stays running. Each build takes a few seconds more, and the bot reads and encrypts about twice as fast.
+
+```sh
+bazel build //:bot
+```
+
+The bot is now one file, `bazel-bin/bot`. It runs by itself on any x86-64 Linux with AVX2 and the `ca-certificates` package, so you can copy it to your server.
+
+### Certificate authorities
+
+The bot reads the trusted authorities from the system bundle and folders. Set `SSL_CERT_FILE` to a PEM bundle to replace the default bundle, or `SSL_CERT_DIR` to a colon-separated list of PEM folders to replace the default folders. When only one variable is set, the default locations of the other kind stay in use. Every file in a named folder is read; file names do not need an OpenSSL hash.
+
+### With systemd
+
+Save the token in `/etc/my_bot.env`, as `DISCORD_TOKEN=your-token`, and this in `/etc/systemd/system/my_bot.service`:
+
+```ini
+[Unit]
+Description=My Discord bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/my_bot
+EnvironmentFile=/etc/my_bot.env
+DynamicUser=yes
+StateDirectory=my_bot
+WorkingDirectory=/var/lib/my_bot
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then start it. It comes back by itself when it stops and when the machine restarts:
+
+```sh
+sudo chmod 600 /etc/my_bot.env
+sudo install bazel-bin/bot /usr/local/bin/my_bot
+sudo systemctl enable --now my_bot
+```
+
+`journalctl -u my_bot` shows what it prints, and the files it writes stay in `/var/lib/my_bot`.
+
+### In a container
+
+An empty image is enough. Copy `bazel-bin/bot` next to this `Dockerfile`:
+
+```dockerfile
+FROM scratch
+COPY --from=alpine:3 /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY bot /
+CMD ["/bot"]
+```
+
+```sh
+docker build -t my_bot .
+docker run -d --init --restart unless-stopped -e DISCORD_TOKEN=your-token my_bot
+```
+
 ## Run the examples
 
-Clone discord.rt next to the `rattle` folder to run the [examples][examples], which also cover slash commands and voice:
+Clone discord.rt next to the `rattle` folder to run the [examples][examples]: commands, a form, moderation and voice.
 
 ```sh
 git clone https://github.com/discordRT/discord.rt.git
@@ -93,3 +158,4 @@ DISCORD_TOKEN=your-token bazel run //examples/ping
 [developer-portal]: https://discord.com/developers/applications
 [releases]: https://github.com/discordRT/discord.rt/releases
 [examples]: EXAMPLES.md
+[guide]: GUIDE.md

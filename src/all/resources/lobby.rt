@@ -1,0 +1,260 @@
+use crate::declare::{flags, request, Object};
+use crate::request::Parts;
+use crate::value::{gather, gather_map};
+use crate::*;
+use std::boxed::Box;
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+flags! {
+    pub struct LobbyMemberFlags {
+        CAN_LINK_LOBBY = 1 << 0,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct Lobby {
+    pub id: Snowflake,
+    pub application_id: Snowflake,
+    pub metadata: BTreeMap<String, String>,
+    pub members: Vec<LobbyMember>,
+    pub linked_channel: Option<Box<Channel>>,
+    pub flags: i64,
+    pub override_event_webhooks_url: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct LobbyMember {
+    pub id: Snowflake,
+    pub metadata: BTreeMap<String, String>,
+    pub flags: LobbyMemberFlags,
+    pub additional_name: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct LobbyInvite {
+    pub code: String,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct LobbyMessage {
+    pub id: Snowflake,
+    #[json("type", required)]
+    pub kind: MessageType,
+    pub content: String,
+    pub lobby_id: Snowflake,
+    pub channel_id: Snowflake,
+    #[json(required)]
+    pub author: User,
+    pub lobby_member: Option<MessageLobbyMember>,
+    pub metadata: BTreeMap<String, String>,
+    pub moderation_metadata: BTreeMap<String, String>,
+    pub flags: MessageFlags,
+    pub application_id: Option<Snowflake>,
+    pub timestamp: Option<Timestamp>,
+    pub edited_timestamp: Option<Timestamp>,
+}
+
+request! {
+    pub struct LobbyMemberRequest(id: Snowflake) {
+        metadata: {String => String},
+        flags: LobbyMemberFlags,
+        additional_name: String or clear_additional_name,
+    }
+}
+
+request! {
+    pub struct BulkLobbyMemberRequest(id: Snowflake) {
+        metadata: {String => String},
+        flags: LobbyMemberFlags,
+        additional_name: String or clear_additional_name,
+        remove_member: bool,
+    }
+}
+
+request! {
+    pub struct CreateLobby {
+        metadata: {String => String},
+        members: [LobbyMemberRequest] with member,
+        idle_timeout_seconds: i64,
+        flags: i64,
+        name: String,
+        override_event_webhooks_url: String,
+    }
+}
+
+request! {
+    pub struct CreateOrJoinLobby(secret: String) {
+        idle_timeout_seconds: i64,
+        lobby_metadata: {String => String},
+        member_metadata: {String => String},
+        flags: i64,
+        name: String,
+    }
+}
+
+request! {
+    pub struct ModifyLobby {
+        metadata: {String => String},
+        members: [LobbyMemberRequest] with member,
+        idle_timeout_seconds: i64,
+        flags: i64,
+        name: String,
+        override_event_webhooks_url: String or clear_override_event_webhooks_url,
+    }
+}
+
+request! {
+    pub struct AddLobbyMember {
+        metadata: {String => String},
+        flags: LobbyMemberFlags,
+        additional_name: String or clear_additional_name,
+    }
+}
+
+request! {
+    pub struct LinkChannelToLobby(channel_id: Snowflake) {}
+}
+
+request! {
+    pub struct SendLobbyMessage(content: String) {
+        metadata: {String => String},
+        flags: MessageFlags,
+    }
+}
+
+request! {
+    pub struct GetLobbyMessages ? {
+        limit: i64,
+    }
+}
+
+impl Rest {
+    pub fn create_lobby(&self, request: impl Into<CreateLobby>) -> Result<Lobby, Error> {
+        self.post("/lobbies", request.into())
+    }
+
+    pub fn create_or_join_lobby(&self, request: impl Into<CreateOrJoinLobby>) -> Result<Lobby, Error> {
+        self.put("/lobbies", request.into())
+    }
+
+    pub fn get_lobby(&self, lobby_id: Snowflake) -> Result<Lobby, Error> {
+        self.get(format!("/lobbies/{lobby_id}"), ())
+    }
+
+    pub fn modify_lobby(&self, lobby_id: Snowflake, request: impl Into<ModifyLobby>) -> Result<Lobby, Error> {
+        self.patch(format!("/lobbies/{lobby_id}"), request.into())
+    }
+
+    pub fn delete_lobby(&self, lobby_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/lobbies/{lobby_id}"), ())
+    }
+
+    pub fn add_lobby_member(&self, lobby_id: Snowflake, user_id: Snowflake, request: impl Into<AddLobbyMember>) -> Result<LobbyMember, Error> {
+        self.put(format!("/lobbies/{lobby_id}/members/{user_id}"), request.into())
+    }
+
+    pub fn bulk_update_lobby_members(
+        &self,
+        lobby_id: Snowflake,
+        members: impl IntoIterator<Item = impl Into<BulkLobbyMemberRequest>>,
+    ) -> Result<Vec<LobbyMember>, Error> {
+        let members: Vec<BulkLobbyMemberRequest> = gather(members);
+        self.post(format!("/lobbies/{lobby_id}/members/bulk"), Parts::of(&members))
+    }
+
+    pub fn remove_lobby_member(&self, lobby_id: Snowflake, user_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/lobbies/{lobby_id}/members/{user_id}"), ())
+    }
+
+    pub fn leave_lobby(&self, lobby_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/lobbies/{lobby_id}/members/@me"), ())
+    }
+
+    pub fn link_channel_to_lobby(&self, lobby_id: Snowflake, request: impl Into<LinkChannelToLobby>) -> Result<Lobby, Error> {
+        self.patch(format!("/lobbies/{lobby_id}/channel-linking"), request.into())
+    }
+
+    pub fn unlink_channel_from_lobby(&self, lobby_id: Snowflake) -> Result<Lobby, Error> {
+        self.patch(format!("/lobbies/{lobby_id}/channel-linking"), ())
+    }
+
+    pub fn create_lobby_channel_invite_for_self(&self, lobby_id: Snowflake) -> Result<LobbyInvite, Error> {
+        self.post(format!("/lobbies/{lobby_id}/members/@me/invites"), ())
+    }
+
+    pub fn create_lobby_channel_invite_for_user(&self, lobby_id: Snowflake, user_id: Snowflake) -> Result<LobbyInvite, Error> {
+        self.post(format!("/lobbies/{lobby_id}/members/{user_id}/invites"), ())
+    }
+
+    pub fn send_lobby_message(&self, lobby_id: Snowflake, request: impl Into<SendLobbyMessage>) -> Result<LobbyMessage, Error> {
+        self.post(format!("/lobbies/{lobby_id}/messages"), request.into())
+    }
+
+    pub fn get_lobby_messages(&self, lobby_id: Snowflake, request: impl Into<GetLobbyMessages>) -> Result<Vec<LobbyMessage>, Error> {
+        self.get(format!("/lobbies/{lobby_id}/messages"), request.into())
+    }
+
+    pub fn update_lobby_message_moderation_metadata(
+        &self,
+        lobby_id: Snowflake,
+        message_id: Snowflake,
+        metadata: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Result<(), Error> {
+        let metadata: BTreeMap<String, String> = gather_map(metadata);
+        self.put(format!("/lobbies/{lobby_id}/messages/{message_id}/moderation-metadata"), Parts::of(&metadata))
+    }
+
+    pub fn update_user_message_external_moderation_metadata(
+        &self,
+        user_id: Snowflake,
+        other_user_id: Snowflake,
+        message_id: Snowflake,
+        metadata: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Result<(), Error> {
+        let metadata: BTreeMap<String, String> = gather_map(metadata);
+        self.put(format!("/partner-sdk/dms/{user_id}/{other_user_id}/messages/{message_id}/moderation-metadata"), Parts::of(&metadata))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "POST /lobbies" => rest.create_lobby(CreateLobby::new().member(id(2)).idle_timeout_seconds(300)),
+            "PUT /lobbies" => rest.create_or_join_lobby("match-7"),
+            "GET /lobbies/1" => rest.get_lobby(id(1)),
+            "PATCH /lobbies/1" => rest.modify_lobby(id(1), ModifyLobby::new().metadata([("map", "desert")])),
+            "DELETE /lobbies/1" => rest.delete_lobby(id(1)),
+            "PUT /lobbies/1/members/2" => rest.add_lobby_member(id(1), id(2), AddLobbyMember::new().flags(LobbyMemberFlags::CAN_LINK_LOBBY)),
+            "POST /lobbies/1/members/bulk" => rest.bulk_update_lobby_members(id(1), [BulkLobbyMemberRequest::new(id(2)).remove_member(true)]),
+            "DELETE /lobbies/1/members/2" => rest.remove_lobby_member(id(1), id(2)),
+            "DELETE /lobbies/1/members/@me" => rest.leave_lobby(id(1)),
+            "PATCH /lobbies/1/channel-linking" => rest.link_channel_to_lobby(id(1), id(3)),
+            "PATCH /lobbies/1/channel-linking" => rest.unlink_channel_from_lobby(id(1)),
+            "POST /lobbies/1/members/@me/invites" => rest.create_lobby_channel_invite_for_self(id(1)),
+            "POST /lobbies/1/members/2/invites" => rest.create_lobby_channel_invite_for_user(id(1), id(2)),
+            "POST /lobbies/1/messages" => rest.send_lobby_message(id(1), "Ready?"),
+            "GET /lobbies/1/messages?limit=5" => rest.get_lobby_messages(id(1), GetLobbyMessages::new().limit(5)),
+            "PUT /lobbies/1/messages/2/moderation-metadata" => rest.update_lobby_message_moderation_metadata(id(1), id(2), [("action", "hide")]),
+            "PUT /partner-sdk/dms/1/2/messages/3/moderation-metadata" => rest.update_user_message_external_moderation_metadata(id(1), id(2), id(3), [("action", "blur")]),
+        }
+    }
+
+    #[test]
+    fn a_name_in_a_lobby_can_be_given_and_taken() {
+        let named = LobbyMemberRequest::new(id(2)).metadata([("team", "red")]).additional_name("Vex");
+        assert_eq!(format!("{}", named.to_json()), "{\"id\":\"2\",\"metadata\":{\"team\":\"red\"},\"additional_name\":\"Vex\"}");
+        let bare = BulkLobbyMemberRequest::new(id(2)).clear_additional_name();
+        assert_eq!(format!("{}", bare.to_json()), "{\"id\":\"2\",\"additional_name\":null}");
+    }
+}

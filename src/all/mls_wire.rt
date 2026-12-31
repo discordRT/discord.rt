@@ -1,18 +1,11 @@
+use super::crypto_aead::{Cipher, TAG_BYTES};
 use super::hpke::HpkeSealed;
 use super::mls_codec::{read_vec_varint, write_vec_varint, MlsError};
 use super::mls_crypto::{
     decrypt_with_label, expand_with_label, hash, mac, ref_hash, sign_with_label, verify_with_label,
     welcome_secret_for, MlsCipherSuite, MlsCryptoError,
 };
-use super::voice_crypto::{aes128_gcm_decrypt, aes128_gcm_encrypt, VoiceCryptoError};
 use std::vec::Vec;
-
-fn wire_crypto(error: VoiceCryptoError) -> MlsError {
-    match error {
-        VoiceCryptoError::InvalidArgument => MlsError::InvalidArgument,
-        _ => MlsError::Crypto,
-    }
-}
 
 fn suite_crypto(error: MlsCryptoError) -> MlsError {
     match error {
@@ -276,12 +269,6 @@ impl WireCapabilities {
             proposals: u16_list(proposals),
             credentials: u16_list(credentials),
         }
-    }
-    pub fn supports_version(&self, version: u16) -> bool {
-        u16_list_contains(self.versions.as_slice(), version)
-    }
-    pub fn supports_cipher_suite(&self, cipher_suite: u16) -> bool {
-        u16_list_contains(self.cipher_suites.as_slice(), cipher_suite)
     }
     pub fn supports_credential(&self, credential_type: u16) -> bool {
         u16_list_contains(self.credentials.as_slice(), credential_type)
@@ -1014,6 +1001,7 @@ pub struct WirePreSharedKeyId {
 }
 
 impl WirePreSharedKeyId {
+    #[cfg(test)]
     pub fn external(psk_id: Vec<u8>, psk_nonce: Vec<u8>) -> WirePreSharedKeyId {
         WirePreSharedKeyId {
             psk_type: 1,
@@ -1024,6 +1012,7 @@ impl WirePreSharedKeyId {
             psk_nonce,
         }
     }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
         self.encode(&mut out);
@@ -1161,9 +1150,6 @@ impl WireGroupSecrets {
             Some(secret) => Some(secret.as_slice()),
             None => None,
         }
-    }
-    pub fn psk_count(&self) -> usize {
-        self.psks.len()
     }
 }
 
@@ -1589,15 +1575,6 @@ impl WireCommit {
         self.encode(&mut out);
         out
     }
-    pub fn proposal_count(&self) -> usize {
-        self.proposals.len()
-    }
-    pub fn has_path(&self) -> bool {
-        match &self.path {
-            Some(_) => true,
-            None => false,
-        }
-    }
 }
 
 #[derive(Drop, Clone)]
@@ -1607,16 +1584,18 @@ pub struct WireSender {
 }
 
 impl WireSender {
-    pub fn member(leaf_index: u32) -> WireSender {
-        WireSender {
-            sender_type: 1,
-            index: leaf_index,
-        }
-    }
+    #[cfg(test)]
     pub fn external(sender_index: u32) -> WireSender {
         WireSender {
             sender_type: 2,
             index: sender_index,
+        }
+    }
+
+    pub fn member(leaf_index: u32) -> WireSender {
+        WireSender {
+            sender_type: 1,
+            index: leaf_index,
         }
     }
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -2087,18 +2066,6 @@ impl WireMlsMessage {
             body: WireMlsMessageBody::Public(message),
         }
     }
-    pub fn from_welcome(welcome: WireWelcome) -> WireMlsMessage {
-        WireMlsMessage {
-            version: 1,
-            body: WireMlsMessageBody::Welcome(welcome),
-        }
-    }
-    pub fn from_key_package(package: WireKeyPackage) -> WireMlsMessage {
-        WireMlsMessage {
-            version: 1,
-            body: WireMlsMessageBody::KeyPackage(package),
-        }
-    }
     pub fn decode(data: &[u8], pos: &mut usize) -> Result<WireMlsMessage, MlsError> {
         let version = read_u16(data, pos)?;
         if version != 1 {
@@ -2210,36 +2177,17 @@ impl WireMlsMessage {
             _ => None,
         }
     }
-    pub fn private_message(&self) -> Option<&WirePrivateMessage> {
-        match &self.body {
-            WireMlsMessageBody::Private(message) => Some(message),
-            _ => None,
-        }
-    }
 }
 
-#[derive(Drop, Clone)]
-pub struct WireWelcomeJoin {
-    group_secrets: WireGroupSecrets,
-    group_info: WireGroupInfo,
-}
-
-impl WireWelcomeJoin {
-    pub fn group_secrets(&self) -> &WireGroupSecrets {
-        &self.group_secrets
-    }
-    pub fn group_info(&self) -> &WireGroupInfo {
-        &self.group_info
-    }
+fn group_info_cipher(welcome_secret: &[u8]) -> Result<(Cipher, Vec<u8>), MlsError> {
+    let key = expand_with_label(welcome_secret, "key", b"", 16).map_err(suite_crypto)?;
+    let nonce = expand_with_label(welcome_secret, "nonce", b"", 12).map_err(suite_crypto)?;
+    Ok((Cipher::aes(key.as_slice()).ok_or(MlsError::Crypto)?, nonce))
 }
 
 pub fn seal_group_info(welcome_secret: &[u8], group_info: &[u8]) -> Result<Vec<u8>, MlsError> {
-    let key = expand_with_label(welcome_secret, "key", b"", 16).map_err(suite_crypto)?;
-    let nonce = expand_with_label(welcome_secret, "nonce", b"", 12).map_err(suite_crypto)?;
-    match aes128_gcm_encrypt(key.as_slice(), nonce.as_slice(), b"", group_info) {
-        Ok(value) => Ok(value),
-        Err(error) => Err(wire_crypto(error)),
-    }
+    let (cipher, nonce) = group_info_cipher(welcome_secret)?;
+    Ok(cipher.seal(nonce.as_slice(), b"", group_info))
 }
 
 pub fn open_group_info(welcome: &WireWelcome, joiner_secret: &[u8], psk_secret: &[u8]) -> Result<WireGroupInfo, MlsError> {
@@ -2247,19 +2195,15 @@ pub fn open_group_info(welcome: &WireWelcome, joiner_secret: &[u8], psk_secret: 
         Ok(value) => value,
         Err(error) => return Err(suite_crypto(error)),
     };
-    let key = expand_with_label(welcome_secret.as_slice(), "key", b"", 16).map_err(suite_crypto)?;
-    let nonce = expand_with_label(welcome_secret.as_slice(), "nonce", b"", 12).map_err(suite_crypto)?;
+    let (cipher, nonce) = group_info_cipher(welcome_secret.as_slice())?;
     let data = welcome.encrypted_group_info.as_slice();
-    if data.len() < 16 {
+    if data.len() < TAG_BYTES {
         return Err(MlsError::WelcomeInvalid);
     }
-    let end = data.len();
-    let split = end - 16;
-    let ciphertext = &data[0..split];
-    let tag = &data[split..end];
-    match aes128_gcm_decrypt(key.as_slice(), nonce.as_slice(), b"", ciphertext, tag) {
-        Ok(value) => WireGroupInfo::from_bytes(value.as_slice()),
-        Err(error) => Err(wire_crypto(error)),
+    let (sealed, tag) = data.split_at(data.len() - TAG_BYTES);
+    match cipher.open(nonce.as_slice(), b"", sealed, tag) {
+        Some(value) => WireGroupInfo::from_bytes(value.as_slice()),
+        None => Err(MlsError::Crypto),
     }
 }
 
@@ -2290,259 +2234,147 @@ pub fn open_group_secrets(
     }
 }
 
-pub fn open_welcome(
-    welcome: &WireWelcome,
-    key_package: &WireKeyPackage,
-    init_secret_key: &[u8],
-) -> Result<WireWelcomeJoin, MlsError> {
-    let group_secrets = open_group_secrets(welcome, key_package, init_secret_key)?;
-    let no_psk = [0u8; 32];
-    let group_info = open_group_info(welcome, group_secrets.joiner_secret(), &no_psk)?;
-    Ok(WireWelcomeJoin {
-        group_secrets,
-        group_info,
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        confirmation_tag_for, confirmed_transcript_hash, interim_transcript_hash, open_welcome,
-        WireAuthenticatedContent, WireCapabilities, WireCommit, WireCredential, WireFramedContent, WireGroupContext,
-        WireFramedContentBody, WireGroupSecrets, WireKeyPackage, WireLeafNode, WireLifetime, WireMlsMessage,
-        WireMlsMessageBody, WireNode, WireParentNode, WirePreSharedKeyId, WireProposal,
-        WireProposalOrRef, WirePublicMessage, WireRatchetTree, WireReInit, WireSender,
-    };
+    use super::*;
     use crate::crypto_hash::hmac_sha256_bytes;
-    use crate::all::damage::Damage;
-    use crate::mls_crypto::{
-        generate_hpke_key_pair, generate_signature_key_pair, MlsCipherSuite, MlsEpochSecrets,
-    };
-    use std::string::String;
-    use std::vec::Vec;
+    use crate::damage::Damage;
+    use crate::mls_crypto::{generate_hpke_key_pair, generate_signature_key_pair, MlsEpochSecrets};
+    use crate::vectors::{bytes, cases, hex, read, suite};
 
-    const V0_MLS_WELCOME: &str = "000100030001409820b476143a05c9998ec979b6238fee883a9f465ed4b6ea2c694b2258e51dba7d5f20e1410ed962d691c2df6625d4ce889f322ae9ebdeff7a20cca524968e78d41c0140544245da924c89675bbc415e713ba2daf036bdab200d1dad416de001089cbf99918fb57f26658f117df2e8925aeb60a009636d6f64fab5b66debf02aeefbd0a7e1927196f9bfd2796a1706586b7d0bc39d11d47a0b4102117b239baf2f747e56ac7f8b2868966ef5507fff8dcf31aaca212734fd903b73f3b4eac307ba16d00afe4e8714ddb9af0e313287b8786df09ed99447bcedc8b8fdaa5fff19339f7a176801c1224a0e0c1f701dcc7fe9183a632b88b5f91f2c5780be8f9c2a40ed9157dd57ebb729733cbdece565f6e00bb59406b531775c66d6c52491de29dd1b64e293046d06c68477e0ecd1b22d704d1cdc4615b03f98bde98535ac9f0eee6b7c7a0ccb8ac39157aa846be24dcffcb05a5f048b346f0479f83bcf3bfa23c6a3bb3b7652f565d52295598ccd4714fead52ca595a6d613b907c322079325cd3af24eda3544457aa76d2930c43c1e40e22d290a57f8f3a9dd6121a7b";
-    const V0_MLS_GROUP_INFO: &str = "00010004000100011057f89bad9b38b906d15100f720422e900000000000000000204791deb51610ceeee4333b92eb02dbaeff2f29809ba66bfa105233e478f0b7072000000000000000000000000000000000000000000000000000000000000000000600030300000040d5000240ad40ab010120d64aa6e8d92e72e40f5ee1e4530c5f15e8b1088fdb27191807ea682dce8722232038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001020001000002000101000000006408842400000000647750340040409126d4860e4813c5cfddc8943406bcf5a6052ee28f48e41d1feebdd6f833cfc9cffcb3d25cb6306060f86273abce10b21d73c8b48f1868ca0d7311507899a7000004212046f72a2aadd9061959785bde73e922df0de3bae3c6aefc29a1e2e7b0f4f4987d203466c4297e35375676e20ccc765b1e46973e9468c1679da707be06be0971be8500000000404022f616969d2bc9bbf0aa710e211c4e695be3383a3485c31857dcb7cadc40cb690bf12d9a3eb460134f3b414e8b7a0ebcdd37de2c1c52fb97bb8e376ade02de0b";
-    const V0_MLS_KEY_PACKAGE: &str = "000100050001000120c749ea08b3d33784ecf799c150ed8a43580e1cc12a1a893822547ba3c021ac76201e44ee2a27540d5c65a3f1e07bcb2ba558959ad22168d4de7f180201a9b666222038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001060001000200030200010c00010002000300040005000702000101000000006408842400000000647750340040404cdfef1fdc8d04758353f3f07c2fe7282fa0215ddc72441a33124ef5106df858f86f57aefe08f255450df1243b630b8dd3912cbf2d94af7612fa4a07420cb70d004040136da188e3b773e12e76c9be654f7b51fc94bb8f7d53059e7ce2421d9226e8d1637209d3d65ed1ab0a198e1e63e2052dfdae85609f7d06951cf62ef66a12b300";
-    const V0_RATCHET_TREE: &str = "40ab010120d64aa6e8d92e72e40f5ee1e4530c5f15e8b1088fdb27191807ea682dce8722232038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001020001000002000101000000006408842400000000647750340040409126d4860e4813c5cfddc8943406bcf5a6052ee28f48e41d1feebdd6f833cfc9cffcb3d25cb6306060f86273abce10b21d73c8b48f1868ca0d7311507899a700";
-    const V0_GROUP_SECRETS: &str = "202eb97ae1eb1dc7d2edc7abedc1806d51586fd809158efd35750ec0bba07597bb01208e8d7b33c44685790983f63d6369e27ecc736e5d2dd01d3c0cabef2c024d7bee40430120e3d4395d880476e1e06489bf690796b79a773ed975fc9af065c0c6d06560346d208c09533add638383daea1225c51ae1b7963eb7ee94a006b1af72655d8c093785";
-    const V0_ADD_PROPOSAL: &str = "000100012014daaedfec3b04ca1b49695697b85e1e278c2b5851d031afe35ff0611aaec9602024a768c73a100ccceb3e062790bca6f17d95ae5567c0bfbdd9ba52bbd84e9a18203170de95c16a387572fe5bc68757c56b68537f336ece7262b192c8be238da980000103426f62020001060001000200030200010c0001000200030004000500070200010100000000640884240000000064775034004040f40844a8d907c710f5da6423d30b4a0161924242931cc213bb2aff6f953550887f16f12d72248690e1cc15045d51b5796a1afc5f521e8f2cf9975ed38ffaa307004040b0ffdb7f714e1a040e43f0e493f08eac215269b52b321112edb66a4bd2bd2136c8bf55dd9adbf3fc2a27395647bc74760d5b5b36c8a19050ad4f7c377b0b1d0e";
-    const V0_UPDATE_PROPOSAL: &str = "204a0d03e2b803722c73418e923a97dbf75702074f293e71a9c8d734c83be15c312038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001060001000200030002000802000102004040a78f1a35840ad3bb1371ffc6282a6673e4d625eb3ce62c113792262f59cc93534aa8a6eb1605c7bc7f73525635b2869d289cddf1e97bf156c47722f0da94b208";
-    const V0_REMOVE_PROPOSAL: &str = "24575cdb";
-    const V0_PRE_SHARED_KEY_PROPOSAL: &str = "01206abe22e1c5874f6e362918f2aa9a177f68160fe18a66edefc390ba9a5a8dfa0e204b9f39b63b44d92b57f7152036e334386f15622a02ec07d5dd8abdbd4912da7a";
-    const V0_RE_INIT_PROPOSAL: &str = "1057f89bad9b38b906d15100f720422e900001000140b1000240ad40ab010120d64aa6e8d92e72e40f5ee1e4530c5f15e8b1088fdb27191807ea682dce8722232038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001020001000002000101000000006408842400000000647750340040409126d4860e4813c5cfddc8943406bcf5a6052ee28f48e41d1feebdd6f833cfc9cffcb3d25cb6306060f86273abce10b21d73c8b48f1868ca0d7311507899a700";
-    const V0_EXTERNAL_INIT_PROPOSAL: &str = "2052da70eb3b5d45faa2c8cee9caa1e2cc5e7ebbb625904c90d5c33eac64ece803";
-    const V0_GROUP_CONTEXT_EXTENSIONS_PROPOSAL: &str = "00";
-    const V0_COMMIT: &str = "220220667a257d4ee521993fefc37ec3b43c8dd5572503134330219943cfcfc1a5a95201207098e821eef3e503ce5f2a54bfce94cf78b1aac590be0fe685e8dcbc7696d4452038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001020001000002000103202e6efd75b8b34836db7d525c7eeb65dcc11a918f21b5a9724ba63de99ef3b1820040404833e2b7ce5740d84e06dfb6e9bb8c2fa3cec86baf43b0ed6459e9e4910d6fcd1dda761fb4e43d2a3c70fcf045f95ee86dc7bad9078501c774c0f3cf275d170f22209ee6d8a7d342c383b16379beb6b4f7d3ce871973b1a3cee77f190fe11fbc394b00";
-    const V0_PUBLIC_MESSAGE_APPLICATION: &str = "000100011057f89bad9b38b906d15100f720422e90000000000000000101000000000361616401036d7367404069d1761429c48259525c1a7bdda1e92837a8e5f124f37f008ed1f0d9927cc197a708569fd1daccdbe79b5b9fb2d3eeb0e2da0ae7d3471cc8d85e7063dafda309206c278f9cb0f2bfc369623ed9bb6ed25eccd17037f9a9d4939a2e8c2960194259";
-    const V0_PUBLIC_MESSAGE_PROPOSAL: &str = "000100011057f89bad9b38b906d15100f720422e900000000000000000010000000003616164020001000100012014daaedfec3b04ca1b49695697b85e1e278c2b5851d031afe35ff0611aaec9602024a768c73a100ccceb3e062790bca6f17d95ae5567c0bfbdd9ba52bbd84e9a18203170de95c16a387572fe5bc68757c56b68537f336ece7262b192c8be238da980000103426f62020001060001000200030200010c0001000200030004000500070200010100000000640884240000000064775034004040f40844a8d907c710f5da6423d30b4a0161924242931cc213bb2aff6f953550887f16f12d72248690e1cc15045d51b5796a1afc5f521e8f2cf9975ed38ffaa307004040b0ffdb7f714e1a040e43f0e493f08eac215269b52b321112edb66a4bd2bd2136c8bf55dd9adbf3fc2a27395647bc74760d5b5b36c8a19050ad4f7c377b0b1d0e404022d70b9eb5620721c5962b1114270fc6d55fc3b082dff3498075bd5c581dd5834d71fd6aa32da7676b6aee108f0e4128f13da7ac4ac2a1806e04ecbd6befba07206c278f9cb0f2bfc369623ed9bb6ed25eccd17037f9a9d4939a2e8c2960194259";
-    const V0_PUBLIC_MESSAGE_COMMIT: &str = "000100011057f89bad9b38b906d15100f720422e90000000000000000001000000000361616403220220667a257d4ee521993fefc37ec3b43c8dd5572503134330219943cfcfc1a5a95201207098e821eef3e503ce5f2a54bfce94cf78b1aac590be0fe685e8dcbc7696d4452038a5e7481e20afe7e500cb3065a67ebe9c2c3ecd537d4479309159fe2215c4b5000105416c696365020001020001000002000103202e6efd75b8b34836db7d525c7eeb65dcc11a918f21b5a9724ba63de99ef3b1820040404833e2b7ce5740d84e06dfb6e9bb8c2fa3cec86baf43b0ed6459e9e4910d6fcd1dda761fb4e43d2a3c70fcf045f95ee86dc7bad9078501c774c0f3cf275d170f22209ee6d8a7d342c383b16379beb6b4f7d3ce871973b1a3cee77f190fe11fbc394b0040402d8a2583d18875921992fc08a922ac9eb8fafbb5d7dc7550011d6885fd083f2bdb4fe08dc3b28489dce11aa0500b176cce5c43970a4a01e1163fb4a5362c390220fd07c4baa82036fe87fe89a47024628e3a1cf1a7f5c76b4782f9ed5a353cc99b206c278f9cb0f2bfc369623ed9bb6ed25eccd17037f9a9d4939a2e8c2960194259";
-    const V0_PRIVATE_MESSAGE: &str = "000100021057f89bad9b38b906d15100f720422e90000000000000000002036161641c2faa013da0b943a55ef506081fb419a69b3210d57c9eaaf3279a97fa419f1c5d62527b15ed33031cae6db5146ada19ce847ad0a381c9b13d36a78a34aa0c7bd98c4d4a17e40a47cda275121a7ef5b0e6d16aad03937f4b0bc0a4f62527108c9995005e67c618e7d46bb82e78c5ac528cd4f89dbba5f2565fac926f49a94c48e99ac0ff87cbb7de8289e37c5d77acafbe4ba140d6184fecd1a93ea9ac54119b7ed513d7f5c65541d8d9e8bea13278a4ee97edafe026961063333d69269e636e14873b40f85f39c12ff44db701a651dd873d2361eaccf5ef231eab42270b0af14c9f1adf5b03db2cb20cac503ca030512df27c4acd828f9be579ee54fdd840b6953d73a149c347f116a0abd0dcb5bcd3e118f52e18cace30f5e3c233cf16cc4edab69ee98f739b806f48a158e508a17a0d9275d926e9bcc1e88182d8ba14e1997e982b989422389485b47152a4a26313d90f7af326f7bb2d4b8f51d0190e1e33411337df1758ce95e499c8908ccc5f888024a62449ffbb7a7052ba4a31328655ddd92630b271069bbc2d97a4959ca4227f12ec95bad5c732ced7370a594eec366eabd6f5becdafbf1cd72e8883138a917544bce9d93c2c09cc4e591ed94c";
-    const V1_MLS_WELCOME: &str = "000100030001409820328d982076aaa8e9d58177e0a7caa02e247d6cf0fc8f32a7a807371b6ef3269c20a02d8a4a27f9be96cf3f2db2d7488e377b19beab7c5ac786f111a5ca806e122b4054f81d5e3858f163d0fd4d4443e83d09c5bfbf4f4a72469fb6f60aca232de34a6fb41d547557559449948268377ade218df2eb6beaa40bbafa2d5cb04ac9ae53491379efd87b290e04cf03dcf4235b86a3cc8e81e441021cd52596d382bd1b4ce017f699f3593388649c4638a4f3175f30c5331add2fdb628762260bad05021552752029bc3a2a7a069c9fc28f8acb0db0be2bcdf3e8d139902f700f9e2cb31ff894ccecfe12ffb4eba7f329a2aa5ff60b3a7f0db0e9a75c20d0a312ec0502b63b3570640c39374b0e2713aa9077df80c3aa8bff6f8a9713167cd2e421941382a359924b3b173ca15880238c8a69ac2836db9ed302e1ddbca1b32e4d26890bd537b1f50446f6ed770415a59a2e71cb79ece5c0e1f6c9c7d21d70094fbb804ee66ddbb2ad6fd9473f674e3bf36b892448ff10d88a3692e9b3ad878ec500bf470c7d42184f7f4ed60ee0b9638a276946535e988b3643fd7d4520";
-    const V1_MLS_GROUP_INFO: &str = "000100040001000110f981b8f284442237b1e1d1506e51e7be0000000000000000200ef298263d97ac2186953b187c710afa3bb1af29ad1159f4baeda098d99c11bd2000000000000000000000000000000000000000000000000000000000000000000600030300000040d5000240ad40ab0101201df6810827e3b46c64691012521b71c5fa2134433b1c718f9919796d1e14ec6520745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c69636502000102000100000200010100000000640884240000000064775034004040f7d4667c6b29a2bfff476e28afee110a9f2f5b22f75925aad74ff6b35d39a370c3555153028b8633f552a412ea54516bc279f88edc58549d29899399f70ffc0d00042120e3fffcd267dad9b67bc0b55311bc62d66f609a4a4728f21a8ebf29ecc83bb27c205d43db35fdc1ea53c49a146bbada4fdbb67d05a59f1fb920cd8c3a5d73f43b61000000004040f5f1d1264bdf7d9741543d16d15ae8fac701edf86714d22948fd9c328d75ff3bfdfbf45c2ff83b18f1fb1217866a0ec3a6b2db49ffd9be4904604f08ec9b480f";
-    const V1_MLS_KEY_PACKAGE: &str = "0001000500010001205cdfb5d5c43d19b31971fc5f87ce8acbdd1c4184e7234afbcc75f02f924c686320dc698945721de67ee6954988ee2964ed2452aea80c278679b7698765c2a3c71e20745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c696365020001060001000200030200010c0001000200030004000500070200010100000000640884240000000064775034004040a74c69339c71381a1f8058018846e89f95d118f8b389ad7832a43ba991e253986d0abe754bc011373ead298a589927dacdd093764acb282056ba10cf266e670b004040e9ec3813d20728ba58245e8a85a52f4496fecd5acf6c7c54419725199d47aab5e9421c1edab91ad99767fc34f6f1a2b00959263840588b9589fe4e3212e8020e";
-    const V1_RATCHET_TREE: &str = "40ab0101201df6810827e3b46c64691012521b71c5fa2134433b1c718f9919796d1e14ec6520745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c69636502000102000100000200010100000000640884240000000064775034004040f7d4667c6b29a2bfff476e28afee110a9f2f5b22f75925aad74ff6b35d39a370c3555153028b8633f552a412ea54516bc279f88edc58549d29899399f70ffc0d";
-    const V1_GROUP_SECRETS: &str = "2020aadddc00700add2a616a9dd898a336e2b6dcd07e8f95ab61fabf219ac9f541012076e094c8cf31f4caedc36ebcaaddd20e456913612329712d83443ba41539d97440430120984eaccc35b1beecb213cee0ad0a67b2d92eab424dbd63b25e5378e956ec8e0e20a31c3079b7f7b8418bb1d756632f355b1fa7382c1afd7507402183ee63f63c05";
-    const V1_ADD_PROPOSAL: &str = "000100012012d1042a25a1b6b0a6206521d3aca438265ce32c8bfd25e3aee9ecf4e2760262208d0fbf79711473f870bf9e7c526241e3de6a41b8e654af9d86bba732b1c226322076a4868858bffb529ebaed857aa9f45015a214780baf0a0124f129a652263232000103426f62020001060001000200030200010c00010002000300040005000702000101000000006408842400000000647750340040404741f586fda3f77af3c42e2788db637f78879e9f38f99486f38f866328bc50ff86b7a3061e0f80c48929b47f719dfe03137864fe988d25b12be2c05fb8ec4c0a004040de0bc08387ecfcdc8343990c9a54be08f7f3bd2d3fedacdeecf97b533b7875a23f0976407b6798951209cecfaed8350cfcaac8c731d893ef1be7e52006a42803";
-    const V1_UPDATE_PROPOSAL: &str = "20b3a9c23dc7eeaf796625af06fe2136003942bc2c39d4fda50a4a045c22fb3e0820745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c696365020001060001000200030002000802000102004040dc3abd3979ae27f01e282521a9f0923639ef489323ac50e5862e285ee6ecab411fec2ef2a94f8324cae7fae8dc94cd06869a59f88dc604eb653ed7974cccfd09";
-    const V1_REMOVE_PROPOSAL: &str = "8726eca6";
-    const V1_PRE_SHARED_KEY_PROPOSAL: &str = "0120ebe30880fcfae66ed80599ef01a4bf2c61f41dc899f7670d8d67bc40f9a06a9520ef47eaa8d1fcdfebe9272824c7dc61cb15fd01dd505daa4f5ac5388072581e6f";
-    const V1_RE_INIT_PROPOSAL: &str = "10f981b8f284442237b1e1d1506e51e7be0001000140b1000240ad40ab0101201df6810827e3b46c64691012521b71c5fa2134433b1c718f9919796d1e14ec6520745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c69636502000102000100000200010100000000640884240000000064775034004040f7d4667c6b29a2bfff476e28afee110a9f2f5b22f75925aad74ff6b35d39a370c3555153028b8633f552a412ea54516bc279f88edc58549d29899399f70ffc0d";
-    const V1_EXTERNAL_INIT_PROPOSAL: &str = "20ca88e459d5942bf13d09f28449e53d1697c34a6ddc002cce4b13a8e98bec59ff";
-    const V1_GROUP_CONTEXT_EXTENSIONS_PROPOSAL: &str = "00";
-    const V1_COMMIT: &str = "220220d208bfafcb6cfd2c9fba0b9e9891b3264408e1f8507aa8f8c9aee93008f584d7012069d212a853c045bb5ce09a0093dfc1885e20d380c4aabeeb29a1d4c15ff2a33120745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c69636502000102000100000200010320d589ea76d1d96438d91e346f64e4d8c19b54c4853da1c1314a67fc5c70c3654e0040400abf12bb3ba64c4eab600d6c0420ee72367da92871696fcd983e185073246b6f5dff9356b40415053553ff0e0a704150855f54adb798d6845bd2eed4a8b6ba012220322f255e4409ad3345dfc9e688f8f8767e51f808bbc6b70808f922f21832d53000";
-    const V1_PUBLIC_MESSAGE_APPLICATION: &str = "0001000110f981b8f284442237b1e1d1506e51e7be000000000000000101000000000361616401036d73674040018e8c23cf4ea8e8b8dc5ce24e6a5312e63263e8bc2fe02b40fa66482e10a74e3c6a7767ef9eca7c2ae92fc543a5c7b34aa87a28d90c62df4de374a4ab5c290e2090b35137b43918c930311eaac258f97de55d75e514d16142e898af34e12ada40";
-    const V1_PUBLIC_MESSAGE_PROPOSAL: &str = "0001000110f981b8f284442237b1e1d1506e51e7be0000000000000000010000000003616164020001000100012012d1042a25a1b6b0a6206521d3aca438265ce32c8bfd25e3aee9ecf4e2760262208d0fbf79711473f870bf9e7c526241e3de6a41b8e654af9d86bba732b1c226322076a4868858bffb529ebaed857aa9f45015a214780baf0a0124f129a652263232000103426f62020001060001000200030200010c00010002000300040005000702000101000000006408842400000000647750340040404741f586fda3f77af3c42e2788db637f78879e9f38f99486f38f866328bc50ff86b7a3061e0f80c48929b47f719dfe03137864fe988d25b12be2c05fb8ec4c0a004040de0bc08387ecfcdc8343990c9a54be08f7f3bd2d3fedacdeecf97b533b7875a23f0976407b6798951209cecfaed8350cfcaac8c731d893ef1be7e52006a428034040cb8ee739734e7c49dce7258eb5ccf46f6792d3754d9f9c117427c1fc1f38c04b1dee9b9ad32139ae5d69c2fdff03c9bc495e6b87d8380388251527edb72249062090b35137b43918c930311eaac258f97de55d75e514d16142e898af34e12ada40";
-    const V1_PUBLIC_MESSAGE_COMMIT: &str = "0001000110f981b8f284442237b1e1d1506e51e7be000000000000000001000000000361616403220220d208bfafcb6cfd2c9fba0b9e9891b3264408e1f8507aa8f8c9aee93008f584d7012069d212a853c045bb5ce09a0093dfc1885e20d380c4aabeeb29a1d4c15ff2a33120745ea11834d7b08915c3c84a780ef96618f34399fbbeb904d8a1c3bca00a9203000105416c69636502000102000100000200010320d589ea76d1d96438d91e346f64e4d8c19b54c4853da1c1314a67fc5c70c3654e0040400abf12bb3ba64c4eab600d6c0420ee72367da92871696fcd983e185073246b6f5dff9356b40415053553ff0e0a704150855f54adb798d6845bd2eed4a8b6ba012220322f255e4409ad3345dfc9e688f8f8767e51f808bbc6b70808f922f21832d5300040400ac5bd6182a989b1fad8230eb7af5b8d9d371c9a4f5c7f441039f95d3e15486811cef1a51b764dad8ceff5e274c97b95aa4d3146cc4eaf693534be6da3f0da03203891ac391c55caebce671d9c1a81d06075b65678d1222e8a757722f98b1c85612090b35137b43918c930311eaac258f97de55d75e514d16142e898af34e12ada40";
-    const V1_PRIVATE_MESSAGE: &str = "0001000210f981b8f284442237b1e1d1506e51e7be000000000000000003036161641cda3b2706984e09617833d8c6627500db125b5ac1fb0f3262c3b5085c417790099778fb5b246e82c2ffb42d4cc67d006c1adcee6550d98cffab5bf66e9003be9163ca46ecc2b4a215d1245617fb11a28fd9069a0e37402972f850c77b4353701b05ecbfca941d89246a50ddebfc65922d90c6f43de6ac8507f5e3b08e463d5f21798f723c4da3d02e9e645d6ce18c29936ccfe93b3bd8699c79e186ebbc039481955544c6c2a60c123809ce529809cb46be715432337040fb5ff6aea8c8d0b111812735f4bf221828a3aeba5544d88657cb9b8712f40b0a8ef0489518b58f5ae0a5dc9690635b8f2cc80450937f0fb61b8edf55b07269e9e923c081f48db5ca6bbbacd209db2b09d8c6312362673dd7f716030d57323f5dc0bb857e80564d437ca54f2015ae558da357f376ac3ba0f99e3297f208e7349342e4d41a877c54db615403160a1dbc43ad70bdf52d64aef348d43e2fe210323f967f68b3c88e4d205832b6c33d03f0f6baf9276f3cd5558ec9d40565ebedd66b353b236489eb25ff326ca71fdeb7f0c2f6f3d2c99d438ae2e47de10e763e";
-    const W1_INIT_PRIV: &str = "c697caf7ae54f695f9411d9dc81a206b91fabcaac62a13763213a045ecd72b1e";
-    const W1_SIGNER_PUB: &str = "4e61ed19803e994259745f59aabd3f0be3c171ae99d49a29974b5a5cee134241";
-    const W1_KEY_PACKAGE: &str = "00010005000100012028b2cd6417984dc4708c61a1cce7c0f11d181bd36d6f7a610ea21cb96f79ba6020275d9e6337b11a5e21ba755f2353053a500103efa1c5ac7c07d3a78f8817ad2d203de79c7e370156ce25a88d897a8ea7c8f90fea1f71fbeb5f31855312d8750007000120b640fbb0df8e646b29c83c5ed08aea89f72ab108922827ea76cd3b917d6d99420200010c00010002000300040005000600000400010002010000000000000000ffffffffffffffff004040fd81837a40a9ba774bb44db665081f4d0ff2a8f680ce5c902b17acc4ae6d9a14b9d4e9b4f8e7d74af8ff42032ec9caadf267e85931b550eebbe480150d4b9b0a0040401ec696ab731d5a7b1092b0db9912fe35086e188ce2946996bdf3cec463849f1a32f653b6e246b8b85a486ce3f604891501052c3d7bbee2155fff6a367e5a1f03";
-    const W1_WELCOME: &str = "0001000300014076208e1faada70f08b91ef7f7f79ed1da917d9ce3cea5e5ce22e4a8b10f4311559dd20a87de170e9dc54bd4a8a48f38cd5c949f0cc82fce8ea72232417975ec6bad95033f6701d639694cbb51a4b2d0191f432add5267eea7b33f3c0c7edc65a28650adb0008f08b84a420bf1070516cb079a8e5c4159a40e80bee12b78b86d125155b035f52e8a131469cf1b9645d70e270d3aa21c04945fa80b7fea30ccfceb436e4df23558cdc1a6cd435db3199314795b7c488b4bf0855cb589ad9c7eb43ea8bc9edef6b85ad1c97451b706e5de27aabe664dca132a288b3fc091b9100e470fb506833aaa4ab279a44c92c21e34dd295b6e49978d8c93cf20537bebc1a467177500d7fe6b127d5b3d13bf038cd2e8ec00937db6fd4996b2f2e416b810d0822b77bd71b59bf1e486c1ad74da0de9872f839b63928a03ae11e4dfacb7cf27ea2c35ae233d9c63fe901ddd4e7be7e643912bb39ad8a728792753bc8314317388e";
+    const MESSAGES: &str = include_str!("vectors/messages.json");
 
-    fn hex_val(c: u8) -> u8 {
-        if c >= b'0' && c <= b'9' {
-            c - b'0'
-        } else if c >= b'a' && c <= b'f' {
-            c - b'a' + 10
-        } else {
-            c - b'A' + 10
-        }
-    }
-
-    fn hex_decode(text: &str) -> Vec<u8> {
-        let bytes = text.as_bytes();
-        let mut out: Vec<u8> = Vec::new();
-        let mut i: usize = 0;
-        while i + 1 < bytes.len() {
-            out.push((hex_val(bytes[i]) << 4) | hex_val(bytes[i + 1]));
-            i += 2;
-        }
-        out
-    }
-
-    fn hex_encode(bytes: &[u8]) -> String {
-        let digits = b"0123456789abcdef";
-        let mut out = String::new();
-        let mut i: usize = 0;
-        while i < bytes.len() {
-            out.push(digits[(bytes[i] >> 4) as usize] as char);
-            out.push(digits[(bytes[i] & 15) as usize] as char);
-            i += 1;
-        }
-        out
-    }
-
-    fn filled(byte: u8, len: usize) -> Vec<u8> {
-        let mut out: Vec<u8> = Vec::new();
-        let mut i: usize = 0;
-        while i < len {
-            out.push(byte);
-            i += 1;
-        }
-        out
-    }
-
-    fn assert_message_round_trip(hex: &str) {
-        let bytes = hex_decode(hex);
-        let message = WireMlsMessage::from_bytes(bytes.as_slice()).unwrap();
-        assert_eq!(hex_encode(message.to_bytes().as_slice()), String::from(hex));
-    }
-
-    fn assert_proposal_round_trip(proposal_type: u16, hex: &str) {
-        let bytes = hex_decode(hex);
-        let mut pos: usize = 0;
-        let proposal = WireProposal::decode_body(proposal_type, bytes.as_slice(), &mut pos).unwrap();
-        assert_eq!(pos, bytes.len());
-        assert_eq!(proposal.proposal_type(), proposal_type);
-        let mut out: Vec<u8> = Vec::new();
-        proposal.encode_body(&mut out);
-        assert_eq!(hex_encode(out.as_slice()), String::from(hex));
-    }
-
-    fn assert_vector_set(
-        mls_welcome: &str,
-        mls_group_info: &str,
-        mls_key_package: &str,
-        ratchet_tree: &str,
-        group_secrets: &str,
-        add_proposal: &str,
-        update_proposal: &str,
-        remove_proposal: &str,
-        pre_shared_key_proposal: &str,
-        re_init_proposal: &str,
-        external_init_proposal: &str,
-        group_context_extensions_proposal: &str,
-        commit: &str,
-        public_message_application: &str,
-        public_message_proposal: &str,
-        public_message_commit: &str,
-        private_message: &str,
-    ) {
-        assert_message_round_trip(mls_welcome);
-        assert_message_round_trip(mls_group_info);
-        assert_message_round_trip(mls_key_package);
-        assert_message_round_trip(public_message_application);
-        assert_message_round_trip(public_message_proposal);
-        assert_message_round_trip(public_message_commit);
-        assert_message_round_trip(private_message);
-        let tree_bytes = hex_decode(ratchet_tree);
-        let tree = WireRatchetTree::from_bytes(tree_bytes.as_slice()).unwrap();
-        assert_eq!(hex_encode(tree.to_bytes().as_slice()), String::from(ratchet_tree));
-        let secrets_bytes = hex_decode(group_secrets);
-        let secrets = WireGroupSecrets::from_bytes(secrets_bytes.as_slice()).unwrap();
-        assert_eq!(hex_encode(secrets.to_bytes().as_slice()), String::from(group_secrets));
-        assert_proposal_round_trip(1, add_proposal);
-        assert_proposal_round_trip(2, update_proposal);
-        assert_proposal_round_trip(3, remove_proposal);
-        assert_proposal_round_trip(4, pre_shared_key_proposal);
-        assert_proposal_round_trip(5, re_init_proposal);
-        assert_proposal_round_trip(6, external_init_proposal);
-        assert_proposal_round_trip(7, group_context_extensions_proposal);
-        let commit_bytes = hex_decode(commit);
-        let parsed_commit = WireCommit::from_bytes(commit_bytes.as_slice()).unwrap();
-        assert_eq!(hex_encode(parsed_commit.to_bytes().as_slice()), String::from(commit));
+    fn filled(byte: u8, length: usize) -> Vec<u8> {
+        (0..length).map(|_| byte).collect()
     }
 
     #[test]
-    fn official_messages_vectors_round_trip() {
-        assert_vector_set(
-            V0_MLS_WELCOME,
-            V0_MLS_GROUP_INFO,
-            V0_MLS_KEY_PACKAGE,
-            V0_RATCHET_TREE,
-            V0_GROUP_SECRETS,
-            V0_ADD_PROPOSAL,
-            V0_UPDATE_PROPOSAL,
-            V0_REMOVE_PROPOSAL,
-            V0_PRE_SHARED_KEY_PROPOSAL,
-            V0_RE_INIT_PROPOSAL,
-            V0_EXTERNAL_INIT_PROPOSAL,
-            V0_GROUP_CONTEXT_EXTENSIONS_PROPOSAL,
-            V0_COMMIT,
-            V0_PUBLIC_MESSAGE_APPLICATION,
-            V0_PUBLIC_MESSAGE_PROPOSAL,
-            V0_PUBLIC_MESSAGE_COMMIT,
-            V0_PRIVATE_MESSAGE,
-        );
-        assert_vector_set(
-            V1_MLS_WELCOME,
-            V1_MLS_GROUP_INFO,
-            V1_MLS_KEY_PACKAGE,
-            V1_RATCHET_TREE,
-            V1_GROUP_SECRETS,
-            V1_ADD_PROPOSAL,
-            V1_UPDATE_PROPOSAL,
-            V1_REMOVE_PROPOSAL,
-            V1_PRE_SHARED_KEY_PROPOSAL,
-            V1_RE_INIT_PROPOSAL,
-            V1_EXTERNAL_INIT_PROPOSAL,
-            V1_GROUP_CONTEXT_EXTENSIONS_PROPOSAL,
-            V1_COMMIT,
-            V1_PUBLIC_MESSAGE_APPLICATION,
-            V1_PUBLIC_MESSAGE_PROPOSAL,
-            V1_PUBLIC_MESSAGE_COMMIT,
-            V1_PRIVATE_MESSAGE,
-        );
+    fn messages_match_the_official_cases() {
+        for case in &cases(MESSAGES, 25) {
+            for name in [
+                "mls_welcome",
+                "mls_group_info",
+                "mls_key_package",
+                "public_message_application",
+                "public_message_proposal",
+                "public_message_commit",
+                "private_message",
+            ] {
+                let encoded = bytes(case, name);
+                assert_eq!(WireMlsMessage::from_bytes(encoded.as_slice()).unwrap().to_bytes(), encoded);
+            }
+            for (kind, name) in [
+                (1, "add_proposal"),
+                (2, "update_proposal"),
+                (3, "remove_proposal"),
+                (4, "pre_shared_key_proposal"),
+                (5, "re_init_proposal"),
+                (6, "external_init_proposal"),
+                (7, "group_context_extensions_proposal"),
+            ] {
+                let encoded = bytes(case, name);
+                let mut position = 0;
+                let proposal = WireProposal::decode_body(kind, encoded.as_slice(), &mut position).unwrap();
+                assert_eq!(position, encoded.len());
+                assert_eq!(proposal.proposal_type(), kind);
+                let mut out: Vec<u8> = Vec::new();
+                proposal.encode_body(&mut out);
+                assert_eq!(out, encoded);
+            }
+            let tree = bytes(case, "ratchet_tree");
+            assert_eq!(WireRatchetTree::from_bytes(tree.as_slice()).unwrap().to_bytes(), tree);
+            let secrets = bytes(case, "group_secrets");
+            assert_eq!(WireGroupSecrets::from_bytes(secrets.as_slice()).unwrap().to_bytes(), secrets);
+            let commit = bytes(case, "commit");
+            assert_eq!(WireCommit::from_bytes(commit.as_slice()).unwrap().to_bytes(), commit);
+        }
     }
 
     #[test]
-    fn official_welcome_vector_joins() {
-        let welcome_bytes = hex_decode(W1_WELCOME);
-        let welcome_message = WireMlsMessage::from_bytes(welcome_bytes.as_slice()).unwrap();
-        let welcome = welcome_message.welcome().unwrap();
-        assert_eq!(welcome.cipher_suite(), 1);
-        let package_bytes = hex_decode(W1_KEY_PACKAGE);
-        let package_message = WireMlsMessage::from_bytes(package_bytes.as_slice()).unwrap();
-        let package = package_message.key_package().unwrap();
-        assert_eq!(package.cipher_suite(), 1);
-        let init_priv = hex_decode(W1_INIT_PRIV);
-        let join = open_welcome(welcome, package, init_priv.as_slice()).unwrap();
-        let signer_pub = hex_decode(W1_SIGNER_PUB);
-        assert!(join.group_info().verify(signer_pub.as_slice()));
-        let context = join.group_info().group_context().to_bytes();
-        let no_psk = filled(0, 32);
-        let secrets = MlsEpochSecrets::from_joiner_secret(
-            MlsCipherSuite::X25519Ed25519,
-            join.group_secrets().joiner_secret(),
-            no_psk.as_slice(),
-            context.as_slice(),
-        )
-        .unwrap();
-        let tag = hmac_sha256_bytes(
-            secrets.confirmation_key(),
-            join.group_info().group_context().confirmed_transcript_hash(),
-        );
-        assert_eq!(hex_encode(tag.as_slice()), hex_encode(join.group_info().confirmation_tag()));
+    fn a_welcome_matches_the_official_cases() {
+        for case in &cases(include_str!("vectors/welcome.json"), 2) {
+            let suite = suite(case);
+            let message = WireMlsMessage::from_bytes(bytes(case, "welcome").as_slice()).unwrap();
+            let package = WireMlsMessage::from_bytes(bytes(case, "key_package").as_slice()).unwrap();
+            let (welcome, package) = (message.welcome().unwrap(), package.key_package().unwrap());
+            assert_eq!(welcome.cipher_suite(), suite.id());
+            assert_eq!(package.cipher_suite(), suite.id());
+            assert!(package.verify());
+            let no_psk = [0; 32];
+            let group_secrets = open_group_secrets(welcome, package, bytes(case, "init_priv").as_slice()).unwrap();
+            let group_info = open_group_info(welcome, group_secrets.joiner_secret(), &no_psk).unwrap();
+            assert!(group_info.verify(bytes(case, "signer_pub").as_slice()));
+            assert!(!group_info.verify(package.leaf_node().signature_key()));
+            let context = group_info.group_context();
+            let secrets = MlsEpochSecrets::from_joiner_secret(suite, group_secrets.joiner_secret(), &no_psk, context.to_bytes().as_slice()).unwrap();
+            let tag = hmac_sha256_bytes(secrets.confirmation_key(), context.confirmed_transcript_hash());
+            assert_eq!(tag.as_slice(), group_info.confirmation_tag());
+        }
+    }
+
+    #[test]
+    fn transcript_hashes_match_the_official_cases() {
+        for case in &cases(include_str!("vectors/transcript-hashes.json"), 2) {
+            let content = WireAuthenticatedContent::from_bytes(bytes(case, "authenticated_content").as_slice()).unwrap();
+            assert_eq!(content.content().body().content_type(), 3);
+            let before = bytes(case, "interim_transcript_hash_before");
+            let confirmed = confirmed_transcript_hash(before.as_slice(), content.confirmed_transcript_input().as_slice());
+            assert_eq!(confirmed, bytes(case, "confirmed_transcript_hash_after"));
+            let tag = content.confirmation_tag().unwrap();
+            assert_eq!(tag, confirmation_tag_for(bytes(case, "confirmation_key").as_slice(), confirmed.as_slice()).as_slice());
+            assert_eq!(interim_transcript_hash(confirmed.as_slice(), tag), bytes(case, "interim_transcript_hash_after"));
+        }
+    }
+
+    #[test]
+    fn public_messages_match_the_official_cases() {
+        for case in &cases(include_str!("vectors/message-protection.json"), 2) {
+            let suite = suite(case);
+            let (secret, public_key, membership_key) = (bytes(case, "signature_priv"), bytes(case, "signature_pub"), bytes(case, "membership_key"));
+            let context = WireGroupContext::new(
+                suite.id(),
+                bytes(case, "group_id"),
+                read(case, "epoch"),
+                bytes(case, "tree_hash"),
+                bytes(case, "confirmed_transcript_hash"),
+                Vec::new(),
+            )
+            .to_bytes();
+            for (name, protected) in [("proposal", "proposal_pub"), ("commit", "commit_pub")] {
+                let message = WireMlsMessage::from_bytes(bytes(case, protected).as_slice()).unwrap();
+                let theirs = message.public_message().unwrap();
+                let sender = theirs.content().sender();
+                assert_eq!((sender.sender_type(), sender.index()), (1, 1));
+                let body = match theirs.content().body() {
+                    WireFramedContentBody::Proposal(proposal) => proposal.to_bytes(),
+                    WireFramedContentBody::Commit(commit) => commit.to_bytes(),
+                    WireFramedContentBody::Application(data) => data.clone(),
+                };
+                assert_eq!(body, bytes(case, name));
+
+                let content = theirs.content().clone();
+                let signature = content.sign(suite, secret.as_slice(), 1, context.as_slice()).unwrap();
+                let tag = theirs.confirmation_tag().map(Vec::from);
+                let ours = WirePublicMessage::assemble(content, signature, tag, Some(membership_key.as_slice()), context.as_slice()).unwrap();
+                for message in [theirs, &ours] {
+                    assert!(message.verify_signature(suite, public_key.as_slice(), context.as_slice()));
+                    assert!(!message.verify_signature(suite, public_key.as_slice(), b"another context"));
+                    assert!(message.verify_membership(membership_key.as_slice(), context.as_slice()));
+                    assert!(!message.verify_membership(b"another key", context.as_slice()));
+                    assert_eq!(message.membership_tag().unwrap().len(), 32);
+                }
+                assert_eq!(ours.proposal_reference().unwrap().len(), 32);
+            }
+        }
     }
 
     fn sample_capabilities() -> WireCapabilities {
         WireCapabilities {
-            versions: hex_decode("0001"),
-            cipher_suites: hex_decode("0001"),
+            versions: Vec::from([0u8, 1]),
+            cipher_suites: Vec::from([0u8, 1]),
             extensions: Vec::new(),
             proposals: Vec::new(),
-            credentials: hex_decode("0001"),
+            credentials: Vec::from([0u8, 1]),
         }
     }
 
@@ -2584,10 +2416,7 @@ mod tests {
         let x509_leaf = sample_leaf(2, WireCredential::X509(certificates));
         let encoded_leaf = x509_leaf.to_bytes();
         let decoded_leaf = WireLeafNode::from_bytes(encoded_leaf.as_slice()).unwrap();
-        assert_eq!(
-            hex_encode(decoded_leaf.to_bytes().as_slice()),
-            hex_encode(encoded_leaf.as_slice())
-        );
+        assert_eq!(decoded_leaf.to_bytes().as_slice(), encoded_leaf.as_slice());
 
         let mut nodes: Vec<Option<WireNode>> = Vec::new();
         nodes.push(Some(WireNode::Leaf(sample_leaf(
@@ -2598,16 +2427,13 @@ mod tests {
         nodes.push(Some(WireNode::Parent(WireParentNode {
             encryption_key: filled(0x88, 32),
             parent_hash: filled(0x99, 32),
-            unmerged_leaves: hex_decode("00000001"),
+            unmerged_leaves: Vec::from([0u8, 0, 0, 1]),
         })));
         let tree = WireRatchetTree { nodes };
         let encoded_tree = tree.to_bytes();
         let decoded_tree = WireRatchetTree::from_bytes(encoded_tree.as_slice()).unwrap();
         assert_eq!(decoded_tree.node_count(), 3);
-        assert_eq!(
-            hex_encode(decoded_tree.to_bytes().as_slice()),
-            hex_encode(encoded_tree.as_slice())
-        );
+        assert_eq!(decoded_tree.to_bytes().as_slice(), encoded_tree.as_slice());
 
         let mut proposals: Vec<WireProposalOrRef> = Vec::new();
         proposals.push(WireProposalOrRef::Proposal(WireProposal::Remove(9)));
@@ -2637,10 +2463,7 @@ mod tests {
         let decoded_commit = WireCommit::from_bytes(encoded_commit.as_slice()).unwrap();
         assert_eq!(decoded_commit.proposal_count(), 6);
         assert!(!decoded_commit.has_path());
-        assert_eq!(
-            hex_encode(decoded_commit.to_bytes().as_slice()),
-            hex_encode(encoded_commit.as_slice())
-        );
+        assert_eq!(decoded_commit.to_bytes().as_slice(), encoded_commit.as_slice());
 
         let external_message = WireMlsMessage {
             version: 1,
@@ -2662,10 +2485,7 @@ mod tests {
         };
         let encoded_external = external_message.to_bytes();
         let decoded_external = WireMlsMessage::from_bytes(encoded_external.as_slice()).unwrap();
-        assert_eq!(
-            hex_encode(decoded_external.to_bytes().as_slice()),
-            hex_encode(encoded_external.as_slice())
-        );
+        assert_eq!(decoded_external.to_bytes().as_slice(), encoded_external.as_slice());
         let public = decoded_external.public_message().unwrap();
         assert_eq!(public.content().sender().sender_type(), 2);
         assert_eq!(public.content().sender().index(), 7);
@@ -2694,10 +2514,7 @@ mod tests {
         let encoded_commit_message = new_member_commit.to_bytes();
         let decoded_commit_message =
             WireMlsMessage::from_bytes(encoded_commit_message.as_slice()).unwrap();
-        assert_eq!(
-            hex_encode(decoded_commit_message.to_bytes().as_slice()),
-            hex_encode(encoded_commit_message.as_slice())
-        );
+        assert_eq!(decoded_commit_message.to_bytes().as_slice(), encoded_commit_message.as_slice());
 
         let mut psks: Vec<WirePreSharedKeyId> = Vec::new();
         psks.push(WirePreSharedKeyId {
@@ -2717,54 +2534,10 @@ mod tests {
         let encoded_secrets = secrets.to_bytes();
         let decoded_secrets = WireGroupSecrets::from_bytes(encoded_secrets.as_slice()).unwrap();
         assert_eq!(decoded_secrets.psk_count(), 2);
-        assert_eq!(
-            hex_encode(decoded_secrets.to_bytes().as_slice()),
-            hex_encode(encoded_secrets.as_slice())
-        );
+        assert_eq!(decoded_secrets.to_bytes().as_slice(), encoded_secrets.as_slice());
 
-        let kp_bytes = hex_decode(V0_ADD_PROPOSAL);
-        let package = WireKeyPackage::from_bytes(kp_bytes.as_slice()).unwrap();
-        let reference = package.reference().unwrap();
-        assert_eq!(reference.len(), 32);
-    }
-
-    #[test]
-    fn suite_2_welcome_vector_joins() {
-        let welcome_bytes = hex_decode("000100030002409820e25365e70ce3dc73d96d38ff1969f3488e9999ab81403e26437c9332bf0f878d404104d0d237907f851105d0317a02e3bc53006a0632d1e36398d511cc9b8a0847d4397276473fe7183c7c997de9ccd5500d82735c179e03db75cacc82129c37dc796133a9331de12bd6fe7c212b6ade3b2967feff8ed72b1dfbad54b07d7a9c13c9afe00c1c47186af40b33a07670827404f7cd99e86e40ef0bee12b48b86d125155b035f52e8a131469cf1b9645d70e270d3aa21c04945fa80b7fea30ccfceb436e4df23558cdc1a6cd435db3199314795b7c488b4bf0855cb589ad9c7eb43ea8bc9edef6b85ad1c97451b706e5de27aabe664dca132a288b3fc091b9100e470fb506833aaa4ab279a4480b6e01e9d9b502537197c129b98aacbc52a7a440844c4fb153bf0ec32629eca3bf038cd2e89226e953f2cb36171d9f86df078e5bb12fabb90da79deac8a207986089add4da2dd2ad9c7bb5407c80fd1e0e89ece6c328ee9bf27e79a56961e794b4b85d01befdde8e4255a80a62e58ac2b668485b9b3876afdc51e5a63");
-        let welcome_message = WireMlsMessage::from_bytes(welcome_bytes.as_slice()).unwrap();
-        let welcome = welcome_message.welcome().unwrap();
-        assert_eq!(welcome.cipher_suite(), 2);
-        let package_bytes = hex_decode("00010005000100024041049e8568620803fb6a37c3167e2e6df927a58e46905aa339d067fa05d9bfb33d6bb22250f44c24bf8441f1924f60f7f281236de1c99c98cbb8ca1f5a26edf286e04041045b2f23e87fdd51c407478878689f647cfeca1e6ddf13bab8315af9485d124943fd297144d1934525ed49397628b2ead0e6bc6e51aa1be12cf1b7c9f24765966f4041041ff15b03864ec390007b543c6e244468a46dcc57378d468722a267db7371c49cb0a9a2e32e864f292b25c29674d7edc37d637edbdf9b41ac8904dd8ca4ee77f1000120b640fbb0df8e646b29c83c5ed08aea89f72ab108922827ea76cd3b917d6d99420200010c00010002000300040005000600000400010002010000000000000000ffffffffffffffff0040483046022100a1168a2d80fb099aba2f983c5c3e344127f0d57e4b57b841ec2dfacdd1be629602210099422833715ad86ed402557d453e359f4c7c7a87dc2438f514047d6fcfb0b31a0040473045022100d973500369913a17440a0491c6119a50e0911d175b588f0cfde3ff41274aa9f5022043e06b3f7c32f2a40f68802b87743d6e1b0828efcedd182fe6363b45f9656e19");
-        let package_message = WireMlsMessage::from_bytes(package_bytes.as_slice()).unwrap();
-        let package = package_message.key_package().unwrap();
-        assert_eq!(package.cipher_suite(), 2);
-        assert!(package.verify());
-        let init_priv = hex_decode("0c627e5642c6a01adb63f130222b66eea352ebe47b85dfef57d123f7d17fcaf7");
-        let join = open_welcome(welcome, package, init_priv.as_slice()).unwrap();
-        let signer_pub = hex_decode("04b8d619186ae6aad30a2705941f354e317df3d83aba604c8a852d3db3c08e6cc7a226bcc5ec72be698727b3e27fd39f6fe4a624c3064d99f3967731b22fbfe330");
-        assert!(join.group_info().verify(signer_pub.as_slice()));
-        assert!(!join.group_info().verify(package.leaf_node().signature_key()));
-        let context = join.group_info().group_context().to_bytes();
-        let no_psk = filled(0, 32);
-        let secrets = MlsEpochSecrets::from_joiner_secret(
-            MlsCipherSuite::P256,
-            join.group_secrets().joiner_secret(),
-            no_psk.as_slice(),
-            context.as_slice(),
-        )
-        .unwrap();
-        let tag = hmac_sha256_bytes(
-            secrets.confirmation_key(),
-            join.group_info().group_context().confirmed_transcript_hash(),
-        );
-        assert_eq!(hex_encode(tag.as_slice()), hex_encode(join.group_info().confirmation_tag()));
-    }
-
-    #[test]
-    fn suite_1_key_package_vector_verifies() {
-        let package_bytes = hex_decode(W1_KEY_PACKAGE);
-        let package_message = WireMlsMessage::from_bytes(package_bytes.as_slice()).unwrap();
-        assert!(package_message.key_package().unwrap().verify());
+        let package = WireKeyPackage::from_bytes(bytes(&cases(MESSAGES, 25)[0], "add_proposal").as_slice()).unwrap();
+        assert_eq!(package.reference().unwrap().len(), 32);
     }
 
     fn built_key_package(reuse_encryption_key: bool) -> WireKeyPackage {
@@ -2772,15 +2545,15 @@ mod tests {
         let signer = generate_signature_key_pair(suite).unwrap();
         let encryption = generate_hpke_key_pair(suite).unwrap();
         let init = generate_hpke_key_pair(suite).unwrap();
-        let identity = hex_decode("000f4240075bcd15");
+        let identity = hex("000f4240075bcd15");
         let versions = [1u16];
         let suites = [2u16];
         let credentials = [1u16];
         let leaf = WireLeafNode::new_signed(
             suite,
             signer.secret_key(),
-            hex_decode(hex_encode(encryption.public_key()).as_str()),
-            hex_decode(hex_encode(signer.public_key()).as_str()),
+            Vec::from(encryption.public_key()),
+            Vec::from(signer.public_key()),
             WireCredential::basic(identity.as_slice()),
             WireCapabilities::new(&versions, &suites, &[], &[], &credentials),
             1,
@@ -2791,9 +2564,9 @@ mod tests {
         )
         .unwrap();
         let init_key = if reuse_encryption_key {
-            hex_decode(hex_encode(encryption.public_key()).as_str())
+            Vec::from(encryption.public_key())
         } else {
-            hex_decode(hex_encode(init.public_key()).as_str())
+            Vec::from(init.public_key())
         };
         WireKeyPackage::new_signed(suite, signer.secret_key(), init_key, leaf).unwrap()
     }
@@ -2812,10 +2585,7 @@ mod tests {
         let lifetime = package.leaf_node().lifetime().unwrap();
         assert_eq!(lifetime.not_before(), 0);
         assert_eq!(lifetime.not_after(), 0xffffffffffffffff);
-        assert_eq!(
-            hex_encode(package.leaf_node().credential().identity().unwrap()),
-            String::from("000f4240075bcd15")
-        );
+        assert_eq!(package.leaf_node().credential().identity().unwrap(), hex("000f4240075bcd15").as_slice());
         let bytes = WireMlsMessage::from_key_package(package).to_bytes();
         let parsed = WireMlsMessage::from_bytes(bytes.as_slice()).unwrap();
         assert!(parsed.key_package().unwrap().verify());
@@ -2858,172 +2628,6 @@ mod tests {
         assert!(leaf.is_err());
     }
 
-    fn check_transcript(
-        confirmation_key: &str,
-        authenticated_content: &str,
-        interim_before: &str,
-        confirmed_after: &str,
-        interim_after: &str,
-    ) {
-        let content_bytes = hex_decode(authenticated_content);
-        let content = WireAuthenticatedContent::from_bytes(content_bytes.as_slice()).unwrap();
-        assert_eq!(content.content().body().content_type(), 3);
-        let before = hex_decode(interim_before);
-        let input = content.confirmed_transcript_input();
-        let confirmed = confirmed_transcript_hash(before.as_slice(), input.as_slice());
-        assert_eq!(hex_encode(confirmed.as_slice()), String::from(confirmed_after));
-        let tag = content.confirmation_tag().unwrap();
-        let key = hex_decode(confirmation_key);
-        let expected_tag = confirmation_tag_for(key.as_slice(), confirmed.as_slice());
-        assert_eq!(hex_encode(tag), hex_encode(expected_tag.as_slice()));
-        let interim = interim_transcript_hash(confirmed.as_slice(), tag);
-        assert_eq!(hex_encode(interim.as_slice()), String::from(interim_after));
-    }
-
-    fn check_public_message(
-        suite: MlsCipherSuite,
-        context: &[u8],
-        membership_key: &[u8],
-        signature_priv: &[u8],
-        signature_pub: &[u8],
-        message_hex: &str,
-        raw: &str,
-    ) {
-        let message_bytes = hex_decode(message_hex);
-        let message = WireMlsMessage::from_bytes(message_bytes.as_slice()).unwrap();
-        let public = message.public_message().unwrap();
-        assert_eq!(public.content().sender().sender_type(), 1);
-        assert_eq!(public.content().sender().index(), 1);
-        assert!(public.verify_signature(suite, signature_pub, context));
-        assert!(public.verify_membership(membership_key, context));
-        assert!(!public.verify_membership(context, context));
-        assert!(!public.verify_signature(suite, signature_pub, membership_key));
-        let body = match public.content().body() {
-            WireFramedContentBody::Proposal(proposal) => proposal.to_bytes(),
-            WireFramedContentBody::Commit(commit) => commit.to_bytes(),
-            WireFramedContentBody::Application(data) => hex_decode(hex_encode(data.as_slice()).as_str()),
-        };
-        assert_eq!(hex_encode(body.as_slice()), String::from(raw));
-        let content = public.content().clone();
-        let signature = content.sign(suite, signature_priv, 1, context).unwrap();
-        let tag: Option<Vec<u8>> = match public.confirmation_tag() {
-            Some(value) => Some(hex_decode(hex_encode(value).as_str())),
-            None => None,
-        };
-        let ours = WirePublicMessage::assemble(content, signature, tag, Some(membership_key), context).unwrap();
-        assert!(ours.verify_signature(suite, signature_pub, context));
-        assert!(ours.verify_membership(membership_key, context));
-        assert_eq!(
-            hex_encode(ours.membership_tag().unwrap()).len(),
-            hex_encode(public.membership_tag().unwrap()).len()
-        );
-        assert_eq!(ours.proposal_reference().unwrap().len(), 32);
-    }
-
-    fn check_message_protection(
-        suite: MlsCipherSuite,
-        group_id: &str,
-        epoch: u64,
-        tree_hash: &str,
-        confirmed_transcript_hash: &str,
-        signature_priv: &str,
-        signature_pub: &str,
-        membership_key: &str,
-        proposal: &str,
-        proposal_pub: &str,
-        commit: &str,
-        commit_pub: &str,
-    ) {
-        let context = WireGroupContext::new(
-            suite.id(),
-            hex_decode(group_id),
-            epoch,
-            hex_decode(tree_hash),
-            hex_decode(confirmed_transcript_hash),
-            Vec::new(),
-        )
-        .to_bytes();
-        let key = hex_decode(membership_key);
-        let secret = hex_decode(signature_priv);
-        let public = hex_decode(signature_pub);
-        check_public_message(
-            suite,
-            context.as_slice(),
-            key.as_slice(),
-            secret.as_slice(),
-            public.as_slice(),
-            proposal_pub,
-            proposal,
-        );
-        check_public_message(
-            suite,
-            context.as_slice(),
-            key.as_slice(),
-            secret.as_slice(),
-            public.as_slice(),
-            commit_pub,
-            commit,
-        );
-    }
-
-    #[test]
-    fn suite_1_matches_official_transcript_hashes() {
-        check_transcript(
-            "26ae359a9a9760cd1066cae16f1456ea7eaf52bd85d5dba5bb15cca04a90c83f",
-            "00010567726f7570000000000000345601000000000003220220e740a6faf2db65f5853148d75d9a335d7c4b94ab106fe5f237bc34fdcfc745840040402280c921b6b2836ed4eca496dfa74a13c171f78b80822894032c4c03cc4fb9c24e505c0d0ba4e8edb63a3327442baa12555a57f28e4cfebb4f0c42997030e207203a1d8805d8390f441a622f81bcb7347be86db7cc491d0313163fa63c2f66aa92",
-            "2597552c42df799cd70e99c77c4f80e834a9418096a0b2c7bc66afbc48eebaa6",
-            "51a85b21149c86f3f8c2907017c449e96987242b7ba2be9db1ddd53fb2db0d1d",
-            "193f9e11118fd08ff626069543b481ec5f04145680b612bb84d8962a2e609211",
-        );
-    }
-
-    #[test]
-    fn suite_1_matches_official_public_message_protection() {
-        check_message_protection(
-            MlsCipherSuite::X25519Ed25519,
-            "42e4c3a73738d838cb4f9dc550cb81406206943f9e6870ee150f2000ae8aa780",
-            1184274,
-            "a257a326c7b632ce7ccdea8d3a3b5c3c2daa53a21029b3673ee05e9a3cea5934",
-            "59b10f7a137e853c4ef7ce43d2fe0a481bb80652f648c5efab11c3141a1ba60c",
-            "3091b9149866552f1bc8452aacd58b0a0b2ef87f2bb606d03ef6c06da0ca5cfc",
-            "62087f5b047e5292d5d29ded0977442788633c196a607988238b8c4374b4b4be",
-            "1f338b39337d019ab52c797bc836875998387e88fe711287df2258bc8f9967fb",
-            "000300000002",
-            "000100012042e4c3a73738d838cb4f9dc550cb81406206943f9e6870ee150f2000ae8aa7800000000000121212010000000100020003000000024040932e43773e992f7b0c8ec9d82f72c9395ad62120f19a764e50ec150ca48ba94dbb139a1f9c6901aab353d67f97f68210027818f634ac9cf8a738fe35b7404906201be6bf2e5e22e38a6f908d534a04ae231c3f6de72750d74bbf626a2c0bfcf1ec",
-            "404601000401205ff3e28b8183cba127d0b74459b5d8a81286c299ba02d68c7d62f6101c3782dc20e0fbf69e4e80c4b2b8d43ffac9c0863a25300d0a6880aa9287d3916c467ae3ab00",
-            "000100012042e4c3a73738d838cb4f9dc550cb81406206943f9e6870ee150f2000ae8aa780000000000012121201000000010003404601000401205ff3e28b8183cba127d0b74459b5d8a81286c299ba02d68c7d62f6101c3782dc20e0fbf69e4e80c4b2b8d43ffac9c0863a25300d0a6880aa9287d3916c467ae3ab0040403fe4fb435c134950173cf4244a899e3a3fedb6d77dde1279b8a1b03a507109661d82e6e08f9a476ebad8983ce83a1218dbf4df0b538e88d3d8ffb0cbc5fffb0120b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad2096f30e3de73f8f49037897e7e2ff6964857d7e662c6823cea2b5c4b78c3b03a2",
-        );
-    }
-
-    #[test]
-    fn suite_2_matches_official_transcript_hashes() {
-        check_transcript(
-            "6999e1655b7f4bdda3cf2991965d889a331b487526a9c99c19d1060e4d677996",
-            "00010567726f7570000000000000345601000000000003220220e740a6faf2db65f5853148d75d9a335d7c4b94ab106fe5f237bc34fdcfc74584004046304402206f5ac008efb1d7edc106a27b4f3b71aa34821ca679543fd8bde8d728517b53bc0220223fb7226cc477e31ea25910d712fc915ce3df9f0399e0e7615babd593e2cdbb20fc804973ae28d04b9f3b71930414e29aa508f0711df720519f230e43a534b714",
-            "de0a78a0008b6c5c921c910d68da44abe0e692e1eea7e9f8226219ca34560f0d",
-            "e50ae43acf8ba84f712d8f48fa6ccd4768e48fad9c95feaf3061c54fe87a2779",
-            "87829eecb1aadfa10cbe2630fcc7ae9769d7fb2520f27b44ef76341c43ad834b",
-        );
-    }
-
-    #[test]
-    fn suite_2_matches_official_public_message_protection() {
-        check_message_protection(
-            MlsCipherSuite::P256,
-            "e0b4d1bc9c0a23d09a816899c0fe01b06e8a1d72eacf0367c1f0f09a12730f36",
-            1184274,
-            "eef060eca7674ec7f6fcaac9121425b96da8fd1aebd4332cc64943164079ea7d",
-            "e6ef10bc2d749d8837e3fcf26f52e4a0180e03047a25c01b29a26821f3c6801e",
-            "a95ae08cb5156432ae2e3f04cef1fc30b2cf5aa6bb0dc2abec68dd18ea0dd0cf",
-            "04e3426cca272cb55ffc026e1ce9fc58641cc8455c5e3aa4cb1e553a0581344b667efc72414c9013ea74cb0da9a38c771a80cac3597a9698650ee3bf0443929d7e",
-            "437af9098e9fe51afe4bb2e3fedd6fd83b6042156005dcfdaf189744f3c569d8",
-            "000300000002",
-            "0001000120e0b4d1bc9c0a23d09a816899c0fe01b06e8a1d72eacf0367c1f0f09a12730f360000000000121212010000000100020003000000024046304402203f0dcad38c6a291b51977ec59d3752432b6187877927ece1a905a187a4e0ed8b022051df5e37ba11dd99ae75116183473c6f4082a682bbe324361bc8656c982e613e20b50e0bce4d54bdc381aa6e72f4454049233c76a8b26210cf277f30986271fb94",
-            "404601000401208785123b1533bdf9a4865fdddd6e223b4d629cd35e1b725472c6f3e7a0139ed120bc761ba5cc518fa1a77157f88b7e2b54e12d81f0268d772ac857191159529db900",
-            "0001000120e0b4d1bc9c0a23d09a816899c0fe01b06e8a1d72eacf0367c1f0f09a12730f36000000000012121201000000010003404601000401208785123b1533bdf9a4865fdddd6e223b4d629cd35e1b725472c6f3e7a0139ed120bc761ba5cc518fa1a77157f88b7e2b54e12d81f0268d772ac857191159529db90040483046022100f34cdab7ba0aac6b624c7f3071d01f81d21959bd5f1f2affd2cd3ccf7cb9fdc4022100c8213303ee2aae421bb154703531ad874fc22e90d8a9118d91680225cdea807220b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad2046f571e58675e310ad13cf8a8b8d01a0da9350f654df6e7cc8a24d9d4f06c109",
-        );
-    }
-
     #[test]
     fn an_external_proposal_carries_no_membership_tag() {
         let suite = MlsCipherSuite::P256;
@@ -3054,19 +2658,77 @@ mod tests {
         assert!(WirePublicMessage::assemble(member, member_signature, None, None, b"context").is_err());
     }
 
+    impl WireCapabilities {
+        fn supports_version(&self, version: u16) -> bool {
+            u16_list_contains(self.versions.as_slice(), version)
+        }
+
+        fn supports_cipher_suite(&self, cipher_suite: u16) -> bool {
+            u16_list_contains(self.cipher_suites.as_slice(), cipher_suite)
+        }
+    }
+
+    impl WireGroupSecrets {
+        fn psk_count(&self) -> usize {
+            self.psks.len()
+        }
+    }
+
+    impl WireCommit {
+        fn proposal_count(&self) -> usize {
+            self.proposals.len()
+        }
+
+        fn has_path(&self) -> bool {
+            match &self.path {
+                Some(_) => true,
+                None => false,
+            }
+        }
+    }
+
+    impl WireMlsMessage {
+        fn from_key_package(package: WireKeyPackage) -> WireMlsMessage {
+            WireMlsMessage {
+                version: 1,
+                body: WireMlsMessageBody::KeyPackage(package),
+            }
+        }
+
+        fn private_message(&self) -> Option<&WirePrivateMessage> {
+            match &self.body {
+                WireMlsMessageBody::Private(message) => Some(message),
+                _ => None,
+            }
+        }
+    }
+
     #[test]
     fn damaged_messages_never_stop_the_program() {
-        let samples = [
-            V0_MLS_WELCOME, V0_MLS_GROUP_INFO, V0_MLS_KEY_PACKAGE, V0_PUBLIC_MESSAGE_APPLICATION,
-            V0_PUBLIC_MESSAGE_PROPOSAL, V0_PUBLIC_MESSAGE_COMMIT, V0_PRIVATE_MESSAGE, V0_COMMIT,
-            V0_GROUP_SECRETS, V0_RATCHET_TREE, V0_ADD_PROPOSAL, V0_PRE_SHARED_KEY_PROPOSAL,
-        ];
+        let case = &cases(MESSAGES, 25)[0];
+        let samples: Vec<Vec<u8>> = [
+            "mls_welcome",
+            "mls_group_info",
+            "mls_key_package",
+            "public_message_application",
+            "public_message_proposal",
+            "public_message_commit",
+            "private_message",
+            "commit",
+            "group_secrets",
+            "ratchet_tree",
+            "add_proposal",
+            "pre_shared_key_proposal",
+        ]
+        .into_iter()
+        .map(|name| bytes(case, name))
+        .collect();
         let mut damage = Damage::new();
         let mut read: usize = 0;
         let mut round: usize = 0;
         while round < 12000 {
             let kind = round % samples.len();
-            let data = damage.of(hex_decode(samples[kind]).as_slice());
+            let data = damage.of(samples[kind].as_slice());
             if kind < 7 {
                 match WireMlsMessage::from_bytes(data.as_slice()) {
                     Ok(message) => {

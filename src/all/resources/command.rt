@@ -1,0 +1,354 @@
+use crate::declare::{build, codes, request, Object};
+use crate::request::Parts;
+use crate::value::gather;
+use crate::*;
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum ApplicationCommandType {
+        ChatInput = 1,
+        User = 2,
+        Message = 3,
+        PrimaryEntryPoint = 4,
+    }
+
+    pub enum ApplicationCommandOptionType {
+        SubCommand = 1,
+        SubCommandGroup = 2,
+        String = 3,
+        Integer = 4,
+        Boolean = 5,
+        User = 6,
+        Channel = 7,
+        Role = 8,
+        Mentionable = 9,
+        Number = 10,
+        Attachment = 11,
+    }
+
+    pub enum ApplicationCommandPermissionType {
+        Role = 1,
+        User = 2,
+        Channel = 3,
+    }
+
+    pub enum EntryPointCommandHandler {
+        AppHandler = 1,
+        DiscordLaunchActivity = 2,
+    }
+
+    pub enum InteractionContextType {
+        Guild = 0,
+        BotDm = 1,
+        PrivateChannel = 2,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationCommand {
+    pub id: Snowflake,
+    #[json("type", required)]
+    pub kind: ApplicationCommandType,
+    pub application_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    pub name: String,
+    pub name_localizations: BTreeMap<String, String>,
+    pub name_localized: Option<String>,
+    pub description: String,
+    pub description_localizations: BTreeMap<String, String>,
+    pub description_localized: Option<String>,
+    pub options: Vec<ApplicationCommandOption>,
+    pub default_member_permissions: Option<Permissions>,
+    pub nsfw: bool,
+    pub integration_types: Vec<ApplicationIntegrationType>,
+    pub contexts: Vec<InteractionContextType>,
+    pub version: Snowflake,
+    pub handler: Option<EntryPointCommandHandler>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationCommandOption {
+    #[json("type", required)]
+    pub kind: ApplicationCommandOptionType,
+    pub name: String,
+    pub name_localizations: BTreeMap<String, String>,
+    pub name_localized: Option<String>,
+    pub description: String,
+    pub description_localizations: BTreeMap<String, String>,
+    pub description_localized: Option<String>,
+    pub required: bool,
+    pub choices: Vec<ApplicationCommandOptionChoice>,
+    pub options: Vec<ApplicationCommandOption>,
+    pub channel_types: Vec<ChannelType>,
+    pub min_value: Option<f64>,
+    pub max_value: Option<f64>,
+    pub min_length: Option<i64>,
+    pub max_length: Option<i64>,
+    pub autocomplete: bool,
+    pub file_types: Vec<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationCommandOptionChoice {
+    pub name: String,
+    pub name_localizations: BTreeMap<String, String>,
+    pub name_localized: Option<String>,
+    pub value: OptionValue,
+}
+
+build! {
+    ApplicationCommandOption(kind as "type": ApplicationCommandOptionType, name: String, description: String) {
+        name_localizations: {String => String} with name_localization,
+        description_localizations: {String => String} with description_localization,
+        required: bool,
+        choices: [ApplicationCommandOptionChoice] with choice,
+        options: [ApplicationCommandOption] with option,
+        channel_types: [ChannelType] with channel_type,
+        min_value: f64,
+        max_value: f64,
+        min_length: i64,
+        max_length: i64,
+        autocomplete: bool,
+        file_types: [String] with file_type,
+    }
+
+    ApplicationCommandOptionChoice(name: String, value: OptionValue) {
+        name_localizations: {String => String} with name_localization,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct GuildApplicationCommandPermissions {
+    pub id: Snowflake,
+    pub application_id: Snowflake,
+    pub guild_id: Snowflake,
+    pub permissions: Vec<ApplicationCommandPermission>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct ApplicationCommandPermission {
+    pub id: Snowflake,
+    #[json("type", required)]
+    pub kind: ApplicationCommandPermissionType,
+    pub permission: bool,
+}
+
+build! {
+    ApplicationCommandPermission(id: Snowflake, kind as "type": ApplicationCommandPermissionType, permission: bool) {}
+}
+
+request! {
+    pub struct GetApplicationCommands ? {
+        with_localizations: bool,
+    }
+}
+
+request! {
+    pub struct CreateApplicationCommand(name: String) {
+        id: Snowflake,
+        name_localizations: {String => String} with name_localization,
+        description: String,
+        description_localizations: {String => String} with description_localization,
+        options: [ApplicationCommandOption] with option,
+        default_member_permissions: Permissions,
+        integration_types: [ApplicationIntegrationType] with integration_type,
+        contexts: [InteractionContextType] with context,
+        kind as "type": ApplicationCommandType,
+        nsfw: bool,
+        handler: EntryPointCommandHandler,
+    }
+}
+
+request! {
+    pub struct EditApplicationCommand {
+        name: String,
+        name_localizations: {String => String} with name_localization or clear_name_localizations,
+        description: String,
+        description_localizations: {String => String} with description_localization or clear_description_localizations,
+        options: [ApplicationCommandOption] with option,
+        default_member_permissions: Permissions or clear_default_member_permissions,
+        integration_types: [ApplicationIntegrationType] with integration_type,
+        contexts: [InteractionContextType] with context or clear_contexts,
+        nsfw: bool,
+        handler: EntryPointCommandHandler,
+    }
+}
+
+request! {
+    pub struct EditApplicationCommandPermissions(permissions: [ApplicationCommandPermission]) {}
+}
+
+fn list_of(commands: impl IntoIterator<Item = impl Into<CreateApplicationCommand>>) -> Parts {
+    let commands: Vec<CreateApplicationCommand> = gather(commands);
+    Parts::of(&commands)
+}
+
+impl Rest {
+    pub fn get_global_application_commands(
+        &self,
+        application_id: Snowflake,
+        request: impl Into<GetApplicationCommands>,
+    ) -> Result<Vec<ApplicationCommand>, Error> {
+        self.get(format!("/applications/{application_id}/commands"), request.into())
+    }
+
+    pub fn create_global_application_command(
+        &self,
+        application_id: Snowflake,
+        request: impl Into<CreateApplicationCommand>,
+    ) -> Result<ApplicationCommand, Error> {
+        self.post(format!("/applications/{application_id}/commands"), request.into())
+    }
+
+    pub fn get_global_application_command(&self, application_id: Snowflake, command_id: Snowflake) -> Result<ApplicationCommand, Error> {
+        self.get(format!("/applications/{application_id}/commands/{command_id}"), ())
+    }
+
+    pub fn edit_global_application_command(
+        &self,
+        application_id: Snowflake,
+        command_id: Snowflake,
+        request: impl Into<EditApplicationCommand>,
+    ) -> Result<ApplicationCommand, Error> {
+        self.patch(format!("/applications/{application_id}/commands/{command_id}"), request.into())
+    }
+
+    pub fn delete_global_application_command(&self, application_id: Snowflake, command_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/applications/{application_id}/commands/{command_id}"), ())
+    }
+
+    pub fn bulk_overwrite_global_application_commands(
+        &self,
+        application_id: Snowflake,
+        commands: impl IntoIterator<Item = impl Into<CreateApplicationCommand>>,
+    ) -> Result<Vec<ApplicationCommand>, Error> {
+        self.put(format!("/applications/{application_id}/commands"), list_of(commands))
+    }
+
+    pub fn get_guild_application_commands(
+        &self,
+        application_id: Snowflake,
+        guild_id: Snowflake,
+        request: impl Into<GetApplicationCommands>,
+    ) -> Result<Vec<ApplicationCommand>, Error> {
+        self.get(format!("/applications/{application_id}/guilds/{guild_id}/commands"), request.into())
+    }
+
+    pub fn create_guild_application_command(
+        &self,
+        application_id: Snowflake,
+        guild_id: Snowflake,
+        request: impl Into<CreateApplicationCommand>,
+    ) -> Result<ApplicationCommand, Error> {
+        self.post(format!("/applications/{application_id}/guilds/{guild_id}/commands"), request.into())
+    }
+
+    pub fn get_guild_application_command(&self, application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake) -> Result<ApplicationCommand, Error> {
+        self.get(format!("/applications/{application_id}/guilds/{guild_id}/commands/{command_id}"), ())
+    }
+
+    pub fn edit_guild_application_command(
+        &self,
+        application_id: Snowflake,
+        guild_id: Snowflake,
+        command_id: Snowflake,
+        request: impl Into<EditApplicationCommand>,
+    ) -> Result<ApplicationCommand, Error> {
+        self.patch(format!("/applications/{application_id}/guilds/{guild_id}/commands/{command_id}"), request.into())
+    }
+
+    pub fn delete_guild_application_command(&self, application_id: Snowflake, guild_id: Snowflake, command_id: Snowflake) -> Result<(), Error> {
+        self.delete(format!("/applications/{application_id}/guilds/{guild_id}/commands/{command_id}"), ())
+    }
+
+    pub fn bulk_overwrite_guild_application_commands(
+        &self,
+        application_id: Snowflake,
+        guild_id: Snowflake,
+        commands: impl IntoIterator<Item = impl Into<CreateApplicationCommand>>,
+    ) -> Result<Vec<ApplicationCommand>, Error> {
+        self.put(format!("/applications/{application_id}/guilds/{guild_id}/commands"), list_of(commands))
+    }
+
+    pub fn get_guild_application_command_permissions(
+        &self,
+        application_id: Snowflake,
+        guild_id: Snowflake,
+    ) -> Result<Vec<GuildApplicationCommandPermissions>, Error> {
+        self.get(format!("/applications/{application_id}/guilds/{guild_id}/commands/permissions"), ())
+    }
+
+    pub fn get_application_command_permissions(
+        &self,
+        application_id: Snowflake,
+        guild_id: Snowflake,
+        command_id: Snowflake,
+    ) -> Result<GuildApplicationCommandPermissions, Error> {
+        self.get(format!("/applications/{application_id}/guilds/{guild_id}/commands/{command_id}/permissions"), ())
+    }
+
+    pub fn edit_application_command_permissions(
+        &self,
+        application_id: Snowflake,
+        guild_id: Snowflake,
+        command_id: Snowflake,
+        request: impl Into<EditApplicationCommandPermissions>,
+    ) -> Result<GuildApplicationCommandPermissions, Error> {
+        self.put(format!("/applications/{application_id}/guilds/{guild_id}/commands/{command_id}/permissions"), request.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        let permission = ApplicationCommandPermission::new(id(4), ApplicationCommandPermissionType::Role, false);
+        routes! { rest
+            "GET /applications/1/commands?with_localizations=true" => rest.get_global_application_commands(id(1), GetApplicationCommands::new().with_localizations(true)),
+            "POST /applications/1/commands" => rest.create_global_application_command(id(1), "ping"),
+            "GET /applications/1/commands/2" => rest.get_global_application_command(id(1), id(2)),
+            "PATCH /applications/1/commands/2" => rest.edit_global_application_command(id(1), id(2), EditApplicationCommand::new().clear_contexts()),
+            "DELETE /applications/1/commands/2" => rest.delete_global_application_command(id(1), id(2)),
+            "PUT /applications/1/commands" => rest.bulk_overwrite_global_application_commands(id(1), ["ping", "help"]),
+            "GET /applications/1/guilds/3/commands" => rest.get_guild_application_commands(id(1), id(3), ()),
+            "POST /applications/1/guilds/3/commands" => rest.create_guild_application_command(id(1), id(3), "ping"),
+            "GET /applications/1/guilds/3/commands/2" => rest.get_guild_application_command(id(1), id(3), id(2)),
+            "PATCH /applications/1/guilds/3/commands/2" => rest.edit_guild_application_command(id(1), id(3), id(2), EditApplicationCommand::new().name("pong")),
+            "DELETE /applications/1/guilds/3/commands/2" => rest.delete_guild_application_command(id(1), id(3), id(2)),
+            "PUT /applications/1/guilds/3/commands" => rest.bulk_overwrite_guild_application_commands(id(1), id(3), ["ping"]),
+            "GET /applications/1/guilds/3/commands/permissions" => rest.get_guild_application_command_permissions(id(1), id(3)),
+            "GET /applications/1/guilds/3/commands/2/permissions" => rest.get_application_command_permissions(id(1), id(3), id(2)),
+            "PUT /applications/1/guilds/3/commands/2/permissions" => rest.edit_application_command_permissions(id(1), id(3), id(2), [permission]),
+        }
+    }
+
+    #[test]
+    fn a_command_is_written_as_discord_reads_it() {
+        let command = CreateApplicationCommand::new("ban")
+            .description("Bans a member")
+            .description_localization("es-ES", "Expulsa a un miembro")
+            .default_member_permissions(Permissions::BAN_MEMBERS)
+            .context(InteractionContextType::Guild)
+            .option(ApplicationCommandOption::new(ApplicationCommandOptionType::User, "who", "The member").required(true))
+            .option(ApplicationCommandOption::new(ApplicationCommandOptionType::Integer, "days", "Days").max_value(7).choice(ApplicationCommandOptionChoice::new("A week", 7)));
+        assert_eq!(
+            format!("{}", command.to_json()),
+            "{\"name\":\"ban\",\"description\":\"Bans a member\",\"description_localizations\":{\"es-ES\":\"Expulsa a un miembro\"},\"default_member_permissions\":\"4\",\"contexts\":[0],\"options\":[{\"type\":6,\"name\":\"who\",\"description\":\"The member\",\"required\":true},{\"type\":4,\"name\":\"days\",\"description\":\"Days\",\"choices\":[{\"name\":\"A week\",\"value\":7}],\"max_value\":7}]}"
+        );
+        assert_eq!(
+            format!("{}", EditApplicationCommand::new().clear_default_member_permissions().clear_name_localizations().to_json()),
+            "{\"default_member_permissions\":null,\"name_localizations\":null}"
+        );
+        assert_eq!(format!("{}", list_of(["ping", "help"]).to_json()), "[{\"name\":\"ping\"},{\"name\":\"help\"}]");
+    }
+}

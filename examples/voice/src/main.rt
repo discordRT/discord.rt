@@ -1,150 +1,33 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use discord::{
-    gateway_close_reason, AudioClock, Client, Intents, RuntimeEvent, Snowflake, TypedDispatch,
-    VoiceEvent, VoiceJoin, VoiceRuntime, OPUS_SAMPLES_PER_FRAME, OPUS_SILENCE_FRAME,
-    SPEAKING_MICROPHONE,
-};
-use std::string::String;
-use std::sync::mpsc::{channel, Receiver};
-use std::thread;
+use discord::{Bot, CallEvent, Error, Intents, Snowflake};
 
-fn die(message: &str) -> ! {
-    println!("error: {}", message);
-    std::process::exit(1)
+fn id_in(name: &str) -> Option<Snowflake> {
+    let text = std::env::var(name).unwrap_or_default();
+    Snowflake::parse(text.as_str())
 }
 
-fn env_or_die(name: &str) -> String {
-    match std::env::var(name) {
-        Ok(value) => {
-            if value.len() == 0 {
-                die(name);
-            }
-            value
-        }
-        Err(_) => die(name),
-    }
+fn ids() -> Option<(Snowflake, Snowflake, Snowflake)> {
+    Some((id_in("DISCORD_GUILD_ID")?, id_in("DISCORD_CHANNEL_ID")?, id_in("DISCORD_USER_ID")?))
 }
 
-fn id_or_die(name: &str) -> Snowflake {
-    match Snowflake::parse(env_or_die(name).as_str()) {
-        Some(id) => id,
-        None => die(name),
-    }
-}
-
-fn talk(calls: Receiver<VoiceRuntime>) {
-    let mut voice = match calls.recv() {
-        Ok(first) => first,
-        Err(_) => return,
+fn main() -> Result<(), Error> {
+    let token = std::env::var("DISCORD_TOKEN").unwrap_or_default();
+    let Some((guild_id, channel_id, user_id)) = ids() else {
+        println!("set DISCORD_GUILD_ID, DISCORD_CHANNEL_ID and DISCORD_USER_ID to the ids of a server, a voice channel and a person in it");
+        return Ok(());
     };
-    let mut clock = AudioClock::new();
-    loop {
-        match calls.try_recv() {
-            Ok(next) => voice = next,
-            Err(_) => {}
-        }
-        let events = voice.poll();
-        let mut index: usize = 0;
-        while index < events.len() {
-            match &events[index] {
-                VoiceEvent::Connected(mode) => {
-                    println!("voice connected with mode {}", mode);
-                    match voice.set_speaking(SPEAKING_MICROPHONE) {
-                        Ok(_) => {}
-                        Err(_) => println!("could not start speaking"),
-                    }
-                }
-                VoiceEvent::Resumed => println!("voice session resumed"),
-                VoiceEvent::Reconnecting(resumable) => {
-                    println!("voice reconnecting (resume {})", resumable);
-                }
-                VoiceEvent::Encryption(encrypted) => match voice.privacy_code() {
-                    Some(code) if *encrypted => println!("end-to-end encrypted, privacy code {}", code),
-                    _ => println!("end-to-end encryption off"),
-                },
-                VoiceEvent::EncryptionFailed(error) => println!("encryption step refused: {:?}", error),
-                VoiceEvent::Closed(code) => println!("voice closed with code {}", code),
-            }
-            index += 1;
-        }
-        if !voice.can_send() {
-            clock.stop();
-            continue;
-        }
-        if !clock.is_running() {
-            clock.start();
-        }
-        while clock.frames_due() > 0 {
-            match voice.send_opus_frame(OPUS_SILENCE_FRAME, OPUS_SAMPLES_PER_FRAME) {
-                Ok(_) => clock.mark_sent(),
-                Err(_) => break,
-            }
+    let bot = Bot::new(token.as_str(), Intents::GUILDS | Intents::GUILD_VOICE_STATES)?;
+    let call = bot.join(guild_id, channel_id)?;
+    call.listen_to([user_id]);
+    println!("in the call, say something");
+    for event in call.events() {
+        match event? {
+            CallEvent::Audio(audio) => call.send(audio.opus)?,
+            CallEvent::UsersConnect(_) => println!("privacy code: {}", call.privacy_code().unwrap_or_default()),
+            _ => {}
         }
     }
-}
-
-fn main() {
-    let token = env_or_die("DISCORD_TOKEN");
-    let guild_id = id_or_die("DISCORD_GUILD_ID");
-    let channel_id = id_or_die("DISCORD_CHANNEL_ID");
-    let client = match Client::new(token.as_str(), Intents::DEFAULT) {
-        Ok(value) => value,
-        Err(_) => die("invalid token"),
-    };
-    let mut runtime = match client.auto_runtime() {
-        Ok(value) => value,
-        Err(error) => die(error.to_string().as_str()),
-    };
-    let (new_call, calls) = channel::<VoiceRuntime>();
-    let _ = thread::spawn(move || talk(calls));
-    let mut join: Option<VoiceJoin> = None;
-    loop {
-        let events = runtime.poll();
-        let mut index: usize = 0;
-        while index < events.len() {
-            match &events[index] {
-                RuntimeEvent::Event(shard, typed) => match typed {
-                    TypedDispatch::Ready(ready) if *shard == runtime.shard_for_guild(guild_id) => {
-                        println!("shard {} ready", shard);
-                        match ready.user_id() {
-                            Some(user) => {
-                                let guild = guild_id.to_string();
-                                let channel = channel_id.to_string();
-                                join = Some(VoiceJoin::new(guild.as_str(), channel.as_str(), user));
-                                if runtime.update_voice_state(guild_id, Some(channel_id), false, false) {
-                                    println!("joining voice channel {}", channel_id);
-                                }
-                            }
-                            None => {}
-                        }
-                    }
-                    TypedDispatch::VoiceStateUpdate(state) => match &mut join {
-                        Some(pending) => pending.on_voice_state(state),
-                        None => {}
-                    },
-                    TypedDispatch::VoiceServerUpdate(update) => match &mut join {
-                        Some(pending) => pending.on_voice_server(update),
-                        None => {}
-                    },
-                    _ => {}
-                },
-                RuntimeEvent::Closed(_, code) => die(gateway_close_reason(*code)),
-                _ => {}
-            }
-            index += 1;
-        }
-        let voice = match &mut join {
-            Some(pending) => pending.take_runtime(),
-            None => None,
-        };
-        match voice {
-            Some(ready) => {
-                println!("voice gateway connecting");
-                let _ = new_call.send(ready);
-            }
-            None => {}
-        }
-    }
+    Ok(())
 }

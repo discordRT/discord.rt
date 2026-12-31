@@ -1,0 +1,41 @@
+use std::os::linux::getrandom;
+use std::vec::Vec;
+
+const INTERRUPTED: isize = -4;
+
+pub(crate) fn fill_random(out: &mut [u8]) -> bool {
+    let mut filled = 0;
+    while filled < out.len() {
+        match getrandom(&mut out[filled..], 0) {
+            INTERRUPTED => {}
+            count if count > 0 => filled += count as usize,
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub(crate) fn random_bytes(length: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; length];
+    if fill_random(out.as_mut_slice()) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fill_random, random_bytes};
+
+    #[test]
+    fn every_byte_is_drawn() {
+        let first = random_bytes(1_000).unwrap();
+        assert_eq!(first.len(), 1_000);
+        assert_ne!(first, random_bytes(1_000).unwrap());
+        for part in first.chunks(100) {
+            assert!(part.iter().any(|byte| *byte != 0));
+        }
+        assert!(fill_random(&mut []));
+    }
+}

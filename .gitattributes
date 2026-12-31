@@ -1,6 +1,1 @@
 *.rt linguist-language=Rust linguist-detectable=true
-src/all/rest_generated.rt linguist-generated=true
-src/all/model_generated.rt linguist-generated=true
-src/all/typed_generated.rt linguist-generated=true
-src/all/enums_generated.rt linguist-generated=true
-scripts/generate_rest.py linguist-detectable=false

@@ -1,0 +1,179 @@
+use crate::declare::{codes, request, Object};
+use crate::*;
+use std::string::String;
+use std::vec::Vec;
+
+codes! {
+    pub enum AuditLogEvent {
+        GuildUpdate = 1,
+        ChannelCreate = 10,
+        ChannelUpdate = 11,
+        ChannelDelete = 12,
+        ChannelOverwriteCreate = 13,
+        ChannelOverwriteUpdate = 14,
+        ChannelOverwriteDelete = 15,
+        ChannelPositionUpdate = 16,
+        MemberKick = 20,
+        MemberPrune = 21,
+        MemberBanAdd = 22,
+        MemberBanRemove = 23,
+        MemberUpdate = 24,
+        MemberRoleUpdate = 25,
+        MemberMove = 26,
+        MemberDisconnect = 27,
+        BotAdd = 28,
+        RoleCreate = 30,
+        RoleUpdate = 31,
+        RoleDelete = 32,
+        RolePositionUpdate = 33,
+        InviteCreate = 40,
+        InviteUpdate = 41,
+        InviteDelete = 42,
+        WebhookCreate = 50,
+        WebhookUpdate = 51,
+        WebhookDelete = 52,
+        EmojiCreate = 60,
+        EmojiUpdate = 61,
+        EmojiDelete = 62,
+        MessageDelete = 72,
+        MessageBulkDelete = 73,
+        MessagePin = 74,
+        MessageUnpin = 75,
+        IntegrationCreate = 80,
+        IntegrationUpdate = 81,
+        IntegrationDelete = 82,
+        StageInstanceCreate = 83,
+        StageInstanceUpdate = 84,
+        StageInstanceDelete = 85,
+        StickerCreate = 90,
+        StickerUpdate = 91,
+        StickerDelete = 92,
+        GuildScheduledEventCreate = 100,
+        GuildScheduledEventUpdate = 101,
+        GuildScheduledEventDelete = 102,
+        ThreadCreate = 110,
+        ThreadUpdate = 111,
+        ThreadDelete = 112,
+        ApplicationCommandPermissionUpdate = 121,
+        SoundboardSoundCreate = 130,
+        SoundboardSoundUpdate = 131,
+        SoundboardSoundDelete = 132,
+        AutoModerationRuleCreate = 140,
+        AutoModerationRuleUpdate = 141,
+        AutoModerationRuleDelete = 142,
+        AutoModerationBlockMessage = 143,
+        AutoModerationFlagToChannel = 144,
+        AutoModerationUserCommunicationDisabled = 145,
+        AutoModerationQuarantineUser = 146,
+        CreatorMonetizationRequestCreated = 150,
+        CreatorMonetizationTermsAccepted = 151,
+        OnboardingPromptCreate = 163,
+        OnboardingPromptUpdate = 164,
+        OnboardingPromptDelete = 165,
+        OnboardingCreate = 166,
+        OnboardingUpdate = 167,
+        GuildHomeFeatureItem = 171,
+        GuildHomeRemoveItem = 172,
+        HarmfulLinksBlockedMessage = 180,
+        HomeSettingsCreate = 190,
+        HomeSettingsUpdate = 191,
+        VoiceChannelStatusCreate = 192,
+        VoiceChannelStatusDelete = 193,
+        GuildScheduledEventExceptionCreate = 200,
+        GuildScheduledEventExceptionUpdate = 201,
+        GuildScheduledEventExceptionDelete = 202,
+        GuildProfileUpdate = 211,
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct AuditLog {
+    pub application_commands: Vec<ApplicationCommand>,
+    pub audit_log_entries: Vec<AuditLogEntry>,
+    pub auto_moderation_rules: Vec<AutoModerationRule>,
+    pub guild_scheduled_events: Vec<GuildScheduledEvent>,
+    pub integrations: Vec<Integration>,
+    pub threads: Vec<Channel>,
+    pub users: Vec<User>,
+    pub webhooks: Vec<Webhook>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct AuditLogEntry {
+    pub target_id: Option<Snowflake>,
+    pub changes: Vec<AuditLogChange>,
+    pub user_id: Option<Snowflake>,
+    pub id: Snowflake,
+    pub action_type: AuditLogEvent,
+    pub options: AuditEntryInfo,
+    pub reason: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct AuditEntryInfo {
+    pub application_id: Option<Snowflake>,
+    pub auto_moderation_rule_name: Option<String>,
+    pub auto_moderation_rule_trigger_type: Option<AutoModerationTriggerType>,
+    pub channel_id: Option<Snowflake>,
+    pub count: Option<i64>,
+    pub delete_member_days: Option<i64>,
+    pub id: Option<Snowflake>,
+    pub members_removed: Option<i64>,
+    pub message_id: Option<Snowflake>,
+    pub role_name: Option<String>,
+    #[json("type")]
+    pub kind: Option<OverwriteType>,
+    pub integration_type: Option<IntegrationType>,
+    pub status: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq, Object)]
+#[non_exhaustive]
+pub struct AuditLogChange {
+    pub new_value: Option<JsonValue>,
+    pub old_value: Option<JsonValue>,
+    pub key: String,
+}
+
+request! {
+    pub struct GetGuildAuditLog ? {
+        user_id: Snowflake,
+        target_id: Snowflake,
+        action_type: AuditLogEvent,
+        before: Snowflake,
+        after: Snowflake,
+        limit: i64,
+    }
+}
+
+impl Rest {
+    pub fn get_guild_audit_log(&self, guild_id: Snowflake, request: impl Into<GetGuildAuditLog>) -> Result<AuditLog, Error> {
+        self.get(format!("/guilds/{guild_id}/audit-logs"), request.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{id, routes};
+
+    #[test]
+    fn every_function_asks_its_route() {
+        routes! { rest
+            "GET /guilds/1/audit-logs?action_type=22&limit=5" => rest.get_guild_audit_log(id(1), GetGuildAuditLog::new().action_type(AuditLogEvent::MemberBanAdd).limit(5)),
+        }
+    }
+
+    #[test]
+    fn an_entry_says_what_it_touched() {
+        let entry = "{\"id\":\"9\",\"user_id\":\"5\",\"target_id\":\"1\",\"action_type\":13,\"options\":{\"id\":\"7\",\"type\":\"0\",\"role_name\":\"Staff\",\"count\":\"3\"},\"changes\":[{\"key\":\"allow\",\"new_value\":\"1024\"}]}";
+        let entry = AuditLogEntry::from_json(&JsonValue::parse(entry).unwrap()).unwrap();
+        assert_eq!(entry.action_type, AuditLogEvent::ChannelOverwriteCreate);
+        assert_eq!((entry.options.id, entry.options.kind, entry.options.count), (Some(id(7)), Some(OverwriteType::Role), Some(3)));
+        assert_eq!(entry.options.role_name.as_deref(), Some("Staff"));
+        assert_eq!((entry.changes[0].key.as_str(), entry.changes[0].new_value.clone()), ("allow", Some(JsonValue::from("1024"))));
+    }
+}
