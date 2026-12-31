@@ -1,6 +1,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
 use std::os::linux::getrandom;
 use std::string::String;
 use std::sync::Arc;
@@ -1222,6 +1223,14 @@ impl TlsConnection {
 
     pub fn timeout_ms(&self) -> u32 {
         self.timeout_ms
+    }
+
+    pub(crate) fn raw_fd(&self) -> i32 {
+        self.stream.as_raw_fd()
+    }
+
+    pub(crate) fn has_buffered_data(&self) -> bool {
+        self.plaintext_pos < self.plaintext.len() || self.eof || self.closed
     }
 
     fn rotate_read_secret(&mut self) -> Result<(), TlsError> {

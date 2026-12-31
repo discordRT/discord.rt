@@ -330,6 +330,7 @@ impl GatewayState {
     pub fn session_id(&self) -> Option<&str> { option_str(&self.session_id) }
     pub fn resume_url(&self) -> Option<&str> { option_str(&self.resume_url) }
     pub fn heartbeat_interval_ms(&self) -> Option<u64> { self.heartbeat_interval_ms }
+    pub fn next_heartbeat_ms(&self) -> Option<u64> { self.next_heartbeat_ms }
     pub fn is_identified(&self) -> bool { self.identified }
     pub fn intents(&self) -> Intents { self.intents }
 

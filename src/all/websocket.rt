@@ -1,6 +1,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
 use std::os::linux::getrandom;
 use std::string::String;
 use std::time::{Duration, Instant};
@@ -119,6 +120,20 @@ impl WsTransport {
         match self {
             WsTransport::Plain(_) => {}
             WsTransport::Tls(connection) => connection.close(),
+        }
+    }
+
+    fn raw_fd(&self) -> i32 {
+        match self {
+            WsTransport::Plain(stream) => stream.as_raw_fd(),
+            WsTransport::Tls(connection) => connection.raw_fd(),
+        }
+    }
+
+    fn has_buffered_data(&self) -> bool {
+        match self {
+            WsTransport::Plain(_) => false,
+            WsTransport::Tls(connection) => connection.has_buffered_data(),
         }
     }
 }
@@ -760,6 +775,14 @@ impl WebSocketConnection {
 
     pub fn in_message(&self) -> bool {
         self.fragment_opcode != 0
+    }
+
+    pub(crate) fn raw_fd(&self) -> i32 {
+        self.transport.raw_fd()
+    }
+
+    pub(crate) fn has_buffered_data(&self) -> bool {
+        self.closed || self.transport.has_buffered_data()
     }
 
     fn refresh_timeout(&mut self, deadline: Instant) -> Result<(), WebSocketError> {
