@@ -6,7 +6,7 @@ From the socket to the slash command, everything lives in this repository: TLS 1
 
 This page says what the library covers, where its limits are and how each part was checked.
 
-Status at version 0.5.0: 79 modules, 445 tests, 6 example programs.
+Status at version 0.5.0: 79 modules, 446 tests, 6 example programs.
 
 To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [guide](docs/GUIDE.md) has the code for each task and the [examples](docs/EXAMPLES.md) are complete programs; every build compiles both. [Architecture](docs/ARCHITECTURE.md) maps the modules.
 
@@ -44,7 +44,7 @@ To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [guide](docs/GUID
 
 ## How it was checked
 
-- **Every push** compiles the library, the examples and the code of the guide, and runs the 445 tests in GitHub Actions.
+- **Every push** compiles the library, the examples and the code of the guide, and runs the 446 tests in GitHub Actions.
 - **Names and fields:** a script compared them with the tables of Discord's documentation: 1,464 fields and 511 parameters. Only the deprecated ones are out.
 - **Reading:** 64 functions with a real bot on a real server. No answer failed to decode, and no documented field was missing from the objects.
 - **Writing and interactions:** 68 live checks sent messages, files, embeds, components and webhooks. A person completed six interaction checks: autocomplete, a deferred answer, a second message, a button, a form opened from that button and reading the form.

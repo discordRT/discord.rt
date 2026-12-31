@@ -498,6 +498,20 @@ impl Rest {
     }
 }
 
+impl Channel {
+    pub fn send(&self, client: &Rest, request: impl Into<CreateMessage>) -> Result<Message, Error> {
+        client.create_message(self.id, request)
+    }
+
+    pub fn edit(&self, client: &Rest, request: impl Into<ModifyChannel>) -> Result<Channel, Error> {
+        client.modify_channel(self.id, request)
+    }
+
+    pub fn delete(&self, client: &Rest) -> Result<Channel, Error> {
+        client.delete_channel(self.id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

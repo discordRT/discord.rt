@@ -117,6 +117,57 @@ impl Bot {
         self.watch::<T>(find).next_within(timeout)
     }
 
+    pub fn watch_messages(&self, channel_id: Snowflake) -> Watch<crate::Message> {
+        self.watch(move |event| match event {
+            Event::MessageCreate(message) if message.channel_id == channel_id => Some(message.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn next_message(&self, channel_id: Snowflake, timeout: Duration) -> Option<crate::Message> {
+        self.watch_messages(channel_id).next_within(timeout)
+    }
+
+    pub fn watch_reactions(&self, message_id: Snowflake) -> Watch<crate::MessageReactionAdd> {
+        self.watch(move |event| match event {
+            Event::MessageReactionAdd(reaction) if reaction.message_id == message_id => Some(reaction.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn watch_components(&self, message_id: Option<Snowflake>) -> Watch<crate::Interaction> {
+        self.watch(move |event| match event {
+            Event::InteractionCreate(interaction) => {
+                if interaction.kind != crate::InteractionType::MessageComponent {
+                    return None;
+                }
+                let belongs = match message_id {
+                    Some(wanted) => interaction.message.as_ref().is_some_and(|message| message.id == wanted),
+                    None => true,
+                };
+                if belongs { Some(interaction.clone()) } else { None }
+            }
+            _ => None,
+        })
+    }
+
+    pub fn watch_modals(&self, custom_id: Option<&str>) -> Watch<crate::Interaction> {
+        let custom_id = custom_id.map(String::from);
+        self.watch(move |event| match event {
+            Event::InteractionCreate(interaction) => {
+                if interaction.kind != crate::InteractionType::ModalSubmit {
+                    return None;
+                }
+                let wanted = custom_id.as_deref();
+                if wanted.is_some() && interaction.custom_id() != wanted {
+                    return None;
+                }
+                Some(interaction.clone())
+            }
+            _ => None,
+        })
+    }
+
     pub fn join(&self, guild_id: Snowflake, channel_id: Snowflake) -> Result<Call, Error> {
         if !self.link.intents.contains(Intents::GUILD_VOICE_STATES) {
             return Err(Error::Voice(VoiceError::MissingIntent));

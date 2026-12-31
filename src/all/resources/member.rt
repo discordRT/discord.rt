@@ -149,6 +149,32 @@ impl Rest {
         self.get(format!("/guilds/{guild_id}/members"), request.into())
     }
 
+    pub fn all_guild_members(&self, guild_id: Snowflake) -> Result<Vec<GuildMember>, Error> {
+        let page_size: i64 = 1000;
+        let mut collected: Vec<GuildMember> = Vec::new();
+        let mut after: Option<Snowflake> = None;
+        loop {
+            let mut request = ListGuildMembers::new().limit(page_size);
+            if let Some(cursor) = after {
+                request = request.after(cursor);
+            }
+            let page = self.list_guild_members(guild_id, request)?;
+            if page.is_empty() {
+                break;
+            }
+            let last_user = page.last().and_then(|member| member.user.as_ref()).map(|user| user.id).unwrap_or_default();
+            let count = page.len() as i64;
+            for member in page {
+                collected.push(member);
+            }
+            if count < page_size || last_user == Snowflake::default() {
+                break;
+            }
+            after = Some(last_user);
+        }
+        Ok(collected)
+    }
+
     pub fn search_guild_members(&self, guild_id: Snowflake, request: impl Into<SearchGuildMembers>) -> Result<Vec<GuildMember>, Error> {
         self.get(format!("/guilds/{guild_id}/members/search"), request.into())
     }

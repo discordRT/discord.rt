@@ -6,6 +6,9 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ### Added
 
+- Object action helpers: `Message::reply/edit/delete/react/pin/unpin/crosspost` and `Channel::send/edit/delete`.
+- Automatic pagination with `all_channel_messages`, `all_channel_messages_page` and `all_guild_members`.
+- Typed event collectors: `watch_messages`, `watch_reactions`, `watch_components` and `watch_modals`.
 - The legacy pin routes `GET/PUT/DELETE /channels/{channel_id}/pins`, alongside the current `/messages/pins` routes.
 
 ## [0.5.0] - 2026-12-31

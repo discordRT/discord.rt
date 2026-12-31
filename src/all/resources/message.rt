@@ -673,6 +673,36 @@ impl Rest {
         self.delete(format!("/channels/{channel_id}/pins/{message_id}"), ())
     }
 
+    pub fn all_channel_messages(&self, channel_id: Snowflake) -> Result<Vec<Message>, Error> {
+        self.all_channel_messages_page(channel_id, 100)
+    }
+
+    pub fn all_channel_messages_page(&self, channel_id: Snowflake, page_size: i64) -> Result<Vec<Message>, Error> {
+        let size = if page_size < 1 { 100 } else if page_size > 100 { 100 } else { page_size };
+        let mut collected: Vec<Message> = Vec::new();
+        let mut before: Option<Snowflake> = None;
+        loop {
+            let mut request = GetChannelMessages::new().limit(size);
+            if let Some(cursor) = before {
+                request = request.before(cursor);
+            }
+            let page = self.get_channel_messages(channel_id, request)?;
+            if page.is_empty() {
+                break;
+            }
+            let oldest = page.last().map(|message| message.id).unwrap_or_default();
+            let count = page.len() as i64;
+            for message in page {
+                collected.push(message);
+            }
+            if count < size || oldest == Snowflake::default() {
+                break;
+            }
+            before = Some(oldest);
+        }
+        Ok(collected)
+    }
+
     pub fn create_reaction(&self, channel_id: Snowflake, message_id: Snowflake, emoji: impl Into<PartialEmoji>) -> Result<(), Error> {
         self.put(format!("{}/@me", reactions(channel_id, message_id, emoji.into())), ())
     }
@@ -712,6 +742,44 @@ impl Rest {
         emoji: impl Into<PartialEmoji>,
     ) -> Result<(), Error> {
         self.delete(reactions(channel_id, message_id, emoji.into()), ())
+    }
+}
+
+impl Message {
+    pub fn reply(&self, client: &Rest, request: impl Into<CreateMessage>) -> Result<Message, Error> {
+        client.reply(self, request)
+    }
+
+    pub fn edit(&self, client: &Rest, request: impl Into<EditMessage>) -> Result<Message, Error> {
+        client.edit_message(self.channel_id, self.id, request)
+    }
+
+    pub fn delete(&self, client: &Rest) -> Result<(), Error> {
+        client.delete_message(self.channel_id, self.id)
+    }
+
+    pub fn react(&self, client: &Rest, emoji: impl Into<PartialEmoji>) -> Result<(), Error> {
+        client.create_reaction(self.channel_id, self.id, emoji)
+    }
+
+    pub fn remove_my_reaction(&self, client: &Rest, emoji: impl Into<PartialEmoji>) -> Result<(), Error> {
+        client.delete_own_reaction(self.channel_id, self.id, emoji)
+    }
+
+    pub fn remove_user_reaction(&self, client: &Rest, emoji: impl Into<PartialEmoji>, user_id: Snowflake) -> Result<(), Error> {
+        client.delete_user_reaction(self.channel_id, self.id, emoji, user_id)
+    }
+
+    pub fn pin(&self, client: &Rest) -> Result<(), Error> {
+        client.pin_message(self.channel_id, self.id)
+    }
+
+    pub fn unpin(&self, client: &Rest) -> Result<(), Error> {
+        client.unpin_message(self.channel_id, self.id)
+    }
+
+    pub fn crosspost(&self, client: &Rest) -> Result<Message, Error> {
+        client.crosspost_message(self.channel_id, self.id)
     }
 }
 
@@ -809,5 +877,27 @@ mod tests {
         assert_eq!(json(answer), "{\"content\":\"hi\",\"message_reference\":{\"message_id\":\"9\",\"fail_if_not_exists\":false}}");
         let forward = CreateMessage::new().message_reference(MessageReference::new(id(9)).kind(MessageReferenceType::Forward).channel_id(id(1)));
         assert_eq!(json(forward), "{\"message_reference\":{\"message_id\":\"9\",\"type\":1,\"channel_id\":\"1\"}}");
+    }
+
+    fn legacy_page(ids: &[u64]) -> String {
+        let mut items: Vec<String> = Vec::new();
+        for id in ids {
+            items.push(format!("{{\"id\":\"{}\",\"channel_id\":\"1\",\"type\":0,\"content\":\"m\",\"timestamp\":\"2026-12-31T00:00:00+00:00\",\"edited_timestamp\":null,\"tts\":false,\"mention_everyone\":false,\"mentions\":[],\"mention_roles\":[],\"attachments\":[],\"embeds\":[],\"pinned\":false,\"author\":{{\"id\":\"5\",\"username\":\"a\",\"discriminator\":\"0\",\"avatar\":null}}}}", id));
+        }
+        format!("[{}]", items.join(","))
+    }
+
+    #[test]
+    fn all_messages_follow_before_cursors() {
+        use crate::test_server::{answer, Server};
+        let server = Server::start(vec![
+            answer("200 OK", legacy_page(&[103, 102]).as_str()),
+            answer("200 OK", legacy_page(&[101]).as_str()),
+        ]);
+        let rest = Rest::on_port(server.port());
+        let messages = rest.all_channel_messages_page(id(1), 2).unwrap();
+        assert_eq!(messages.len(), 3);
+        let routes = server.routes();
+        assert!(routes[1].contains("before=102"), "{:?}", routes);
     }
 }

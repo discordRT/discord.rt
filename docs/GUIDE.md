@@ -211,6 +211,50 @@ match answers.next_within(Duration::from_secs(30)) {
 
 `watch` gives what you pick from the events that arrive after it, so create it before you ask. It works inside the loop of the bot, and the loop receives those events too.
 
+## Act on an object
+
+Messages and channels carry the actions that belong to them. Pass the bot as the client; its connection, limits and token are shared:
+
+```rust
+message.reply(&bot, "pong")?;
+message.react(&bot, "🔥")?;
+message.pin(&bot)?;
+message.edit(&bot, EditMessage::new().content("edited"))?;
+message.delete(&bot)?;
+
+let channel = bot.get_channel(channel_id)?;
+channel.send(&bot, "Hello")?;
+channel.edit(&bot, ModifyChannel::new().topic("new topic"))?;
+```
+
+## Page through lists
+
+The list routes take `before`, `after` and `limit`. These helpers follow the cursors for you and return every item:
+
+```rust
+let messages = bot.all_channel_messages(channel_id)?;
+let members = bot.all_guild_members(guild_id)?;
+```
+
+Use `all_channel_messages_page(channel_id, 50)` when you want a smaller page size; the library clamps it to Discord's limit.
+
+## Typed collectors
+
+The generic `watch` is enough for any event. These helpers filter the common ones:
+
+```rust
+let answers = bot.watch_messages(channel_id);
+let reactions = bot.watch_reactions(message_id);
+let clicks = bot.watch_components(Some(message_id));
+let forms = bot.watch_modals(Some("feedback"));
+
+if let Some(click) = clicks.next_within(Duration::from_secs(60)) {
+    println!("component: {}", click.custom_id().unwrap_or_default());
+}
+```
+
+Each returned watcher is still a `Watch<T>`, so `next_within` and the normal iterator methods work.
+
 ## Manage a server
 
 ```rust
