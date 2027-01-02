@@ -6,7 +6,7 @@ From the socket to the slash command, everything lives in this repository: TLS 1
 
 This page says what the library covers, where its limits are and how each part was checked.
 
-Status at version 0.5.0: 79 modules, 446 tests, 6 example programs.
+Status at version 0.5.1: 79 modules, 446 tests, 6 example programs.
 
 To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [guide](docs/GUIDE.md) has the code for each task and the [examples](docs/EXAMPLES.md) are complete programs; every build compiles both. [Architecture](docs/ARCHITECTURE.md) maps the modules.
 
@@ -61,6 +61,6 @@ To start a bot, follow the [Kickstart](docs/KICKSTART.md). The [guide](docs/GUID
 
 ## Next
 
-1. Publish 0.5.0 after the final integration, CI and tag.
+1. Audio player and queue over the Opus packets accepted by `Call.send`.
 2. Encoding and decoding audio, in the [opus](https://github.com/discordRT/opus) library.
 3. `permessage-deflate`, a WebSocket extension the Gateway leaves optional.

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 pub const API_BASE_URL: &str = "https://discord.com/api/v10";
-pub const USER_AGENT: &str = "DiscordBot (https://github.com/discordRT/discord.rt, 0.5.0)";
+pub const USER_AGENT: &str = "DiscordBot (https://github.com/discordRT/discord.rt, 0.5.1)";
 
 const MAX_RETRY_DELAY_MS: u64 = 60_000;
 

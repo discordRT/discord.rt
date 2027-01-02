@@ -30,7 +30,7 @@ Create the project next to the `rattle` folder, starting from the ping bot:
 mkdir -p my_bot/src
 cd my_bot
 echo 9.3.1 > .bazelversion
-curl -fsSL -o src/main.rt https://raw.githubusercontent.com/discordRT/discord.rt/v0.5.0/examples/ping/src/main.rt
+curl -fsSL -o src/main.rt https://raw.githubusercontent.com/discordRT/discord.rt/v0.5.1/examples/ping/src/main.rt
 ```
 
 `MODULE.bazel` names discord.rt and the version to use. Bazel downloads it from GitHub:
@@ -42,7 +42,7 @@ bazel_dep(name = "discord_rt")
 git_override(
     module_name = "discord_rt",
     remote = "https://github.com/discordRT/discord.rt.git",
-    tag = "v0.5.0",
+    tag = "v0.5.1",
 )
 
 bazel_dep(name = "rattle")
