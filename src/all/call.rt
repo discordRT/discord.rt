@@ -104,6 +104,73 @@ pub enum CallEvent {
     Audio(Audio),
 }
 
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct AudioTrack {
+    name: String,
+    packets: Vec<Vec<u8>>,
+}
+
+impl AudioTrack {
+    pub fn new(name: impl Into<String>, packets: Vec<Vec<u8>>) -> AudioTrack {
+        AudioTrack { name: name.into(), packets }
+    }
+
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub fn packets(&self) -> &[Vec<u8>] {
+        self.packets.as_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.packets.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct AudioQueue {
+    tracks: VecDeque<AudioTrack>,
+}
+
+impl AudioQueue {
+    pub fn new() -> AudioQueue {
+        AudioQueue { tracks: VecDeque::new() }
+    }
+
+    pub fn push(&mut self, track: AudioTrack) {
+        self.tracks.push_back(track);
+    }
+
+    pub fn push_front(&mut self, track: AudioTrack) {
+        self.tracks.push_front(track);
+    }
+
+    pub fn next(&mut self) -> Option<AudioTrack> {
+        self.tracks.pop_front()
+    }
+
+    pub fn peek(&self) -> Option<&AudioTrack> {
+        self.tracks.front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.tracks.clear();
+    }
+}
+
 #[derive(Drop, Clone)]
 pub struct Call {
     link: Arc<CallLink>,
@@ -137,6 +204,20 @@ impl Call {
 
     pub fn flush(&self) -> Result<(), Error> {
         self.link.desk.flush()
+    }
+
+    pub fn play_track(&self, track: &AudioTrack) -> Result<(), Error> {
+        for packet in track.packets() {
+            self.send(packet.clone())?;
+        }
+        self.flush()
+    }
+
+    pub fn play_queue(&self, queue: &mut AudioQueue) -> Result<(), Error> {
+        while let Some(track) = queue.next() {
+            self.play_track(&track)?;
+        }
+        Ok(())
     }
 
     pub fn events(&self) -> CallEvents {
@@ -966,7 +1047,7 @@ fn receive(desk: &Desk, wire: &Wire, buffer: &mut [u8], ears: &Ears) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Audio, CallEvent, Speaking, VoiceError};
+    use super::{Audio, AudioQueue, AudioTrack, CallEvent, Speaking, VoiceError};
     use crate::api::Error;
     use crate::bot::Bot;
     use crate::dave::{DaveMessage, DaveSession};
@@ -1137,6 +1218,21 @@ mod tests {
 
     fn silence(sequence: u16) -> Heard {
         Heard { ssrc: 7, sequence, timestamp: sequence as u32 * 960, payload: vec![0xf8, 0xff, 0xfe] }
+    }
+
+    #[test]
+    fn audio_queue_keeps_tracks_in_order() {
+        let mut queue = AudioQueue::new();
+        assert!(queue.is_empty());
+        queue.push(AudioTrack::new("first", vec![vec![1], vec![2]]));
+        queue.push(AudioTrack::new("second", Vec::new()));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.peek().unwrap().name(), "first");
+        let first = queue.next().unwrap();
+        assert_eq!(first.name(), "first");
+        assert_eq!(first.len(), 2);
+        assert_eq!(queue.next().unwrap().name(), "second");
+        assert!(queue.is_empty());
     }
 
     #[test]

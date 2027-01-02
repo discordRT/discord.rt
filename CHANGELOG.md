@@ -4,6 +4,10 @@ All notable changes to discord.rt are recorded here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+### Added
+
+- Audio queues: `AudioTrack`, `AudioQueue`, `Call::play_track` and `Call::play_queue` feed Opus packets through the existing timed voice sender.
+
 ## [0.5.1] - 2027-01-01
 
 ### Added
